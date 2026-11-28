@@ -66,6 +66,7 @@ from minime.services.watchdog_service import WatchdogObservationService
 from minime.services.openspec_tasks import OpenSpecTaskTracker
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
 from minime.services.proposal_feasibility import ProposalFeasibilityEvaluator
+from minime.services.human_gate_projection import project_human_gate
 from minime.services.remote_request_intake import RemoteRequestIntakeService
 from minime.services.request_normalization import (
     NormalizedRequest,
@@ -665,6 +666,18 @@ class NativeOrchestrationCoordinator:
             and all(isinstance(option, str) and option.strip() for option in localized_options)
         ):
             active_payload["options_es"] = [option.strip() for option in localized_options]
+        active_payload = self._safe_human_payload(active_payload)
+        # A bare legacy Explore gate is kept byte-compatible at persistence;
+        # the API boundary enriches it for every operator projection.
+        if not (gate == "explore_clarification" and payload is None):
+            active_payload = project_human_gate(
+                active_payload,
+                gate=gate,
+                stage=run.current_stage.value,
+                run_id=run.run_id,
+                candidate_sha=run.current_candidate_sha,
+                change_name=run.change_name,
+            )
         active_payload = self._safe_human_payload(active_payload)
         details = dict(run.stop_details or {})
         details["human_payload"] = active_payload

@@ -6,6 +6,8 @@ import hashlib
 import json
 from typing import Any
 
+from minime.services.human_gate_projection import project_human_gate
+
 RECOVERY_GATE = "apply_checkpoint_recovery"
 REBASELINE_RESPONSE = (
     "Autorizo usar las disposiciones actuales estrictamente validadas como nuevo baseline "
@@ -215,7 +217,7 @@ def recovery_gate_payload(run: Any, diagnosis: dict[str, Any]) -> dict[str, Any]
         )
         options = [{"id": "preserve", "label": PRESERVE_RESPONSE,
                     "response_text": PRESERVE_RESPONSE}]
-    return {
+    return project_human_gate({
         "gate_id": gate_id,
         "gate": RECOVERY_GATE,
         "stage": "IMPLEMENTING",
@@ -229,7 +231,8 @@ def recovery_gate_payload(run: Any, diagnosis: dict[str, Any]) -> dict[str, Any]
         "recovery_status": diagnosis.get("status"),
         "recovery_evidence": evidence,
         "cancel_route_available": True,
-    }
+    }, gate=RECOVERY_GATE, stage="IMPLEMENTING", run_id=run.run_id,
+       candidate_sha=identity.get("candidate_sha"), change_name=getattr(run, "change_name", None))
 
 
 def _accepted_gate_action(action: Any, run: Any, *, allowed_gates: set[str]) -> bool:

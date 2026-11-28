@@ -28,6 +28,10 @@ test('structured Human Gate keeps audit collapsed and submits the authoritative 
   await expect(page.getByTestId('human-gate-summary')).toBeVisible({ timeout: 15000 });
   await expect(page.getByText('Resumen para decidir:')).toBeVisible();
   await expect(page.getByText('Pendientes y advertencias')).toBeVisible();
+  await expect(page.getByText('Confirmar la validación del candidato antes de continuar')).toBeVisible();
+  await expect(page.getByText(/Fuente: tasks\.md#2\.1/)).toBeVisible();
+  await expect(page.getByText('Etapa Actual', { exact: true })).toBeVisible();
+  await expect(page.getByText('PROPOSING').first()).toBeVisible();
 
   const audit = page.getByTestId('human-gate-audit');
   await expect(audit).toBeVisible();

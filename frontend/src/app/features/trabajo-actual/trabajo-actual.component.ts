@@ -10,7 +10,7 @@ import {
   getStagePanelClass,
   PIPELINE_STAGES,
 } from '../../shared/pipeline-stage-presentation';
-import { normalizeHumanGatePayload, HumanGateDisplayOption } from './human-gate-presentation';
+import { normalizeHumanGatePayload, HumanGateDisplayOption, HumanGateDisplayItem } from './human-gate-presentation';
 
 interface RunWatchdogData {
   run_id: string;
@@ -186,6 +186,7 @@ interface RunWatchdogData {
           <div class="p-4 rounded-xl bg-slate-900/90 border border-amber-500/30 space-y-2" data-testid="human-gate-summary">
             <span class="text-xs font-semibold uppercase tracking-wider text-amber-400 font-mono">Resumen para decidir:</span>
             <p class="text-sm text-slate-100 font-medium whitespace-pre-wrap">{{ humanGatePresentation().summary || humanGateExplanationEs() || humanGateQuestion() }}</p>
+            <p class="text-xs text-slate-300 whitespace-pre-wrap"><strong>Contexto:</strong> {{ humanGateStageContext() }} {{ humanGateCandidateContext() }}</p>
             <p *ngIf="humanGateOriginalQuestion()" class="text-xs text-slate-400 whitespace-pre-wrap">
               <strong>Pregunta original del workflow:</strong> {{ humanGateOriginalQuestion() }}
             </p>
@@ -195,7 +196,7 @@ interface RunWatchdogData {
             <h4 class="text-xs font-semibold uppercase tracking-wider text-amber-300">Pendientes y advertencias</h4>
             <ul class="space-y-2">
               <li *ngFor="let item of humanGatePendingItems()" class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-sm text-amber-100 flex gap-2">
-                <span aria-hidden="true">⚠️</span><span>{{ item }}</span>
+                <span aria-hidden="true">⚠️</span><span><strong *ngIf="item.id">{{ item.id }}: </strong>{{ item.text }}<small *ngIf="item.source" class="block text-slate-400 mt-1">Fuente: {{ item.source }}</small><small *ngIf="item.diagnostic" class="block text-amber-200 mt-1">{{ item.diagnostic }}</small></span>
               </li>
             </ul>
           </section>
@@ -849,7 +850,7 @@ export class TrabajoActualComponent {
     return normalizeHumanGatePayload(this.targetRun()?.stop_details?.['human_payload']);
   }
 
-  humanGatePendingItems(): string[] {
+  humanGatePendingItems(): HumanGateDisplayItem[] {
     return this.humanGatePresentation().pendingItems;
   }
 
@@ -868,6 +869,16 @@ export class TrabajoActualComponent {
     const payload = run.stop_details?.['human_payload'];
     const original = payload?.question || payload?.prompt || '';
     return original && original !== this.humanGateQuestion() ? original : '';
+  }
+
+  humanGateStageContext(): string {
+    const value = this.targetRun()?.stop_details?.['human_payload']?.stage_context_es;
+    return typeof value === 'string' && value.trim() ? value : `Etapa afectada: ${this.targetRun()?.stage || 'no disponible'}.`;
+  }
+
+  humanGateCandidateContext(): string {
+    const value = this.targetRun()?.stop_details?.['human_payload']?.candidate_context_es;
+    return typeof value === 'string' && value.trim() ? value : 'La identidad del candidato no está disponible en el contexto durable.';
   }
 
   humanGateOptions(): any[] {
