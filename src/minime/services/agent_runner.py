@@ -26,6 +26,7 @@ from minime.config import (
 from minime.domain.enums import ExternalOutcome
 from minime.logging import get_logger, redact_secrets
 from minime.services.agent_confinement import AgentConfinementError, AgentProcessConfinement
+from minime.services.opencode_adapter import extract_execution_usage
 
 logger = get_logger("services.agent_runner")
 
@@ -737,7 +738,11 @@ class CliAgentRunner:
             import subprocess
 
             from minime.config import OpenCodeCapabilityConfig
-            from minime.services.opencode_adapter import OpenCodeAdapter, OpenCodeRequest, _git_head
+            from minime.services.opencode_adapter import (
+                OpenCodeAdapter,
+                OpenCodeRequest,
+                _git_head,
+            )
 
             app_cfg = load_config()
             proj_id = project_id or "default"
@@ -883,6 +888,7 @@ class CliAgentRunner:
                 reviewer_identity=verified_reviewer_identity,
                 prompt=prompt_context,
                 process_start_observer=process_start_observer,
+                run_id=run_id,
             )
             outcome = await adapter.dispatch(request)
 
@@ -927,6 +933,15 @@ class CliAgentRunner:
                 provider_used=provider_evidence,
                 profile_used=selected_profile_name,
                 model_used=model_evidence,
+                observed_cost_usd=getattr(outcome.evidence, 'observed_cost_usd', None),
+                usage_identity=getattr(outcome.evidence, 'usage_identity', None),
+                observed_at=getattr(outcome.evidence, 'observed_at', None),
+                cost_source=getattr(outcome.evidence, 'cost_source', None),
+                cost_model=getattr(outcome.evidence, 'cost_model', None) or model_evidence,
+                cost_provider=getattr(outcome.evidence, 'cost_provider', None) or provider_evidence,
+                prompt_tokens=getattr(outcome.evidence, 'input_tokens', None),
+                completion_tokens=getattr(outcome.evidence, 'output_tokens', None),
+                total_tokens=getattr(outcome.evidence, 'total_tokens', None),
             )
 
         profile = self._profile_for(role, provider, profile_name=selected_profile_name)
@@ -1096,6 +1111,12 @@ class CliAgentRunner:
         stderr_lines = [redact_secrets(line[: self.MAX_LINE_CHARS]) for line in raw_stderr_lines][
             : self.MAX_OUTPUT_LINES
         ]
+        usage = extract_execution_usage(
+            tuple(raw_stdout_lines),
+            provider=normalized_provider,
+            model=model_evidence,
+            identity_parts=(str(project_id or ""), role, str(run_id or "")),
+        )
         if response_path and not response_path.is_file():
             # For non-Codex agents (such as Antigravity), structured output is emitted to stdout.
             # Extract final response from stdout and materialize response_path if valid JSON.
@@ -1203,6 +1224,15 @@ class CliAgentRunner:
                 provider_used=provider_evidence,
                 profile_used=selected_profile_name,
                 model_used=model_evidence,
+                observed_cost_usd=usage["observed_cost_usd"],
+                usage_identity=usage["usage_identity"],
+                observed_at=usage["observed_at"],
+                cost_source=usage["cost_source"],
+                cost_model=usage["cost_model"] or model_evidence,
+                cost_provider=usage["cost_provider"] or provider_evidence,
+                prompt_tokens=usage["input_tokens"],
+                completion_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
             )
         finally:
             cleanup_structured_output()

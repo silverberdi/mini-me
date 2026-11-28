@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -11,9 +12,51 @@ import pytest
 from minime.config import OpenCodeCapabilityConfig
 from minime.services.agent_confinement import AgentProcessConfinement, AgentProcessResult
 from minime.services.cli_preflight import PreflightResult
-from minime.services.opencode_adapter import OpenCodeAdapter, OpenCodeRequest
+from minime.services.opencode_adapter import (
+    OpenCodeAdapter,
+    OpenCodeRequest,
+    extract_execution_usage,
+)
 
 TRUE_BIN = shutil.which("true") or "true"
+
+
+def test_extract_execution_usage_supports_opencode_session_and_provider_cost():
+    events = (
+        '{"type":"step_finish","sessionID":"session-42",'
+        '"part":{"tokens":{"input":120,"output":30,"total":150},'
+        '"cost":0.0042,"model":"openrouter/deepseek/deepseek-r1"},'
+        '"timestamp":"2026-11-28T10:00:00Z"}',
+    )
+    first = extract_execution_usage(
+        events,
+        provider="openrouter",
+        identity_parts=("run-1", "attempt-1"),
+    )
+    second = extract_execution_usage(
+        events,
+        provider="openrouter",
+        identity_parts=("run-1", "attempt-1"),
+    )
+
+    assert first["input_tokens"] == 120
+    assert first["output_tokens"] == 30
+    assert first["total_tokens"] == 150
+    assert first["observed_cost_usd"] == Decimal("0.0042")
+    assert first["observed_at"].isoformat() == "2026-11-28T10:00:00+00:00"
+    assert first["usage_identity"] == second["usage_identity"]
+
+
+def test_extract_execution_usage_never_infers_money_from_tokens():
+    usage = extract_execution_usage(
+        ('{"session_id":"session-1","usage":{"input_tokens":10,"output_tokens":2}}',),
+        provider="deepseek",
+        model="deepseek/deepseek-chat",
+    )
+
+    assert usage["total_tokens"] == 12
+    assert usage["observed_cost_usd"] is None
+    assert usage["usage_identity"] is None
 
 
 def _can_bwrap_create_namespaces() -> bool:
@@ -101,6 +144,48 @@ async def test_execution_is_confined_and_attributed(tmp_path, monkeypatch):
     assert outcome.evidence.candidate_sha == sha
     assert FakeConfinement.calls[0][1]["cwd"] == str(tmp_path)
     assert FakeConfinement.calls[0][1]["read_only_worktree"] is False
+
+
+@pytest.mark.asyncio
+async def test_dispatch_exposes_observed_usage_from_provider_event(tmp_path, monkeypatch):
+    sha = _git_worktree(tmp_path)
+
+    class UsageConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            return AgentProcessResult(
+                returncode=0,
+                stdout=(
+                    b'{"type":"step_finish","sessionID":"s-1",'
+                    b'"part":{"tokens":{"input":8,"output":2},"cost":0.0003}}\n'
+                    b'COMPLETE\n'
+                ),
+                stderr=b"",
+            )
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True,
+            executable=TRUE_BIN,
+            provider="openrouter",
+            model="openrouter/deepseek/deepseek-r1",
+            roles=["execution"],
+        ),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=UsageConfinement,
+    )
+
+    outcome = await adapter.dispatch(
+        OpenCodeRequest("p", "execution", "apply", tmp_path, sha, run_id="run-1")
+    )
+
+    assert outcome.accepted
+    assert outcome.evidence.input_tokens == 8
+    assert outcome.evidence.output_tokens == 2
+    assert outcome.evidence.total_tokens == 10
+    assert outcome.evidence.observed_cost_usd == Decimal("0.0003")
+    assert outcome.evidence.usage_identity
 
 
 @pytest.mark.asyncio
@@ -738,4 +823,3 @@ async def test_agent_runner_dispatches_opencode_thinking_authorized(tmp_path, mo
     )
     assert res.exit_code == 0
     assert res.preflight_error is None
-

@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -51,6 +53,8 @@ class OpenCodeRequest:
     reviewer_identity: str | None = None
     prompt: str = ""
     process_start_observer: Callable[[dict[str, Any]], None] | None = None
+    run_id: str | None = None
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,9 +77,19 @@ class OpenCodeEvidence:
     failure_reason: str | None = None
     authoritative: bool = False
     lifecycle_authority: bool = False
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    observed_cost_usd: Decimal | None = None
+    usage_identity: str | None = None
+    observed_at: datetime | None = None
+    cost_provider: str | None = None
+    cost_model: str | None = None
+    cost_source: str | None = None
+    session_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {"provider": self.provider, **json.loads(json.dumps(self.__dict__))}
+        return {"provider": self.provider, **json.loads(json.dumps(self.__dict__, default=str))}
 
 
 @dataclass(frozen=True)
@@ -215,6 +229,103 @@ def _provider_failure_reason(
     return "NON_AUTHORITATIVE_PROCESS_RESULT"
 
 
+def _int_value(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _decimal_value(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return parsed if parsed.is_finite() and parsed > 0 else None
+
+
+def _timestamp_value(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def extract_execution_usage(
+    lines: tuple[str, ...] | list[str],
+    *,
+    provider: str,
+    model: str | None = None,
+    identity_parts: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Extract only provider-reported usage/cost from JSON execution events.
+
+    OpenCode emits ``step_finish`` events while OpenRouter/DeepSeek payloads use
+    a ``usage`` object.  The parser accepts both shapes, never derives money
+    from tokens, and returns no settlement identity without observed cost.
+    """
+    records: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            payload = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            records.append(payload)
+
+    def find_value(names: tuple[str, ...]) -> Any:
+        stack: list[Any] = list(reversed(records))
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                for name in names:
+                    if name in item and item[name] is not None:
+                        return item[name]
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+        return None
+
+    input_tokens = _int_value(find_value(("input_tokens", "prompt_tokens", "input")))
+    output_tokens = _int_value(find_value(("output_tokens", "completion_tokens", "output")))
+    total_tokens = _int_value(find_value(("total_tokens",)))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    observed_cost = _decimal_value(
+        find_value(("observed_cost_usd", "actual_cost_usd", "total_cost_usd", "cost_usd", "cost"))
+    )
+    session_id = find_value(("session_id", "sessionID", "thread_id", "threadId"))
+    observed_at = _timestamp_value(find_value(("observed_at", "timestamp", "created_at", "createdAt")))
+    provider_value = str(find_value(("cost_provider", "provider")) or provider).strip().lower()
+    model_value = str(find_value(("cost_model", "model")) or model or "").strip() or None
+    result: dict[str, Any] = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "observed_cost_usd": observed_cost,
+        "observed_at": observed_at or (datetime.now(UTC) if observed_cost is not None else None),
+        "cost_provider": provider_value,
+        "cost_model": model_value,
+        "cost_source": "opencode-response",
+        "session_id": str(session_id).strip() if session_id is not None else None,
+    }
+    if observed_cost is not None:
+        identity_seed = ":".join(
+            ("minime:usage:v1", provider_value, model_value or "", str(session_id or ""), *identity_parts)
+        )
+        result["usage_identity"] = "usage:" + hashlib.sha256(identity_seed.encode("utf-8")).hexdigest()
+    else:
+        result["usage_identity"] = None
+    return result
+
+
 def _git_artifacts(worktree: Path) -> tuple[str, ...]:
     try:
         output = subprocess.check_output(
@@ -286,6 +397,16 @@ class OpenCodeAdapter:
             failure_reason=kwargs.pop("failure_reason", None),
             authoritative=kwargs.pop("authoritative", False),
             lifecycle_authority=False,
+            input_tokens=kwargs.pop("input_tokens", None),
+            output_tokens=kwargs.pop("output_tokens", None),
+            total_tokens=kwargs.pop("total_tokens", None),
+            observed_cost_usd=kwargs.pop("observed_cost_usd", None),
+            usage_identity=kwargs.pop("usage_identity", None),
+            observed_at=kwargs.pop("observed_at", None),
+            cost_provider=kwargs.pop("cost_provider", None),
+            cost_model=kwargs.pop("cost_model", None),
+            cost_source=kwargs.pop("cost_source", None),
+            session_id=kwargs.pop("session_id", None),
         )
         if kwargs:
             raise TypeError(f"Unexpected evidence fields: {sorted(kwargs)}")
@@ -430,6 +551,12 @@ class OpenCodeAdapter:
                 prompt_attachment.unlink(missing_ok=True)
         stdout = tuple(redact_secrets(line) for line in process.stdout.decode(errors="replace").splitlines())
         stderr = tuple(redact_secrets(line) for line in process.stderr.decode(errors="replace").splitlines())
+        usage = extract_execution_usage(
+            stdout,
+            provider=self.config.provider or "opencode",
+            model=self.config.model,
+            identity_parts=(request.project_id, request.role, request.operation, request.candidate_sha, request.run_id or "", request.attempt_id or ""),
+        )
         artifacts = _git_artifacts(worktree)
         success = (
             process.returncode == 0
@@ -446,6 +573,7 @@ class OpenCodeAdapter:
                 stdout=stdout,
                 stderr=stderr,
             ),
+            **usage,
         )
         return OpenCodeOutcome(success, evidence)
 
