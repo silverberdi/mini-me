@@ -890,6 +890,16 @@ class ProviderEfficiencyMetricsRepositoryInterface(ABC):
 
 class OpenSpecAdapterInterface(ABC):
     @abstractmethod
+    def prepare_change(
+        self,
+        change_name: str,
+        project_root: str,
+        *,
+        openspec_path: str = "openspec",
+        schema_name: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    @abstractmethod
     def discover_changes(self, project: Project, project_root: str) -> list[Change]: ...
 
     @abstractmethod

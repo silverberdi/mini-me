@@ -8099,6 +8099,21 @@ class NativeOrchestrationCoordinator:
             operation=operation,
             change_name=change_name,
         )
+        if not self._proposal_artifacts_present(worktree_path, change_name):
+            preflight = self.openspec_adapter.prepare_change(
+                change_name,
+                worktree_path,
+                schema_name=None,
+            )
+            if isinstance(preflight, dict) and preflight.get("status") not in {"CREATED", "EXISTS"}:
+                diagnostic = preflight.get("stderr") or preflight.get("stdout") or "unknown OpenSpec preflight failure"
+                return {
+                    "status": "FAILED",
+                    "message": redact_secrets(
+                        f"Native OpenSpec Change preflight failed (exit code {preflight.get('returncode')}): {diagnostic}"
+                    )[:1500],
+                    "preflight": preflight,
+                }
         if operation == "update":
             prompt = (
                 f"Execute official OpenSpec Update for change '{change_name}'.\n"
