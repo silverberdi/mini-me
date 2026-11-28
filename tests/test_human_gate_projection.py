@@ -35,3 +35,17 @@ def test_projection_reports_unresolved_reference_without_approval_or_transition(
     assert "No se pudo resolver" in item["diagnostic_es"]
     assert projected["options"] == ["retry"]
     assert "approved" not in projected
+
+
+def test_projection_does_not_turn_review_findings_into_pending_details():
+    payload = {
+        "gate": "proposal_review",
+        "question": "Pedir corrección",
+        "options": ["changes_required"],
+        "review_findings": [{"location": "design.md", "violated_requirement": "Mantener trazabilidad"}],
+    }
+
+    projected = project_human_gate(payload, stage="PROPOSAL_REVIEW")
+
+    assert "pending_items_detail" not in projected
+    assert projected["review_findings"] == payload["review_findings"]

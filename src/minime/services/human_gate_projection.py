@@ -118,7 +118,8 @@ def project_human_gate(
     )
 
     affected = _resolve_items(source, ("affected_items", "blockers", "findings", "review_findings", "proposal_findings"))
-    pending = _resolve_items(source, ("pending_items", "pending_tasks", "tasks", "preconditions"))
+    pending_keys = ("pending_items", "pending_tasks", "preconditions")
+    pending = _resolve_items(source, pending_keys)
     # Keep the legacy projection byte-compatible for existing durable readers;
     # the detailed, navigable form is provided alongside it for new consumers.
     legacy_affected = source.get("affected_items")
@@ -127,7 +128,6 @@ def project_human_gate(
         projected["affected_items_detail"] = affected
         affected = legacy_affected
     if isinstance(legacy_pending, list) and legacy_pending:
-        projected["pending_items_detail"] = pending
         pending = legacy_pending
     if not affected and pending:
         affected = list(pending)
@@ -140,7 +140,11 @@ def project_human_gate(
     projected["affected_items"] = affected
     projected["pending_items"] = pending
     projected.setdefault("affected_items_detail", _resolve_items(source, ("affected_items", "blockers", "findings", "review_findings", "proposal_findings")))
-    projected.setdefault("pending_items_detail", _resolve_items(source, ("pending_items", "pending_tasks", "tasks", "preconditions")))
+    # Do not manufacture pending-work detail from review findings.  The native
+    # payload may intentionally have no pending items even when a finding is
+    # present; preserve that payload exactly at the API boundary.
+    if "pending_items_detail" in source:
+        projected["pending_items_detail"] = source["pending_items_detail"]
 
     options = source.get("options") if isinstance(source.get("options"), list) else []
     explanations = source.get("option_explanations")
