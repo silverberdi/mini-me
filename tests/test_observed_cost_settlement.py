@@ -4,8 +4,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import text
 
 from minime.services.budget_service import ObservedCost, ObservedCostSettlementService
+from minime.services.opencode_adapter import extract_execution_usage
+from tests.cost_postgres_support import postgres_cost_context
 
 
 class Ledger:
@@ -71,3 +74,57 @@ def test_settlement_accepts_only_explicitly_admitted_provider_names(provider):
     entry = ObservedCostSettlementService(Uow()).settle(observed(provider=provider))
 
     assert entry.provider == provider
+
+
+def test_provider_output_is_extracted_and_settled_in_real_postgresql():
+    events = (
+        '{"type":"step_finish","sessionID":"pg-session-1",'
+        '"part":{"tokens":{"input":120,"output":30},'
+        '"cost":0.0042,"model":"openrouter/deepseek/deepseek-r1"},'
+        '"timestamp":"2026-11-28T10:00:00Z"}',
+    )
+    usage = extract_execution_usage(
+        events,
+        provider="openrouter",
+        identity_parts=("pg-run-1", "pg-attempt-1"),
+    )
+
+    with postgres_cost_context() as (session, uow, project_id, job_id):
+        observed = ObservedCost(
+            project_id=project_id,
+            job_id=job_id,
+            change_id="cost-e2e",
+            provider=usage["cost_provider"],
+            model=usage["cost_model"],
+            amount_usd=usage["observed_cost_usd"],
+            usage_identity=usage["usage_identity"],
+            observed_at=usage["observed_at"],
+            source=usage["cost_source"],
+            prompt_tokens=usage["input_tokens"],
+            completion_tokens=usage["output_tokens"],
+            total_tokens=usage["total_tokens"],
+        )
+        service = ObservedCostSettlementService(uow)
+        first = service.settle(observed)
+        uow.commit()
+        second = service.settle(observed)
+        uow.commit()
+
+        persisted = session.execute(
+            text(
+                "SELECT provider, canonical_model_identity, prompt_tokens, "
+                "completion_tokens, total_tokens, amount_usd "
+                "FROM budget_ledger WHERE usage_identity = :usage_identity"
+            ),
+            {"usage_identity": usage["usage_identity"]},
+        ).mappings().one()
+
+        assert second.entry_id == first.entry_id
+        assert persisted == {
+            "provider": "openrouter",
+            "canonical_model_identity": "openrouter/deepseek/deepseek-r1",
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "amount_usd": Decimal("0.004200"),
+        }

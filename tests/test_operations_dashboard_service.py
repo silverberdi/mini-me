@@ -1,42 +1,45 @@
-from datetime import UTC, datetime
-from decimal import Decimal
-
-from minime.domain.models import BudgetLedgerEntry
+from tests.cost_postgres_support import postgres_cost_context
+from minime.services.budget_service import ObservedCost, ObservedCostSettlementService
 from minime.services.dashboard_service import OperationsDashboardService
-from tests.conftest import InMemoryPersistenceUnitOfWork
+from minime.services.opencode_adapter import extract_execution_usage
 
 
-def test_cost_projection_includes_liquidated_codex_observation():
-    uow = InMemoryPersistenceUnitOfWork()
-    uow.budget_ledger.save(
-        BudgetLedgerEntry(
-            entry_id="codex-entry",
-            project_id="project-1",
-            job_id="job-1",
-            change_id="change-1",
-            provider="codex",
-            billing_origin="codex",
-            role="execution",
-            canonical_model_identity="gpt-5-codex",
-            amount_usd=Decimal("0.12"),
-            entry_type="SETTLEMENT",
-            usage_identity="usage:codex-1",
-            source="codex-response",
-            observed_at=datetime(2026, 11, 28, 10, 0, tzinfo=UTC),
-            created_at=datetime(2026, 11, 28, 10, 0, tzinfo=UTC),
-        )
+def test_cost_projection_reads_provider_settlement_from_real_postgresql():
+    usage = extract_execution_usage(
+        ('{"session_id":"dashboard-session","usage":{"input_tokens":10,'
+         '"output_tokens":2,"total_tokens":12,"cost_usd":0.12,'
+         '"model":"gpt-5-codex"}}',),
+        provider="codex",
+        identity_parts=("dashboard-run", "dashboard-attempt"),
     )
 
-    payload = OperationsDashboardService(uow).get_cost_projection("project-1").model_dump()
+    with postgres_cost_context() as (_, uow, project_id, job_id):
+        ObservedCostSettlementService(uow).settle(
+            ObservedCost(
+                project_id=project_id,
+                job_id=job_id,
+                change_id="cost-e2e",
+                provider=usage["cost_provider"],
+                model=usage["cost_model"],
+                amount_usd=usage["observed_cost_usd"],
+                usage_identity=usage["usage_identity"],
+                observed_at=usage["observed_at"],
+                source=usage["cost_source"],
+                prompt_tokens=usage["input_tokens"],
+                completion_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
+            )
+        )
+        uow.commit()
+        payload = OperationsDashboardService(uow).get_cost_projection(project_id).model_dump()
 
     assert payload["status"] == "available"
     assert payload["providers"] == [
         {
             "provider": "codex",
             "label": "Codex",
-            "amount_usd": "0.12",
-            "models": [{"model": "gpt-5-codex", "amount_usd": "0.12"}],
+            "amount_usd": "0.120000",
+            "models": [{"model": "gpt-5-codex", "amount_usd": "0.120000"}],
         }
     ]
     assert payload["series"][0]["provider"] == "codex"
-

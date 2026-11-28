@@ -12,4 +12,4 @@
 
 ## 3. Verificacion de integracion con persistencia real
 
-- [x] 3.1 Ejecutar la suite de pruebas pertinente del Change (pytest -q tests/test_opencode_adapter.py tests/test_agent_runner.py tests/test_observed_cost_settlement.py tests/test_operations_dashboard_service.py) garantizando codigo de salida 0 y evidencia observable de extraccion, liquidacion y proyeccion sin fixtures sinteticos en budget_ledger.
+- [x] 3.1 Ejecutar la suite de pruebas pertinente del Change (`pytest -q tests/test_opencode_adapter.py tests/test_agent_runner.py tests/test_observed_cost_settlement.py tests/test_operations_dashboard_service.py`) con código de salida 0; las pruebas de settlement/proyección usan `MINIME_TEST_DATABASE_URL` y recorren extracción de salida de proveedor → `ObservedCostSettlementService` → `budget_ledger` PostgreSQL → dashboard, incluyendo retry idempotente y sin insertar fixtures sintéticos en `budget_ledger`.
