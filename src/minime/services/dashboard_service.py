@@ -1096,6 +1096,8 @@ class OperationsDashboardService:
     def _dashboard_provider(entry: BudgetLedgerEntry) -> str | None:
         provider = str(getattr(entry, "provider", "")).strip().lower()
         origin = str(getattr(entry, "billing_origin", "")).strip().lower()
+        if provider == "codex" and origin in {"", "codex"}:
+            return "codex"
         if provider == "deepseek" and origin in {"", "deepseek", "deepseek_direct"}:
             return "deepseek_direct"
         if provider == "openrouter" and origin in {"", "openrouter"}:
@@ -1112,13 +1114,15 @@ class OperationsDashboardService:
             recognized = lowered in OPENCODE_DEEPSEEK_MODELS or lowered in {
                 alias.lower() for alias in OPENCODE_DEEPSEEK_MODEL_ALIASES.values()
             }
+        elif provider == "codex":
+            recognized = bool(model)
         else:
             recognized = lowered.startswith("openrouter/")
         return model if recognized else "Modelo no identificado"
 
     @staticmethod
     def _provider_label(provider: str) -> str:
-        return {"deepseek_direct": "DeepSeek Direct", "openrouter": "OpenRouter"}[provider]
+        return {"codex": "Codex", "deepseek_direct": "DeepSeek Direct", "openrouter": "OpenRouter"}[provider]
 
     @staticmethod
     def _decimal_text(value: Decimal) -> str:
