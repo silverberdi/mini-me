@@ -25,7 +25,7 @@ class PostgresWatchdogRepository:
                 "provider_id": None,
                 "harness_id": None,
                 "canonical_model_id": None,
-                "inactivity_threshold_minutes": 15,
+                "inactivity_threshold_minutes": 3,
                 "mode": "diagnostic_only",
                 "updated_at": None,
             }

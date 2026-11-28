@@ -430,10 +430,13 @@ interface RunWatchdogData {
               <div class="flex gap-3">
                 <a routerLink="/mejora-continua" class="text-sky-300 underline">Mejora Continua</a>
                 <button type="button" (click)="requestWatchdogDiagnosis()" [disabled]="watchdogRequestState() === 'running'"
+                        data-testid="watchdog-diagnose"
                         class="rounded border border-slate-600 px-3 py-1.5 disabled:opacity-50">{{ watchdogRequestState() === 'running' ? 'Diagnosticando…' : 'Diagnosticar y destrabar ahora' }}</button>
               </div>
             </div>
-            <p *ngIf="watchdogRequestMessage()" role="status" aria-live="polite" class="text-xs text-sky-200">{{ watchdogRequestMessage() }}</p>
+            <p *ngIf="watchdogRequestMessage()" role="status" aria-live="polite" data-testid="watchdog-diagnosis-result"
+               [ngClass]="watchdogRequestState() === 'error' ? 'text-rose-200' : watchdogRequestState() === 'completed' && watchdogRequestMessage()?.includes('Intervención humana') ? 'text-amber-200' : 'text-sky-200'"
+               class="text-xs">{{ watchdogRequestMessage() }}</p>
             <div *ngIf="watchdogData()?.items?.length" class="space-y-2" data-testid="watchdog-timeline">
               <h4 class="text-xs font-semibold uppercase tracking-wide text-slate-400">Intervenciones Watchdog de este Run</h4>
               <article *ngFor="let item of watchdogData()?.items" class="rounded-lg border border-slate-700 bg-slate-900/60 p-3 text-xs">
@@ -569,8 +572,8 @@ export class TrabajoActualComponent {
     if (!run || this.watchdogRequestState() === 'running') return;
     this.watchdogRequestState.set('running');
     this.watchdogRequestMessage.set('Enviando solicitud de diagnóstico…');
-    const response = await this.api.post<{ status: string; result: string; mode?: string; diagnosis?: RunWatchdogData['items'][number] }>(
-      `/api/v1/projects/${encodeURIComponent(run.project_id)}/runs/${encodeURIComponent(run.run_id)}/watchdog/diagnose`, {}
+    const response = await this.api.post<{ status: string; result: string; mode?: string; human_reason?: string; diagnosis?: RunWatchdogData['items'][number] }>(
+      `/api/v1/projects/${encodeURIComponent(run.project_id)}/runs/${encodeURIComponent(run.run_id)}/watchdog/diagnose`, { force: true }
     );
     if (!response.ok || !response.data || !['accepted', 'completed'].includes(response.data.status)) {
       this.watchdogRequestState.set('error');
@@ -581,8 +584,10 @@ export class TrabajoActualComponent {
     this.watchdogRequestState.set(requestState);
     this.watchdogRequestMessage.set(response.data.result === 'no_stall_observed'
       ? 'Diagnóstico completado: no se observó un bloqueo.'
-      : response.data.result === 'recovery_queued'
-        ? 'Diagnóstico persistido; el coordinador evaluará la recuperación con sus controles de seguridad.'
+      : response.data.result === 'recovery_accepted'
+        ? 'Reanudación automática aceptada y persistida; el scheduler evaluará el mismo Run con sus controles de seguridad.'
+        : response.data.result === 'human_intervention_required'
+          ? `Intervención humana requerida: ${response.data.human_reason || 'el estado actual no autoriza una reanudación automática.'}`
         : response.data.mode === 'diagnostic_only'
           ? 'Diagnóstico persistido. El modo Solo diagnóstico no solicita recuperación automática.'
           : 'Diagnóstico completado y persistido.');

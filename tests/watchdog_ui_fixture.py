@@ -56,6 +56,7 @@ def main(action: str, suffix: str) -> None:
                             },
                         )
             with engine.begin() as connection:
+                connection.execute(text("DELETE FROM operator_action_records WHERE project_id LIKE :prefix"), {"prefix": f"{prefix}%"})
                 connection.execute(text("DELETE FROM watchdog_diagnoses WHERE project_id LIKE :prefix"), {"prefix": f"{prefix}%"})
                 connection.execute(text("DELETE FROM orchestration_stage_events WHERE run_id LIKE :prefix"), {"prefix": f"{prefix}%"})
                 connection.execute(text("DELETE FROM orchestration_runs WHERE id LIKE :prefix"), {"prefix": f"{prefix}%"})

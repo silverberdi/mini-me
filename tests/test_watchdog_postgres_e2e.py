@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -13,7 +14,8 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from minime.db.repository import PostgresPersistenceUnitOfWork
-from minime.domain.enums import OrchestrationStage, WorktreeCreationState
+from minime.api.app import WatchdogDiagnosisRequest, request_run_watchdog_diagnosis
+from minime.domain.enums import OperatorActionStatus, OperatorActionType, OrchestrationStage, WorktreeCreationState
 from minime.domain.models import (
     Job,
     OrchestrationRun,
@@ -188,6 +190,78 @@ def test_watchdog_migration_and_postgres_persistence_are_idempotent():
                 )
             session.commit()
             session.close()
+        engine.dispose()
+
+
+def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch):
+    """The on-demand path writes the real action before scheduler reconciliation."""
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = f"watchdog-ondemand-{uuid4().hex}"
+    run_id = f"watchdog-ondemand-run-{uuid4().hex}"
+    session = session_factory()
+    settings_before = None
+    try:
+        uow = PostgresPersistenceUnitOfWork(session)
+        settings_before = uow.watchdog.get_settings()
+        uow.projects.save(Project(project_id=project_id, display_name="Watchdog on-demand", repository="test/watchdog-ondemand"))
+        run = OrchestrationRun(
+            run_id=run_id, project_id=project_id, change_name="watchdog-ondemand-change",
+            base_sha="base", current_candidate_sha="candidate", current_generation=4,
+            current_stage=OrchestrationStage.IMPLEMENTING, active_job_id=None, is_active=True,
+            updated_at=datetime.now(UTC) - timedelta(minutes=10),
+        )
+        uow.orchestration_runs.save(run)
+        started_at = run.updated_at
+        uow.orchestration_stage_events.save(OrchestrationStageEvent(
+            run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+            to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_STARTED",
+            created_at=started_at, evidence_references={"attempt_id": "ondemand-attempt", "candidate": {"stage": "IMPLEMENTING"}},
+        ))
+        uow.orchestration_stage_events.save(OrchestrationStageEvent(
+            run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+            to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_PROCESS_STARTED",
+            created_at=started_at, evidence_references={"attempt_id": "ondemand-attempt", "process_identity": {"pid": 987654}},
+        ))
+        uow.watchdog.save_settings({
+            "provider_id": None, "harness_id": None, "canonical_model_id": None,
+            "inactivity_threshold_minutes": 15, "mode": "mechanical_remediation",
+        })
+        uow.commit()
+        monkeypatch.setattr("minime.services.watchdog_service.process_identity_state", lambda _identity: "GONE")
+
+        response = asyncio.run(request_run_watchdog_diagnosis(
+            project_id, run_id, WatchdogDiagnosisRequest(force=True), object(), uow
+        ))
+        action = uow.operator_actions.get_by_request_id(response["action"]["action_request_id"])
+
+        assert response["result"] == "recovery_accepted"
+        assert action is not None
+        assert action.action_type == OperatorActionType.RETRY
+        assert action.status == OperatorActionStatus.ACCEPTED
+        assert action.actor_identity == "system:watchdog_ondemand"
+        assert action.run_id == run_id
+        assert action.parameters_json["candidate_sha"] == "candidate"
+    finally:
+        session.rollback()
+        session.execute(text("DELETE FROM operator_action_records WHERE project_id = :project_id"), {"project_id": project_id})
+        session.execute(text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM projects WHERE id = :project_id"), {"project_id": project_id})
+        if settings_before is not None:
+            session.execute(text("DELETE FROM watchdog_settings WHERE settings_id = 'global'"))
+            session.execute(text("""INSERT INTO watchdog_settings
+                (settings_id, provider_id, harness_id, canonical_model_id,
+                 inactivity_threshold_minutes, mode, updated_at)
+                VALUES ('global', :provider_id, :harness_id, :canonical_model_id,
+                        :threshold, :mode, CURRENT_TIMESTAMP)"""), {
+                "provider_id": settings_before["provider_id"],
+                "harness_id": settings_before["harness_id"],
+                "canonical_model_id": settings_before["canonical_model_id"],
+                "threshold": settings_before["inactivity_threshold_minutes"],
+                "mode": settings_before["mode"],
+            })
+        session.commit()
+        session.close()
         engine.dispose()
 
 
