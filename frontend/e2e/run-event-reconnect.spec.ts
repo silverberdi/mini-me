@@ -102,8 +102,8 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
     ).toBeTruthy();
     const gateBanner = page.getByRole('heading', { name: 'Atención Humana Requerida (HUMAN_REQUIRED)' });
     await expect(gateBanner).toBeVisible({ timeout: 5000 });
-    await expect(page.getByText('Elige CONTINUE_CANDIDATE o conserva el candidato.')).toBeVisible();
-    await expect(page.getByText('Choose CONTINUE_CANDIDATE or preserve the candidate.')).toBeVisible();
+    await expect(page.getByText('Elige CONTINUE_CANDIDATE o conserva el candidato.').first()).toBeVisible();
+    await expect(page.getByText('Choose CONTINUE_CANDIDATE or preserve the candidate.').first()).toBeVisible();
     await expect.poll(() => observedGates.some((gate) => gate.gate_id === `${runId}-gate-1`)).toBeTruthy();
 
     const continueChoice = page.getByRole('button', { name: /Continuar con el candidato/ });
