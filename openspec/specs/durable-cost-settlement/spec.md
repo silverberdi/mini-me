@@ -20,6 +20,11 @@ The system SHALL settle every completed provider invocation or execution stage f
 - **WHEN** a Codex invocation completes and its execution contract exposes authoritative usage and cost
 - **THEN** the system records the observed amount in `budget_ledger` with the project, Codex provider identity, model when available, and timestamp
 
+#### Scenario: Completed OpenCode invocation with extracted tokens and cost is settled
+
+- **WHEN** an OpenCode invocation completes under confinement and its session or response metadata contains input/output tokens and observed provider cost
+- **THEN** the system records a liquidated `budget_ledger` entry with the verified provider identity, model, amount, usage identity, and observed timestamp
+
 ### Requirement: Atomic and idempotent durable ledger write
 
 The system SHALL persist a verified settlement transactionally with the completion outcome and SHALL make retries idempotent using the provider invocation or stage usage identity, so a repeated completion cannot create duplicate financial entries.
