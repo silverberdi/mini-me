@@ -20,6 +20,8 @@ test('normalizer defines safe legacy parsing and does not mutate payload values'
   assert.deepEqual(split(''), []);
   assert.match(normalizer, /source\['pending_items'\]/);
   assert.match(normalizer, /source\['options_es'\]/);
+  assert.match(normalizer, /contexto funcional para explicar/);
+  assert.match(normalizer, /consecuencia de esta opción no está disponible/);
 });
 
 test('structured card separates summary, warning items, choices and collapsed audit', () => {
@@ -31,6 +33,8 @@ test('structured card separates summary, warning items, choices and collapsed au
   assert.match(component, /<details class="rounded-xl/);
   assert.match(component, /humanGateDisplayOptions\(\)/);
   assert.match(component, /selectHumanGateOption\(opt\)/);
+  assert.match(component, /humanGateStageContext\(\)/);
+  assert.match(component, /humanGateCandidateContext\(\)/);
 });
 
 test('technical diagnostics are only inside the collapsed disclosure', () => {

@@ -76,6 +76,7 @@ from minime.services.apply_checkpoint_recovery import (
 from minime.services.apply_checkpoint_recovery import (
     REBASELINE_RESPONSE as APPLY_RECOVERY_REBASELINE_RESPONSE,
 )
+from minime.services.human_gate_projection import project_human_gate
 from minime.services.apply_checkpoint_recovery import (
     diagnose_lost_apply_checkpoint,
     recovery_gate_payload,
@@ -1476,6 +1477,13 @@ def _diagnose_apply_checkpoint_recovery(uow: Any, run: Any) -> dict[str, Any] | 
 def _persist_projected_human_gate(
     uow: Any, run: Any, payload: dict[str, Any], *, commit: bool = True
 ) -> None:
+    payload = project_human_gate(
+        payload,
+        stage=getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None)),
+        run_id=getattr(run, "run_id", None),
+        candidate_sha=getattr(run, "current_candidate_sha", None),
+        change_name=getattr(run, "change_name", None),
+    )
     details = dict(run.stop_details or {})
     details["human_payload"] = payload
     run.stop_details = details
@@ -2786,6 +2794,14 @@ def list_orchestration_runs(
         recovery_diagnosis = _diagnose_apply_checkpoint_recovery(uow, r)
         if recovery_diagnosis is not None:
             active_payload = recovery_gate_payload(r, recovery_diagnosis)
+        if isinstance(active_payload, dict):
+            active_payload = project_human_gate(
+                active_payload,
+                stage=current_stage,
+                run_id=r.run_id,
+                candidate_sha=r.current_candidate_sha,
+                change_name=r.change_name,
+            )
         if active_payload is not None:
             stop_details["human_payload"] = active_payload
         else:

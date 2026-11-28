@@ -96,7 +96,13 @@ def create(engine) -> None:
                     "question": "Choose CONTINUE_CANDIDATE or preserve the candidate.",
                     "question_es": "Elige cómo continuar con el candidato.",
                     "summary_es": "La propuesta está detenida hasta confirmar cómo continuar.",
-                    "pending_items": ["Falta confirmar la validación del candidato"],
+                    "pending_items": [{
+                        "id": "2.1",
+                        "text": "Confirmar la validación del candidato antes de continuar (Fuente: tasks.md#2.1)",
+                        "source": "openspec/changes/structured-human-gate-e2e/tasks.md#2.1",
+                    }],
+                    "stage_context_es": "Etapa afectada: PROPOSING.",
+                    "candidate_context_es": "Candidato afectado: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.",
                     "options": [
                         {"id": "continue", "label": "Continue candidate", "response_text": "CONTINUE_CANDIDATE"},
                         {"id": "preserve", "label": "Preserve candidate", "response_text": "PRESERVE_CANDIDATE"},
