@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from minime.domain.enums import ChangeStatus, ReadinessState
 from minime.domain.interfaces import OpenSpecAdapterInterface
 from minime.domain.models import Change, Project, utc_now
@@ -25,6 +27,113 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
 
     def __init__(self, cli_command: str = "openspec"):
         self.cli_command = cli_command
+
+    def prepare_change(
+        self,
+        change_name: str,
+        project_root: str | Path,
+        *,
+        openspec_path: str = "openspec",
+        schema_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Ensure a missing Change is scaffolded by the official OpenSpec CLI.
+
+        This deliberately does not create any OpenSpec artifact itself.  An
+        existing directory is an idempotent success and is never inspected or
+        rewritten by the preflight.
+        """
+        root = Path(project_root).absolute()
+        try:
+            if not root.is_dir() or root.is_symlink():
+                raise ValueError("OpenSpec preflight worktree must be an existing non-symlink directory")
+            if (
+                not change_name
+                or Path(change_name).is_absolute()
+                or Path(change_name).name != change_name
+                or change_name in {".", ".."}
+            ):
+                raise ValueError("OpenSpec change name must be a single safe path segment")
+            relative_root = Path(openspec_path)
+            if (
+                relative_root.is_absolute()
+                or ".." in relative_root.parts
+                or not openspec_path
+            ):
+                raise ValueError("OpenSpec path must remain relative to the worktree")
+            openspec_root = root / relative_root
+            changes_root = openspec_root / "changes"
+            if any(path.is_symlink() for path in (openspec_root, changes_root)):
+                raise ValueError("OpenSpec preflight path contains a symlink")
+            change_dir = changes_root / change_name
+            if root not in change_dir.resolve().parents:
+                raise ValueError("OpenSpec preflight path escapes the worktree")
+            if change_dir.is_symlink() or (
+                change_dir.exists() and not change_dir.is_dir()
+            ):
+                raise ValueError("OpenSpec change path must be a non-symlink directory")
+
+            if change_dir.is_dir():
+                return {
+                    "status": "EXISTS",
+                    "created": False,
+                    "change_name": change_name,
+                    "change_path": str(change_dir),
+                    "schema": schema_name or self._configured_schema(root, relative_root) or "spec-driven",
+                    "command": [],
+                    "returncode": 0,
+                    "stdout": "",
+                    "stderr": "",
+                }
+
+            schema = schema_name or self._configured_schema(root, relative_root) or "spec-driven"
+            command = [
+                self.cli_command,
+                "new",
+                "change",
+                change_name,
+                "--schema",
+                schema,
+            ]
+            result = subprocess.run(
+                command,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            return {
+                "status": "CREATED" if result.returncode == 0 else "FAIL",
+                "created": result.returncode == 0,
+                "change_name": change_name,
+                "change_path": str(change_dir),
+                "schema": schema,
+                "command": command,
+                "returncode": result.returncode,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+            }
+        except (OSError, subprocess.TimeoutExpired, ValueError, yaml.YAMLError) as exc:
+            return {
+                "status": "FAIL",
+                "created": False,
+                "change_name": change_name,
+                "change_path": str(root / openspec_path / "changes" / change_name),
+                "schema": schema_name or "spec-driven",
+                "command": [],
+                "returncode": None,
+                "stdout": "",
+                "stderr": str(exc),
+            }
+
+    @staticmethod
+    def _configured_schema(root: Path, openspec_path: Path = Path("openspec")) -> str | None:
+        config_path = root / openspec_path / "config.yaml"
+        if not config_path.is_file() or config_path.is_symlink():
+            return None
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        schema = config.get("schema") if isinstance(config, dict) else None
+        return schema.strip() if isinstance(schema, str) and schema.strip() else None
 
     def inspect_cli(self) -> dict[str, Any]:
         """Observe the installed CLI version and advertised setup options."""
