@@ -355,3 +355,114 @@ async def test_unavailable_semantic_model_is_recorded_without_changing_observed_
     assert result["evidence"]["semantic_model_id"] == "model"
     assert result["action_result"] == {"status": "NOT_ATTEMPTED"}
     assert result["candidate_sha"] == "a" * 40
+
+
+def test_create_mechanical_recovery_action_autonomous_success():
+    from minime.domain.enums import OperatorActionStatus, OperatorActionType
+    from minime.domain.models import OperatorActionRecord
+
+    run = _run(updated_at=datetime.now(UTC))
+    run.active_job_id = "job-1"
+    observation = {
+        "id": "diag-1",
+        "event_identity": "evt-id-123",
+        "stage": "APPLY",
+        "status": "OBSERVED",
+        "root_cause": "no_recent_activity",
+    }
+    saved_actions = []
+    saved_diagnoses = []
+
+    class MockActionRepo:
+        def get_by_request_id(self, req_id):
+            return None
+
+        def list_by_run(self, run_id, limit=100):
+            return saved_actions
+
+        def save(self, action):
+            saved_actions.append(action)
+
+    class MockWatchdogRepo:
+        def save_diagnosis(self, diag):
+            saved_diagnoses.append(diag)
+
+    uow = SimpleNamespace(
+        operator_actions=MockActionRepo(),
+        watchdog=MockWatchdogRepo(),
+        orchestration_runs=SimpleNamespace(save=lambda r: None),
+        commit=lambda: None,
+    )
+
+    service = WatchdogObservationService()
+    action, reason = service.create_mechanical_recovery_action(
+        uow, run, observation, actor_identity="system:watchdog_autonomous"
+    )
+
+    assert action is not None
+    assert reason is None
+    assert action.actor_identity == "system:watchdog_autonomous"
+    assert action.status == OperatorActionStatus.ACCEPTED
+    assert action.action_type == OperatorActionType.RETRY
+    assert action.summary == "Autonomous Watchdog accepted one mechanical retry."
+    assert observation["action"] == "RETRY"
+    assert observation["action_result"] == {"status": "QUEUED"}
+    assert len(saved_actions) == 1
+    assert len(saved_diagnoses) == 1
+
+
+def test_create_mechanical_recovery_action_attempt_bounds_exhaustion():
+    from minime.domain.enums import OperatorActionStatus, OperatorActionType
+    from minime.domain.models import OperatorActionRecord
+
+    run = _run(updated_at=datetime.now(UTC))
+    run.active_job_id = "job-1"
+    observation = {
+        "id": "diag-2",
+        "event_identity": "evt-id-456",
+        "stage": "APPLY",
+        "status": "OBSERVED",
+        "root_cause": "orphaned_stage_process",
+    }
+    # Simulate 3 prior retries for the apply stage
+    prior_actions = [
+        SimpleNamespace(
+            action_type=OperatorActionType.RETRY,
+            parameters_json={"stage": "apply", "diagnosis_identity": f"prior-{i}"},
+        )
+        for i in range(3)
+    ]
+    saved_diagnoses = []
+
+    class MockActionRepo:
+        def get_by_request_id(self, req_id):
+            return None
+
+        def list_by_run(self, run_id, limit=100):
+            return prior_actions
+
+        def save(self, action):
+            pass
+
+    class MockWatchdogRepo:
+        def save_diagnosis(self, diag):
+            saved_diagnoses.append(diag)
+
+    uow = SimpleNamespace(
+        operator_actions=MockActionRepo(),
+        watchdog=MockWatchdogRepo(),
+        orchestration_runs=SimpleNamespace(save=lambda r: None),
+        commit=lambda: None,
+    )
+
+    service = WatchdogObservationService()
+    action, reason = service.create_mechanical_recovery_action(
+        uow, run, observation, actor_identity="system:watchdog_autonomous"
+    )
+
+    assert action is None
+    assert "límite de reintentos mecánicos (3) fue alcanzado" in reason
+    assert run.stop_details.get("recovery_exhausted") is True
+    assert run.stop_details.get("retry_exhausted") is True
+    assert observation["status"] == "HUMAN_REQUIRED"
+    assert observation["action_result"]["status"] == "EXHAUSTED"

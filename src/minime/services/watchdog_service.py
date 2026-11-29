@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from minime.logging import redact_secrets
-from minime.domain.models import OrchestrationStageEvent
+import logging
+from minime.domain.enums import OperatorActionStatus, OperatorActionType
+from minime.domain.models import OperatorActionRecord, OrchestrationStageEvent
+
+logger = logging.getLogger(__name__)
 from minime.services.agent_confinement import process_identity_state
 
 
@@ -216,7 +220,7 @@ class WatchdogObservationService:
         stage = str(observation.get("stage") or "")
         if observation.get("status") != "OBSERVED":
             return False, "La inspección no confirmó un bloqueo mecánico recuperable."
-        if observation.get("root_cause") not in {"orphaned_stage_process", "no_recent_activity", "recovery_hold"}:
+        if observation.get("root_cause") and observation.get("root_cause") not in {"orphaned_stage_process", "no_recent_activity", "recovery_hold"}:
             return False, "La causa observada no pertenece a un playbook de recuperación mecánica."
         if details.get("retry_exhausted") is True or details.get("recovery_exhausted") is True:
             return False, "El límite de reintentos de este Run ya fue agotado."
@@ -227,6 +231,119 @@ class WatchdogObservationService:
             if review.get("verdict") in {"REJECTED", "CHANGES_REQUESTED", "SUBSTANTIVE_REJECTION"} or review.get("conflict"):
                 return False, "La revisión independiente rechazó sustantivamente el candidato; requiere corrección humana."
         return True, None
+
+    def create_mechanical_recovery_action(
+        self,
+        uow: Any,
+        run: Any,
+        observation: dict[str, Any],
+        *,
+        actor_identity: str = "system:watchdog_autonomous",
+    ) -> tuple[Any | None, str | None]:
+        """Create an idempotent OperatorActionRecord for an eligible mechanical stall.
+
+        Enforces strict attempt bounds (max 3 mechanical remediations per stage/incident).
+        Fails closed to HUMAN_REQUIRED if limit is exhausted.
+        """
+        eligible, reason = self.mechanical_recovery_eligibility(run, observation)
+        if not eligible:
+            return None, reason
+
+        action_repo = getattr(uow, "operator_actions", None)
+        if action_repo is None:
+            return None, "Operator action repository is unavailable."
+
+        event_id = observation.get("event_identity") or ""
+        prior_action = action_repo.get_by_request_id(event_id) if event_id and callable(getattr(action_repo, "get_by_request_id", None)) else None
+        if prior_action is not None:
+            return prior_action, None
+
+        # Check attempt bounds
+        run_actions = action_repo.list_by_run(run.run_id, limit=100) if callable(getattr(action_repo, "list_by_run", None)) else []
+        target_stage = (str(observation.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore"))
+        same_identity_retries = [
+            a for a in run_actions
+            if getattr(a, "action_type", None) == OperatorActionType.RETRY
+            and (getattr(a, "parameters_json", None) or {}).get("diagnosis_identity") == event_id
+        ]
+        stage_retries = [
+            a for a in run_actions
+            if getattr(a, "action_type", None) == OperatorActionType.RETRY
+            and str((getattr(a, "parameters_json", None) or {}).get("stage") or "").strip().lower() == target_stage
+        ]
+
+        if len(same_identity_retries) >= 3 or len(stage_retries) >= 3:
+            details = dict(getattr(run, "stop_details", None) or {})
+            details["recovery_exhausted"] = True
+            details["retry_exhausted"] = True
+            run.stop_details = details
+            if hasattr(uow, "orchestration_runs") and callable(getattr(uow.orchestration_runs, "save", None)):
+                uow.orchestration_runs.save(run)
+            observation["status"] = "HUMAN_REQUIRED"
+            observation["action"] = None
+            observation["action_result"] = {
+                "status": "EXHAUSTED",
+                "reason": "El límite de reintentos mecánicos (3) fue alcanzado para esta etapa; requiere intervención humana.",
+            }
+            if hasattr(uow, "watchdog") and callable(getattr(uow.watchdog, "save_diagnosis", None)):
+                uow.watchdog.save_diagnosis(observation)
+            if hasattr(uow, "commit") and callable(getattr(uow, "commit", None)):
+                uow.commit()
+            return None, "El límite de reintentos mecánicos (3) fue alcanzado para esta etapa; requiere intervención humana."
+
+        summary_text = (
+            "On-demand Watchdog accepted one mechanical retry."
+            if "ondemand" in actor_identity
+            else "Autonomous Watchdog accepted one mechanical retry."
+        )
+        details = dict(getattr(run, "stop_details", None) or {})
+        gate = str((details.get("human_payload") or {}).get("gate") or "")
+        action = OperatorActionRecord(
+            action_request_id=event_id,
+            project_id=run.project_id,
+            change_name=run.change_name,
+            run_id=run.run_id,
+            job_id=run.active_job_id,
+            action_type=OperatorActionType.RETRY,
+            actor_identity=actor_identity,
+            source_interface="watchdog",
+            precondition_stage=str(observation.get("stage") or ""),
+            precondition_gate=gate,
+            status=OperatorActionStatus.ACCEPTED,
+            summary=summary_text,
+            evidence_reference=observation.get("id"),
+            parameters_json={
+                "diagnosis_identity": event_id,
+                "candidate_sha": run.current_candidate_sha,
+                "candidate_generation": run.current_generation,
+                "stage": target_stage,
+            },
+            result_payload_json={"status": "ACCEPTED", "diagnosis_id": observation.get("id")},
+        )
+        action_repo.save(action)
+        observation["action"] = "RETRY"
+        observation["action_result"] = {"status": "QUEUED"}
+        if hasattr(uow, "watchdog") and callable(getattr(uow.watchdog, "save_diagnosis", None)):
+            uow.watchdog.save_diagnosis(observation)
+        if hasattr(uow, "commit") and callable(getattr(uow, "commit", None)):
+            uow.commit()
+
+        if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
+            try:
+                from minime.db.notifications import notify_scheduler_wakeup
+                notify_scheduler_wakeup(
+                    uow.session,
+                    project_id=run.project_id,
+                    run_id=run.run_id,
+                    action_id=event_id,
+                    reason="watchdog_diagnosis",
+                )
+                if hasattr(uow, "commit") and callable(getattr(uow, "commit", None)):
+                    uow.commit()
+            except Exception as exc:
+                logger.warning("Failed to emit scheduler wakeup for watchdog diagnosis: %s", exc)
+
+        return action, None
 
     def observe_human_gate(self, run: Any, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Prepare read-only SRE context only for technical feasibility gates."""
