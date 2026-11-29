@@ -29,20 +29,31 @@ test.describe('Project rotation controls', () => {
     await rotation.check();
     expect((await enabledResponse).ok()).toBe(true);
     await expect(rotation).toBeChecked();
-    await page.reload();
+    await page.reload({ waitUntil: 'networkidle' });
     await waitForAppMounted(page);
+    const card = page.getByRole('heading', { name: 'E2E Test Project', exact: true });
+    await expect(card).toBeVisible({ timeout: 15000 });
     await expect(page.getByRole('checkbox', { name: 'Rotación automática' })).toBeChecked();
 
-    const card = page.getByRole('heading', { name: 'E2E Test Project', exact: true });
     await card.click();
     await expect(page.getByRole('dialog')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog')).toBeHidden();
 
-    await page.route('**/api/v1/system/rotation?enabled=false', async route => {
-      await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ detail: 'rotation rejected' }) });
+    await page.route(/\/api\/v1\/system\/rotation/, async route => {
+      if (new URL(route.request().url()).searchParams.get('enabled') === 'false') {
+        await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ detail: 'rotation rejected' }) });
+        return;
+      }
+      await route.continue();
     });
-    await rotation.uncheck();
+    const rejectedResponse = page.waitForResponse(response =>
+      response.url().includes('/api/v1/system/rotation?enabled=false') && response.request().method() === 'POST',
+    );
+    const currentRotation = page.getByRole('checkbox', { name: 'Rotación automática' });
+    await expect(currentRotation).toBeChecked();
+    await currentRotation.uncheck();
+    expect((await rejectedResponse).status()).toBe(409);
     await expect(page.getByRole('status')).toContainText('Error');
   });
 });

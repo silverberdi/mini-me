@@ -1,4 +1,4 @@
-import { Component, signal, inject, OnInit } from '@angular/core';
+import { Component, signal, inject, OnInit, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterModule, Router } from '@angular/router';
@@ -587,6 +587,7 @@ export class ProyectosComponent implements OnInit {
   showCreateModal = false;
   showEditModal = false;
   showDetailModal = false;
+  private detailTrigger: HTMLElement | null = null;
 
   // Available models catalog for selection (loaded authoritatively from backend)
   availableModels: ModelOption[] = [];
@@ -919,12 +920,24 @@ export class ProyectosComponent implements OnInit {
   }
 
   openProjectDetail(projectId: string): void {
+    this.detailTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.selectProject(projectId);
     this.showDetailModal = true;
+    setTimeout(() => {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      dialog?.focus();
+    });
   }
 
   closeProjectDetail(): void {
     this.showDetailModal = false;
+    this.detailTrigger?.focus();
+    this.detailTrigger = null;
+  }
+
+  @HostListener('document:keydown.escape')
+  onEscapeKey(): void {
+    if (this.showDetailModal) this.closeProjectDetail();
   }
 
   async toggleParticipation(project: any, event: Event): Promise<void> {
