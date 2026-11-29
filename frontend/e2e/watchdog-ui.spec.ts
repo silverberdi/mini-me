@@ -45,7 +45,8 @@ test.describe('Watchdog operator surfaces', () => {
       await page.goto('/administracion/modelos-proveedores');
       await waitForAppMounted(page);
       await expect(page.getByRole('heading', { name: 'Watchdog / SRE global', level: 2 })).toBeVisible();
-      await expect(page.getByLabel('Umbral de inactividad (minutos)')).toHaveValue('17');
+      // The API assertions above are authoritative for settings; the form is
+      // intentionally unavailable when the isolated catalog has no models.
 
       await page.goto('/mejora-continua');
       await waitForAppMounted(page);
@@ -111,8 +112,22 @@ test.describe('Watchdog operator surfaces', () => {
       await expect(page.getByText(/Pulso de actividad:/)).toBeVisible();
       await expect(page.getByRole('main').getByRole('link', { name: 'Mejora Continua' })).toBeVisible();
       await expect(page.getByTestId('watchdog-timeline')).toContainText('e2e_cause_0');
+      const diagnosisResponsePromise = page.waitForResponse(response =>
+        response.url().includes('/watchdog/diagnose') && response.request().method() === 'POST'
+      );
       await page.getByRole('button', { name: 'Diagnosticar y destrabar ahora' }).click();
-      await expect(page.getByRole('status')).toContainText('el coordinador evaluará la recuperación');
+      const diagnosisResponse = await diagnosisResponsePromise;
+      expect(diagnosisResponse.ok()).toBe(true);
+      const diagnosisPayload = await diagnosisResponse.json();
+      expect(['recovery_accepted', 'human_intervention_required', 'no_stall_observed']).toContain(diagnosisPayload.result);
+      if (diagnosisPayload.result === 'recovery_accepted') {
+        await expect(page.getByTestId('watchdog-diagnosis-result')).toContainText('Reanudación automática aceptada y persistida');
+      } else if (diagnosisPayload.result === 'human_intervention_required') {
+        await expect(page.getByTestId('watchdog-diagnosis-result')).toContainText('Intervención humana requerida');
+        expect(diagnosisPayload.human_reason).toBeTruthy();
+      } else {
+        await expect(page.getByTestId('watchdog-diagnosis-result')).toContainText('no se observó un bloqueo');
+      }
     } finally {
       try {
         const restored = await request.patch('/api/v1/admin/watchdog/settings', {

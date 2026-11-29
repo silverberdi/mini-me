@@ -1578,7 +1578,7 @@ class WatchdogSettingsModel(Base):
     provider_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     harness_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     canonical_model_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    inactivity_threshold_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=15, server_default="15")
+    inactivity_threshold_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=3, server_default="3")
     mode: Mapped[str] = mapped_column(String(32), nullable=False, default="diagnostic_only", server_default="diagnostic_only")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
 

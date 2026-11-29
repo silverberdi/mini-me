@@ -7,6 +7,7 @@ import minime.config as config_module
 import minime.services.agent_runner as agent_runner_module
 from minime.services import watchdog_service
 from minime.services.watchdog_service import WatchdogObservationService
+from minime.services.watchdog_repository import PostgresWatchdogRepository
 
 
 def _run(*, updated_at):
@@ -42,6 +43,12 @@ def test_recent_durable_activity_does_not_create_watchdog_observation():
     )
 
     assert result is None
+
+
+def test_missing_watchdog_settings_use_three_minute_fallback():
+    repository = PostgresWatchdogRepository(SimpleNamespace(get=lambda _model, _key: None))
+
+    assert repository.get_settings()["inactivity_threshold_minutes"] == 3
 
 
 def test_recent_run_update_prevents_stale_prior_stage_events_from_marking_stall():
@@ -172,6 +179,46 @@ def test_human_gate_is_not_reclassified_as_watchdog_stall():
     run.human_gate = "NEEDS_HUMAN"
 
     assert WatchdogObservationService().observe(run, [], now=now) is None
+
+
+def test_forced_diagnosis_bypasses_threshold_without_fabricating_a_stall():
+    now = datetime.now(UTC)
+    result = WatchdogObservationService().observe(
+        _run(updated_at=now), [], threshold_minutes=15, force=True, now=now
+    )
+
+    assert result is not None
+    assert result["status"] == "CURRENT"
+    assert result["root_cause"] == "no_stall_observed"
+    assert result["action_result"] == {"status": "NOT_ATTEMPTED"}
+
+
+def test_forced_diagnosis_inspects_paused_recovery_hold():
+    now = datetime.now(UTC)
+    run = _run(updated_at=now)
+    run.stop_details = {"recovery_hold": {"stage": "apply", "reason": "dead_process"}}
+
+    result = WatchdogObservationService().observe(run, [], force=True, now=now)
+
+    assert result is not None
+    assert result["status"] == "OBSERVED"
+    assert result["root_cause"] == "recovery_hold"
+    assert result["evidence"]["recovery_hold"]["reason"] == "dead_process"
+
+
+def test_review_rejection_is_not_mechanically_recoverable():
+    now = datetime.now(UTC)
+    run = _run(updated_at=now - timedelta(minutes=20))
+    run.current_stage = "CODE_REVIEW"
+    run.stop_details = {"code_review": {"verdict": "REJECTED"}}
+    observation = WatchdogObservationService().observe(run, [], force=True, now=now)
+    assert observation is not None
+    observation["status"] = "OBSERVED"
+
+    eligible, reason = WatchdogObservationService.mechanical_recovery_eligibility(run, observation)
+
+    assert eligible is False
+    assert "rechazó" in reason
 
 
 def test_only_proposal_feasibility_gate_gets_sre_diagnostic_context():

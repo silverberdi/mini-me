@@ -30,9 +30,13 @@ class WatchdogObservationService:
         *,
         job_logs: list[Any] | None = None,
         threshold_minutes: int = 15,
+        force: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
-        if not getattr(run, "is_active", False) or getattr(run, "human_gate", None):
+        forced = force or threshold_minutes == 0
+        if not getattr(run, "is_active", False):
+            return None
+        if not forced and getattr(run, "human_gate", None):
             return None
         now = _as_utc(now) or datetime.now(UTC)
         stage = getattr(getattr(run, "current_stage", None), "value", run.current_stage)
@@ -95,7 +99,32 @@ class WatchdogObservationService:
         last_activity = max(activity_timestamps, default=started_at or _as_utc(run.updated_at))
         elapsed = (now - last_activity).total_seconds() if last_activity else None
         proven_absent = bool(pending and process_state == "GONE")
-        stale = elapsed is not None and elapsed >= max(1, threshold_minutes) * 60
+        stale = forced or (elapsed is not None and elapsed >= max(1, threshold_minutes) * 60)
+        human_payload = self._current_human_payload(run)
+        if forced and human_payload:
+            return self.human_intervention_observation(
+                run,
+                stage,
+                "El estado actual conserva un gate humano; el diagnóstico no puede autorizar un reintento.",
+                {"human_gate": human_payload, "last_activity_at": last_activity.isoformat() if last_activity else None},
+                now,
+            )
+        recovery_hold = (getattr(run, "stop_details", None) or {}).get("recovery_hold")
+        if forced and isinstance(recovery_hold, dict):
+            return self._observation(
+                run,
+                stage,
+                "recovery_hold",
+                "OBSERVED",
+                now,
+                {
+                    "recovery_hold": redact_secrets(recovery_hold),
+                    "last_activity_at": last_activity.isoformat() if last_activity else None,
+                    "child_process_state": process_state,
+                    "attempt_id": attempt_id,
+                },
+                "El Run conserva un recovery_hold; se inspeccionó el estado actual sin saltar la autoridad de recovery.",
+            )
         if not proven_absent and not stale:
             return None
         if len(pending) > 1:
@@ -136,7 +165,68 @@ class WatchdogObservationService:
         )
         result = self._observation(run, stage, cause, "OBSERVED", now, evidence, summary)
         result["affected_component"] = self._component_for_stage(stage)
+        if forced and cause == "no_recent_activity" and elapsed is not None and elapsed < 60:
+            return self._observation(
+                run,
+                stage,
+                "no_stall_observed",
+                "CURRENT",
+                now,
+                evidence,
+                "La inspección forzada observó actividad reciente; no se fabricó un bloqueo.",
+            )
         return result
+
+    @staticmethod
+    def _current_human_payload(run: Any) -> dict[str, Any] | None:
+        details = getattr(run, "stop_details", None) or {}
+        payload = details.get("human_payload")
+        if isinstance(payload, dict) and payload:
+            return redact_secrets(payload)
+        if getattr(run, "human_gate", None):
+            return {"gate": str(getattr(run, "human_gate"))}
+        return None
+
+    @classmethod
+    def human_intervention_observation(
+        cls,
+        run: Any,
+        stage: str,
+        reason: str,
+        evidence: dict[str, Any],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        result = cls._observation(
+            run,
+            stage,
+            "human_intervention_required",
+            "HUMAN_REQUIRED",
+            _as_utc(now) or datetime.now(UTC),
+            evidence,
+            reason,
+        )
+        result["human_reason"] = redact_secrets(reason)
+        result["action_result"] = {"status": "HUMAN_REQUIRED", "reason": redact_secrets(reason)}
+        return result
+
+    @staticmethod
+    def mechanical_recovery_eligibility(run: Any, observation: dict[str, Any]) -> tuple[bool, str | None]:
+        """Return a conservative decision; this method never changes durable state."""
+        details = getattr(run, "stop_details", None) or {}
+        stage = str(observation.get("stage") or "")
+        if observation.get("status") != "OBSERVED":
+            return False, "La inspección no confirmó un bloqueo mecánico recuperable."
+        if observation.get("root_cause") not in {"orphaned_stage_process", "no_recent_activity", "recovery_hold"}:
+            return False, "La causa observada no pertenece a un playbook de recuperación mecánica."
+        if details.get("retry_exhausted") is True or details.get("recovery_exhausted") is True:
+            return False, "El límite de reintentos de este Run ya fue agotado."
+        if details.get("review_rejected") is True or details.get("unresolved_conflict") is True:
+            return False, "El Run conserva un rechazo sustantivo o un conflicto sin resolver; requiere decisión humana."
+        if stage in {"CODE_REVIEW", "PROPOSAL_REVIEW"}:
+            review = details.get("code_review") or details.get("proposal_review") or {}
+            if review.get("verdict") in {"REJECTED", "CHANGES_REQUESTED", "SUBSTANTIVE_REJECTION"} or review.get("conflict"):
+                return False, "La revisión independiente rechazó sustantivamente el candidato; requiere corrección humana."
+        return True, None
 
     def observe_human_gate(self, run: Any, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Prepare read-only SRE context only for technical feasibility gates."""
@@ -387,6 +477,7 @@ class WatchdogObservationService:
             "stage": str(stage),
             "candidate_sha": candidate_sha,
             "candidate_generation": candidate_generation,
+            "event_identity": event_identity,
             "status": status,
             "root_cause": root_cause,
             "affected_component": WatchdogObservationService._component_for_stage(stage),
