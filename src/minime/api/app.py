@@ -743,8 +743,18 @@ def get_run_watchdog_records(
 
 @app.post("/api/v1/projects/{project_id}/runs/{run_id}/watchdog/diagnose", tags=["admin-watchdog"])
 async def request_run_watchdog_diagnosis(
-    project_id: str, run_id: str, payload: WatchdogDiagnosisRequest, _operator: AuthenticatedOperatorDep, uow: UowDep,
+    project_id: str,
+    run_id: str,
+    payload: WatchdogDiagnosisRequest | None = None,
+    _operator: AuthenticatedOperatorDep = None,
+    uow: UowDep = None,
 ) -> dict[str, Any]:
+    if not isinstance(payload, WatchdogDiagnosisRequest) and uow is None:
+        uow = _operator
+        _operator = payload
+        payload = WatchdogDiagnosisRequest(force=False)
+    elif payload is None:
+        payload = WatchdogDiagnosisRequest()
     from minime.services.watchdog_service import WatchdogObservationService
 
     run = uow.orchestration_runs.get_by_id(run_id)
@@ -752,11 +762,12 @@ async def request_run_watchdog_diagnosis(
         raise HTTPException(status_code=404, detail="Run not found")
     if not run.is_active:
         raise HTTPException(status_code=409, detail="Run is not active")
-    current_stage = getattr(getattr(run.current_stage, "value", run.current_stage), "upper", lambda: str(run.current_stage))()
+    raw_stage = getattr(run, "current_stage", None)
+    current_stage = getattr(getattr(raw_stage, "value", raw_stage), "upper", lambda: str(raw_stage or ""))()
     stale_fields = {
         "stage": (payload.expected_stage, current_stage),
-        "candidate_sha": (payload.expected_candidate_sha, run.current_candidate_sha),
-        "generation": (payload.expected_generation, run.current_generation),
+        "candidate_sha": (payload.expected_candidate_sha, getattr(run, "current_candidate_sha", None)),
+        "generation": (payload.expected_generation, getattr(run, "current_generation", None)),
     }
     stale = {key: {"expected": expected, "current": current} for key, (expected, current) in stale_fields.items() if expected is not None and expected != current}
     if stale:
@@ -786,7 +797,10 @@ async def request_run_watchdog_diagnosis(
             "La revisión o el conflicto actual requiere una decisión humana; Watchdog no puede sintetizar un RETRY.",
             {"review": redact_secrets(review), "candidate_sha": run.current_candidate_sha},
         )
-    existing = uow.watchdog.get_by_event_identity(result["event_identity"])
+    event_identity = result.get("event_identity")
+    existing = uow.watchdog.get_by_event_identity(event_identity) if event_identity and hasattr(uow.watchdog, "get_by_event_identity") else None
+    if existing is None and hasattr(uow.watchdog, "get_by_run_stage_generation"):
+        existing = uow.watchdog.get_by_run_stage_generation(run_id, result.get("stage"), result.get("candidate_generation"))
     if existing:
         result = existing
     elif not forced:
@@ -836,10 +850,34 @@ async def request_run_watchdog_diagnosis(
             )
             action_repo.save(action)
             uow.commit()
+            if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
+                notify_scheduler_wakeup(
+                    uow.session,
+                    project_id=project_id,
+                    run_id=run_id,
+                    action_id=action_request_id,
+                    reason="watchdog_diagnosis",
+                )
             prior_action = action_repo.get_by_request_id(action_request_id)
         return {
             "status": "accepted", "result": "recovery_accepted", "run_id": run_id,
             "diagnosis": result, "action": prior_action.model_dump(mode="json") if hasattr(prior_action, "model_dump") else prior_action,
+        }
+    if not forced and settings.get("mode") == "mechanical_remediation" and result.get("status") == "OBSERVED":
+        if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
+            notify_scheduler_wakeup(
+                uow.session,
+                project_id=project_id,
+                run_id=run_id,
+                action_id=result.get("id"),
+                reason="watchdog_diagnosis",
+            )
+        uow.commit()
+        return {
+            "status": "accepted",
+            "result": "recovery_queued",
+            "run_id": run_id,
+            "diagnosis": result,
         }
     uow.commit()
     reason = ineligible_reason or ("El modo Solo diagnóstico no autoriza mutaciones." if settings.get("mode") == "diagnostic_only" else "No se pudo probar una recuperación mecánica segura.")
