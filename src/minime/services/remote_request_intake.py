@@ -278,22 +278,22 @@ class RemoteRequestIntakeService:
                 active_run = None
             else:
                 details = getattr(active_run, "stop_details", {}) or {}
-            issue_number = getattr(active_run, "issue_number", None) or details.get("issue_number")
-            run_id = getattr(active_run, "run_id", None)
-            if not isinstance(run_id, str):
-                legacy_id = getattr(active_run, "id", None)
-                if isinstance(legacy_id, str):
-                    run_id = legacy_id
-            return {
-                "re_entrant": True,
-                "project_id": project_id,
-                "repository": repository,
-                "run_id": run_id,
-                "issue_number": issue_number,
-                "title": details.get("issue_title") or "change",
-                "change_name": getattr(active_run, "change_name", None),
-                "run": active_run,
-            }
+                issue_number = getattr(active_run, "issue_number", None) or details.get("issue_number")
+                run_id = getattr(active_run, "run_id", None)
+                if not isinstance(run_id, str):
+                    legacy_id = getattr(active_run, "id", None)
+                    if isinstance(legacy_id, str):
+                        run_id = legacy_id
+                return {
+                    "re_entrant": True,
+                    "project_id": project_id,
+                    "repository": repository,
+                    "run_id": run_id,
+                    "issue_number": issue_number,
+                    "title": details.get("issue_title") or "change",
+                    "change_name": getattr(active_run, "change_name", None),
+                    "run": active_run,
+                }
 
         # F7 Single executor exclusivity, deferred transitions, and pause checks
         if self.uow and hasattr(self.uow, "projects"):
