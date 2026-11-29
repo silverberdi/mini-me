@@ -8,12 +8,11 @@ import re
 import signal
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 from urllib.parse import unquote, urlsplit
 
 from minime.domain.enums import EvidenceDiagnosticStatus, ExternalOutcome
-from minime.domain.models import CheckResult, EvidenceDiagnostic
-from minime.domain.models import ProjectTestDatabase
+from minime.domain.models import CheckResult, EvidenceDiagnostic, ProjectTestDatabase
 from minime.logging import redact_secrets
 
 
@@ -26,6 +25,9 @@ class ChecksRunResult:
 
 
 class ChecksRunner:
+    ALEMBIC_CHECK_NAME = "candidate-migration-offline-sql"
+    ALEMBIC_CHECK_COMMAND = "alembic upgrade head --sql"
+
     def __init__(
         self,
         output_limit: int = 4000,
@@ -47,15 +49,40 @@ class ChecksRunner:
         process_start_observer: Callable[[dict], None] | None = None,
         test_database: ProjectTestDatabase | dict | None = None,
         allow_ci_deferral: bool = False,
+        changed_paths: Iterable[str] | None = None,
     ) -> ChecksRunResult:
         results: list[CheckResult] = []
         diagnostics: list[EvidenceDiagnostic] = []
         pending_ci_checks: list[dict[str, str]] = []
         env_identity = str(worktree_path)[-128:]
         ephemeral_caches: list[Path] = []
+        normalized_paths, path_error = self._normalize_changed_paths(changed_paths)
+        migration_paths = self._migration_paths(normalized_paths)
+        execution_checks = list(checks)
+        if path_error is not None:
+            diagnostics.append(self._migration_diagnostic(
+                job_id=job_id, attempt_id=attempt_id, environment_identity=env_identity,
+                candidate_sha=candidate_sha, reason=path_error,
+            ))
+            return ChecksRunResult(False, [], diagnostics, pending_ci_checks)
+        if migration_paths:
+            if not candidate_sha:
+                diagnostics.append(self._migration_diagnostic(
+                    job_id=job_id, attempt_id=attempt_id, environment_identity=env_identity,
+                    candidate_sha=candidate_sha,
+                    reason="Candidate SHA is required to verify a migration changeset.",
+                    changed_paths=migration_paths,
+                ))
+                return ChecksRunResult(False, [], diagnostics, pending_ci_checks)
+            execution_checks.insert(0, {
+                "name": self.ALEMBIC_CHECK_NAME,
+                "command": self.ALEMBIC_CHECK_COMMAND,
+                "_migration_gate": True,
+                "changed_paths": migration_paths,
+            })
 
         try:
-            for index, check in enumerate(checks, start=1):
+            for index, check in enumerate(execution_checks, start=1):
                 name = str(check.get("name") or f"check-{index}")
                 command = str(check.get("command") or "")
                 safe_command = redact_secrets(command)
@@ -369,6 +396,10 @@ class ChecksRunner:
                 else:
                     diag_status = EvidenceDiagnosticStatus.FAIL
                     reason = f"Check failed: {snippet}"
+                if check.get("_migration_gate"):
+                    reason = f"Alembic command '{safe_command}' failed: {snippet}" if exit_code else (
+                        f"Alembic command '{safe_command}' passed."
+                    )
 
                 diag = EvidenceDiagnostic(
                     job_id=job_id,
@@ -379,7 +410,11 @@ class ChecksRunner:
                     environment_identity=env_identity,
                     candidate_sha=candidate_sha,
                     reason=reason,
-                    evidence_reference={"exit_code": exit_code, "command": safe_command},
+                    evidence_reference={
+                        "exit_code": exit_code,
+                        "command": safe_command,
+                        **({"changed_paths": check["changed_paths"]} if check.get("_migration_gate") else {}),
+                    },
                 )
                 if allow_ci_deferral and self._has_authorized_ci_deferral(
                     check=check,
@@ -408,6 +443,8 @@ class ChecksRunner:
                     continue
                 results.append(result)
                 diagnostics.append(diag)
+                if check.get("_migration_gate") and exit_code != 0:
+                    break
 
             # Post-check worktree hygiene: purge any transient untracked runtime artifacts
             from minime.services.candidate_manifest import purge_transient_generated_artifacts
@@ -417,7 +454,7 @@ class ChecksRunner:
             return ChecksRunResult(
                 passed=(
                     all(result.exit_code == 0 for result in results)
-                    and len(results) + len(pending_ci_checks) == len(checks)
+                    and len(results) + len(pending_ci_checks) == len(execution_checks)
                 ),
                 results=results,
                 diagnostics=diagnostics,
@@ -429,6 +466,64 @@ class ChecksRunner:
                     import shutil
 
                     shutil.rmtree(c_path, ignore_errors=True)
+
+    @classmethod
+    def _migration_diagnostic(
+        cls,
+        *,
+        job_id: str,
+        attempt_id: str | None,
+        environment_identity: str,
+        candidate_sha: str,
+        reason: str,
+        changed_paths: list[str] | None = None,
+    ) -> EvidenceDiagnostic:
+        reference: dict[str, object] = {
+            "command": cls.ALEMBIC_CHECK_COMMAND,
+            "candidate_sha": candidate_sha,
+        }
+        if changed_paths is not None:
+            reference["changed_paths"] = changed_paths
+        return EvidenceDiagnostic(
+            job_id=job_id,
+            attempt_id=attempt_id,
+            stage_type="CHECKS",
+            check_name=cls.ALEMBIC_CHECK_NAME,
+            diagnostic_status=EvidenceDiagnosticStatus.FAIL,
+            environment_identity=environment_identity,
+            candidate_sha=candidate_sha,
+            reason=reason,
+            evidence_reference=reference,
+        )
+
+    @staticmethod
+    def _normalize_changed_paths(
+        changed_paths: Iterable[str] | None,
+    ) -> tuple[list[str], str | None]:
+        """Normalize Git-relative changeset paths without inspecting file contents."""
+        if changed_paths is None:
+            return [], None
+        normalized: set[str] = set()
+        for raw_path in changed_paths:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return [], "Candidate changeset contains an invalid path."
+            path = raw_path.strip().replace("\\", "/")
+            while path.startswith("./"):
+                path = path[2:]
+            if path.startswith("/") or "\x00" in path:
+                return [], f"Candidate changeset path is ambiguous: {raw_path!r}."
+            parts = [part for part in path.split("/") if part]
+            if not parts or any(part == ".." for part in parts):
+                return [], f"Candidate changeset path is ambiguous: {raw_path!r}."
+            normalized.add("/".join(parts))
+        return sorted(normalized), None
+
+    @staticmethod
+    def _migration_paths(changed_paths: Iterable[str]) -> list[str]:
+        return sorted(
+            path for path in changed_paths
+            if path.startswith("alembic/versions/") and path != "alembic/versions/"
+        )
 
     @staticmethod
     def _resolve_test_database_url(

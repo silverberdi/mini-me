@@ -9328,9 +9328,9 @@ class NativeOrchestrationCoordinator:
     ) -> tuple[set[str] | None, str | None]:
         """Read candidate changes from Git; agent-reported paths are never authoritative."""
         commands = (
-            ["diff", "--name-only", "-z", "--diff-filter=ACMR", f"{base_branch}...HEAD"],
-            ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
-            ["diff", "--name-only", "-z", "--diff-filter=ACMR"],
+            ["diff", "--name-only", "-z", "--diff-filter=ACMRD", f"{base_branch}...HEAD"],
+            ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRD"],
+            ["diff", "--name-only", "-z", "--diff-filter=ACMRD"],
             ["ls-files", "--others", "--exclude-standard", "-z"],
         )
         changed_paths: set[str] = set()
@@ -9518,6 +9518,7 @@ class NativeOrchestrationCoordinator:
                 process_start_observer=process_start_observer,
                 test_database=project_test_database,
                 allow_ci_deferral=True,
+                changed_paths=changed_paths,
             )
             evidence_lines = []
             for r in res.results:
@@ -9533,6 +9534,8 @@ class NativeOrchestrationCoordinator:
                     f"diagnostic_status: {diagnostic_status}\n"
                     f"duration_ms: {r.duration_ms}\ncandidate_sha: {r.candidate_sha}\noutput:\n{r.output_snippet}"
                 )
+                if diagnostic is not None and diagnostic.reason:
+                    evidence_lines[-1] += f"\ndiagnostic_reason: {diagnostic.reason}"
             evidence = "\n---\n".join(evidence_lines) or "Configured project checks completed."
             for pending in res.pending_ci_checks:
                 evidence += (
@@ -9560,6 +9563,7 @@ class NativeOrchestrationCoordinator:
                 worktree_path=worktree_path,
                 candidate_sha=candidate_sha or "",
                 process_start_observer=process_start_observer,
+                changed_paths=changed_paths,
             )
             evidence = "\n".join(
                 f"check: {item.check_name}\ncommand: {item.command}\nexit_code: {item.exit_code}\n"
@@ -9569,6 +9573,30 @@ class NativeOrchestrationCoordinator:
                 for item in result.results
             )
             return result.passed, evidence or plan.diagnostic
+
+        # Direct resolver execution still runs the common migration gate first.
+        from minime.services.checks_runner import ChecksRunner
+
+        migration_gate = await ChecksRunner().run(
+            job_id="apply-test-gate",
+            checks=[],
+            worktree_path=worktree_path,
+            candidate_sha=candidate_sha or "",
+            process_start_observer=process_start_observer,
+            changed_paths=changed_paths,
+        )
+        migration_evidence = "\n---\n".join(
+            f"check: {item.check_name}\ncommand: {item.command}\nexit_code: {item.exit_code}\n"
+            f"candidate_sha: {item.candidate_sha}\noutput:\n{item.output_snippet}\n"
+            f"diagnostic_reason: {next((diag.reason or '' for diag in migration_gate.diagnostics if diag.check_name == item.check_name), '')}"
+            for item in migration_gate.results
+        )
+        if not migration_gate.passed:
+            diagnostic_text = "\n".join(
+                f"diagnostic_status: {diag.diagnostic_status.value}\ndiagnostic_reason: {diag.reason or ''}"
+                for diag in migration_gate.diagnostics
+            )
+            return False, migration_evidence or diagnostic_text
 
         # 6. Unified subprocess execution with environment sanitization
         from minime.services.agent_confinement import AgentProcessConfinement
@@ -9625,12 +9653,12 @@ class NativeOrchestrationCoordinator:
                         or re.search(r"collected\s+[1-9]\d*\s+items?", normalized)
                     )
                     if has_execution and "no tests ran" not in normalized:
-                        return True, evidence
-                    return False, evidence or "Tests produced no collection/execution evidence."
-                return True, evidence
+                        return True, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence
+                    return False, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence or "Tests produced no collection/execution evidence."
+                return True, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence
             if "no tests ran" in evidence.lower() or proc.returncode == 5:
                 return False, evidence
-            return False, evidence
+            return False, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence
         except OSError as exc:
             logger.warning(f"Automated test runner exception: {exc}")
             return False, (
