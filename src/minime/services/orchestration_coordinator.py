@@ -6341,34 +6341,11 @@ class NativeOrchestrationCoordinator:
         if applied_transitions:
             active_run.stop_details["applied_transitions"] = applied_transitions
 
-        # Check if project remains the selected executor and is not paused
-        can_admit_next = True
-        if hasattr(uow, "projects"):
-            current_p = uow.projects.get_by_id(project_id)
-            if current_p:
-                pol = getattr(current_p, "execution_policy", {}) or {}
-                if not pol.get("is_executor", False) or pol.get("effective_pause", False) or pol.get("global_pause", False):
-                    can_admit_next = False
-        if hasattr(uow, "deferred_transitions"):
-            if uow.deferred_transitions.get_pending_by_project(project_id):
-                can_admit_next = False
-
-        if can_admit_next:
-            next_request = intake_service.select_next_request(project_id, repository)
-            next_run = self._admit_next_fifo_request(
-                uow=uow,
-                project_id=project_id,
-                repository=repository,
-                completed_run_id=active_run.run_id,
-                next_request=next_request,
-            )
-            active_run.stop_details["next_fifo_request"] = (
-                next_request.get("issue_number") if next_request else None
-            )
-            active_run.stop_details["next_fifo_run_id"] = next_run.run_id if next_run else None
-        else:
-            active_run.stop_details["next_fifo_request"] = None
-            active_run.stop_details["next_fifo_run_id"] = None
+        # Fresh admission belongs to the central scheduler.  Keeping this
+        # completion path terminal prevents same-project FIFO re-entry from
+        # bypassing round-robin selection and its durable exclusion authority.
+        active_run.stop_details["next_fifo_request"] = None
+        active_run.stop_details["next_fifo_run_id"] = None
         if hasattr(uow, "orchestration_runs"):
             uow.orchestration_runs.save(active_run)
             if hasattr(uow, "commit"):

@@ -699,6 +699,7 @@ def scheduler_run_cmd(
     from minime.services.capacity_lifecycle_service import CapacityLifecycleService
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.scheduler_wakeup import SchedulerWakeupBridge
+    from minime.services.project_rotation_selector import ProjectRotationSelector
     from minime.services.watchdog_service import WatchdogObservationService
     from minime.services.worktree_manager import WorktreeManager
 
@@ -736,7 +737,19 @@ def scheduler_run_cmd(
                         or getattr(policy, "effective_pause", False)
                     )
 
-                active_projects = [p for p in projects if not _is_project_paused(p)]
+                active_run_projects = [
+                    p for p in projects
+                    if uow.orchestration_runs.list_runs(project_id=p.project_id, is_active=True)
+                ]
+                if active_run_projects:
+                    # Recovery has priority over fresh admission.  A restart
+                    # must reconcile the existing Run before selecting a turn.
+                    active_projects = active_run_projects
+                else:
+                    selected_project = ProjectRotationSelector().choose(
+                        projects, uow.orchestration_runs
+                    )
+                    active_projects = [selected_project] if selected_project else []
 
                 if not active_projects:
                     wakeup.wait(poll_interval)

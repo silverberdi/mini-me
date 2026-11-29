@@ -20,6 +20,11 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
           <p class="text-sm text-slate-400 mt-1">Configuración, vinculaciones y estado administrativo de repositorios bajo la autoridad mini me.</p>
         </div>
         <div class="flex items-center gap-3">
+          <label class="inline-flex items-center gap-2 text-xs text-slate-300">
+            <span>Rotación automática</span>
+            <input type="checkbox" [checked]="isRotationEnabled()" (change)="toggleRotation($event)"
+                   [disabled]="isActionRunning()" aria-label="Rotación automática">
+          </label>
           <button (click)="openCreateModal()"
                   class="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs tracking-wide shadow-lg shadow-sky-500/20 transition-all flex items-center gap-2 cursor-pointer">
             <span>+</span>
@@ -46,7 +51,7 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
       <!-- Projects Grid -->
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         <div *ngFor="let proj of refresh.projects()"
-             (click)="selectProject(proj.project_id)"
+             (click)="openProjectDetail(proj.project_id)"
              class="group cursor-pointer p-6 rounded-2xl bg-slate-800/40 border transition-all duration-200 flex flex-col justify-between"
              [ngClass]="refresh.activeProject()?.project_id === proj.project_id ? 'border-sky-500 bg-slate-800/80 shadow-lg shadow-sky-500/10' : 'border-slate-700/50 hover:border-slate-600 hover:bg-slate-800/60'">
           <div>
@@ -57,6 +62,15 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
                 {{ proj.status || 'ACTIVE' }}
               </span>
             </div>
+            <span class="inline-flex mt-2 px-2.5 py-0.5 text-xs rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/20">
+              {{ proj.execution_policy?.is_executor ? 'Participa en rotación' : 'Solo manual' }}
+            </span>
+            <span *ngIf="proj.active_run" class="inline-flex mt-2 ml-1 px-2.5 py-0.5 text-xs rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">En ejecución</span>
+            <span *ngIf="proj.deferred_transitions?.length" class="inline-flex mt-2 ml-1 px-2.5 py-0.5 text-xs rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20">Pausa pendiente</span>
+            <button type="button" (click)="toggleParticipation(proj, $event)"
+                    class="mt-3 w-full rounded-lg border border-slate-700 px-2 py-1.5 text-xs text-slate-300 hover:border-sky-500 hover:text-sky-300">
+              {{ proj.execution_policy?.is_executor ? 'Retirar de rotación' : 'Autorizar participación' }}
+            </button>
             <span *ngIf="proj.execution_policy?.effective_pause === true"
                   class="inline-flex mt-2 px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30"
                   role="status">
@@ -94,7 +108,8 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
       </div>
 
       <!-- Active Project Detail Panel -->
-      <div *ngIf="refresh.activeProject()" class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-6 shadow-xl">
+      <div *ngIf="refresh.activeProject() && showDetailModal" role="dialog" aria-modal="true" tabindex="-1" class="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-4" (keydown.escape)="closeProjectDetail()">
+      <div class="bg-slate-800/95 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-6 shadow-xl max-h-[80vh] overflow-y-auto w-full max-w-5xl">
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-700/60 pb-4">
           <div>
             <h3 class="text-lg font-bold text-white flex items-center gap-3">
@@ -109,6 +124,7 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
 
           <!-- Project Actions Toolbar -->
           <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" (click)="closeProjectDetail()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-semibold">Cerrar</button>
             <button
               (click)="openEditModal()"
               class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-400 text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5">
@@ -181,6 +197,7 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
 
@@ -569,6 +586,7 @@ export class ProyectosComponent implements OnInit {
 
   showCreateModal = false;
   showEditModal = false;
+  showDetailModal = false;
 
   // Available models catalog for selection (loaded authoritatively from backend)
   availableModels: ModelOption[] = [];
@@ -628,6 +646,29 @@ export class ProyectosComponent implements OnInit {
 
   isGlobalPauseActive(): boolean {
     return this.refresh.projects().some(project => project.execution_policy?.global_pause === true);
+  }
+
+  isRotationEnabled(): boolean {
+    return this.refresh.projects().some(project => project.execution_policy?.rotation_enabled === true);
+  }
+
+  async toggleRotation(event: Event): Promise<void> {
+    const enabled = (event.target as HTMLInputElement).checked;
+    this.isActionRunning.set(true);
+    this.actionMsg.set(null);
+    try {
+      const res = await this.api.post(`/api/v1/system/rotation?enabled=${enabled}`, {});
+      if (!res.ok) throw new Error(res.error || 'No se pudo cambiar la rotación');
+      this.actionOk.set(true);
+      this.actionMsg.set(enabled ? 'Rotación automática activada.' : 'Rotación automática desactivada.');
+      await this.refresh.refreshProjects();
+    } catch (error: any) {
+      this.actionOk.set(false);
+      this.actionMsg.set(`Error: ${error.message || error}`);
+      await this.refresh.refreshProjects();
+    } finally {
+      this.isActionRunning.set(false);
+    }
   }
 
   async ngOnInit(): Promise<void> {
@@ -875,6 +916,34 @@ export class ProyectosComponent implements OnInit {
 
   selectProject(projectId: string) {
     this.refresh.setSelectedProject(projectId);
+  }
+
+  openProjectDetail(projectId: string): void {
+    this.selectProject(projectId);
+    this.showDetailModal = true;
+  }
+
+  closeProjectDetail(): void {
+    this.showDetailModal = false;
+  }
+
+  async toggleParticipation(project: any, event: Event): Promise<void> {
+    event.stopPropagation();
+    const enabled = project.execution_policy?.is_executor !== true;
+    this.isActionRunning.set(true);
+    try {
+      const res = await this.api.post(`/api/v1/projects/${encodeURIComponent(project.project_id)}/participation?enabled=${enabled}`, {});
+      if (!res.ok) throw new Error(res.error || 'No se pudo cambiar la autorización');
+      this.actionOk.set(true);
+      this.actionMsg.set(enabled ? 'Proyecto autorizado para participar.' : 'Proyecto retirado de la rotación.');
+      await this.refresh.refreshProjects();
+    } catch (error: any) {
+      this.actionOk.set(false);
+      this.actionMsg.set(`Error: ${error.message || error}`);
+      await this.refresh.refreshProjects();
+    } finally {
+      this.isActionRunning.set(false);
+    }
   }
 
   openBacklog() {

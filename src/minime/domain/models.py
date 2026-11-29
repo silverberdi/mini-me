@@ -250,6 +250,10 @@ class ProjectExecutionPolicy(BaseModel):
     max_review_rounds: int = Field(default=2, ge=1, le=3)
     max_correction_attempts: int = Field(default=1, ge=0, le=3)
     code_review_policy: str = Field(default="risk_based", pattern="^(required|risk_based|disabled)$")
+    is_executor: bool = False
+    rotation_enabled: bool = False
+    effective_pause: bool = False
+    global_pause: bool = False
 
 
 class ProjectGitHubAppCredentials(BaseModel):
