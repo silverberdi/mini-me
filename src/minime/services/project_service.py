@@ -617,7 +617,12 @@ class ProjectService:
 
     def public_project_runtime_payload(self, project: Project) -> dict[str, Any]:
         payload = self.public_project_payload(project)
-        runs = self.uow.orchestration_runs.list_runs(project_id=project.project_id) if hasattr(self.uow, "orchestration_runs") else []
+        runs = []
+        try:
+            if hasattr(self.uow, "orchestration_runs"):
+                runs = self.uow.orchestration_runs.list_runs(project_id=project.project_id)
+        except Exception:
+            runs = []
         active = next((run for run in runs if getattr(run, "is_active", False)), None)
         payload["active_run"] = {
             "run_id": active.run_id,
@@ -625,15 +630,18 @@ class ProjectService:
             "is_active": True,
         } if active else None
         transitions = []
-        if hasattr(self.uow, "deferred_transitions"):
-            transitions = [
-                {
-                    "id": transition.id,
-                    "transition_type": transition.transition_type,
-                    "status": transition.status,
-                }
-                for transition in self.uow.deferred_transitions.get_pending_by_project(project.project_id)
-            ]
+        try:
+            if hasattr(self.uow, "deferred_transitions"):
+                transitions = [
+                    {
+                        "id": transition.id,
+                        "transition_type": transition.transition_type,
+                        "status": transition.status,
+                    }
+                    for transition in self.uow.deferred_transitions.get_pending_by_project(project.project_id)
+                ]
+        except Exception:
+            transitions = []
         payload["deferred_transitions"] = transitions
         return payload
 

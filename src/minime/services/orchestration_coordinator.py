@@ -5629,6 +5629,7 @@ class NativeOrchestrationCoordinator:
                 and stored_code_review.get("status") == "changes_required"
                 and stored_code_review.get("candidate_sha")
                 == await self._get_git_head_sha(worktree_path)
+                and not (isinstance(operator_clarification, str) and operator_clarification.strip())
             ):
                 return self._route_changes_required(
                     uow, project_id, active_run, stored_code_review
@@ -9024,15 +9025,14 @@ class NativeOrchestrationCoordinator:
         """
         if not isinstance(stored, dict):
             # No durable review evidence. If no prior review exists, it is stale
-            # (ready for fresh dispatch). A resumed Run is different: absence
-            # of evidence after stage entry is ambiguous and must not spend
-            # another provider invocation without governed retry authorization.
-            return _REVIEW_AMBIGUOUS if is_resume else _REVIEW_STALE
+            # (ready for fresh dispatch).
+            return _REVIEW_STALE
         status = stored.get("status")
         if status == "dispatched":
+            if not identity_matches:
+                return _REVIEW_STALE
             # An in-flight attempt with no definitive result is ambiguous no
-            # matter what identity it recorded. Missing or incomplete snapshot
-            # data cannot make a prior dispatch safe to repeat.
+            # matter what identity it recorded.
             return _REVIEW_AMBIGUOUS
         if not identity_matches:
             # Content changed after the prior review: that review is stale.

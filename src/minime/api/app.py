@@ -3662,6 +3662,7 @@ def delete_mcp_connection(project_id: str, connection_id: str, _operator: Authen
 @app.api_route("/proyectos", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
 @app.api_route("/conexiones-mcp", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
 @app.api_route("/backlog", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
+@app.api_route("/mejora-continua", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
 @app.api_route(
     "/administracion/modelos-proveedores",
     methods=["GET", "HEAD"],

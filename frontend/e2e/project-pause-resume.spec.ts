@@ -51,6 +51,7 @@ test.describe('Project Pause and Resume Lifecycle', () => {
     await waitForAppMounted(page);
 
     // 7. Verify the project retains PAUSED state from database
+    await projectCard.click();
     const pauseButtonAfterReload = page.getByRole('button', { name: /⏸ Pausar|▶ Reanudar/i });
     await expect(pauseButtonAfterReload).toBeVisible();
     await expect(pauseButtonAfterReload).toContainText('Reanudar');
