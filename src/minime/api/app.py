@@ -835,7 +835,7 @@ async def request_run_watchdog_diagnosis(
                 action_type=OperatorActionType.RETRY,
                 actor_identity="system:watchdog_ondemand",
                 source_interface="watchdog",
-                precondition_stage=result["stage"],
+                precondition_stage=str(result.get("stage") or ""),
                 precondition_gate=str((details.get("human_payload") or {}).get("gate") or ""),
                 status=OperatorActionStatus.ACCEPTED,
                 summary="On-demand Watchdog accepted one mechanical retry.",
@@ -844,7 +844,7 @@ async def request_run_watchdog_diagnosis(
                     "diagnosis_identity": result["event_identity"],
                     "candidate_sha": run.current_candidate_sha,
                     "candidate_generation": run.current_generation,
-                    "stage": result["stage"],
+                    "stage": (str(result.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore")),
                 },
                 result_payload_json={"status": "ACCEPTED", "diagnosis_id": result["id"]},
             )

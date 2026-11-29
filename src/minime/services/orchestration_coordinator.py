@@ -4187,13 +4187,12 @@ class NativeOrchestrationCoordinator:
                 isinstance(stored_propose_attempt, dict)
                 and stored_propose_attempt.get("status") in {"FAILED", "AMBIGUOUS", "IN_PROGRESS"}
             )
-            propose_recovery_needed = retryable_propose_attempt or (
+            continue_existing_proposal = (
                 active_run.current_stage == OrchestrationStage.PROPOSING
-                and (
-                    stored_propose_attempt is not None
-                    or self._proposal_artifacts_any(worktree_path, change_name)
-                )
-            ) or (
+                and self._proposal_artifacts_any(worktree_path, change_name)
+                and not complete_proposal
+            )
+            propose_recovery_needed = retryable_propose_attempt or (
                 active_run.current_stage == OrchestrationStage.VALIDATING and not complete_proposal
             )
             pending_revision = (active_run.stop_details or {}).get("pending_proposal_revision")
@@ -4291,7 +4290,7 @@ class NativeOrchestrationCoordinator:
                         issue_body=issue_body,
                         project_id=project_id,
                         tooling_inventory=proposal_tooling,
-                        continue_existing=propose_recovery_needed or bool(pending_revision),
+                        continue_existing=continue_existing_proposal or propose_recovery_needed or bool(pending_revision),
                         operator_clarification=(
                             self._proposal_revision_prompt(pending_revision)
                             if pending_revision
