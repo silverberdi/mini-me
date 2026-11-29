@@ -321,7 +321,7 @@ When an operator response makes a Run eligible to continue at `DOC_CLOSING`, the
 - **AND** the other workers do not launch a second process.
 
 ### Requirement: Human gates explain affected evidence and the consequences of available actions
-Every human-gate payload SHALL identify the condition that stopped the Run and the affected requirement, task, or other relevant evidence when applicable. When the gate is caused by changed proposal/task content, the payload SHALL include a readable before/after diff for the affected items. The payload fields `diff`, `affected_items`, and `option_explanations` SHALL be optional; existing and historical payloads without them SHALL remain valid. Every presented action option SHALL explain the concrete action and its consequence for the Run when an explanation is available. The system SHALL preserve native question/option values and their authorization meaning, distinguish native options from system-generated explanations, and SHALL NOT invent a diff or evidence that it cannot observe. When no artifact diff applies or one cannot be observed, the payload SHALL state that fact and include the available evidence or diagnostic instead of implying a diff exists.
+Every human-gate payload SHALL identify the condition that stopped the Run and the affected requirement, task, or other relevant evidence when applicable. When the gate is caused by changed proposal/task content, the payload SHALL include a readable before/after diff for the affected items. The payload fields `diff`, `affected_items`, and `option_explanations` SHALL be optional; existing and historical payloads without them SHALL remain valid. Every presented action option SHALL explain the concrete action and its consequence for the Run when an explanation is available. The system SHALL preserve native question/option values and their authorization meaning, distinguish native options from system-generated explanations, and SHALL NOT invent a diff or evidence that it cannot observe. When no artifact diff applies or one cannot be observed, the payload SHALL state that fact and include the available evidence or diagnostic instead of implying a diff exists. During feasibility evaluation for the transition from `IMPLEMENTING` to `VERIFYING`, a discrepancy that only refines the description or execution detail of already-completed tasks SHALL be recorded as a non-blocking observation and SHALL NOT create a human gate when the only available action is an affirmative acknowledgement to proceed without a divergent technical or design alternative. A substantive architectural, contractual, critical-specification, or scope discrepancy SHALL remain blocking and SHALL present the current question with genuinely divergent alternatives when available.
 
 #### Scenario: Drift gate identifies the changed tasks and shows their diff
 - **GIVEN** a feasibility gate is raised because one or more OpenSpec task descriptions or scenarios changed after assessment
@@ -348,3 +348,18 @@ Every human-gate payload SHALL identify the condition that stopped the Run and t
 - **WHEN** the operator selects an option
 - **THEN** the system submits the original stable option response value
 - **AND** the selected action has the same authorization and transition effect as the native option.
+
+#### Scenario: Descriptive task refinement advances autonomously to verification
+- **GIVEN** a candidate is `IMPLEMENTING` with all tasks complete
+- **AND** the only observed change is descriptive or cosmetic detail about execution of a completed task
+- **AND** the only offered action is an affirmative acknowledgement to proceed without a divergent technical alternative
+- **WHEN** feasibility for `VERIFYING` is evaluated
+- **THEN** the discrepancy is recorded as a non-blocking observation or diagnostic
+- **AND** no `NEEDS_HUMAN` gate is created
+- **AND** the coordinator advances the candidate directly to `VERIFYING`.
+
+#### Scenario: Substantive requirement drift remains a human gate
+- **GIVEN** a candidate changes or removes a critical requirement in `specs/` that is not covered by the original Request
+- **WHEN** feasibility is evaluated
+- **THEN** the system identifies the change as substantive scope drift
+- **AND** keeps the candidate at a human gate with the current question and genuinely divergent available alternatives.
