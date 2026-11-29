@@ -270,6 +270,7 @@ class TemporalMultiseriesTelemetryService:
         technical_actions = [
             action for action in actions
             if not TemporalMultiseriesTelemetryService._is_governance_action(action)
+            and not str(_value(action, "actor_identity", "")).startswith("system:")
         ]
         action_stages = {
             str(_value(action, "precondition_stage", "") or _value(action, "resulting_stage", "")).upper()

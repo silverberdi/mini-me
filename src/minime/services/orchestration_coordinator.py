@@ -4338,7 +4338,7 @@ class NativeOrchestrationCoordinator:
                     )
                 if propose_result.get("status") != "READY_TO_VALIDATE":
                     return OrchestrationCoordinationResult(
-                        status="PAUSED",
+                        status="RUNNING" if propose_result.get("status") == "INCOMPLETE" else "PAUSED",
                         run_id=active_run.run_id,
                         current_stage=OrchestrationStage.PROPOSING,
                         message=propose_result.get(
@@ -6684,6 +6684,21 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_runs.save(run)
             if hasattr(uow, "commit"):
                 uow.commit()
+        if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
+            try:
+                from minime.db.notifications import notify_scheduler_wakeup
+                notify_scheduler_wakeup(
+                    uow.session,
+                    project_id=run.project_id,
+                    run_id=run.run_id,
+                    action_id=stage.value,
+                    reason="stage_transition",
+                )
+                if hasattr(uow, "commit"):
+                    uow.commit()
+            except Exception as exc:
+                logger.warning("Stage transition notification failed: %s", exc)
+
 
     def _review_round(
         self,

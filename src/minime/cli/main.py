@@ -717,6 +717,7 @@ def scheduler_run_cmd(
             break
         iterations += 1
 
+        active_work_progress = False
         try:
             with db_manager.session() as session:
                 def uow_factory() -> PostgresPersistenceUnitOfWork:
@@ -911,6 +912,16 @@ def scheduler_run_cmd(
                                         observation["improvement_suggestion"] = None
                                 watchdog_repo.save_diagnosis(observation)
                                 uow.commit()
+
+                            if (
+                                observation
+                                and watchdog_settings
+                                and watchdog_settings.get("mode") == "mechanical_remediation"
+                                and getattr(uow, "operator_actions", None) is not None
+                            ):
+                                watchdog_service.create_mechanical_recovery_action(
+                                    uow, active_run, observation, actor_identity="system:watchdog_autonomous"
+                                )
                         actions = getattr(uow, "operator_actions", None)
                         run_actions = actions.list_by_run(active_run.run_id, limit=100) if actions else []
                         gate_payload = (active_run.stop_details or {}).get("human_payload")
@@ -1073,13 +1084,49 @@ def scheduler_run_cmd(
                             "message": result.message,
                         }
                         uow.operator_actions.save(accepted_recovery_action)
+                        if watchdog_repo is not None:
+                            diag_id = (accepted_recovery_action.parameters_json or {}).get("diagnosis_identity")
+                            if diag_id:
+                                diag = watchdog_repo.get_by_event_identity(diag_id)
+                                if diag:
+                                    diag["action_result"] = {
+                                        "status": "RESOLVED",
+                                        "result": result.status,
+                                        "completed_at": utc_now().isoformat(),
+                                    }
+                                    watchdog_repo.save_diagnosis(diag)
+                        stage_events_repo = getattr(uow, "orchestration_stage_events", None)
+                        if stage_events_repo is not None:
+                            watchdog_service = WatchdogObservationService()
+                            watchdog_service.record_intervention_event(
+                                uow,
+                                active_run,
+                                event_type="SRE_UNBLOCKER_RESOLVED",
+                                transition_key=f"sre-unblocker:recovery-resolved:{accepted_recovery_action.action_request_id}",
+                                evidence={
+                                    "trigger": "watchdog_autonomous_remediation",
+                                    "action": "mechanical_retry",
+                                    "observed_result": result.status,
+                                    "recovery_stage": recovery_stage,
+                                    "run_id": active_run.run_id,
+                                },
+                            )
                         uow.commit()
+                    if result.status in ("RUNNING", "CONTINUED", "COMPLETED"):
+                        active_work_progress = True
+                    elif accepted_recovery_action is not None and result.status != "PAUSED":
+                        active_work_progress = True
+                    elif accepted_gate_action is not None and result.status != "PAUSED":
+                        active_work_progress = True
                     typer.echo(f"[{project_id}] Result: status={result.status}, run_id={result.run_id}, message={result.message}")
 
         except Exception as exc:
             typer.echo(f"Scheduler loop error: {exc}", err=True)
 
-        wakeup.wait(poll_interval)
+        if active_work_progress:
+            wakeup.wait(0.05)
+        else:
+            wakeup.wait(poll_interval)
 
 
 if __name__ == "__main__":

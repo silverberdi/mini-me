@@ -393,3 +393,53 @@ def test_dashboard_service_overview_passes_window_days() -> None:
     dashboard_svc = OperationsDashboardService(uow)
     overview = dashboard_svc.get_overview(window_days=7)
     assert len(overview.temporal_telemetry["autonomy"].axis) == 7
+
+
+def test_autonomous_watchdog_recovery_is_not_classified_as_operator_needed() -> None:
+    from minime.domain.enums import OperatorActionStatus, OperatorActionType
+    from minime.domain.models import OperatorActionRecord
+
+    uow, service = _service()
+    run = _run("auto-recovery-run", "p1", 1)
+    run.stop_details = {"resolved_human_gates": []}
+    uow.orchestration_runs.save(run)
+
+    # Autonomous system retry action
+    action = OperatorActionRecord(
+        action_request_id="action-auto-1",
+        project_id="p1",
+        change_name="change-1",
+        run_id=run.run_id,
+        action_type=OperatorActionType.RETRY,
+        actor_identity="system:watchdog_autonomous",
+        source_interface="watchdog",
+        precondition_stage="IMPLEMENTING",
+        status=OperatorActionStatus.COMPLETED,
+        parameters_json={"stage": "implementing"},
+    )
+    uow.operator_actions.save(action)
+
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.COMPLETED,
+        event_type="RUN_COMPLETED",
+        created_at=run.updated_at,
+    ))
+    for kind in ("SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED"):
+        uow.orchestration_stage_events.save(OrchestrationStageEvent(
+            run_id=run.run_id,
+            from_stage=OrchestrationStage.IMPLEMENTING,
+            to_stage=OrchestrationStage.IMPLEMENTING,
+            event_type=kind,
+            created_at=run.updated_at,
+        ))
+
+    projection = service.project("autonomy")
+    points = {series.project_id: series.points[0] for series in projection.series if series.project_id and series.points}
+
+    assert points["p1"].value == 100.0
+    assert points["p1"].autonomy_outcomes == {
+        "autonomous_recovery": 1,
+    }
+    assert points["p1"].autonomy_outcomes.get("operator_needed", 0) == 0

@@ -822,63 +822,45 @@ async def request_run_watchdog_diagnosis(
             "diagnosis": result, "human_reason": result.get("human_reason"), "mode": settings.get("mode"),
         }
     action_repo = getattr(uow, "operator_actions", None)
-    if forced and settings.get("mode") == "mechanical_remediation" and eligible and action_repo is not None:
-        action_request_id = result["event_identity"]
-        prior_action = action_repo.get_by_request_id(action_request_id)
-        if prior_action is None:
-            action = OperatorActionRecord(
-                action_request_id=action_request_id,
-                project_id=project_id,
-                change_name=run.change_name,
-                run_id=run_id,
-                job_id=run.active_job_id,
-                action_type=OperatorActionType.RETRY,
-                actor_identity="system:watchdog_ondemand",
-                source_interface="watchdog",
-                precondition_stage=str(result.get("stage") or ""),
-                precondition_gate=str((details.get("human_payload") or {}).get("gate") or ""),
-                status=OperatorActionStatus.ACCEPTED,
-                summary="On-demand Watchdog accepted one mechanical retry.",
-                evidence_reference=result["id"],
-                parameters_json={
-                    "diagnosis_identity": result["event_identity"],
-                    "candidate_sha": run.current_candidate_sha,
-                    "candidate_generation": run.current_generation,
-                    "stage": (str(result.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore")),
-                },
-                result_payload_json={"status": "ACCEPTED", "diagnosis_id": result["id"]},
+    if settings.get("mode") == "mechanical_remediation" and eligible:
+        if action_repo is not None:
+            actor_id = "system:watchdog_ondemand" if forced else "system:watchdog_autonomous"
+            action, failure_reason = service.create_mechanical_recovery_action(
+                uow, run, result, actor_identity=actor_id
             )
-            action_repo.save(action)
-            uow.commit()
+            if action is not None:
+                return {
+                    "status": "accepted",
+                    "result": "recovery_accepted",
+                    "run_id": run_id,
+                    "diagnosis": result,
+                    "action": action.model_dump(mode="json") if hasattr(action, "model_dump") else action,
+                }
+            if result.get("status") == "HUMAN_REQUIRED":
+                return {
+                    "status": "completed",
+                    "result": "human_intervention_required",
+                    "run_id": run_id,
+                    "diagnosis": result,
+                    "human_reason": failure_reason or result.get("human_reason"),
+                    "mode": settings.get("mode"),
+                }
+        elif not forced and result.get("status") == "OBSERVED":
             if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
                 notify_scheduler_wakeup(
                     uow.session,
                     project_id=project_id,
                     run_id=run_id,
-                    action_id=action_request_id,
+                    action_id=result.get("id"),
                     reason="watchdog_diagnosis",
                 )
-            prior_action = action_repo.get_by_request_id(action_request_id)
-        return {
-            "status": "accepted", "result": "recovery_accepted", "run_id": run_id,
-            "diagnosis": result, "action": prior_action.model_dump(mode="json") if hasattr(prior_action, "model_dump") else prior_action,
-        }
-    if not forced and settings.get("mode") == "mechanical_remediation" and result.get("status") == "OBSERVED":
-        if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
-            notify_scheduler_wakeup(
-                uow.session,
-                project_id=project_id,
-                run_id=run_id,
-                action_id=result.get("id"),
-                reason="watchdog_diagnosis",
-            )
-        uow.commit()
-        return {
-            "status": "accepted",
-            "result": "recovery_queued",
-            "run_id": run_id,
-            "diagnosis": result,
-        }
+            uow.commit()
+            return {
+                "status": "accepted",
+                "result": "recovery_queued",
+                "run_id": run_id,
+                "diagnosis": result,
+            }
     uow.commit()
     reason = ineligible_reason or ("El modo Solo diagnóstico no autoriza mutaciones." if settings.get("mode") == "diagnostic_only" else "No se pudo probar una recuperación mecánica segura.")
     if forced and result.get("status") == "CURRENT":
