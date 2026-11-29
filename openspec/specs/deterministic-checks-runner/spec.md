@@ -7,7 +7,7 @@ Runs configured deterministic project verification commands inside candidate wor
 ## Requirements
 
 ### Requirement: Deterministic check suite execution
-The system SHALL sequentially execute each deterministic check configured in the project definition inside the candidate worktree, and SHALL sanitize the execution environment supplied to candidate check subprocesses to prevent accidental canonical operational database targeting.
+The system SHALL sequentially execute each deterministic check configured in the project definition inside the candidate worktree, and SHALL sanitize the execution environment supplied to candidate check subprocesses to prevent accidental canonical operational database targeting. When the candidate changeset creates or modifies one or more files under `alembic/versions/`, the system SHALL also execute `alembic upgrade head --sql` in that candidate worktree and SHALL require exit code 0 before the candidate can pass deterministic verification.
 
 #### Scenario: Normal candidate checks execute with sanitized environment
 - **WHEN** deterministic checks execute for a candidate worktree
@@ -38,6 +38,19 @@ The system SHALL sequentially execute each deterministic check configured in the
 #### Scenario: A check command fails
 - **WHEN** any configured check command exits with a non-zero return code
 - **THEN** the failure stdout/stderr is captured, subsequent checks are halted, and the job transitions to `CHECKS_FAILED`.
+
+#### Scenario: Candidate migration supports offline SQL generation
+- **GIVEN** the candidate changeset creates or modifies at least one file under `alembic/versions/`
+- **WHEN** deterministic candidate verification runs
+- **THEN** the runner invokes `alembic upgrade head --sql` in the candidate worktree
+- **AND** records the exact command, exit code, output, and candidate identity as check evidence
+- **AND** the candidate may pass this gate only when the command exits with code 0.
+
+#### Scenario: Incompatible candidate migration is intercepted locally
+- **GIVEN** the candidate changeset creates or modifies at least one file under `alembic/versions/`
+- **WHEN** `alembic upgrade head --sql` exits non-zero because of offline-incompatible inspection, an unprotected active-connection dependency, or invalid DDL
+- **THEN** deterministic verification fails early with Alembic's captured diagnostic
+- **AND** subsequent candidate progression is halted until the migration and the required checks pass.
 
 ### Requirement: Check evidence retention
 The system SHALL persist check names, commands, exit codes, execution duration, and output snippets as verifiable evidence records in PostgreSQL.
