@@ -30,6 +30,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     video: 'off',
     headless: true,
+    serviceWorkers: 'block',
     launchOptions: {
       args: ['--no-sandbox', '--disable-gpu'],
     },

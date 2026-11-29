@@ -24,6 +24,8 @@ def main(action: str, suffix: str) -> None:
     database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
     if not database_url or "test" not in database_url.rsplit("/", 1)[-1].lower():
         raise RuntimeError("Refusing to seed anything except the configured test database")
+    if database_url.startswith("postgresql://"):
+        database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
     engine = create_engine(database_url, pool_pre_ping=True)
     prefix = f"watchdog-ui-{suffix}-"
     projects = [f"{prefix}one", f"{prefix}two"]

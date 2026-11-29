@@ -15,6 +15,8 @@ export interface ProjectExecutionPolicy {
   code_review_policy?: 'required' | 'risk_based' | 'disabled';
   effective_pause?: boolean;
   global_pause?: boolean;
+  is_executor?: boolean;
+  rotation_enabled?: boolean;
 }
 
 export interface Project {
@@ -35,6 +37,8 @@ export interface Project {
   active_run_id?: string | null;
   created_at?: string;
   updated_at?: string;
+  active_run?: { run_id: string; stage?: string; is_active: boolean } | null;
+  deferred_transitions?: Array<{ id: string; transition_type: string; status: string }>;
 }
 
 export interface OrchestrationRun {

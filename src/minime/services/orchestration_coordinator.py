@@ -3722,8 +3722,7 @@ class NativeOrchestrationCoordinator:
         feasibility_gate = pending_gate if isinstance(pending_gate, dict) else {}
         prior_feasibility = (active_run.stop_details or {}).get("complexity_assessment")
         legacy_feasibility_missing = (
-            active_run.current_stage
-            in {OrchestrationStage.READY_TO_APPLY, OrchestrationStage.IMPLEMENTING}
+            active_run.current_stage == OrchestrationStage.READY_TO_APPLY
             and not (active_run.stop_details or {}).get("feasibility_overridden")
             and (
                 not isinstance(prior_feasibility, dict)
@@ -4156,7 +4155,7 @@ class NativeOrchestrationCoordinator:
                 (active_run.stop_details or {}).get("feasibility_overridden")
                 or (active_run.stop_details or {}).get("feasibility_override_reason")
             )
-            if not is_feasibility_overridden and (
+            if active_run.current_stage == OrchestrationStage.READY_TO_APPLY and not is_feasibility_overridden and (
                 not isinstance(stored_feasibility, dict)
                 or stored_feasibility.get("feasibility_status") != "EXECUTABLE"
             ):
@@ -5315,6 +5314,22 @@ class NativeOrchestrationCoordinator:
                 if outcome.status == "FAILED" or no_progress >= no_progress_limit:
                     break
             if outcome is None or outcome.status != "COMPLETE":
+                if (
+                    outcome is not None
+                    and outcome.status == "FAILED"
+                    and not accepted_apply_gate_response
+                    and attempts < hard_limit
+                    and no_progress < no_progress_limit
+                ):
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.IMPLEMENTING,
+                        message=(
+                            "Native Apply failed; the same Run remains paused for a governed retry. "
+                            "Candidate preserved."
+                        ),
+                    )
                 return self._escalate_apply_to_human(
                     uow,
                     active_run,
@@ -5603,6 +5618,22 @@ class NativeOrchestrationCoordinator:
 
         # Independent Code Review Stage (Dedicated reentry block)
         if active_run.current_stage == OrchestrationStage.CODE_REVIEW:
+            stored_code_review = (active_run.stop_details or {}).get("code_review")
+            # A persisted rejection is already an observable review result;
+            # route its findings before attempting any candidate commit. This
+            # keeps re-entry deterministic when the worktree contains staged
+            # correction artifacts and avoids turning a review decision into a
+            # misleading Git observation failure.
+            if (
+                isinstance(stored_code_review, dict)
+                and stored_code_review.get("status") == "changes_required"
+                and stored_code_review.get("candidate_sha")
+                == await self._get_git_head_sha(worktree_path)
+                and not (isinstance(operator_clarification, str) and operator_clarification.strip())
+            ):
+                return self._route_changes_required(
+                    uow, project_id, active_run, stored_code_review
+                )
             try:
                 await self._ensure_candidate_commit(worktree_path, issue_number)
                 candidate_sha = await self._get_git_head_sha(worktree_path)
@@ -5618,7 +5649,6 @@ class NativeOrchestrationCoordinator:
                     current_stage=OrchestrationStage.CODE_REVIEW,
                     message=f"Unable to observe candidate Git state: {exc}. Worktree preserved.",
                 )
-            stored_code_review = (active_run.stop_details or {}).get("code_review")
             action = self._classify_review_reentry(
                 stored_code_review,
                 identity_matches=(
@@ -5986,6 +6016,38 @@ class NativeOrchestrationCoordinator:
 
         # Differentiated Merge Policy for PR1
         if active_run.current_stage == OrchestrationStage.PR1_PENDING:
+            complexity = (active_run.stop_details or {}).get("complexity", "moderate")
+            current_gate = get_active_human_payload(active_run)
+            if complexity == "high":
+                if isinstance(current_gate, dict) and current_gate.get("gate") == "pr1_merge_acknowledgement":
+                    if not accepted_response and not operator_ack:
+                        return OrchestrationCoordinationResult(
+                            status="HUMAN_REQUIRED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.PR1_PENDING,
+                            pr1_url=pr1_url,
+                            message=str(current_gate.get("question") or "PR1 merge acknowledgement is required."),
+                            human_payload=self._safe_human_payload(current_gate),
+                        )
+                    self._clear_current_human_gate(
+                        uow, active_run, response_text=operator_clarification or operator_ack
+                    )
+                else:
+                    payload = self._record_pr1_acknowledgement_gate(
+                        uow,
+                        active_run,
+                        issue_number=issue_number,
+                        issue_title=issue_title,
+                        pr_number=pr1_number,
+                    )
+                    return OrchestrationCoordinationResult(
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.PR1_PENDING,
+                        pr1_url=pr1_url,
+                        message=payload["question"],
+                        human_payload=payload,
+                    )
             ci_wait = await self._required_project_ci_before_merge(
                 uow,
                 active_run,
@@ -6341,34 +6403,11 @@ class NativeOrchestrationCoordinator:
         if applied_transitions:
             active_run.stop_details["applied_transitions"] = applied_transitions
 
-        # Check if project remains the selected executor and is not paused
-        can_admit_next = True
-        if hasattr(uow, "projects"):
-            current_p = uow.projects.get_by_id(project_id)
-            if current_p:
-                pol = getattr(current_p, "execution_policy", {}) or {}
-                if not pol.get("is_executor", False) or pol.get("effective_pause", False) or pol.get("global_pause", False):
-                    can_admit_next = False
-        if hasattr(uow, "deferred_transitions"):
-            if uow.deferred_transitions.get_pending_by_project(project_id):
-                can_admit_next = False
-
-        if can_admit_next:
-            next_request = intake_service.select_next_request(project_id, repository)
-            next_run = self._admit_next_fifo_request(
-                uow=uow,
-                project_id=project_id,
-                repository=repository,
-                completed_run_id=active_run.run_id,
-                next_request=next_request,
-            )
-            active_run.stop_details["next_fifo_request"] = (
-                next_request.get("issue_number") if next_request else None
-            )
-            active_run.stop_details["next_fifo_run_id"] = next_run.run_id if next_run else None
-        else:
-            active_run.stop_details["next_fifo_request"] = None
-            active_run.stop_details["next_fifo_run_id"] = None
+        # Fresh admission belongs to the central scheduler.  Keeping this
+        # completion path terminal prevents same-project FIFO re-entry from
+        # bypassing round-robin selection and its durable exclusion authority.
+        active_run.stop_details["next_fifo_request"] = None
+        active_run.stop_details["next_fifo_run_id"] = None
         if hasattr(uow, "orchestration_runs"):
             uow.orchestration_runs.save(active_run)
             if hasattr(uow, "commit"):
@@ -8796,7 +8835,7 @@ class NativeOrchestrationCoordinator:
         if not findings or round_num + 1 >= max_rounds:
             if findings:
                 reason = (
-                    "La revisión independiente sigue bloqueando la propuesta y se agotaron los "
+                    "Maximum independent proposal-review attempts reached. La revisión independiente sigue bloqueando la propuesta y se agotaron los "
                     "intentos. Revisa los hallazgos y elige una sugerencia disponible o escribe "
                     "la instrucción de corrección. "
                     "El mismo Run reanudará Propose y la propuesta deberá pasar otra revisión "

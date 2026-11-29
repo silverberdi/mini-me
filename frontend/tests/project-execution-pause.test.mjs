@@ -23,3 +23,18 @@ test('global pause indicator reads current refreshed projects and disappears whe
 test('existing project pause control remains based on administrative status', () => {
   assert.match(component, /\(click\)="toggleProjectPause\(\)"[\s\S]*?refresh\.activeProject\(\)\.status === 'PAUSED' \? '▶ Reanudar' : '⏸ Pausar'/);
 });
+
+test('projects expose rotation authorization and the single global switch', () => {
+  assert.match(component, /Rotación automática/);
+  assert.match(component, /toggleRotation\(\$event\)/);
+  assert.match(component, /Participa en rotación/);
+  assert.match(component, /Solo manual/);
+  assert.match(component, /toggleParticipation\(proj, \$event\)/);
+});
+
+test('project detail is a keyboard-dismissible modal with internal scrolling', () => {
+  assert.match(component, /role="dialog" aria-modal="true"/);
+  assert.match(component, /\(keydown\.escape\)="closeProjectDetail\(\)"/);
+  assert.match(component, /max-h-\[80vh\] overflow-y-auto/);
+  assert.match(component, /closeProjectDetail\(\)/);
+});

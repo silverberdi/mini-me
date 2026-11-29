@@ -1091,7 +1091,7 @@ def list_project_configurations(
     _operator: AuthenticatedOperatorDep, uow: UowDep
 ) -> list[dict[str, Any]]:
     service = ProjectService(uow)
-    return [service.public_project_payload(project) for project in service.list_projects()]
+    return [service.public_project_runtime_payload(project) for project in service.list_projects()]
 
 
 @app.post("/api/v1/projects", status_code=status.HTTP_201_CREATED, tags=["projects"])
@@ -1489,6 +1489,28 @@ def set_project_executor(
         return service.set_executor_project(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/projects/{project_id}/participation", tags=["projects"])
+def set_project_participation(
+    project_id: str,
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+    enabled: bool = Query(...),
+) -> dict[str, Any]:
+    try:
+        return ProjectService(uow).set_project_participation(project_id, enabled=enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/system/rotation", tags=["system"])
+def set_rotation_mode(
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+    enabled: bool = Query(...),
+) -> dict[str, Any]:
+    return ProjectService(uow).set_rotation_enabled(enabled)
 
 
 @app.post("/api/v1/projects/{project_id}/activate", tags=["projects"])
@@ -2775,7 +2797,7 @@ def list_projects(
     uow: UowDep,
 ) -> list[dict[str, Any]]:
     service = ProjectService(uow)
-    return [service.public_project_payload(project) for project in service.list_projects()]
+    return [service.public_project_runtime_payload(project) for project in service.list_projects()]
 
 
 
@@ -2793,7 +2815,7 @@ def get_project(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project '{project_id}' not found",
         )
-    return ProjectService.public_project_payload(project)
+    return ProjectService(uow).public_project_runtime_payload(project)
 
 
 @app.get("/api/v1/projects/{project_id}", tags=["projects"])
@@ -2805,7 +2827,7 @@ def get_project_configuration(
     project = ProjectService(uow).get_project(project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    return ProjectService.public_project_payload(project)
+    return ProjectService(uow).public_project_runtime_payload(project)
 
 
 
@@ -3640,6 +3662,7 @@ def delete_mcp_connection(project_id: str, connection_id: str, _operator: Authen
 @app.api_route("/proyectos", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
 @app.api_route("/conexiones-mcp", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
 @app.api_route("/backlog", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
+@app.api_route("/mejora-continua", methods=["GET", "HEAD"], tags=["dashboard-ui"], response_model=None)
 @app.api_route(
     "/administracion/modelos-proveedores",
     methods=["GET", "HEAD"],
