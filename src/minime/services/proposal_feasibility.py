@@ -57,6 +57,165 @@ class ProposalFeasibilityEvaluator:
 
     _TASK_STATUS_TAG = re.compile(r"^\[(?:DIFERIDA|DEFERRED|OPTIONAL)\](?:\s+|$)", re.IGNORECASE)
 
+    _AFFIRMATIVE_ACTIONS = {
+        "ack",
+        "acknowledge",
+        "continue",
+        "confirm",
+        "confirmar",
+        "continuar",
+        "proceder",
+        "proceed",
+        "aprobar",
+        "approve",
+        "yes",
+        "sí",
+        "si",
+    }
+
+    @classmethod
+    def classify_task_discrepancy(
+        cls,
+        *,
+        stage: str,
+        candidate_sha: str,
+        saved_tasks: Any,
+        current_tasks: Any,
+        saved_scenarios: Any,
+        current_scenarios: Any,
+        active_options: Any,
+    ) -> dict[str, Any]:
+        """Classify a post-assessment task change without interpreting prose semantically.
+
+        Only a changed description of an already completed task is eligible. Every
+        structural mismatch, missing fact, or non-affirmative option remains
+        blocking so this helper cannot become an authorization substitute.
+        """
+        result: dict[str, Any] = {
+            "classification": "NOT_DETERMINABLE",
+            "eligible": False,
+            "stage": stage,
+            "candidate_sha": candidate_sha,
+            "affected_items": [],
+            "reason": "La evidencia de factibilidad no permite demostrar un refinamiento descriptivo seguro.",
+        }
+        if stage != "verify" or not re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha or "", re.I):
+            result["reason"] = "La transición o identidad del candidato no es elegible para avance autónomo."
+            return result
+        if not isinstance(saved_tasks, (list, tuple)) or not isinstance(current_tasks, (list, tuple)):
+            return result
+        if not isinstance(saved_scenarios, (list, tuple)) or not isinstance(current_scenarios, (list, tuple)):
+            return result
+
+        saved_by_id = {
+            str(row.get("task_id")): row for row in saved_tasks
+            if isinstance(row, dict) and str(row.get("task_id") or "")
+        }
+        current_by_id = {
+            str(row.get("task_id")): row for row in current_tasks
+            if isinstance(row, dict) and str(row.get("task_id") or "")
+        }
+        if len(saved_by_id) != len(saved_tasks) or len(current_by_id) != len(current_tasks):
+            result["reason"] = "El inventario de tareas contiene entradas ausentes, duplicadas o malformadas."
+            return result
+        if set(saved_by_id) != set(current_by_id):
+            result["classification"] = "SUBSTANTIVE_DIVERGENCE"
+            result["reason"] = "Cambió el inventario o los IDs de tareas del Change."
+            result["affected_items"] = sorted(set(saved_by_id) ^ set(current_by_id))
+            return result
+        if not current_by_id or not all(row.get("complete") is True for row in current_by_id.values()):
+            result["classification"] = "SUBSTANTIVE_DIVERGENCE"
+            result["reason"] = "Existe al menos una tarea pendiente; Verify no puede avanzar autónomamente."
+            result["affected_items"] = sorted(
+                task_id for task_id, row in current_by_id.items() if row.get("complete") is not True
+            )
+            return result
+
+        saved_scenario_ids = {
+            str(row.get("scenario_id")): row for row in saved_scenarios
+            if isinstance(row, dict) and str(row.get("scenario_id") or "")
+        }
+        current_scenario_ids = {
+            str(row.get("scenario_id")): row for row in current_scenarios
+            if isinstance(row, dict) and str(row.get("scenario_id") or "")
+        }
+        if len(saved_scenario_ids) != len(saved_scenarios) or len(current_scenario_ids) != len(current_scenarios):
+            return result
+        if set(saved_scenario_ids) != set(current_scenario_ids):
+            result["classification"] = "SUBSTANTIVE_DIVERGENCE"
+            result["reason"] = "Cambió el inventario de escenarios de aceptación."
+            result["affected_items"] = sorted(set(saved_scenario_ids) ^ set(current_scenario_ids))
+            return result
+        changed_scenarios = []
+        for scenario_id, saved in saved_scenario_ids.items():
+            before = str(saved.get("source_text_sha256") or "")
+            current_text = str(current_scenario_ids[scenario_id].get("text") or "")
+            after = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
+            if not before or before != after:
+                changed_scenarios.append(scenario_id)
+        if changed_scenarios:
+            result["classification"] = "SUBSTANTIVE_DIVERGENCE"
+            result["reason"] = "Cambió el contenido de uno o más escenarios de aceptación."
+            result["affected_items"] = sorted(changed_scenarios)
+            return result
+
+        changed_tasks = []
+        for task_id, saved in saved_by_id.items():
+            current = current_by_id[task_id]
+            saved_canonical = str(saved.get("canonical_text_sha256") or "")
+            saved_source = str(saved.get("source_text_sha256") or "")
+            current_text = str(current.get("text") or "")
+            current_source = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
+            after = cls.canonical_task_text_sha256(task_id, str(current.get("text") or ""))
+            before = saved_canonical or saved_source
+            matches_saved = (
+                (bool(saved_canonical) and saved_canonical == after)
+                or (not saved_canonical and saved_source in {current_source, after})
+            )
+            if before and not matches_saved:
+                changed_tasks.append({
+                    "id": task_id,
+                    "before_sha256": before,
+                    "after_sha256": after,
+                })
+            structural_keys = (
+                "actor", "execution_stage", "depends_on_task_ids", "preconditions",
+                "capability_evidence_refs", "completion_evidence", "fallback_assessment",
+            )
+            for key in structural_keys:
+                if key in current and key in saved and current[key] != saved[key]:
+                    result["classification"] = "SUBSTANTIVE_DIVERGENCE"
+                    result["reason"] = f"Cambió el campo estructural de tarea {task_id}: {key}."
+                    result["affected_items"] = [task_id]
+                    return result
+        if not changed_tasks:
+            result["classification"] = "NO_DISCREPANCY"
+            result["eligible"] = False
+            result["reason"] = "No se observó una discrepancia de tareas que clasificar."
+            return result
+
+        options = active_options if isinstance(active_options, (list, tuple)) else []
+        normalized_options = []
+        for option in options:
+            value = option.get("id") or option.get("label") or option.get("response_text") if isinstance(option, dict) else option
+            normalized_options.append(re.sub(r"[^a-záéíóúüñ ]", " ", str(value or "").lower()).strip())
+        affirmative_only = bool(normalized_options) and all(
+            any(token in cls._AFFIRMATIVE_ACTIONS for token in value.split())
+            and not any(term in value for term in ("update", "actualizar", "evidencia", "scope", "spec", "diseño", "diseño"))
+            for value in normalized_options
+        )
+        if not affirmative_only:
+            result["reason"] = "La acción disponible no es únicamente un acuse afirmativo."
+            result["affected_items"] = changed_tasks
+            return result
+        result.update({
+            "classification": "DESCRIPTIVE_REFINEMENT",
+            "eligible": True,
+            "affected_items": changed_tasks,
+            "reason": "Solo cambió la descripción de tareas ya completadas; no cambiaron inventarios ni escenarios.",
+        })
+        return result
+
     def __init__(self, openspec_adapter: Any, agent_runner: Any) -> None:
         self.openspec_adapter = openspec_adapter
         self.agent_runner = agent_runner
@@ -331,7 +490,10 @@ class ProposalFeasibilityEvaluator:
             "candidate_sha": candidate_sha,
             "change_name": change_name,
             "openspec_path": openspec_path,
-            "tasks": [{"task_id": task.task_id, "text": task.text} for task in tasks],
+            "tasks": [
+                {"task_id": task.task_id, "text": task.text, "complete": task.complete}
+                for task in tasks
+            ],
             "scenarios": scenarios,
             "test_tooling": test_tooling,
             "capabilities": capabilities,
@@ -988,4 +1150,3 @@ def validate_openai_strict_schema(schema: dict[str, Any], path: str = "root") ->
             for idx, sub_schema in enumerate(schema[union_key]):
                 if isinstance(sub_schema, dict):
                     validate_openai_strict_schema(sub_schema, path=f"{path}.{union_key}[{idx}]")
-

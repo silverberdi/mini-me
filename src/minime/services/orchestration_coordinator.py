@@ -62,11 +62,10 @@ from minime.services.apply_checkpoint_recovery import (
     recovery_gate_payload,
 )
 from minime.services.budget_service import ObservedCost, ObservedCostSettlementService
-from minime.services.watchdog_service import WatchdogObservationService
+from minime.services.human_gate_projection import project_human_gate
 from minime.services.openspec_tasks import OpenSpecTaskTracker
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
 from minime.services.proposal_feasibility import ProposalFeasibilityEvaluator
-from minime.services.human_gate_projection import project_human_gate
 from minime.services.remote_request_intake import RemoteRequestIntakeService
 from minime.services.request_normalization import (
     NormalizedRequest,
@@ -76,6 +75,7 @@ from minime.services.request_normalization import (
     validate_normalized_body,
 )
 from minime.services.review_verdict_parser import MalformedReviewOutputError, parse_review_verdict
+from minime.services.watchdog_service import WatchdogObservationService
 from minime.services.worktree_manager import WorktreeManager
 
 logger = get_logger("services.orchestration_coordinator")
@@ -1076,6 +1076,58 @@ class NativeOrchestrationCoordinator:
             )
 
         active_gate = get_active_human_payload(run)
+        discrepancy = self.proposal_feasibility.classify_task_discrepancy(
+            stage=stage,
+            candidate_sha=candidate_sha,
+            saved_tasks=saved_tasks,
+            current_tasks=current_tasks,
+            saved_scenarios=saved_scenarios,
+            current_scenarios=inputs.get("scenarios", []),
+            active_options=(active_gate or {}).get("options") if isinstance(active_gate, dict) else (),
+        )
+        if (
+            blockers
+            and discrepancy.get("eligible") is True
+            and isinstance(active_gate, dict)
+            and active_gate.get("gate") == "proposal_feasibility"
+            and active_gate.get("blocked_transition") == stage
+            and str(active_gate.get("candidate_sha") or "").lower() == candidate_sha.lower()
+        ):
+            observation = {
+                "transition": f"IMPLEMENTING->{stage.upper()}",
+                "candidate_sha": candidate_sha,
+                "classification": discrepancy["classification"],
+                "reason": discrepancy["reason"],
+                "affected_items": discrepancy["affected_items"],
+                "task_hashes": discrepancy["affected_items"],
+                "recorded_at": utc_now().isoformat(),
+            }
+            self._clear_descriptive_feasibility_gate(uow, run, candidate_sha=candidate_sha)
+            details = dict(run.stop_details or {})
+            observations = list(details.get("proposal_feasibility_observations") or [])
+            if observation not in observations:
+                observations.append(observation)
+            details["proposal_feasibility_observations"] = observations
+            self._persist_run_stop_details(run, details)
+            try:
+                self._save_stage_invocation_event(
+                    uow,
+                    run,
+                    "PROPOSAL_FEASIBILITY_NON_BLOCKING_OBSERVED",
+                    observation,
+                    transition_key=(
+                        f"proposal-feasibility-observation:{run.run_id}:{stage}:{candidate_sha}"
+                    ),
+                    commit=False,
+                )
+                if hasattr(uow, "commit"):
+                    uow.commit()
+            except RuntimeError:
+                # The run diagnostic remains durable through stop_details. A
+                # missing optional journal must not turn a safe observation
+                # back into an affirmative human gate.
+                pass
+            return None
         if blockers:
             question = (
                 f"La transición {stage} está detenida por evidencia pendiente: "
@@ -1189,6 +1241,33 @@ class NativeOrchestrationCoordinator:
         ):
             self._clear_current_human_gate(uow, run)
         return None
+
+    @staticmethod
+    def _clear_descriptive_feasibility_gate(
+        uow: Any, run: OrchestrationRun, *, candidate_sha: str
+    ) -> None:
+        """Clear only the same-candidate proposal feasibility gate.
+
+        This deterministic observation is not a human response and therefore
+        must not populate resolved-human-gate history or consume an operator
+        action. Any other gate remains untouched by this helper.
+        """
+        payload = get_active_human_payload(run)
+        if not isinstance(payload, dict) or payload.get("gate") != "proposal_feasibility":
+            return
+        if str(payload.get("blocked_transition") or "") != "verify":
+            return
+        if str(payload.get("candidate_sha") or "").lower() != candidate_sha.lower():
+            return
+        details = dict(run.stop_details or {})
+        details.pop("human_payload", None)
+        run.stop_details = details
+        run.human_gate = None
+        run.stop_outcome = None
+        run.stop_reason = None
+        runs = getattr(uow, "orchestration_runs", None)
+        if runs is not None and callable(getattr(runs, "save", None)):
+            runs.save(run)
 
     @staticmethod
     def _clear_current_human_gate(
