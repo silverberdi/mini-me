@@ -109,8 +109,12 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
 
       <!-- Active Project Detail Panel -->
       <div *ngIf="refresh.activeProject() && showDetailModal" role="dialog" aria-modal="true" tabindex="-1" class="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-4" (keydown.escape)="closeProjectDetail()">
-      <div class="bg-slate-800/95 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-6 shadow-xl max-h-[80vh] overflow-y-auto w-full max-w-5xl">
-        <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-700/60 pb-4">
+      <div class="bg-slate-800/95 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-6 shadow-xl max-h-[80vh] overflow-y-auto w-full max-w-5xl relative">
+        <button type="button"
+                (click)="closeProjectDetail()"
+                aria-label="Cerrar"
+                class="absolute top-4 right-4 text-slate-400 hover:text-white text-xl p-2 cursor-pointer z-10">✕</button>
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-700/60 pb-4 pr-10">
           <div>
             <h3 class="text-lg font-bold text-white flex items-center gap-3">
               <span>Gestión: {{ refresh.activeProject().display_name || refresh.activeProject().project_id }}</span>
@@ -929,7 +933,10 @@ export class ProyectosComponent implements OnInit {
     });
   }
 
-  closeProjectDetail(): void {
+  closeProjectDetail(event?: Event): void {
+    if (event) {
+      event.stopPropagation();
+    }
     this.showDetailModal = false;
     this.detailTrigger?.focus();
     this.detailTrigger = null;
