@@ -76,6 +76,8 @@ class WorktreeManager:
         "**/.turbo/",
         "**/.next/cache/",
         "**/node_modules/.cache/",
+        ".agent/",
+        ".agents/",
     )
 
     def __init__(
@@ -4755,6 +4757,8 @@ class WorktreeManager:
             self.uow.commit()
 
         # Ensure canonical agent skills & workflows are present in the candidate worktree
+        # and excluded from local Git status when the repository does not track them.
+        await self._ensure_generated_cache_excludes(worktree_path)
         from minime.services.canonical_capabilities import provision_canonical_capabilities
         try:
             provision_canonical_capabilities(worktree_path)
