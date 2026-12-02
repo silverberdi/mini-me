@@ -929,7 +929,7 @@ def test_postgres_api_stage_aware_feasibility_gate(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_blocked_proposal_feasibility_reassesses_changed_capabilities_in_postgres_api(tmp_path):
+async def test_validating_reassesses_changed_context_without_proposal_feasibility_in_postgres_api(tmp_path):
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     project_id = str(uuid4())
     run_id = str(uuid4())
@@ -1037,13 +1037,10 @@ async def test_blocked_proposal_feasibility_reassesses_changed_capabilities_in_p
             agent_runner=MagicMock(),
         )
         artifact_hashes = {"proposal.md": "artifact-sha"}
-        context_hashes = {"request": "request-sha", "capabilities": "old-capability-sha"}
+        context_hashes = {"request": "old-request-sha"}
         assessment = ComplexityAssessment(
-            status="VALID",
-            evidence="Preview capability is unavailable for this candidate.",
-            feasibility_status="BLOCKED",
-            feasibility_blockers=("No candidate-SHA-matched preview is available.",),
-            feasibility_actions=("Provide verified preview evidence or revise the Request.",),
+            status="INVALID",
+            evidence="Previous assessment failed.",
         )
         coordinator._persist_complexity_assessment(
             run,
@@ -1053,30 +1050,13 @@ async def test_blocked_proposal_feasibility_reassesses_changed_capabilities_in_p
             artifact_hashes=artifact_hashes,
             context_hashes=context_hashes,
         )
-        gate_payload = coordinator._record_current_human_gate(
-            run_uow,
-            run,
-            gate="proposal_feasibility",
-            question="The proposal needs verified candidate preview evidence.",
-            options=list(assessment.feasibility_actions),
-            payload={
-                "blockers": list(assessment.feasibility_blockers),
-                "artifact_hashes": artifact_hashes,
-                "context_hashes": context_hashes,
-            },
-        )
-        assert gate_payload["gate"] == "proposal_feasibility"
 
         persisted = run_uow.orchestration_runs.get_by_id(run_id)
         assert persisted is not None
-        rehydrated = coordinator._stored_complexity_assessment(
-            persisted, artifact_hashes, context_hashes
-        )
-        assert rehydrated is not None and rehydrated.feasibility_status == "BLOCKED"
         assert coordinator._stored_complexity_assessment(
             persisted,
             artifact_hashes,
-            {"request": "request-sha", "capabilities": "new-capability-sha"},
+            {"request": "new-request-sha"},
         ) is None
 
         coordinator.openspec_adapter.planning_status = MagicMock(
@@ -1087,44 +1067,37 @@ async def test_blocked_proposal_feasibility_reassesses_changed_capabilities_in_p
         )
         coordinator._proposal_artifact_hashes = MagicMock(return_value=artifact_hashes)
         coordinator._classification_context_hashes = MagicMock(
-            return_value={"request": "request-sha"}
+            return_value={"request": "new-request-sha"}
         )
-        updated_inputs = {
-            "status": "READY",
-            "candidate_sha": "a" * 40,
-            "tasks": [{"task_id": "1.1", "text": "Validate candidate behavior"}],
-            "scenarios": [{"scenario_id": "feature:1:1", "text": "Candidate is verifiable"}],
-            "capabilities": [{"ref": "preview:new-sha", "available": True}],
-            "mandatory_blockers": [],
-        }
-        coordinator.proposal_feasibility.collect_inputs = MagicMock(return_value=updated_inputs)
+        coordinator.proposal_feasibility.collect_inputs = MagicMock(
+            side_effect=AssertionError("parallel proposal_feasibility gate must not run")
+        )
         coordinator._assess_complexity = AsyncMock(
             return_value=ComplexityAssessment(
                 status="VALID",
-                evidence="Updated capability evidence was reassessed.",
-                feasibility_status="BLOCKED",
-                feasibility_blockers=("A task precondition remains unverified.",),
-                feasibility_actions=("Provide the missing candidate evidence.",),
+                complexity="moderate",
+                evidence="Updated context was assessed without parallel feasibility gate.",
             )
         )
-        coordinator._run_apply = AsyncMock(side_effect=AssertionError("Apply must remain blocked"))
+        coordinator._run_apply = AsyncMock(
+            return_value={"status": "PAUSED", "message": "apply stopped in test"}
+        )
 
         result = await coordinator.execute_project_request(
             project_id,
-            operator_clarification="A preview is now available for the candidate.",
+            operator_clarification="Clarified scope.",
             thinker_provider="antigravity",
             implementer_provider="antigravity",
             reviewer_provider="antigravity",
         )
-        assert result.status == "HUMAN_REQUIRED"
-        assert result.current_stage == OrchestrationStage.VALIDATING
+        assert result.status != "HUMAN_REQUIRED"
+        coordinator.proposal_feasibility.collect_inputs.assert_not_called()
         coordinator._assess_complexity.assert_awaited_once()
-        assert coordinator._assess_complexity.await_args.kwargs["feasibility_inputs"] == updated_inputs
-        coordinator._run_apply.assert_not_awaited()
+        assert "feasibility_inputs" not in coordinator._assess_complexity.await_args.kwargs
 
         persisted = run_uow.orchestration_runs.get_by_id(run_id)
         assert persisted is not None
-        assert "apply_total_attempts" not in persisted.stop_details
+        assert persisted.stop_details.get("complexity") == "moderate"
 
         app.dependency_overrides[get_uow] = lambda: run_uow
         with TestClient(app) as client:
@@ -1134,10 +1107,7 @@ async def test_blocked_proposal_feasibility_reassesses_changed_capabilities_in_p
             )
         assert response.status_code == 200
         projected = next(row for row in response.json() if row["run_id"] == run_id)
-        assert projected["status"] == "HUMAN_REQUIRED"
-        assert projected["stop_details"]["human_payload"]["gate"] == "proposal_feasibility"
-        assert projected["stop_details"]["complexity_assessment"]["feasibility_status"] == "BLOCKED"
-        assert "apply_total_attempts" not in projected["stop_details"]
+        assert projected["stop_details"]["complexity"] == "moderate"
     finally:
         app.dependency_overrides.clear()
         if run_uow is not None:
