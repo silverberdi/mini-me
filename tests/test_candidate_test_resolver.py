@@ -337,3 +337,17 @@ def test_playwright_runtime_path_is_fixed_and_missing_browser_has_no_fallback(tm
         "executable": None,
         "version": None,
     }
+
+
+def test_resolver_discovers_native_node_test_files_without_package_json(tmp_path: Path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "inventory.test.mjs").write_text("import test from 'node:test';\n", encoding="utf-8")
+    (tmp_path / "tests" / "inventory.e2e.test.mjs").write_text("import test from 'node:test';\n", encoding="utf-8")
+
+    plan = CandidateTestResolver.resolve(
+        tmp_path, {"docs/inventory/README.md", "tests/inventory.test.mjs", "tests/inventory.e2e.test.mjs"}
+    )
+
+    assert plan.kind == CandidateTestStrategyKind.NODE_TEST
+    assert plan.is_executable
+    assert plan.command == ["node", "--test", "tests/inventory.e2e.test.mjs", "tests/inventory.test.mjs"]

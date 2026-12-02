@@ -5367,6 +5367,8 @@ class NativeOrchestrationCoordinator:
                     )
             active_run.stop_details = dict(active_run.stop_details or {})
             active_run.stop_details["test_evidence"] = test_evidence
+            if tests_ok:
+                active_run.stop_details.pop("test_correction_attempts", None)
             if hasattr(uow, "orchestration_runs"):
                 uow.orchestration_runs.save(active_run)
                 if hasattr(uow, "commit"):
@@ -9605,6 +9607,7 @@ class NativeOrchestrationCoordinator:
         if plan.kind in {
             CandidateTestStrategyKind.NODE_ROOT,
             CandidateTestStrategyKind.NODE_SUBDIRECTORY,
+            CandidateTestStrategyKind.NODE_TEST,
             CandidateTestStrategyKind.MAKEFILE_TEST,
         }:
             from minime.services.checks_runner import ChecksRunner
@@ -9738,6 +9741,33 @@ class NativeOrchestrationCoordinator:
                 ),
             )
         details = dict(run.stop_details or {})
+        attempts = int(details.get("test_correction_attempts") or 0) + 1
+        max_attempts = 1
+        if hasattr(uow, "projects"):
+            getter = getattr(uow.projects, "get_by_id", None) or getattr(uow.projects, "get", None)
+            proj = getter(run.project_id) if getter else None
+            policy = getattr(proj, "execution_policy", None) if proj else None
+            if isinstance(policy, dict) and policy.get("max_correction_attempts") is not None:
+                try:
+                    max_attempts = max(0, min(int(policy["max_correction_attempts"]), 3))
+                except (TypeError, ValueError):
+                    max_attempts = 1
+        excerpt = (
+            evidence[:1200] + "\n...\n" + evidence[-1200:]
+            if len(evidence) > 2500
+            else evidence
+        )
+        if attempts > max_attempts:
+            return self._escalate_apply_to_human(
+                uow,
+                run,
+                f"Automated candidate tests failed after {attempts - 1} correction attempt(s) "
+                f"(limit={max_attempts}).\n{evidence[:1200]}",
+                attempts=attempts - 1,
+                hard_limit=max_attempts,
+                no_progress=attempts - 1,
+            )
+        details["test_correction_attempts"] = attempts
         details["pending_corrections"] = [
             {
                 "severity": "MAJOR",
@@ -9746,7 +9776,7 @@ class NativeOrchestrationCoordinator:
                 "expected_correction": (
                     "Inspect the exact failed command and output, correct the candidate or its browser test, "
                     "then rerun the declared check through the configured executor. Do not ask the operator "
-                    "to run the browser test.\n" + evidence[-2500:]
+                    "to run the browser test.\n" + excerpt
                 ),
             }
         ]

@@ -56,3 +56,41 @@ async def test_run_propose_existing_change_dispatches_once_after_preflight(tmp_p
     assert result["status"] == "READY_TO_VALIDATE"
     coordinator.openspec_adapter.prepare_change.assert_called_once()
     coordinator.agent_runner.run.assert_awaited_once()
+
+
+def test_route_automated_test_failure_bounds_retries_and_preserves_diagnostic_header():
+    from types import SimpleNamespace
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun
+
+    run = OrchestrationRun(
+        project_id="pilopia-api",
+        change_name="req-1",
+        base_sha="a" * 40,
+        current_stage=OrchestrationStage.RUNNING_TESTS,
+    )
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = SimpleNamespace(
+        project_id="pilopia-api",
+        execution_policy={"max_correction_attempts": 1},
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        openspec_adapter=MagicMock(),
+    )
+
+    long_evidence = "No supported test harness detected.\nChanged files: " + ", ".join(
+        f"dir/file_{i}.md" for i in range(400)
+    )
+    first = coordinator._route_automated_test_failure(uow, run, long_evidence)
+    assert first.status == "RUNNING"
+    assert first.current_stage == OrchestrationStage.IMPLEMENTING
+    assert "No supported test harness detected." in run.stop_details["pending_corrections"][0]["expected_correction"]
+
+    second = coordinator._route_automated_test_failure(uow, run, long_evidence)
+    assert second.status == "HUMAN_REQUIRED"
+    assert run.stop_details.get("apply_escalated") is True
+    assert "Automated candidate tests failed after 1 correction attempt(s)" in second.message
