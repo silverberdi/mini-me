@@ -3720,22 +3720,13 @@ class NativeOrchestrationCoordinator:
                 )
 
         feasibility_gate = pending_gate if isinstance(pending_gate, dict) else {}
-        prior_feasibility = (active_run.stop_details or {}).get("complexity_assessment")
-        legacy_feasibility_missing = (
-            active_run.current_stage == OrchestrationStage.READY_TO_APPLY
-            and not (active_run.stop_details or {}).get("feasibility_overridden")
-            and (
-                not isinstance(prior_feasibility, dict)
-                or prior_feasibility.get("feasibility_status") != "EXECUTABLE"
-            )
-        )
         proposal_feasibility_reentry = (
             active_run.current_stage == OrchestrationStage.VALIDATING
             and gate_pending
             and accepted_response
             and feasibility_gate.get("gate") == "proposal_feasibility"
         )
-        if proposal_feasibility_reentry or legacy_feasibility_missing:
+        if proposal_feasibility_reentry:
             observed_issue = self.github_adapter.get_issue(repository, issue_number)
             latest_issue = (
                 observed_issue.data
@@ -4143,24 +4134,6 @@ class NativeOrchestrationCoordinator:
                 )
             self._clear_current_human_gate(uow, active_run, response_text=operator_clarification)
 
-        # Legacy Runs that reached Apply before feasibility became mandatory must
-        # pass the new gate before another Apply dispatch. Re-enter the existing
-        # native validation/assessment path on the same Run and worktree.
-        if active_run.current_stage in {
-            OrchestrationStage.READY_TO_APPLY,
-            OrchestrationStage.IMPLEMENTING,
-        }:
-            stored_feasibility = (active_run.stop_details or {}).get("complexity_assessment")
-            is_feasibility_overridden = bool(
-                (active_run.stop_details or {}).get("feasibility_overridden")
-                or (active_run.stop_details or {}).get("feasibility_override_reason")
-            )
-            if active_run.current_stage == OrchestrationStage.READY_TO_APPLY and not is_feasibility_overridden and (
-                not isinstance(stored_feasibility, dict)
-                or stored_feasibility.get("feasibility_status") != "EXECUTABLE"
-            ):
-                self._update_stage(uow, active_run, OrchestrationStage.VALIDATING)
-
         # Step 6: Propose and Strict Validation Loop
         if active_run.current_stage in (
             OrchestrationStage.EXPLORING,
@@ -4390,96 +4363,10 @@ class NativeOrchestrationCoordinator:
             context_hashes = self._classification_context_hashes(
                 active_run, issue_number, issue_title, issue_body
             )
-            project_record = uow.projects.get_by_id(project_id) if hasattr(uow, "projects") else None
             candidate_sha = await self._get_git_head_sha(worktree_path)
-            candidate_status = await self._git_run(
-                worktree_path, ["status", "--porcelain", "--untracked-files=all"]
-            )
-            candidate_clean = (
-                candidate_status.returncode == 0 and not candidate_status.stdout.strip()
-            )
-            feasibility_inputs = self.proposal_feasibility.collect_inputs(
-                worktree_path=worktree_path,
-                change_name=change_name,
-                project=project_record,
-                candidate_sha=candidate_sha,
-                candidate_clean=candidate_clean,
-                preview_sessions=getattr(uow, "preview_sessions", None),
-                thinker_provider=thinker_provider,
-                implementer_provider=implementer_provider,
-                mcp_capabilities=self._mcp_capabilities_for_project(uow, project_id),
-            )
-            capability_fingerprint = json.dumps(
-                {
-                    "candidate_sha": candidate_sha,
-                    "capabilities": feasibility_inputs.get("capabilities"),
-                    "task_ids": [item.get("task_id") for item in feasibility_inputs.get("tasks", [])],
-                    "scenario_ids": [item.get("scenario_id") for item in feasibility_inputs.get("scenarios", [])],
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            context_hashes["capabilities"] = hashlib.sha256(
-                capability_fingerprint.encode()
-            ).hexdigest()
             complexity_result = self._stored_complexity_assessment(
                 active_run, artifact_hashes, context_hashes
             )
-            if (
-                complexity_result is not None
-                and not complexity_result.is_executable
-                and feasibility_inputs is not None
-            ):
-                stored_payload = self._parse_json_object(complexity_result.structured_output)
-                if isinstance(stored_payload, dict) and "feasibility" in stored_payload:
-                    reval_status, reval_tasks, reval_scenarios, reval_blockers, reval_actions = (
-                        self.proposal_feasibility.validate_report(
-                            stored_payload.get("feasibility"), feasibility_inputs, worktree_path
-                        )
-                    )
-                    if not reval_actions and reval_status == "BLOCKED":
-                        reval_actions = (
-                            "Actualizar la solicitud mediante el flujo nativo OpenSpec Update y validarla de nuevo",
-                            "Aportar evidencia verificable de la capacidad o precondición que falta",
-                        )
-                    if (
-                        reval_status != complexity_result.feasibility_status
-                        or reval_blockers != complexity_result.feasibility_blockers
-                    ):
-                        complexity_result = ComplexityAssessment(
-                            status=complexity_result.status,
-                            complexity=stored_payload.get("complexity") or complexity_result.complexity,
-                            evidence=complexity_result.evidence,
-                            reason=complexity_result.reason,
-                            exit_code=complexity_result.exit_code,
-                            timed_out=complexity_result.timed_out,
-                            preflight_error=complexity_result.preflight_error,
-                            output=complexity_result.output,
-                            structured_output=complexity_result.structured_output,
-                            diagnostic_output=complexity_result.diagnostic_output,
-                            output_truncated=complexity_result.output_truncated,
-                            structured_output_missing=complexity_result.structured_output_missing,
-                            structured_output_too_large=complexity_result.structured_output_too_large,
-                            feasibility_status=reval_status,
-                            task_feasibility=reval_tasks,
-                            scenario_coverage=reval_scenarios,
-                            feasibility_blockers=reval_blockers,
-                            feasibility_actions=reval_actions,
-                        )
-                        self._persist_complexity_assessment(
-                            active_run,
-                            complexity_result,
-                            attempt_id=str(uuid4()),
-                            model_identity=self._configured_model(uow, project_id, "thinking"),
-                            artifact_hashes=artifact_hashes,
-                            context_hashes=context_hashes,
-                            candidate_sha=candidate_sha,
-                        )
-                        if hasattr(uow, "orchestration_runs"):
-                            uow.orchestration_runs.save(active_run)
-                            if hasattr(uow, "commit"):
-                                uow.commit()
-
             if complexity_result is None:
                 previous_assessment = (active_run.stop_details or {}).get("complexity_assessment")
                 previous_context = (
@@ -4487,53 +4374,6 @@ class NativeOrchestrationCoordinator:
                     if isinstance(previous_assessment, dict)
                     else None
                 )
-                prev_artifacts = (
-                    previous_assessment.get("artifact_hashes")
-                    if isinstance(previous_assessment, dict)
-                    else None
-                )
-                if isinstance(previous_assessment, dict) and feasibility_inputs is not None and prev_artifacts == artifact_hashes:
-                    stored_so = previous_assessment.get("structured_output")
-                    stored_payload = self._parse_json_object(stored_so) if stored_so else None
-                    if isinstance(stored_payload, dict) and "feasibility" in stored_payload:
-                        reval_status, reval_tasks, reval_scenarios, reval_blockers, reval_actions = (
-                            self.proposal_feasibility.validate_report(
-                                stored_payload.get("feasibility"), feasibility_inputs, worktree_path
-                            )
-                        )
-                        is_feasibility_overridden = bool(
-                            (active_run.stop_details or {}).get("feasibility_overridden")
-                            or (active_run.stop_details or {}).get("feasibility_override_reason")
-                        )
-                        if reval_status == "EXECUTABLE" or is_feasibility_overridden:
-                            complexity_result = ComplexityAssessment(
-                                status="VALID",
-                                complexity=stored_payload.get("complexity") or "moderate",
-                                evidence=str(stored_payload.get("evidence") or "Re-validated stored assessment"),
-                                reason=None,
-                                output=previous_assessment.get("output", ""),
-                                structured_output=stored_so,
-                                diagnostic_output=previous_assessment.get("diagnostic_output", ""),
-                                feasibility_status="EXECUTABLE" if is_feasibility_overridden else reval_status,
-                                task_feasibility=reval_tasks,
-                                scenario_coverage=reval_scenarios,
-                                feasibility_blockers=() if is_feasibility_overridden else reval_blockers,
-                                feasibility_actions=() if is_feasibility_overridden else reval_actions,
-                            )
-                            self._persist_complexity_assessment(
-                                active_run,
-                                complexity_result,
-                                attempt_id=str(uuid4()),
-                                model_identity=self._configured_model(uow, project_id, "thinking"),
-                                artifact_hashes=artifact_hashes,
-                                context_hashes=context_hashes,
-                                candidate_sha=candidate_sha,
-                            )
-                            if hasattr(uow, "orchestration_runs"):
-                                uow.orchestration_runs.save(active_run)
-                                if hasattr(uow, "commit"):
-                                    uow.commit()
-
                 completed_complexity_attempts = [
                     attempt
                     for attempt in ((active_run.stop_details or {}).get("complexity_attempts") or [])
@@ -4541,8 +4381,7 @@ class NativeOrchestrationCoordinator:
                     and attempt.get("status") not in ("IN_PROGRESS", "PREFLIGHT_FAILED", "EXECUTION_FAILED", None)
                 ]
                 if (
-                    complexity_result is None
-                    and completed_complexity_attempts
+                    completed_complexity_attempts
                     and previous_context == context_hashes
                 ):
                     return OrchestrationCoordinationResult(
@@ -4551,49 +4390,39 @@ class NativeOrchestrationCoordinator:
                         current_stage=OrchestrationStage.VALIDATING,
                         message="The same proposal and capability evidence were already assessed; no duplicate agent call was made.",
                     )
-                if complexity_result is None:
-                    correction_diagnostics: tuple[str, ...] = ()
-                    for correction_number in range(3):
-                        attempt_id = str(uuid4())
-                        self._persist_complexity_assessment(
-                            active_run,
-                            ComplexityAssessment(
-                                status="IN_PROGRESS",
-                                reason="feasibility assessment started",
-                            ),
-                            attempt_id=attempt_id,
-                            model_identity=self._configured_model(uow, project_id, "thinking"),
-                            artifact_hashes=artifact_hashes,
-                            context_hashes=context_hashes,
-                            candidate_sha=candidate_sha,
-                        )
-                        uow.orchestration_runs.save(active_run)
-                        uow.commit()
-                        complexity_result = await self._assess_complexity(
-                            worktree_path,
-                            thinker_provider,
-                            issue_title,
-                            issue_body,
-                            project_id,
-                            attempt_id,
-                            change_name=change_name,
-                            feasibility_inputs=feasibility_inputs,
-                            correction_diagnostics=correction_diagnostics,
-                        )
-                        self._persist_complexity_assessment(
-                            active_run,
-                            complexity_result,
-                            attempt_id=attempt_id,
-                            model_identity=self._configured_model(uow, project_id, "thinking"),
-                            artifact_hashes=artifact_hashes,
-                            context_hashes=context_hashes,
-                            candidate_sha=candidate_sha,
-                        )
-                        if not self._should_retry_structural_feasibility(
-                            complexity_result, correction_number
-                        ):
-                            break
-                        correction_diagnostics = complexity_result.feasibility_blockers
+                attempt_id = str(uuid4())
+                self._persist_complexity_assessment(
+                    active_run,
+                    ComplexityAssessment(
+                        status="IN_PROGRESS",
+                        reason="complexity assessment started",
+                    ),
+                    attempt_id=attempt_id,
+                    model_identity=self._configured_model(uow, project_id, "thinking"),
+                    artifact_hashes=artifact_hashes,
+                    context_hashes=context_hashes,
+                    candidate_sha=candidate_sha,
+                )
+                uow.orchestration_runs.save(active_run)
+                uow.commit()
+                complexity_result = await self._assess_complexity(
+                    worktree_path,
+                    thinker_provider,
+                    issue_title,
+                    issue_body,
+                    project_id,
+                    attempt_id,
+                    change_name=change_name,
+                )
+                self._persist_complexity_assessment(
+                    active_run,
+                    complexity_result,
+                    attempt_id=attempt_id,
+                    model_identity=self._configured_model(uow, project_id, "thinking"),
+                    artifact_hashes=artifact_hashes,
+                    context_hashes=context_hashes,
+                    candidate_sha=candidate_sha,
+                )
             if not complexity_result.is_valid:
                 if hasattr(uow, "orchestration_runs"):
                     uow.orchestration_runs.save(active_run)
@@ -4605,41 +4434,6 @@ class NativeOrchestrationCoordinator:
                     current_stage=OrchestrationStage.VALIDATING,
                     message=f"Thinking agent complexity assessment failed: {complexity_result.reason or complexity_result.status}.",
                 )
-            if not complexity_result.is_executable:
-                if not (active_run.stop_details or {}).get("feasibility_overridden"):
-                    blockers = list(complexity_result.feasibility_blockers) or [
-                        "The feasibility report did not establish an executable path for every task and scenario."
-                    ]
-                    question = (
-                        "La propuesta tiene advertencias de precondición o capacidad. "
-                        "El operador puede autorizar continuar directamente a implementación bajo su criterio o solicitar actualizar la propuesta mediante OpenSpec Update. "
-                        + "Bloqueos detectados: "
-                        + "; ".join(blockers)
-                    )
-                    payload = self._record_current_human_gate(
-                        uow,
-                        active_run,
-                        gate="proposal_feasibility",
-                        question=question,
-                        options=list(complexity_result.feasibility_actions),
-                        question_es=question,
-                        options_es=list(complexity_result.feasibility_actions),
-                        payload={
-                            "blockers": blockers,
-                            "candidate_sha": candidate_sha,
-                            "task_feasibility": list(complexity_result.task_feasibility),
-                            "scenario_coverage": list(complexity_result.scenario_coverage),
-                            "artifact_hashes": artifact_hashes,
-                            "context_hashes": context_hashes,
-                        },
-                    )
-                    return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED",
-                        run_id=active_run.run_id,
-                        current_stage=OrchestrationStage.VALIDATING,
-                        message=question,
-                        human_payload=payload,
-                    )
             self._clear_current_human_gate(uow, active_run)
             complexity = complexity_result.complexity
             active_run.stop_details["complexity"] = complexity

@@ -144,3 +144,114 @@ def test_route_automated_test_failure_distinguishes_non_browser_checks():
     res = coordinator._route_automated_test_failure(uow, run, "command: pytest -q\nexit_code: 1\nAssertionError")
     assert res.message == "Automated candidate checks failed; dispatching evidence-based Apply corrections."
     assert run.stop_details["pending_corrections"][0]["location"] == "Candidate automated checks"
+
+
+@pytest.mark.asyncio
+async def test_validating_assesses_complexity_without_parallel_proposal_feasibility_gate(tmp_path: Path):
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun
+    from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
+
+    import subprocess
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    managed_root = tmp_path / "worktrees"
+    managed_root.mkdir()
+    worktree = tmp_path / "worktree"
+    change_name = "req-103-complexity-only"
+    change_dir = worktree / "openspec" / "changes" / change_name
+    change_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=worktree, check=True, capture_output=True)
+    (change_dir / "proposal.md").write_text("# Proposal\n", encoding="utf-8")
+    (change_dir / "design.md").write_text("# Design\n", encoding="utf-8")
+    (change_dir / "tasks.md").write_text("- [ ] 1.1 Write inventory\n", encoding="utf-8")
+    specs_dir = change_dir / "specs"
+    specs_dir.mkdir()
+    (specs_dir / "spec.md").write_text("## Scenario: Inventory\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=worktree, check=True, capture_output=True)
+
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow,
+        "proj-1",
+        repo_dir,
+        managed_root,
+        canonical_repository_identity="github.com/org/proj-1",
+    )
+    run = OrchestrationRun(
+        project_id="proj-1",
+        change_name=change_name,
+        base_sha="a" * 40,
+        current_stage=OrchestrationStage.VALIDATING,
+        resumable_stage=OrchestrationStage.VALIDATING,
+        stop_details={
+            "issue_number": 103,
+            "issue_title": "Inventory",
+            "request_normalization": {"normalized_body": "Inventory body"},
+        },
+    )
+    uow.orchestration_runs.save(run)
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        worktree_manager=MagicMock(),
+        github_adapter=MagicMock(),
+        agent_runner=MagicMock(),
+        openspec_adapter=MagicMock(),
+    )
+    coordinator.proposal_feasibility.collect_inputs = MagicMock(
+        side_effect=AssertionError("parallel proposal_feasibility gate must not run")
+    )
+    coordinator.proposal_feasibility.validate_report = MagicMock(
+        side_effect=AssertionError("parallel proposal_feasibility gate must not run")
+    )
+    coordinator.worktree_manager.get_active_worktree = MagicMock(return_value=MagicMock(path=worktree))
+    coordinator.worktree_manager.create_request_worktree = AsyncMock(
+        return_value=MagicMock(path=worktree, branch="feature/req-103")
+    )
+    coordinator.openspec_adapter.planning_status = MagicMock(
+        return_value={"status": "PASS", "pending": []}
+    )
+    coordinator.openspec_adapter.validate_change_strict = MagicMock(
+        return_value={"status": "PASS", "stderr": ""}
+    )
+    coordinator._get_git_head_sha = AsyncMock(return_value="b" * 40)
+    coordinator.agent_runner.resolve_workflow = MagicMock(
+        return_value=MagicMock(dispatch_command="opsx apply")
+    )
+    coordinator.agent_runner.run = AsyncMock(
+        side_effect=[
+            AgentExecutionResult(
+                stdout=['{"complexity": "low", "evidence": "Docs inventory only"}'],
+                stderr=[],
+                exit_code=0,
+                timed_out=False,
+                duration_ms=10,
+                final_response='{"complexity": "low", "evidence": "Docs inventory only"}',
+                final_response_status="COMPLETE",
+            ),
+            AgentExecutionResult(
+                stdout=["applied"],
+                stderr=[],
+                exit_code=0,
+                timed_out=False,
+                duration_ms=10,
+                final_response="applied",
+                final_response_status="COMPLETE",
+            ),
+        ]
+    )
+
+    result = await coordinator.execute_project_request("proj-1")
+
+    saved_run = uow.orchestration_runs.get_by_id(run.run_id)
+    assert result.status != "HUMAN_REQUIRED", result.message
+    assert saved_run is not None
+    assert saved_run.stop_details.get("complexity") == "low", (result.status, result.message, saved_run.stop_details)
+    assert saved_run.stop_details.get("current_human_gate") is None
+    coordinator.proposal_feasibility.collect_inputs.assert_not_called()
+    coordinator.proposal_feasibility.validate_report.assert_not_called()
