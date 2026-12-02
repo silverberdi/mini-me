@@ -203,12 +203,6 @@ async def test_validating_assesses_complexity_without_parallel_proposal_feasibil
         agent_runner=MagicMock(),
         openspec_adapter=MagicMock(),
     )
-    coordinator.proposal_feasibility.collect_inputs = MagicMock(
-        side_effect=AssertionError("parallel proposal_feasibility gate must not run")
-    )
-    coordinator.proposal_feasibility.validate_report = MagicMock(
-        side_effect=AssertionError("parallel proposal_feasibility gate must not run")
-    )
     coordinator.worktree_manager.get_active_worktree = MagicMock(return_value=MagicMock(path=worktree))
     coordinator.worktree_manager.create_request_worktree = AsyncMock(
         return_value=MagicMock(path=worktree, branch="feature/req-103")
@@ -253,8 +247,6 @@ async def test_validating_assesses_complexity_without_parallel_proposal_feasibil
     assert saved_run is not None
     assert saved_run.stop_details.get("complexity") == "low", (result.status, result.message, saved_run.stop_details)
     assert saved_run.stop_details.get("current_human_gate") is None
-    coordinator.proposal_feasibility.collect_inputs.assert_not_called()
-    coordinator.proposal_feasibility.validate_report.assert_not_called()
 
 
 @pytest.mark.asyncio

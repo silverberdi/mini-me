@@ -2,17 +2,7 @@
 
 import pytest
 
-from minime.services.proposal_feasibility import (
-    ProposalFeasibilityEvaluator,
-    validate_openai_strict_schema,
-)
-
-
-def test_proposal_feasibility_output_schema_complies_with_openai_strict_rules():
-    """Verify that ProposalFeasibilityEvaluator.output_schema() strictly complies with OpenAI schema rules."""
-    schema = ProposalFeasibilityEvaluator.output_schema()
-    # Must validate cleanly without raising ValueError
-    validate_openai_strict_schema(schema)
+from minime.services.agent_runner import validate_openai_strict_schema
 
 
 def test_validate_strict_schema_detects_missing_required_property():

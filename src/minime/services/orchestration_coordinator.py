@@ -65,7 +65,6 @@ from minime.services.budget_service import ObservedCost, ObservedCostSettlementS
 from minime.services.human_gate_projection import project_human_gate
 from minime.services.openspec_tasks import OpenSpecTaskTracker
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
-from minime.services.proposal_feasibility import ProposalFeasibilityEvaluator
 from minime.services.remote_request_intake import RemoteRequestIntakeService
 from minime.services.request_normalization import (
     NormalizedRequest,
@@ -325,9 +324,6 @@ class NativeOrchestrationCoordinator:
         self.worktree_manager = worktree_manager
         self.agent_runner = agent_runner
         self.openspec_adapter = openspec_adapter or OpenSpecAdapter()
-        self.proposal_feasibility = ProposalFeasibilityEvaluator(
-            self.openspec_adapter, self.agent_runner
-        )
         self.pr_preparer = pr_preparer or PrPreparerService()
         self.semantic_pr_agent = semantic_pr_agent
         self.max_correction_attempts = max_correction_attempts
@@ -408,17 +404,10 @@ class NativeOrchestrationCoordinator:
                         "no los omite."
                     )
             elif not consequence and gate == "apply_gate_update":
-                if action == ProposalFeasibilityEvaluator.CANONICAL_UPDATE_OPTION:
-                    consequence = "Ejecuta OpenSpec Update y validación estricta; la factibilidad se vuelve a evaluar y no se omite ningún bloqueo."
-                elif "conservar" in action.lower() or "detenido" in action.lower():
+                if "conservar" in action.lower() or "detenido" in action.lower():
                     consequence = "Mantiene el Run y el candidato detenidos; no inicia Update ni Apply."
                 else:
                     consequence = "Pasa la respuesta al flujo nativo de OpenSpec Update; solo una validación estricta satisfactoria permite reanudar Apply."
-            elif not consequence and gate == "proposal_feasibility":
-                if action == ProposalFeasibilityEvaluator.CANONICAL_UPDATE_OPTION:
-                    consequence = "Ejecuta OpenSpec Update y validación estricta; la factibilidad se reevalúa con la evidencia nueva y los bloqueos no se omiten."
-                else:
-                    consequence = "Aporta esta respuesta al bloqueo de factibilidad indicado; Mini Me vuelve a comprobar la evidencia y mantiene detenida la transición si no queda verificada."
             elif not consequence and gate in {"explore_clarification", "propose_clarification"}:
                 workflow = "Explore" if gate == "explore_clarification" else "Propose"
                 consequence = (
@@ -496,7 +485,7 @@ class NativeOrchestrationCoordinator:
     @staticmethod
     def _structured_spanish_human_gate(gate: str, question: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Build bounded presentation fields without changing gate authority."""
-        if gate not in {"proposal_feasibility", "apply_escalation"}:
+        if gate != "apply_escalation":
             return {}
 
         def text(value: Any) -> str:
@@ -531,11 +520,7 @@ class NativeOrchestrationCoordinator:
 
         summary = text(payload.get("summary_es"))
         if not summary:
-            summary = (
-                "La propuesta necesita evidencia verificable antes de continuar."
-                if gate == "proposal_feasibility"
-                else "Apply se detuvo y requiere una decisión explícita para continuar con las validaciones."
-            )
+            summary = "Apply se detuvo y requiere una decisión explícita para continuar con las validaciones."
         summary = " ".join(summary.split())[:240].rstrip()
 
         option_explanations = NativeOrchestrationCoordinator._human_gate_option_explanations(
@@ -902,372 +887,6 @@ class NativeOrchestrationCoordinator:
             recovery_count=int(prev_attempt.get("recovery_count", 0)),
             max_recoveries=3,
         )
-
-    async def _check_stage_feasibility(
-        self,
-        uow: Any,
-        run: OrchestrationRun,
-        *,
-        project_id: str,
-        worktree_path: Path,
-        thinker_provider: str,
-        implementer_provider: str,
-        stage: str,
-        operator_clarification: str | None = None,
-    ) -> OrchestrationCoordinationResult | None:
-        """Hold an internal workflow transition until its declared evidence is available."""
-        if (run.stop_details or {}).get("feasibility_overridden"):
-            return None
-        if self._is_feasibility_override_response(operator_clarification):
-            self._clear_current_human_gate(uow, run, response_text=operator_clarification)
-            details = dict(run.stop_details or {})
-            details["feasibility_overridden"] = True
-            details["feasibility_override_reason"] = operator_clarification
-            self._persist_run_stop_details(run, details)
-            return None
-        assessment = (run.stop_details or {}).get("complexity_assessment")
-        saved_tasks = assessment.get("task_feasibility") if isinstance(assessment, dict) else None
-        saved_scenarios = (
-            assessment.get("scenario_coverage") or []
-            if isinstance(assessment, dict)
-            else []
-        )
-        stage_work = [
-            task for task in saved_tasks or ()
-            if isinstance(task, dict)
-            and (
-                task.get("execution_stage") == stage
-                or any(
-                    isinstance(precondition, dict)
-                    and precondition.get("required_before_stage") == stage
-                    for precondition in task.get("preconditions", [])
-                )
-            )
-        ]
-        if not stage_work:
-            return None
-
-        candidate_sha = await self._get_git_head_sha(worktree_path)
-        status_result = await self._git_run(
-            worktree_path, ["status", "--porcelain", "--untracked-files=all"]
-        )
-        project_record = uow.projects.get_by_id(project_id) if hasattr(uow, "projects") else None
-        inputs = self.proposal_feasibility.collect_inputs(
-            worktree_path=worktree_path,
-            change_name=run.change_name,
-            project=project_record,
-            candidate_sha=candidate_sha,
-            candidate_clean=status_result.returncode == 0 and not status_result.stdout.strip(),
-            preview_sessions=getattr(uow, "preview_sessions", None),
-            thinker_provider=thinker_provider,
-            implementer_provider=implementer_provider,
-            mcp_capabilities=self._mcp_capabilities_for_project(uow, project_id),
-        )
-        blockers = list(
-            self.proposal_feasibility.blockers_before_stage(
-                saved_tasks,
-                stage=stage,
-                inputs=inputs,
-                worktree_path=worktree_path,
-            )
-        )
-        current_tasks = inputs.get("tasks", [])
-        current_task_ids = [
-            str(item.get("task_id")) for item in current_tasks if isinstance(item, dict)
-        ]
-        current_task_hashes = {
-            str(item.get("task_id")): hashlib.sha256(
-                str(item.get("text") or "").encode("utf-8")
-            ).hexdigest()
-            for item in current_tasks if isinstance(item, dict)
-        }
-        current_canonical_task_hashes = {
-            str(item.get("task_id")): self.proposal_feasibility.canonical_task_text_sha256(
-                str(item.get("task_id")), str(item.get("text") or "")
-            )
-            for item in current_tasks if isinstance(item, dict)
-        }
-        saved_tasks_by_id = {
-            str(item.get("task_id")): item
-            for item in saved_tasks or () if isinstance(item, dict)
-        }
-        saved_task_count = sum(1 for item in saved_tasks or () if isinstance(item, dict))
-        current_scenario_hashes = {
-            str(item.get("scenario_id")): hashlib.sha256(
-                str(item.get("text") or "").encode("utf-8")
-            ).hexdigest()
-            for item in inputs.get("scenarios", []) if isinstance(item, dict)
-        }
-        saved_scenario_hashes = {
-            str(item.get("scenario_id")): str(item.get("source_text_sha256") or "")
-            for item in saved_scenarios if isinstance(item, dict)
-        }
-        if (
-            len(current_task_ids) != len(set(current_task_ids))
-            or len(saved_tasks_by_id) != saved_task_count
-            or set(current_task_hashes) != set(saved_tasks_by_id)
-        ):
-            blockers.append(
-                "The OpenSpec task inventory changed after assessment; native OpenSpec Update and strict validation are required."
-            )
-        else:
-            legacy_tasks = [
-                item for item in saved_tasks_by_id.values()
-                if not item.get("canonical_text_sha256")
-            ]
-            recovered_legacy: dict[str, str] = {}
-            if legacy_tasks and any(
-                current_task_hashes.get(str(item.get("task_id")))
-                != str(item.get("source_text_sha256") or "")
-                and current_canonical_task_hashes.get(str(item.get("task_id")))
-                != str(item.get("source_text_sha256") or "")
-                for item in legacy_tasks
-            ):
-                assessment_sha = (
-                    assessment.get("candidate_sha")
-                    if isinstance(assessment, dict)
-                    else None
-                )
-                source_candidate_sha = assessment_sha
-                openspec_path = str(getattr(project_record, "openspec_path", "openspec") or "openspec")
-                if (
-                    isinstance(source_candidate_sha, str)
-                    and re.fullmatch(r"[0-9a-f]{40,64}", source_candidate_sha, re.IGNORECASE)
-                    and not Path(openspec_path).is_absolute()
-                    and ".." not in Path(openspec_path).parts
-                    and Path(run.change_name).name == run.change_name
-                    and ".." not in Path(run.change_name).parts
-                ):
-                    task_file = f"{openspec_path}/changes/{run.change_name}/tasks.md"
-                    try:
-                        baseline = await self._git_run(
-                            worktree_path, ["show", f"{source_candidate_sha}:{task_file}"]
-                        )
-                        recovered_legacy = {
-                            task.task_id: self.proposal_feasibility.canonical_task_text_sha256(
-                                task.task_id, task.text
-                            )
-                            for task in OpenSpecTaskTracker.parse_tasks_text(baseline.stdout)
-                        }
-                    except (GitOperationError, OSError):
-                        recovered_legacy = {}
-            for task_id, saved_task in saved_tasks_by_id.items():
-                saved_canonical = str(saved_task.get("canonical_text_sha256") or "")
-                source_hash = str(saved_task.get("source_text_sha256") or "")
-                if saved_canonical and current_canonical_task_hashes.get(task_id) == saved_canonical:
-                    continue
-                if not saved_canonical and (
-                    current_task_hashes.get(task_id) == source_hash
-                    or current_canonical_task_hashes.get(task_id) == source_hash
-                    or current_canonical_task_hashes.get(task_id) == recovered_legacy.get(task_id)
-                ):
-                    continue
-                if not saved_canonical and not recovered_legacy.get(task_id):
-                    blockers.append(
-                        f"Task {task_id} changed after assessment, but its legacy source text could not be recovered from the recorded candidate revision."
-                    )
-                else:
-                    blockers.append(
-                        f"OpenSpec task {task_id} description changed after assessment; native OpenSpec Update and strict validation are required."
-                    )
-        if current_scenario_hashes != saved_scenario_hashes:
-            blockers.append(
-                "OpenSpec acceptance scenarios changed after assessment; native OpenSpec Update and strict validation are required."
-            )
-
-        active_gate = get_active_human_payload(run)
-        discrepancy = self.proposal_feasibility.classify_task_discrepancy(
-            stage=stage,
-            candidate_sha=candidate_sha,
-            saved_tasks=saved_tasks,
-            current_tasks=current_tasks,
-            saved_scenarios=saved_scenarios,
-            current_scenarios=inputs.get("scenarios", []),
-            active_options=(active_gate or {}).get("options") if isinstance(active_gate, dict) else (),
-        )
-        if (
-            blockers
-            and discrepancy.get("eligible") is True
-            and isinstance(active_gate, dict)
-            and active_gate.get("gate") == "proposal_feasibility"
-            and active_gate.get("blocked_transition") == stage
-            and str(active_gate.get("candidate_sha") or "").lower() == candidate_sha.lower()
-        ):
-            observation = {
-                "transition": f"IMPLEMENTING->{stage.upper()}",
-                "candidate_sha": candidate_sha,
-                "classification": discrepancy["classification"],
-                "reason": discrepancy["reason"],
-                "affected_items": discrepancy["affected_items"],
-                "task_hashes": discrepancy["affected_items"],
-                "recorded_at": utc_now().isoformat(),
-            }
-            self._clear_descriptive_feasibility_gate(uow, run, candidate_sha=candidate_sha)
-            details = dict(run.stop_details or {})
-            observations = list(details.get("proposal_feasibility_observations") or [])
-            if observation not in observations:
-                observations.append(observation)
-            details["proposal_feasibility_observations"] = observations
-            self._persist_run_stop_details(run, details)
-            try:
-                self._save_stage_invocation_event(
-                    uow,
-                    run,
-                    "PROPOSAL_FEASIBILITY_NON_BLOCKING_OBSERVED",
-                    observation,
-                    transition_key=(
-                        f"proposal-feasibility-observation:{run.run_id}:{stage}:{candidate_sha}"
-                    ),
-                    commit=False,
-                )
-                if hasattr(uow, "commit"):
-                    uow.commit()
-            except RuntimeError:
-                # The run diagnostic remains durable through stop_details. A
-                # missing optional journal must not turn a safe observation
-                # back into an affirmative human gate.
-                pass
-            return None
-        if blockers:
-            question = (
-                f"La transición {stage} está detenida por evidencia pendiente: "
-                + "; ".join(dict.fromkeys(blockers))
-            )
-            changed_tasks = [
-                {
-                    "id": task_id,
-                    "before_sha256": str(saved_tasks_by_id.get(task_id, {}).get("source_text_sha256") or ""),
-                    "after_sha256": current_task_hashes.get(task_id, ""),
-                }
-                for task_id in sorted(set(saved_tasks_by_id) | set(current_task_hashes))
-                if str(saved_tasks_by_id.get(task_id, {}).get("source_text_sha256") or "")
-                != current_task_hashes.get(task_id, "")
-            ]
-            changed_scenarios = [
-                {
-                    "id": scenario_id,
-                    "before_sha256": saved_scenario_hashes.get(scenario_id, ""),
-                    "after_sha256": current_scenario_hashes.get(scenario_id, ""),
-                }
-                for scenario_id in sorted(set(saved_scenario_hashes) | set(current_scenario_hashes))
-                if saved_scenario_hashes.get(scenario_id, "") != current_scenario_hashes.get(scenario_id, "")
-            ]
-            override_action = f"Proceder con la etapa {stage} bajo autorización del operador"
-            option_explanations = [
-                {
-                    "action": override_action,
-                    "consequence": f"El operador autoriza omitir la advertencia de precondición y proceder directamente a {stage}.",
-                },
-                {
-                    "action": f"Aportar evidencia verificable para {stage}",
-                    "consequence": "La transición seguirá bloqueada hasta observar evidencia suficiente para esta etapa.",
-                },
-                {
-                    "action": ProposalFeasibilityEvaluator.CANONICAL_UPDATE_OPTION,
-                    "consequence": "Ejecuta OpenSpec Update y validación estricta; no omite la reevaluación de factibilidad.",
-                },
-            ]
-            observed_diff = None
-            baseline_sha = str(assessment.get("candidate_sha") or "") if isinstance(assessment, dict) else ""
-            if (changed_tasks or changed_scenarios) and re.fullmatch(
-                r"[0-9a-f]{40,64}", baseline_sha, re.IGNORECASE
-            ):
-                diff_result = await self._git_run(
-                    worktree_path,
-                    [
-                        "diff", "--no-ext-diff", "--unified=2", baseline_sha, "--",
-                        f"openspec/changes/{run.change_name}/tasks.md",
-                        f"openspec/changes/{run.change_name}/specs/",
-                    ],
-                )
-                observed_diff = diff_result.stdout[:12000] or None
-            stage_options = [
-                override_action,
-                f"Aportar evidencia verificable para {stage}",
-                ProposalFeasibilityEvaluator.CANONICAL_UPDATE_OPTION,
-            ]
-            payload = self._record_current_human_gate(
-                uow,
-                run,
-                gate="proposal_feasibility",
-                question=question,
-                options=stage_options,
-                question_es=question,
-                options_es=stage_options,
-                payload={
-                    "blocked_transition": stage,
-                    "candidate_sha": candidate_sha,
-                    "blockers": list(dict.fromkeys(blockers)),
-                    "task_feasibility": saved_tasks,
-                    "affected_items": (
-                        [{"id": item, "description": item} for item in dict.fromkeys(blockers)]
-                        if not changed_tasks and not changed_scenarios
-                        else [
-                            {"id": f"task:{item['id']}", "description": f"Task {item['id']} changed."}
-                            for item in changed_tasks
-                        ] + [
-                            {"id": f"scenario:{item['id']}", "description": f"Scenario {item['id']} changed."}
-                            for item in changed_scenarios
-                        ]
-                    ),
-                    "diff": (
-                        {
-                            "tasks": changed_tasks,
-                            "scenarios": changed_scenarios,
-                            "text": observed_diff,
-                            "status": "OBSERVED" if observed_diff else "UNAVAILABLE",
-                            "description": (
-                                "Diff before/after observado desde Git."
-                                if observed_diff
-                                else "El diff de texto no pudo observarse; se muestran los IDs y hashes de tareas/escenarios detectados."
-                            ),
-                        }
-                        if changed_tasks or changed_scenarios else None
-                    ),
-                    "option_explanations": option_explanations,
-                },
-            )
-            return OrchestrationCoordinationResult(
-                status="HUMAN_REQUIRED",
-                run_id=run.run_id,
-                current_stage=run.current_stage,
-                message=payload["question"],
-                human_payload=payload,
-            )
-        if (
-            isinstance(active_gate, dict)
-            and active_gate.get("gate") == "proposal_feasibility"
-            and active_gate.get("blocked_transition") == stage
-        ):
-            self._clear_current_human_gate(uow, run)
-        return None
-
-    @staticmethod
-    def _clear_descriptive_feasibility_gate(
-        uow: Any, run: OrchestrationRun, *, candidate_sha: str
-    ) -> None:
-        """Clear only the same-candidate proposal feasibility gate.
-
-        This deterministic observation is not a human response and therefore
-        must not populate resolved-human-gate history or consume an operator
-        action. Any other gate remains untouched by this helper.
-        """
-        payload = get_active_human_payload(run)
-        if not isinstance(payload, dict) or payload.get("gate") != "proposal_feasibility":
-            return
-        if str(payload.get("blocked_transition") or "") != "verify":
-            return
-        if str(payload.get("candidate_sha") or "").lower() != candidate_sha.lower():
-            return
-        details = dict(run.stop_details or {})
-        details.pop("human_payload", None)
-        run.stop_details = details
-        run.human_gate = None
-        run.stop_outcome = None
-        run.stop_reason = None
-        runs = getattr(uow, "orchestration_runs", None)
-        if runs is not None and callable(getattr(runs, "save", None)):
-            runs.save(run)
 
     @staticmethod
     def _clear_current_human_gate(
@@ -3719,170 +3338,6 @@ class NativeOrchestrationCoordinator:
                     human_payload=current_gate,
                 )
 
-        feasibility_gate = pending_gate if isinstance(pending_gate, dict) else {}
-        proposal_feasibility_reentry = (
-            active_run.current_stage == OrchestrationStage.VALIDATING
-            and gate_pending
-            and accepted_response
-            and feasibility_gate.get("gate") == "proposal_feasibility"
-        )
-        if proposal_feasibility_reentry:
-            observed_issue = self.github_adapter.get_issue(repository, issue_number)
-            latest_issue = (
-                observed_issue.data
-                if isinstance(observed_issue, ExternalActionResult)
-                and observed_issue.outcome is ExternalOutcome.SUCCESS
-                and isinstance(observed_issue.data, dict)
-                else None
-            )
-            latest_body = latest_issue.get("body") if latest_issue else None
-            if (
-                not latest_issue
-                or latest_issue.get("number", issue_number) != issue_number
-                or not isinstance(latest_issue.get("title"), str)
-                or not isinstance(latest_body, str)
-                or not latest_body.strip()
-            ):
-                return OrchestrationCoordinationResult(
-                    status="PAUSED",
-                    run_id=active_run.run_id,
-                    current_stage=OrchestrationStage.VALIDATING,
-                    message="The authoritative GitHub Request could not be re-read; feasibility reassessment is blocked.",
-                )
-            details = dict(active_run.stop_details or {})
-            prior_revision_source = details.get("request_revision_source")
-            prior_normalization = details.get("request_normalization")
-            prior_title = (
-                prior_revision_source.get("title")
-                if isinstance(prior_revision_source, dict)
-                else details.get("issue_title")
-            )
-            prior_body = (
-                prior_revision_source.get("body")
-                if isinstance(prior_revision_source, dict)
-                else (
-                    prior_normalization.get("original_body")
-                    if isinstance(prior_normalization, dict)
-                    else None
-                )
-            )
-            if latest_issue["title"] != prior_title or latest_body != prior_body:
-                source_sha = hashlib.sha256(
-                    json.dumps(
-                        {"title": latest_issue["title"], "body": latest_body},
-                        ensure_ascii=False,
-                        sort_keys=True,
-                    ).encode("utf-8")
-                ).hexdigest()
-                details["request_revision_source"] = {
-                    "issue_number": issue_number,
-                    "title": latest_issue["title"],
-                    "body": latest_body,
-                    "source_sha256": source_sha,
-                    "observed_at": utc_now().isoformat(),
-                }
-                details["pending_proposal_revision"] = {
-                    "clarification": (
-                        f"The authoritative GitHub Request #{issue_number} changed. Use the installed native "
-                        "OpenSpec Update workflow to reconcile the existing proposal with the current title "
-                        f"and body. Source SHA-256: {source_sha}. Preserve the same Change and scope."
-                    ),
-                    "findings": [],
-                    "source_sha256": source_sha,
-                }
-                details["issue_title"] = latest_issue["title"]
-                self._persist_run_stop_details(active_run, details)
-                issue_title = latest_issue["title"]
-                issue_body = latest_body
-                self._clear_current_human_gate(uow, active_run, response_text=operator_clarification)
-                self._update_stage(uow, active_run, OrchestrationStage.PROPOSING)
-
-            selected_update_option = self._selected_feasibility_update_option(
-                feasibility_gate, operator_clarification
-            )
-            selected_override = self._is_feasibility_override_response(operator_clarification)
-            if (
-                feasibility_gate.get("gate") == "proposal_feasibility"
-                and selected_override
-            ):
-                details = dict(active_run.stop_details or {})
-                details["feasibility_overridden"] = True
-                details["feasibility_override_reason"] = operator_clarification
-                self._persist_run_stop_details(active_run, details)
-                self._clear_current_human_gate(
-                    uow, active_run, response_text=operator_clarification
-                )
-                complexity = details.get("complexity") or "low"
-                if complexity == "high":
-                    self._update_stage(uow, active_run, OrchestrationStage.PROPOSAL_REVIEW)
-                else:
-                    self._update_stage(uow, active_run, OrchestrationStage.READY_TO_APPLY)
-            elif (
-                feasibility_gate.get("gate") == "proposal_feasibility"
-                and selected_update_option
-            ):
-                details = dict(active_run.stop_details or {})
-                revision = details.get("pending_proposal_revision")
-                if not isinstance(revision, dict):
-                    revision = {"findings": []}
-                existing_guidance = str(revision.get("clarification") or "").strip()
-                blockers = feasibility_gate.get("blockers")
-                if not isinstance(blockers, list):
-                    assessment = details.get("complexity_assessment")
-                    blockers = (
-                        assessment.get("feasibility_blockers", [])
-                        if isinstance(assessment, dict)
-                        else []
-                    )
-                assessment = details.get("complexity_assessment")
-                if not isinstance(assessment, dict):
-                    assessment = {}
-                feasibility_evidence = {
-                    "candidate_sha": feasibility_gate.get("candidate_sha")
-                    or assessment.get("candidate_sha"),
-                    "artifact_hashes": feasibility_gate.get("artifact_hashes")
-                    or assessment.get("artifact_hashes"),
-                    "context_hashes": feasibility_gate.get("context_hashes")
-                    or assessment.get("context_hashes"),
-                    "task_feasibility": feasibility_gate.get("task_feasibility")
-                    or assessment.get("task_feasibility"),
-                    "scenario_coverage": feasibility_gate.get("scenario_coverage")
-                    or assessment.get("scenario_coverage"),
-                    "feasibility_actions": feasibility_gate.get("options")
-                    or assessment.get("feasibility_actions"),
-                }
-                blocker_context = json.dumps(
-                    {
-                        "blockers": [
-                            str(item) for item in blockers if isinstance(item, str)
-                        ],
-                        "assessment_evidence": feasibility_evidence,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                update_guidance = (
-                    "The operator explicitly selected the proposal-feasibility gate option for native OpenSpec Update. "
-                    f"Use the installed OpenSpec Update workflow on this same Run and Change to reconcile the existing "
-                    f"planning artifacts with the complete persisted feasibility findings and evidence: {blocker_context}. "
-                    "Address each cited task/scenario mapping and correct any invalid repository references or duplicate/missing "
-                    "scenario IDs using the authoritative OpenSpec task and scenario inventory. Preserve the authorized Request "
-                    "scope. Do not treat this selection, the blocker list, or the assessment as evidence that a precondition is "
-                    "satisfied; use only verifiable repository/capability references, then let strict validation and a fresh "
-                    "feasibility assessment decide whether the gate can clear."
-                )
-                revision["clarification"] = "\n".join(
-                    part for part in (existing_guidance, update_guidance) if part
-                )
-                revision["findings"] = revision.get("findings") or []
-                revision["authorized_option"] = selected_update_option
-                details["pending_proposal_revision"] = revision
-                self._persist_run_stop_details(active_run, details)
-                self._clear_current_human_gate(
-                    uow, active_run, response_text=operator_clarification
-                )
-                self._update_stage(uow, active_run, OrchestrationStage.PROPOSING)
-
         # Step 4: Request normalization must complete before Explore while
         # retaining the same durable Run and authorized Worktree.
         if active_run.current_stage in (
@@ -5208,21 +4663,7 @@ class NativeOrchestrationCoordinator:
                     current_stage=OrchestrationStage.VERIFYING,
                     message="Verify was not dispatched: the worktree is not clean at the exact tested candidate SHA. Any correction must return through Apply and tests before a new candidate is verified.",
                 )
-            feasibility_gate = await self._check_stage_feasibility(
-                uow,
-                active_run,
-                project_id=project_id,
-                worktree_path=worktree_path,
-                thinker_provider=thinker_provider,
-                implementer_provider=implementer_provider,
-                stage="verify",
-                operator_clarification=operator_clarification,
-            )
-            if feasibility_gate is not None:
-                if watchdog_recovery_claim is not None and getattr(uow, "claims", None):
-                    uow.claims.release_claim(watchdog_recovery_claim)
-                    uow.commit()
-                return feasibility_gate
+            # Clear stale verify gate if any existed from a prior attempt.
             has_valid_candidate = bool(
                 isinstance(verify_candidate, dict)
                 and verify_candidate.get("sha") == current_sha
@@ -5697,19 +5138,6 @@ class NativeOrchestrationCoordinator:
                         message=f"Unable to publish PR1 branch: {exc}. Worktree preserved.",
                     )
 
-                feasibility_gate = await self._check_stage_feasibility(
-                    uow,
-                    active_run,
-                    project_id=project_id,
-                    worktree_path=worktree_path,
-                    thinker_provider=thinker_provider,
-                    implementer_provider=implementer_provider,
-                    stage="pre_pr",
-                    operator_clarification=operator_clarification,
-                )
-                if feasibility_gate is not None:
-                    return feasibility_gate
-
                 # Open PR via GitHubAdapter
                 opened_pr_call = (
                     self.github_adapter.create_pull_request(
@@ -5865,23 +5293,6 @@ class NativeOrchestrationCoordinator:
                 current_stage=active_run.current_stage,
                 message=f"Documentation closing cannot start from stage {active_run.current_stage.value}. Worktree preserved.",
             )
-
-        if active_run.current_stage in (
-            OrchestrationStage.PR1_MERGED,
-            OrchestrationStage.DOC_CLOSING,
-        ):
-            feasibility_gate = await self._check_stage_feasibility(
-                uow,
-                active_run,
-                project_id=project_id,
-                worktree_path=worktree_path,
-                thinker_provider=thinker_provider,
-                implementer_provider=implementer_provider,
-                stage="post_merge",
-                operator_clarification=operator_clarification,
-            )
-            if feasibility_gate is not None:
-                return feasibility_gate
 
         pr2_number = active_run.stop_details.get("pr2_number")
         pr2_url = active_run.stop_details.get("pr2_url")
@@ -7247,118 +6658,6 @@ class NativeOrchestrationCoordinator:
         details["complexity_assessment"] = payload
         run.stop_details = details
 
-    def _rebase_complexity_assessment_hashes(
-        self,
-        *,
-        active_run: OrchestrationRun,
-        worktree_path: Path,
-        project_id: str,
-        change_name: str,
-        candidate_sha: str,
-        candidate_clean: bool,
-        artifact_hashes: dict[str, str],
-        thinker_provider: str,
-        implementer_provider: str,
-        uow: Any,
-    ) -> bool:
-        """Rebase task/scenario evidence to reviewed artifacts before one atomic save."""
-        details = dict(active_run.stop_details or {})
-        assessment = details.get("complexity_assessment")
-        if not isinstance(assessment, dict):
-            return True
-        project = uow.projects.get_by_id(project_id) if hasattr(uow, "projects") else None
-        inputs = self.proposal_feasibility.collect_inputs(
-            worktree_path=worktree_path,
-            change_name=change_name,
-            project=project,
-            candidate_sha=candidate_sha,
-            candidate_clean=candidate_clean,
-            preview_sessions=getattr(uow, "preview_sessions", None),
-            thinker_provider=thinker_provider,
-            implementer_provider=implementer_provider,
-            mcp_capabilities=self._mcp_capabilities_for_project(uow, project_id),
-        )
-        capabilities = {
-            str(item.get("ref")): item.get("available") is True
-            for item in inputs.get("capabilities", []) if isinstance(item, dict)
-        }
-        if (
-            inputs.get("status") != "READY"
-            or not capabilities.get("openspec:status:planning_complete")
-            or not capabilities.get("openspec:validate:valid")
-        ):
-            return False
-        try:
-            structured = json.loads(str(assessment.get("structured_output") or ""))
-        except (TypeError, ValueError):
-            return False
-        report = structured.get("feasibility") if isinstance(structured, dict) else None
-        if not isinstance(report, dict):
-            return False
-        feasibility_status, validated_tasks, validated_scenarios, blockers, actions = (
-            self.proposal_feasibility.validate_report(report, inputs, worktree_path)
-        )
-        if feasibility_status != "EXECUTABLE" or blockers:
-            return False
-        current_tasks = {
-            str(item.get("task_id")): item
-            for item in inputs.get("tasks", []) if isinstance(item, dict)
-        }
-        current_scenarios = {
-            str(item.get("scenario_id")): item
-            for item in inputs.get("scenarios", []) if isinstance(item, dict)
-        }
-        saved_tasks = list(validated_tasks)
-        saved_scenarios = list(validated_scenarios)
-        if (
-            not current_tasks
-            or not current_scenarios
-            or {str(item.get("task_id")) for item in saved_tasks if isinstance(item, dict)} != set(current_tasks)
-            or {str(item.get("scenario_id")) for item in saved_scenarios if isinstance(item, dict)} != set(current_scenarios)
-        ):
-            return False
-        rebased_tasks = []
-        for row in saved_tasks:
-            task_id = str(row.get("task_id"))
-            text = str(current_tasks[task_id].get("text") or "")
-            rebased_tasks.append({
-                **row,
-                "source_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                "canonical_text_sha256": self.proposal_feasibility.canonical_task_text_sha256(task_id, text),
-            })
-        rebased_scenarios = []
-        for row in saved_scenarios:
-            scenario_id = str(row.get("scenario_id"))
-            text = str(current_scenarios[scenario_id].get("text") or "")
-            rebased_scenarios.append({
-                **row,
-                "source_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-            })
-        assessment["task_feasibility"] = rebased_tasks
-        assessment["scenario_coverage"] = rebased_scenarios
-        assessment["feasibility_status"] = "EXECUTABLE"
-        assessment["feasibility_blockers"] = []
-        assessment["feasibility_actions"] = list(actions)
-        assessment["candidate_sha"] = candidate_sha
-        assessment["artifact_hashes"] = dict(artifact_hashes)
-        details["complexity_assessment"] = assessment
-        active_run.stop_details = details
-        return True
-
-    @staticmethod
-    def _should_retry_structural_feasibility(
-        assessment: ComplexityAssessment, correction_count: int
-    ) -> bool:
-        """Allow only bounded retries for reports blocked exclusively by structure."""
-        return (
-            correction_count < 2
-            and assessment.is_valid
-            and not assessment.is_executable
-            and ProposalFeasibilityEvaluator.only_correctable_structure_blockers(
-                assessment.feasibility_blockers
-            )
-        )
-
     @staticmethod
     def _external_success(result: Any) -> bool:
         if result is None:
@@ -7489,8 +6788,6 @@ class NativeOrchestrationCoordinator:
         attempt_id: str | None = None,
         *,
         change_name: str | None = None,
-        feasibility_inputs: dict[str, Any] | None = None,
-        correction_diagnostics: tuple[str, ...] = (),
     ) -> ComplexityAssessment:
         wf = self.agent_runner.resolve_workflow(
             worktree_path=worktree_path,
@@ -7503,74 +6800,14 @@ class NativeOrchestrationCoordinator:
             if attempt_id
             else None
         )
-        structured_schema: dict[str, Any] | None = None
         prompt_context = (
             "Assess this Request's implementation complexity using the configured thinking agent. "
             'Return exactly one JSON object: {"complexity": "low|moderate|high", '
             '"evidence": "brief concrete rationale"}. Do not infer from keywords alone.\n'
             f"Title: {title}\nBody:\n{body}"
         )
-        if feasibility_inputs is not None:
-            task_ids = [str(task.get("task_id")) for task in feasibility_inputs.get("tasks", [])]
-            scenario_ids = [
-                str(scenario.get("scenario_id")) for scenario in feasibility_inputs.get("scenarios", [])
-            ]
-            prompt_context = (
-                "Assess the exact native OpenSpec Change's staged execution path. This is read-only: do not "
-                "create or edit OpenSpec artifacts and do not start Apply. The next transition being assessed "
-                "is Apply. For every task, identify its execution_stage, responsible actor, capability evidence, "
-                "task dependencies, preconditions, and observable completion evidence. For each precondition, "
-                "set required_before_stage to the first transition that needs it. Only an unmet or unverified "
-                "precondition required before Apply blocks this assessment. A file, script, manifest, or other "
-                "output that an OpenSpec task creates is not a precondition to starting Apply; represent that "
-                "ordering with depends_on_task_ids. A dependency for Verify, PR, post-merge, or human validation "
-                "must remain pending and must not be claimed satisfied or block Apply. Still identify an "
-                "authorized actor and evidence-backed path for mandatory later work; do not assume CI/CD or an "
-                "external participant exists. Every task and acceptance scenario ID must appear exactly once. "
-                "Evidence references must be machine-verifiable: use an exact capability ref from the provided "
-                "capabilities list, or `path:<repo-relative-path>` for an existing regular file inside the "
-                "candidate. Never use unprefixed paths, prose descriptions, or claims such as 'planning complete' "
-                "as evidence references. Do not repeat global Propose/strict-validation prerequisites as task "
-                "preconditions; cite their exact supplied capability ref only when the task truly depends on it. "
-                "If a referenced file will be created by Apply, do not cite it as a precondition; record the "
-                "task dependency and completion evidence instead. If a required current-stage fact cannot be "
-                "verified from the supplied inputs or candidate, report that precise gap rather than guessing. "
-                "If a mandatory task has no authorized path at any stage, report it as unexecutable. For a "
-                "blocked feasibility result, set complexity to null. Only classify complexity when the plan "
-                "has an executable path. Browser-reproducible acceptance (navigation, responsive viewport, "
-                "asynchronous UI, and concurrent browser sessions) belongs to the configured execution agent "
-                "in Apply or Verify, with real browser evidence; never assign it to the operator or "
-                "human_validation. For database-backed checks, use only the supplied project_test_database "
-                "identity and configured test command, and schedule that check at the earliest available "
-                "execution stage. A check may be deferred to pre_pr only when its configured project.checks "
-                "entry has uses_test_database=true and an exact pr_ci_check_name represented by a supplied "
-                "project:ci_check:<name> capability; cite that exact capability and project:test_database. "
-                "Never defer missing/unsafe database configuration, an unmapped check, or missing CI identity, "
-                "and never call a deferred result passed before the exact SHA-bound GitHub check succeeds. "
-                "Keep actual human decisions and physical-device-only checks separate and "
-                "post-merge; they must not block browser-automatable work. Use observed test_tooling commands; "
-                "do not invent dependencies. Missing or unlaunchable browser runtime is a technical environment "
-                "failure for the existing environment-unavailable path, not a human test task. Return exactly "
-                "the required JSON schema. For each acceptance scenario, set verification_mode to exactly one of "
-                "browser, physical_device, human_decision, or other. A browser mode scenario must map only to "
-                "executor-owned Apply/Verify tasks; physical_device and human_decision modes require an operator "
-                "task at human_validation, with physical-only work deferred until post-merge.\n"
-                f"Change: {change_name}\nRequest title: {title}\nRequest body:\n{body}\n"
-                f"Verified assessment inputs:\n{json.dumps(feasibility_inputs, ensure_ascii=False, sort_keys=True)}\n"
-                f"Exact required task IDs: {json.dumps(task_ids)}\n"
-                f"Exact required scenario IDs: {json.dumps(scenario_ids)}"
-            )
-            structured_schema = ProposalFeasibilityEvaluator.output_schema()
-            if correction_diagnostics:
-                prompt_context += (
-                    "\n\nCorrect only these structural report defects, using the same Change, "
-                    "candidate, task/scenario inventory, and verified capability evidence. "
-                    "Do not reinterpret missing or unverified evidence as satisfied.\n"
-                    + "\n".join(f"- {item}" for item in correction_diagnostics)
-                )
-        else:
-            structured_schema = {
-                "type": "object",
+        structured_schema: dict[str, Any] = {
+            "type": "object",
                 "properties": {
                     "complexity": {"type": "string", "enum": ["low", "moderate", "high"]},
                     "evidence": {"type": "string", "minLength": 1},
@@ -7638,10 +6875,7 @@ class NativeOrchestrationCoordinator:
                 structured_output_missing=structured_output_missing,
             )
         payload = self._parse_json_object(structured_output_raw)
-        if not payload or (
-            payload.get("complexity") not in {"low", "moderate", "high"}
-            and not (feasibility_inputs is not None and payload.get("complexity") is None)
-        ):
+        if not payload or payload.get("complexity") not in {"low", "moderate", "high"}:
             return ComplexityAssessment(
                 status="INVALID_OUTPUT",
                 reason="exactly one structured complexity object was not returned",
@@ -7659,48 +6893,14 @@ class NativeOrchestrationCoordinator:
                 structured_output=structured_output,
                 diagnostic_output=diagnostic_output,
             )
-        feasibility_status = None
-        task_feasibility: tuple[dict[str, Any], ...] = ()
-        scenario_coverage: tuple[dict[str, Any], ...] = ()
-        feasibility_blockers: tuple[str, ...] = ()
-        feasibility_actions: tuple[str, ...] = ()
-        if feasibility_inputs is not None:
-            feasibility_status, task_feasibility, scenario_coverage, feasibility_blockers, feasibility_actions = (
-                self.proposal_feasibility.validate_report(
-                    payload.get("feasibility"), feasibility_inputs, worktree_path
-                )
-            )
-            if feasibility_status == "BLOCKED" and not feasibility_actions:
-                feasibility_actions = (
-                    "Actualizar la solicitud mediante el flujo nativo OpenSpec Update y validarla de nuevo",
-                    "Aportar evidencia verificable de la capacidad o precondición que falta",
-                )
-            if feasibility_status == "EXECUTABLE" and payload.get("complexity") not in {
-                "low", "moderate", "high"
-            }:
-                return ComplexityAssessment(
-                    status="INVALID_OUTPUT",
-                    reason="feasible proposal omitted a valid complexity verdict",
-                    exit_code=result.exit_code,
-                    output=output,
-                    structured_output=structured_output,
-                    diagnostic_output=diagnostic_output,
-                )
         return ComplexityAssessment(
             status="VALID",
-            complexity=(
-                payload["complexity"] if feasibility_status != "BLOCKED" else None
-            ),
+            complexity=payload["complexity"],
             evidence=redact_secrets(payload["evidence"].strip())[:1000],
             exit_code=result.exit_code,
             output=output,
             structured_output=structured_output,
             diagnostic_output=diagnostic_output,
-            feasibility_status=feasibility_status,
-            task_feasibility=task_feasibility,
-            scenario_coverage=scenario_coverage,
-            feasibility_blockers=feasibility_blockers,
-            feasibility_actions=feasibility_actions,
         )
 
     async def _run_explore(
@@ -7924,47 +7124,6 @@ class NativeOrchestrationCoordinator:
                 + json.dumps(findings, ensure_ascii=False)
             )
         return "\n".join(parts)
-
-    @staticmethod
-    def _selected_feasibility_update_option(
-        gate: dict[str, Any], response: str | None
-    ) -> str | None:
-        """Return only an exact, explicit native-Update option selected at this gate."""
-        if not isinstance(response, str) or not response.strip():
-            return None
-        options = gate.get("options") if isinstance(gate, dict) else None
-        if not isinstance(options, list):
-            return None
-        for option in options:
-            if (
-                isinstance(option, str)
-                and option.strip() == response.strip()
-                and option.strip() == ProposalFeasibilityEvaluator.CANONICAL_UPDATE_OPTION
-            ):
-                return option.strip()
-        return None
-
-    @staticmethod
-    def _is_feasibility_override_response(response: str | None) -> bool:
-        """Check if operator chose to override/bypass heuristic feasibility warnings."""
-        if not isinstance(response, str) or not response.strip():
-            return False
-        normalized = response.strip().lower()
-        canonical_override = getattr(
-            ProposalFeasibilityEvaluator,
-            "CANONICAL_OVERRIDE_OPTION",
-            "proceder a la implementación bajo autorización del operador e ignorar advertencias heurísticas",
-        ).lower()
-        return (
-            normalized == canonical_override
-            or "ignorar" in normalized
-            or "autorización" in normalized
-            or "autorizacion" in normalized
-            or "proceder" in normalized
-            or "override" in normalized
-            or "aprobar" in normalized
-            or "continuar" in normalized
-        )
 
     async def _run_propose(
         self,
