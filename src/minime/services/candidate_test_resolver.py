@@ -22,6 +22,7 @@ class CandidateTestStrategyKind(str, Enum):
     PROJECT_CHECKS = "PROJECT_CHECKS"
     NODE_ROOT = "NODE_ROOT"
     NODE_SUBDIRECTORY = "NODE_SUBDIRECTORY"
+    NODE_TEST = "NODE_TEST"
     RUST_CARGO = "RUST_CARGO"
     GO_MODULE = "GO_MODULE"
     PYTHON_PYTEST = "PYTHON_PYTEST"
@@ -266,6 +267,18 @@ class CandidateTestResolver:
                 selected_tests=list(selected_python_tests),
             )
 
+        # 5. Native Node.js test runner (node --test) for *.test.mjs/js/cjs without package.json
+        native_node_tests = cls._discover_native_node_tests(worktree_path, changed_paths)
+        if native_node_tests:
+            return CandidateTestPlan(
+                kind=CandidateTestStrategyKind.NODE_TEST,
+                is_executable=True,
+                command=["node", "--test", *native_node_tests],
+                cwd=worktree_path,
+                selected_tests=native_node_tests,
+                diagnostic=f"Native node --test files: {', '.join(native_node_tests)}",
+            )
+
         # 6. Rust Cargo project
         if (worktree_path / "Cargo.toml").is_file():
             return CandidateTestPlan(
@@ -308,6 +321,39 @@ class CandidateTestResolver:
                 f"Changed files: {sorted_changes}"
             ),
         )
+
+    @classmethod
+    def _discover_native_node_tests(
+        cls, worktree_path: Path, changed_paths: set[str]
+    ) -> list[str]:
+        """Find native Node test files (*.test.mjs/.js/.cjs) when no package.json exists."""
+        suffixes = (".test.mjs", ".test.js", ".test.cjs")
+        ignored = {"node_modules", ".git", ".minime"}
+        from_changes: list[str] = []
+        for rel in sorted(changed_paths):
+            parts = Path(rel).parts
+            if any(part in ignored for part in parts):
+                continue
+            if rel.endswith(suffixes) and (worktree_path / rel).is_file():
+                from_changes.append(rel)
+        if from_changes:
+            return from_changes[: cls.INVENTORY_COMMAND_LIMIT]
+
+        discovered: list[str] = []
+        for root_name in ("tests", "test"):
+            test_dir = worktree_path / root_name
+            if not test_dir.is_dir():
+                continue
+            for path in sorted(test_dir.rglob("*")):
+                if not path.is_file() or not path.name.endswith(suffixes):
+                    continue
+                rel_path = path.relative_to(worktree_path).as_posix()
+                if any(part in ignored for part in Path(rel_path).parts):
+                    continue
+                discovered.append(rel_path)
+                if len(discovered) >= cls.INVENTORY_COMMAND_LIMIT:
+                    return discovered
+        return discovered
 
     @classmethod
     def _declared_node_plan(
