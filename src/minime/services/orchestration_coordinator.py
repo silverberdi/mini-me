@@ -4674,38 +4674,6 @@ class NativeOrchestrationCoordinator:
                             current_stage=OrchestrationStage.PROPOSAL_REVIEW,
                             message="Proposal artifacts changed while independent review was running; approval remains bound to the reviewed snapshot and must be repeated.",
                         )
-                    candidate_sha = await self._get_git_head_sha(worktree_path)
-                    git_status = await self._git_run(
-                        worktree_path, ["status", "--porcelain", "--untracked-files=all"]
-                    )
-                    if not self._rebase_complexity_assessment_hashes(
-                        active_run=active_run,
-                        worktree_path=worktree_path,
-                        project_id=project_id,
-                        change_name=change_name,
-                        candidate_sha=candidate_sha,
-                        candidate_clean=git_status.returncode == 0 and not git_status.stdout.strip(),
-                        artifact_hashes=approved_hashes,
-                        thinker_provider=thinker_provider,
-                        implementer_provider=implementer_provider,
-                        uow=uow,
-                    ):
-                        res_dict = {
-                            **res_dict,
-                            "status": "changes_required",
-                            "verdict": "BLOCKED_BY_FEASIBILITY_REVALIDATION",
-                            "findings": list(res_dict.get("findings") or []) + [{
-                                "severity": "high",
-                                "location": f"openspec/changes/{change_name}",
-                                "violated_requirement": "La propuesta aprobada debe seguir siendo ejecutable según la evaluación de factibilidad vigente.",
-                                "expected_correction": "Resuelve los bloqueos de la revalidación estricta de OpenSpec y factibilidad antes de aprobar la propuesta.",
-                            }],
-                        }
-                    else:
-                        # _rebase_complexity_assessment_hashes mutates the run's
-                        # assessment. Refresh this snapshot before adding the
-                        # review approval so one UoW commit persists both.
-                        details = dict(active_run.stop_details or {})
                 details["proposal_review"] = {
                     "attempt_id": attempt_id,
                     **res_dict,
