@@ -14,4 +14,6 @@ def test_missing_or_invalid_master_key_fails_closed(monkeypatch):
     with pytest.raises(RuntimeError):
         CredentialCipher()
     with pytest.raises(RuntimeError):
-        CredentialCipher(Fernet.generate_key()[:-1])
+        CredentialCipher(Fernet.generate_key()[:-4])
+    with pytest.raises(RuntimeError):
+        CredentialCipher(b"not-a-valid-fernet-key")
