@@ -247,3 +247,18 @@ def test_reconcile_closed_issue_leaves_open_issue_intact():
     assert mock_run.is_active is True
     assert mock_run.human_gate == "NEEDS_HUMAN"
     mock_runs_repo.save.assert_not_called()
+
+
+def test_fetch_all_open_issues_excludes_closed_items_from_stale_github_list():
+    issues = [
+        {"number": 1, "title": "Just closed", "state": "closed", "created_at": "2026-10-10T10:00:00Z"},
+        {"number": 2, "title": "Next open", "state": "open", "body": "Depends on #1", "created_at": "2026-10-11T10:00:00Z"},
+    ]
+    adapter = MockGitHubAdapter(issues)
+    service = RemoteRequestIntakeService(github_adapter=adapter)
+
+    eligible = service.get_eligible_requests("owner/repo")
+    assert [item["number"] for item in eligible] == [2]
+    all_requests = service.get_all_requests("owner/repo")
+    assert [item["number"] for item in all_requests] == [2]
+    assert all_requests[0]["status"] == "ELIGIBLE"
