@@ -665,3 +665,29 @@ async def test_cli_runner_bounds_sanitized_output(tmp_path):
     assert len(result.stdout) == 2
     assert "secret123" not in result.stdout[0]
     assert len(result.stdout[1]) == output_runner.MAX_LINE_CHARS
+
+
+@pytest.mark.asyncio
+async def test_worktree_excludes_untracked_agent_capabilities_without_hiding_tracked_ones(tmp_path):
+    from unittest.mock import MagicMock
+    from minime.services.worktree_manager import WorktreeManager
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    await _git_output(["git", "init", "-b", "main"], repo)
+    await _git_output(["git", "config", "user.name", "Test"], repo)
+    await _git_output(["git", "config", "user.email", "t@e.com"], repo)
+    (repo / "README.md").write_text("# Repo\n", encoding="utf-8")
+    await _git_output(["git", "add", "README.md"], repo)
+    await _git_output(["git", "commit", "-m", "init"], repo)
+
+    wt_mgr = WorktreeManager(project_root=repo, uow=MagicMock())
+    await wt_mgr._ensure_generated_cache_excludes(repo)
+
+    (repo / ".agent" / "workflows").mkdir(parents=True)
+    (repo / ".agent" / "workflows" / "opsx-verify.md").write_text("# verify\n", encoding="utf-8")
+    (repo / ".agents" / "skills" / "openspec-verify-change").mkdir(parents=True)
+    (repo / ".agents" / "skills" / "openspec-verify-change" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+
+    status = (await _git_output(["git", "status", "--porcelain"], repo)).strip()
+    assert status == ""

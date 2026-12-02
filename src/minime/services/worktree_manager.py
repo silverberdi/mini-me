@@ -76,6 +76,8 @@ class WorktreeManager:
         "**/.turbo/",
         "**/.next/cache/",
         "**/node_modules/.cache/",
+        ".agent/",
+        ".agents/",
     )
 
     def __init__(
@@ -3616,10 +3618,15 @@ class WorktreeManager:
 
     async def _ensure_generated_cache_excludes(self, worktree_path: Path) -> None:
         """Keep generated build caches out of Git status for this repository clone."""
+        if not (worktree_path / ".git").exists():
+            return
         exclude_value = await self._git(
-            ["rev-parse", "--git-path", "info/exclude"], cwd=worktree_path
+            ["-C", str(worktree_path), "rev-parse", "--git-path", "info/exclude"]
         )
-        exclude_file = Path(str(exclude_value).strip())
+        raw_exclude = str(exclude_value).strip()
+        if not raw_exclude or not raw_exclude.endswith("info/exclude"):
+            return
+        exclude_file = Path(raw_exclude)
         if not exclude_file.is_absolute():
             exclude_file = worktree_path / exclude_file
         if exclude_file.is_symlink():
@@ -4755,6 +4762,8 @@ class WorktreeManager:
             self.uow.commit()
 
         # Ensure canonical agent skills & workflows are present in the candidate worktree
+        # and excluded from local Git status when the repository does not track them.
+        await self._ensure_generated_cache_excludes(worktree_path)
         from minime.services.canonical_capabilities import provision_canonical_capabilities
         try:
             provision_canonical_capabilities(worktree_path)
