@@ -209,6 +209,23 @@ async def test_documentation_worktree_persists_run_ownership_before_return(tmp_p
     assert owner.branch == info.branch_name
     assert owner.creation_state == WorktreeCreationState.CREATED
     assert (info.path / ".minime_worktree_ownership.json").is_file()
+    assert (info.path / ".agents" / "skills" / "openspec-sync-specs" / "SKILL.md").is_file()
+    assert (info.path / ".agents" / "skills" / "openspec-archive-change" / "SKILL.md").is_file()
+
+    # Reusing an existing documentation worktree must also hydrate missing canonical skills
+    import shutil
+    shutil.rmtree(info.path / ".agents")
+    reused = await manager.create_documentation_worktree(
+        project_id="doc-project",
+        issue_number=517,
+        issue_title="Worktree Recovery Test Isolation",
+        change_name=run_record.change_name,
+        run_id=run_record.run_id,
+        reuse_existing=True,
+    )
+    assert reused.path == info.path
+    assert (reused.path / ".agents" / "skills" / "openspec-sync-specs" / "SKILL.md").is_file()
+    assert (reused.path / ".agents" / "skills" / "openspec-archive-change" / "SKILL.md").is_file()
 
 
 @pytest.mark.asyncio
