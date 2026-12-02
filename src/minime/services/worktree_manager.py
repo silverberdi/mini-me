@@ -4661,6 +4661,15 @@ class WorktreeManager:
         )
         await self._link_installed_node_dependencies(canonical_path)
 
+    async def _provision_worktree_capabilities(self, worktree_path: Path) -> None:
+        """Ensure canonical agent skills/workflows are present and excluded from local Git status."""
+        await self._ensure_generated_cache_excludes(worktree_path)
+        from minime.services.canonical_capabilities import provision_canonical_capabilities
+        try:
+            provision_canonical_capabilities(worktree_path)
+        except Exception as exc:
+            logger.warning(f"Could not provision canonical capabilities in worktree {worktree_path}: {exc}")
+
     async def create_request_worktree(
         self,
         project_id: str,
@@ -4761,14 +4770,7 @@ class WorktreeManager:
             self._finalize_created_ownership(ownership)
             self.uow.commit()
 
-        # Ensure canonical agent skills & workflows are present in the candidate worktree
-        # and excluded from local Git status when the repository does not track them.
-        await self._ensure_generated_cache_excludes(worktree_path)
-        from minime.services.canonical_capabilities import provision_canonical_capabilities
-        try:
-            provision_canonical_capabilities(worktree_path)
-        except Exception as exc:
-            logger.warning(f"Could not provision canonical capabilities in worktree {worktree_path}: {exc}")
+        await self._provision_worktree_capabilities(worktree_path)
 
         await self._link_installed_node_dependencies(worktree_path)
 
@@ -4853,6 +4855,7 @@ class WorktreeManager:
             await self._verify_creation_postconditions(
                 worktree_path, ownership, expected_branch=branch_name
             )
+            await self._provision_worktree_capabilities(worktree_path)
             return WorktreeInfo(
                 path=worktree_path,
                 branch_name=branch_name,
@@ -4902,6 +4905,8 @@ class WorktreeManager:
         )
         self._finalize_created_ownership(ownership)
         self.uow.commit()
+
+        await self._provision_worktree_capabilities(worktree_path)
 
         return WorktreeInfo(
             path=worktree_path,
