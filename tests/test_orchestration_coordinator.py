@@ -94,3 +94,53 @@ def test_route_automated_test_failure_bounds_retries_and_preserves_diagnostic_he
     assert second.status == "HUMAN_REQUIRED"
     assert run.stop_details.get("apply_escalated") is True
     assert "Automated candidate tests failed after 1 correction attempt(s)" in second.message
+
+
+@pytest.mark.asyncio
+async def test_run_automated_tests_defers_no_harness_detected_to_verify(tmp_path: Path):
+    import subprocess
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "README.md").write_text("# Init\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "inventory.md").write_text("# Inventory\n", encoding="utf-8")
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(),
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        openspec_adapter=MagicMock(),
+    )
+    ok, evidence = await coordinator._run_automated_tests(tmp_path, "main")
+    assert ok is True
+    assert "NO_HARNESS_DETECTED" in evidence
+    assert "OpenSpec Verify" in evidence
+
+
+def test_route_automated_test_failure_distinguishes_non_browser_checks():
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun
+
+    run = OrchestrationRun(
+        project_id="pilopia-api",
+        change_name="req-2",
+        base_sha="a" * 40,
+        current_stage=OrchestrationStage.RUNNING_TESTS,
+    )
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = None
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        openspec_adapter=MagicMock(),
+    )
+    res = coordinator._route_automated_test_failure(uow, run, "command: pytest -q\nexit_code: 1\nAssertionError")
+    assert res.message == "Automated candidate checks failed; dispatching evidence-based Apply corrections."
+    assert run.stop_details["pending_corrections"][0]["location"] == "Candidate automated checks"

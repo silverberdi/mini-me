@@ -9556,6 +9556,11 @@ class NativeOrchestrationCoordinator:
         )
 
         if not plan.is_executable:
+            if plan.kind == CandidateTestStrategyKind.NO_HARNESS_DETECTED:
+                return True, (
+                    "NO_HARNESS_DETECTED: no automated test harness detected in candidate worktree; "
+                    f"deferring verification to OpenSpec Verify and independent review.\n{plan.diagnostic}"
+                )
             return False, plan.diagnostic
 
         candidate_sha = await self._get_git_head_sha(worktree_path)
@@ -9767,17 +9772,28 @@ class NativeOrchestrationCoordinator:
                 hard_limit=max_attempts,
                 no_progress=attempts - 1,
             )
+        is_browser_check = "playwright" in evidence.lower() or "test:e2e" in evidence.lower()
+        location = (
+            "Candidate automated browser checks"
+            if is_browser_check
+            else "Candidate automated checks"
+        )
+        violated_requirement = (
+            "The declared browser acceptance checks must pass against this candidate."
+            if is_browser_check
+            else "The candidate automated checks must pass before verification."
+        )
+        correction_prompt = (
+            "Inspect the exact failed command and output, correct the candidate or its test, "
+            "then rerun the declared check through the configured executor.\n" + excerpt
+        )
         details["test_correction_attempts"] = attempts
         details["pending_corrections"] = [
             {
                 "severity": "MAJOR",
-                "location": "Candidate automated browser checks",
-                "violated_requirement": "The declared browser acceptance checks must pass against this candidate.",
-                "expected_correction": (
-                    "Inspect the exact failed command and output, correct the candidate or its browser test, "
-                    "then rerun the declared check through the configured executor. Do not ask the operator "
-                    "to run the browser test.\n" + excerpt
-                ),
+                "location": location,
+                "violated_requirement": violated_requirement,
+                "expected_correction": correction_prompt,
             }
         ]
         run.stop_details = details
@@ -9786,7 +9802,11 @@ class NativeOrchestrationCoordinator:
             status="RUNNING",
             run_id=run.run_id,
             current_stage=OrchestrationStage.IMPLEMENTING,
-            message="Automated browser checks failed; dispatching evidence-based Apply corrections.",
+            message=(
+                "Automated browser checks failed; dispatching evidence-based Apply corrections."
+                if is_browser_check
+                else "Automated candidate checks failed; dispatching evidence-based Apply corrections."
+            ),
         )
 
     async def _run_verify(
