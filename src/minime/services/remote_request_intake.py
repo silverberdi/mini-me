@@ -74,8 +74,13 @@ class RemoteRequestIntakeService:
             )
             return []
         items = result.data or []
-        # Filter out pull requests if returned in issues endpoint
-        return [item for item in items if not item.get("pull_request")]
+        # Filter out pull requests and any closed items returned by stale GitHub list caches
+        return [
+            item
+            for item in items
+            if not item.get("pull_request")
+            and str(item.get("state") or "open").strip().lower() == "open"
+        ]
 
     def get_all_requests(self, repository: str) -> list[dict[str, Any]]:
         """Return all open requests with their status classification (eligible vs disabled vs blocked)."""
