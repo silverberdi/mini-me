@@ -46,13 +46,13 @@ def _run(
 
 
 def test_structured_spanish_fields_are_bounded_and_redacted(in_memory_uow):
-    run = _run(OrchestrationStage.VALIDATING)
+    run = _run(OrchestrationStage.IMPLEMENTING)
     coordinator = _coordinator(in_memory_uow)
     in_memory_uow.orchestration_runs.save(run)
     payload = coordinator._record_current_human_gate(
         in_memory_uow,
         run,
-        gate="proposal_feasibility",
+        gate="apply_escalation",
         question="Provide evidence; secret sk-12345678901234567890 must not leak",
         options=[{"id": "retry", "label": "Continue"}],
         payload={
@@ -456,7 +456,6 @@ def test_every_gate_projection_includes_description_evidence_diff_and_option_con
     [
         ("explore_clarification", "Use this answer", "workflow nativo Explore"),
         ("propose_clarification", "Use this answer", "workflow nativo Propose"),
-        ("proposal_feasibility", "Provide evidence", "vuelve a comprobar la evidencia"),
         ("proposal_review_escalation", "Correct the findings", "revisión independiente"),
         ("proposal_correction_failed", "Correct findings", "workflow nativo OpenSpec Update"),
         ("proposal_correction_no_change", "Correct findings", "workflow nativo OpenSpec Update"),

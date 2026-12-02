@@ -1041,7 +1041,6 @@ class CliAgentRunner:
 
         try:
             if response_path and schema_path and normalized_provider == "codex":
-                from minime.services.proposal_feasibility import validate_openai_strict_schema
                 validate_openai_strict_schema(output_schema)
                 cmd.extend(
                     [
@@ -1236,3 +1235,48 @@ class CliAgentRunner:
             )
         finally:
             cleanup_structured_output()
+
+
+def validate_openai_strict_schema(schema: dict[str, Any], path: str = "root") -> None:
+    """Validate that a JSON schema strictly adheres to OpenAI Structured Outputs rules.
+
+    Rules enforced:
+    - Every object schema with 'properties' must specify 'additionalProperties': False.
+    - Every object schema with 'properties' must have 'required' listing ALL property keys.
+    - Recursively validates nested objects, array items, and union schemas.
+    """
+    if not isinstance(schema, dict):
+        return
+    schema_type = schema.get("type")
+    if schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type):
+        if "properties" in schema:
+            if schema.get("additionalProperties") is not False:
+                raise ValueError(
+                    f"Strict schema violation at {path}: 'additionalProperties' must be explicitly False."
+                )
+            properties = schema["properties"]
+            required = schema.get("required") or []
+            if not isinstance(required, list):
+                raise ValueError(
+                    f"Strict schema violation at {path}: 'required' must be an array."
+                )
+            missing = set(properties.keys()) - set(required)
+            if missing:
+                raise ValueError(
+                    f"Strict schema violation at {path}: every key in 'properties' must be listed in 'required'. "
+                    f"Missing: {sorted(missing)}."
+                )
+            for prop_name, prop_schema in properties.items():
+                if isinstance(prop_schema, dict):
+                    validate_openai_strict_schema(
+                        prop_schema, path=f"{path}.properties['{prop_name}']"
+                    )
+
+    if "items" in schema and isinstance(schema["items"], dict):
+        validate_openai_strict_schema(schema["items"], path=f"{path}.items")
+
+    for union_key in ("anyOf", "oneOf", "allOf"):
+        if union_key in schema and isinstance(schema[union_key], list):
+            for idx, sub_schema in enumerate(schema[union_key]):
+                if isinstance(sub_schema, dict):
+                    validate_openai_strict_schema(sub_schema, path=f"{path}.{union_key}[{idx}]")

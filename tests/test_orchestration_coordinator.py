@@ -203,12 +203,6 @@ async def test_validating_assesses_complexity_without_parallel_proposal_feasibil
         agent_runner=MagicMock(),
         openspec_adapter=MagicMock(),
     )
-    coordinator.proposal_feasibility.collect_inputs = MagicMock(
-        side_effect=AssertionError("parallel proposal_feasibility gate must not run")
-    )
-    coordinator.proposal_feasibility.validate_report = MagicMock(
-        side_effect=AssertionError("parallel proposal_feasibility gate must not run")
-    )
     coordinator.worktree_manager.get_active_worktree = MagicMock(return_value=MagicMock(path=worktree))
     coordinator.worktree_manager.create_request_worktree = AsyncMock(
         return_value=MagicMock(path=worktree, branch="feature/req-103")
@@ -253,5 +247,97 @@ async def test_validating_assesses_complexity_without_parallel_proposal_feasibil
     assert saved_run is not None
     assert saved_run.stop_details.get("complexity") == "low", (result.status, result.message, saved_run.stop_details)
     assert saved_run.stop_details.get("current_human_gate") is None
-    coordinator.proposal_feasibility.collect_inputs.assert_not_called()
-    coordinator.proposal_feasibility.validate_report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_proposal_review_approval_does_not_block_on_feasibility_revalidation(tmp_path: Path):
+    import subprocess
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun
+    from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    managed_root = tmp_path / "worktrees"
+    managed_root.mkdir()
+    worktree = tmp_path / "worktree"
+    change_name = "req-104-review-no-revalidation"
+    change_dir = worktree / "openspec" / "changes" / change_name
+    change_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=worktree, check=True, capture_output=True)
+    (change_dir / "proposal.md").write_text("# Proposal\n", encoding="utf-8")
+    (change_dir / "design.md").write_text("# Design\n", encoding="utf-8")
+    (change_dir / "tasks.md").write_text("- [ ] 1.1 Write inventory\n", encoding="utf-8")
+    specs_dir = change_dir / "specs"
+    specs_dir.mkdir()
+    (specs_dir / "spec.md").write_text("## Scenario: Inventory\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=worktree, check=True, capture_output=True)
+
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow,
+        "proj-1",
+        repo_dir,
+        managed_root,
+        canonical_repository_identity="github.com/org/proj-1",
+    )
+    run = OrchestrationRun(
+        project_id="proj-1",
+        change_name=change_name,
+        base_sha="a" * 40,
+        current_stage=OrchestrationStage.PROPOSAL_REVIEW,
+        resumable_stage=OrchestrationStage.PROPOSAL_REVIEW,
+        stop_details={
+            "issue_number": 104,
+            "issue_title": "High complexity inventory",
+            "complexity": "high",
+            "complexity_assessment": {
+                "status": "VALID",
+                "structured_output": '{"complexity": "high", "evidence": "Complex"}',
+            },
+            "request_normalization": {"normalized_body": "Inventory body"},
+        },
+    )
+    uow.orchestration_runs.save(run)
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        worktree_manager=MagicMock(),
+        github_adapter=MagicMock(),
+        agent_runner=MagicMock(),
+        openspec_adapter=MagicMock(),
+    )
+    coordinator._rebase_complexity_assessment_hashes = MagicMock(
+        side_effect=AssertionError("parallel feasibility revalidation must not run")
+    )
+    coordinator.worktree_manager.get_active_worktree = MagicMock(return_value=MagicMock(path=worktree))
+    coordinator.worktree_manager.create_request_worktree = AsyncMock(
+        return_value=MagicMock(path=worktree, branch="feature/req-104")
+    )
+    coordinator.openspec_adapter.planning_status = MagicMock(
+        return_value={"status": "PASS", "pending": []}
+    )
+    coordinator._run_proposal_review = AsyncMock(
+        return_value={
+            "status": "approved",
+            "verdict": "READY_TO_MERGE",
+            "findings": [],
+            "summary": "LGTM",
+        }
+    )
+    coordinator._run_apply = AsyncMock(
+        return_value={"status": "PAUSED", "message": "apply stopped in test"}
+    )
+
+    result = await coordinator.execute_project_request("proj-1")
+
+    saved_run = uow.orchestration_runs.get_by_id(run.run_id)
+    assert result.status != "HUMAN_REQUIRED", result.message
+    assert saved_run is not None
+    assert saved_run.stop_details["proposal_review"]["status"] == "approved"
+    assert saved_run.stop_details["proposal_review"]["verdict"] == "READY_TO_MERGE"
+    coordinator._rebase_complexity_assessment_hashes.assert_not_called()
+    coordinator._run_apply.assert_awaited_once()
