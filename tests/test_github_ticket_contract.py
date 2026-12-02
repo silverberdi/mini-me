@@ -443,3 +443,126 @@ def test_merge_405_with_unobservable_readback_is_not_misreported_as_policy_denia
     assert result.outcome == ExternalOutcome.UNKNOWN
     assert result.reason_code.value == "UNOBSERVABLE"
     assert methods == ["PUT", "GET"]
+
+
+def test_environment_app_auto_resolves_installation_per_repository(monkeypatch):
+    monkeypatch.setenv("MINIME_GITHUB_APP_ID", "4650785")
+    monkeypatch.setenv("MINIME_GITHUB_INSTALLATION_ID", "154974444")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, request.headers.get("Authorization")))
+        if request.url.path == "/repos/pilopia/pilopia-api/installation":
+            assert request.headers.get("Authorization") == "Bearer app-jwt"
+            return httpx.Response(200, json={"id": 187958297})
+        if request.url.path == "/repos/silverberdi/picas-fijas/installation":
+            return httpx.Response(200, json={"id": 154974444})
+        if request.url.path == "/app/installations/187958297/access_tokens":
+            return httpx.Response(
+                201,
+                json={
+                    "token": "tok-pilopia",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "permissions": {"issues": "write", "contents": "write", "pull_requests": "write"},
+                },
+            )
+        if request.url.path == "/app/installations/154974444/access_tokens":
+            return httpx.Response(
+                201,
+                json={
+                    "token": "tok-personal",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "permissions": {"issues": "write", "contents": "write", "pull_requests": "write"},
+                },
+            )
+        if request.url.path == "/repos/pilopia/pilopia-api":
+            assert request.headers.get("Authorization") == "Bearer tok-pilopia"
+            return httpx.Response(200, json={"full_name": "Pilopia/pilopia-api", "default_branch": "main"})
+        if request.url.path == "/repos/silverberdi/picas-fijas":
+            assert request.headers.get("Authorization") == "Bearer tok-personal"
+            return httpx.Response(200, json={"full_name": "silverberdi/picas-fijas", "default_branch": "main"})
+        return httpx.Response(404)
+
+    from minime.adapters.github import GitHubAppAuth
+
+    auth = GitHubAppAuth(
+        private_key_material="dummy-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url="https://api.github.com"),
+    )
+    monkeypatch.setattr(auth, "create_jwt", lambda: "app-jwt")
+    adapter = GitHubAdapter(auth=auth)
+
+    pilopia_res = adapter.verify_repository("Pilopia/pilopia-api")
+    personal_res = adapter.verify_repository("silverberdi/picas-fijas")
+    # Second call for Pilopia should reuse cached installation ID and cached token
+    pilopia_res_2 = adapter.verify_repository("Pilopia/pilopia-api")
+
+    assert pilopia_res.outcome == ExternalOutcome.SUCCESS
+    assert personal_res.outcome == ExternalOutcome.SUCCESS
+    assert pilopia_res_2.outcome == ExternalOutcome.SUCCESS
+    assert calls.count(("GET", "/repos/pilopia/pilopia-api/installation", "Bearer app-jwt")) == 1
+    assert calls.count(("POST", "/app/installations/187958297/access_tokens", "Bearer app-jwt")) == 1
+    assert calls.count(("POST", "/app/installations/154974444/access_tokens", "Bearer app-jwt")) == 1
+
+
+def test_environment_app_fails_closed_when_not_installed_on_repo(monkeypatch):
+    monkeypatch.setenv("MINIME_GITHUB_APP_ID", "4650785")
+    monkeypatch.setenv("MINIME_GITHUB_INSTALLATION_ID", "154974444")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/otherorg/secret-repo/installation":
+            return httpx.Response(404, json={"message": "Not Found"})
+        raise AssertionError(f"Unexpected call: {request.url.path}")
+
+    from minime.adapters.github import GitHubAppAuth
+
+    auth = GitHubAppAuth(
+        private_key_material="dummy-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url="https://api.github.com"),
+    )
+    monkeypatch.setattr(auth, "create_jwt", lambda: "app-jwt")
+    adapter = GitHubAdapter(auth=auth)
+
+    res = adapter.verify_repository("OtherOrg/secret-repo")
+    assert res.outcome == ExternalOutcome.FAILURE
+    assert res.reason_code.value == "AUTH_REQUIRED"
+    assert "not installed on repository 'otherorg/secret-repo'" in (res.error_message or "")
+
+
+def test_explicit_project_app_installation_is_not_overridden(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/app/installations/999000/access_tokens":
+            return httpx.Response(201, json={"token": "tok-pinned", "expires_at": "2099-01-01T00:00:00Z"})
+        if request.url.path == "/repos/pilopia/pilopia-api":
+            assert request.headers.get("Authorization") == "Bearer tok-pinned"
+            return httpx.Response(200, json={"full_name": "Pilopia/pilopia-api"})
+        return httpx.Response(404)
+
+    from minime.adapters.github import GitHubAppAuth
+
+    auth = GitHubAppAuth(
+        app_id="12345",
+        installation_id="999000",
+        private_key_material="dummy-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url="https://api.github.com"),
+    )
+    monkeypatch.setattr(auth, "create_jwt", lambda: "app-jwt")
+    adapter = GitHubAdapter(auth=auth)
+
+    res = adapter.verify_repository("Pilopia/pilopia-api")
+    assert res.outcome == ExternalOutcome.SUCCESS
+    assert calls == ["/app/installations/999000/access_tokens", "/repos/pilopia/pilopia-api"]
+
+
+def test_for_project_connection_environment_app_binds_default_repository():
+    adapter = GitHubAdapter.for_project_connection(
+        "pilopia-api",
+        {"auth_mode": "environment_app", "repository_url": "https://github.com/Pilopia/pilopia-api.git"},
+    )
+    assert adapter._default_repository == "pilopia/pilopia-api"

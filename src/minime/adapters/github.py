@@ -85,7 +85,10 @@ class GitHubAppAuth:
         self.private_key_material = private_key_material
         self.client = client or httpx.Client(base_url=api_base_url, timeout=15.0)
         self._now = now
+        self._explicit_installation_id = installation_id is not None
         self._cached: _CachedInstallationToken | None = None
+        self._cached_by_installation: dict[str, _CachedInstallationToken] = {}
+        self._installation_by_repo: dict[str, str] = {}
         self._token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if not self._token:
             try:
@@ -99,12 +102,8 @@ class GitHubAppAuth:
     def mode(self) -> str:
         return "github_app_installation"
 
-    def _credentials(self) -> tuple[str, str, str]:
-        if (
-            not self.app_id
-            or not self.installation_id
-            or not (self.private_key_material or self.private_key_path)
-        ):
+    def _app_credentials(self) -> tuple[str, str]:
+        if not self.app_id or not (self.private_key_material or self.private_key_path):
             raise GitHubAuthorizationError("GitHub App credentials are not configured.")
         if self.private_key_material is not None:
             key = self.private_key_material
@@ -115,10 +114,16 @@ class GitHubAppAuth:
                 raise GitHubAuthorizationError("GitHub App private key is inaccessible.") from None
         if not key.strip():
             raise GitHubAuthorizationError("GitHub App private key is empty.")
-        return self.app_id, self.installation_id, key
+        return self.app_id, key
+
+    def _credentials(self) -> tuple[str, str, str]:
+        app_id, key = self._app_credentials()
+        if not self.installation_id:
+            raise GitHubAuthorizationError("GitHub App credentials are not configured.")
+        return app_id, self.installation_id, key
 
     def create_jwt(self) -> str:
-        app_id, _, private_key = self._credentials()
+        app_id, private_key = self._app_credentials()
         now = int(self._now())
         try:
             return jwt.encode(
@@ -129,17 +134,70 @@ class GitHubAppAuth:
                 "GitHub App private key is invalid for RS256 signing."
             ) from None
 
-    def get_installation_token(self) -> str:
+    def resolve_installation_id(self, repository: str) -> str:
+        """Resolve the GitHub App installation ID for a specific ``owner/repo``."""
+        repo = normalize_repository_identity(repository)
+        if not re.fullmatch(r"[^/]+/[^/]+", repo):
+            if self.installation_id:
+                return self.installation_id
+            raise GitHubAuthorizationError("GitHub App credentials are not configured.")
+        cached_id = self._installation_by_repo.get(repo)
+        if cached_id:
+            return cached_id
+        try:
+            response = self.client.get(
+                f"/repos/{repo}/installation",
+                headers={
+                    "Authorization": f"Bearer {self.create_jwt()}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            )
+        except (httpx.HTTPError, OSError):
+            raise GitHubAuthorizationError(
+                "GitHub App installation lookup was unobservable."
+            ) from None
+        if response.status_code == 404:
+            raise GitHubAuthorizationError(
+                f"GitHub App is not installed on repository '{repo}' (HTTP 404)."
+            )
+        if response.status_code != 200:
+            category = "unauthorized" if response.status_code in (401, 403) else "lookup_failed"
+            raise GitHubAuthorizationError(
+                f"GitHub App installation lookup failed ({category}, HTTP {response.status_code})."
+            )
+        try:
+            payload = response.json()
+            raw_id = payload["id"]
+            if raw_id is None or isinstance(raw_id, bool):
+                raise ValueError
+            resolved = str(raw_id).strip()
+            if not resolved:
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise GitHubAuthorizationError(
+                "GitHub App installation lookup response was invalid."
+            ) from None
+        self._installation_by_repo[repo] = resolved
+        return resolved
+
+    def get_installation_token(self, repository: str | None = None) -> str:
         now = datetime.fromtimestamp(self._now(), tz=UTC)
-        if self._cached and (self._cached.expires_at - now).total_seconds() >= 60:
-            return self._cached.value
-        if self._token and not (
-            self.app_id
-            and self.installation_id
-            and (self.private_key_material or self.private_key_path)
-        ):
+        has_app_key = bool(self.app_id and (self.private_key_material or self.private_key_path))
+        if self._token and not (has_app_key and (self.installation_id or repository)):
             return self._token
-        _, installation_id, _ = self._credentials()
+        if self._explicit_installation_id or not repository:
+            _, installation_id, _ = self._credentials()
+        else:
+            installation_id = self.resolve_installation_id(repository)
+
+        cached = self._cached_by_installation.get(installation_id)
+        if cached is None and not repository and self._cached is not None:
+            cached = self._cached
+        if cached and (cached.expires_at - now).total_seconds() >= 60:
+            self._cached = cached
+            return cached.value
+
         try:
             response = self.client.post(
                 f"/app/installations/{installation_id}/access_tokens",
@@ -172,9 +230,11 @@ class GitHubAppAuth:
             if isinstance(permissions, dict)
             else None
         )
-        self._cached = _CachedInstallationToken(
+        entry = _CachedInstallationToken(
             token, expires_at.astimezone(UTC), normalized_permissions
         )
+        self._cached_by_installation[installation_id] = entry
+        self._cached = entry
         return token
 
 
@@ -213,8 +273,15 @@ def _is_git_sha(value: Any) -> bool:
 class GitHubAdapter(GitHubAdapterInterface):
     """GitHub REST and Git adapter under the configured App installation."""
 
-    def __init__(self, token: str | None = None, *, auth: GitHubAppAuth | None = None):
+    def __init__(
+        self,
+        token: str | None = None,
+        *,
+        auth: GitHubAppAuth | None = None,
+        repository: str | None = None,
+    ):
         self.auth = auth or GitHubAppAuth(token=token)
+        self._default_repository = self._extract_repository(repository)
 
     @classmethod
     def for_project_connection(
@@ -223,7 +290,8 @@ class GitHubAdapter(GitHubAdapterInterface):
         """Bind an adapter instance to one project connection and isolated token cache."""
         auth_mode = connection.get("auth_mode")
         if auth_mode == "environment_app":
-            return cls()
+            repo_url = connection.get("repository_url")
+            return cls(repository=repo_url if isinstance(repo_url, str) else None)
         if auth_mode != "project_app":
             raise GitHubAuthorizationError(
                 "Project GitHub connection has an unsupported auth mode."
@@ -244,12 +312,30 @@ class GitHubAdapter(GitHubAdapterInterface):
         )
         return cls(auth=auth)
 
-    def _token(self) -> str:
+    @staticmethod
+    def _extract_repository(value: str | None) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        normalized = normalize_repository_identity(value)
+        return normalized if re.fullmatch(r"[^/]+/[^/]+", normalized) else None
+
+    @staticmethod
+    def _repository_from_path(path: str) -> str | None:
+        match = re.match(r"^/repos/([^/]+/[^/]+)(?:/|$)", path)
+        return match.group(1) if match else None
+
+    def _token(self, repository: str | None = None) -> str:
+        repo = self._extract_repository(repository) or self._default_repository
+        if repo:
+            try:
+                return self.auth.get_installation_token(repository=repo)
+            except TypeError:
+                return self.auth.get_installation_token()
         return self.auth.get_installation_token()
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, repository: str | None = None) -> dict[str, str]:
         return {
-            "Authorization": f"Bearer {self._token()}",
+            "Authorization": f"Bearer {self._token(repository=repository)}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         }
@@ -263,7 +349,7 @@ class GitHubAdapter(GitHubAdapterInterface):
 
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         try:
-            headers = self._headers()
+            headers = self._headers(repository=self._repository_from_path(path))
             extra_headers = kwargs.pop("headers", None)
             if isinstance(extra_headers, dict):
                 headers.update({str(key): str(value) for key, value in extra_headers.items()})
@@ -599,7 +685,7 @@ class GitHubAdapter(GitHubAdapterInterface):
                 provider_detail=identity.provider_detail,
             )
         try:
-            self._token()
+            self._token(repository=repository)
         except GitHubAuthorizationError:
             return ExternalActionResult(
                 outcome=ExternalOutcome.FAILURE,
@@ -1434,7 +1520,7 @@ class GitHubAdapter(GitHubAdapterInterface):
             return _GitAuthBundle((), (), {})
         if not remote_url.startswith(("http://", "https://")):
             raise GitHubAuthorizationError("GitHub App authorization requires an HTTPS Git remote.")
-        token = self._token()
+        token = self._token(repository=remote_url)
         encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
         basic = f"Basic {encoded}"
         header = f"http.extraHeader=Authorization: {basic}"
