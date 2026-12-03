@@ -1040,3 +1040,77 @@ async def test_code_review_escalation_operator_clarification_resumes_to_implemen
     assert "pending_corrections" in stored.stop_details
     assert len(stored.stop_details["pending_corrections"]) == 1
     assert stored.stop_details["code_review"]["round"] == 0
+
+
+def test_get_active_human_payload_ignores_stale_payload_when_gate_cleared():
+    from minime.domain.models import get_active_human_payload
+
+    run = _run(OrchestrationStage.PROPOSAL_REVIEW)
+    run.human_gate = None
+    run.stop_outcome = None
+    run.stop_details = {
+        "human_payload": {
+            "gate_id": "stale-gate",
+            "gate": "proposal_review_escalation",
+            "stage": OrchestrationStage.PROPOSAL_REVIEW.value,
+            "question": "Old question",
+            "options": [],
+        }
+    }
+
+    assert get_active_human_payload(run) is None
+
+    run.human_gate = HumanGate.NEEDS_HUMAN
+    run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
+    active = get_active_human_payload(run)
+    assert isinstance(active, dict)
+    assert active["gate_id"] == "stale-gate"
+
+
+@pytest.mark.asyncio
+async def test_proposal_correction_no_change_surfaces_actionable_options_and_escalates(
+    in_memory_uow, tmp_path
+):
+    run = _run(OrchestrationStage.PROPOSAL_REVIEW)
+    in_memory_uow.projects.save(
+        Project(
+            project_id=run.project_id,
+            display_name="Proposal no-change test",
+            repository="org/test-repo",
+        )
+    )
+    in_memory_uow.orchestration_runs.save(run)
+    coordinator = _coordinator(in_memory_uow)
+    coordinator._review_round = MagicMock(return_value=(0, 2))
+    coordinator._compute_proposal_artifacts_hashes = MagicMock(
+        return_value={"proposal.md": "same-hash", "design.md": "same-hash"}
+    )
+    coordinator._run_native_boolean_stage = AsyncMock(return_value=True)
+
+    findings = [
+        {
+            "severity": "MAJOR",
+            "location": "design.md (Decisión 4)",
+            "violated_requirement": "El esquema de A3 no incluye group_id.",
+            "expected_correction": "Bloquear fail-closed el contexto grupal hasta A8.",
+        }
+    ]
+    result = await coordinator._route_proposal_changes_required(
+        uow=in_memory_uow,
+        project_id=run.project_id,
+        run=run,
+        result={
+            "summary": "Falta definir bloqueo fail-closed.",
+            "findings": findings,
+            "artifact_hashes": {"proposal.md": "same-hash", "design.md": "same-hash"},
+        },
+        worktree_path=tmp_path,
+        thinker_provider="codex",
+        change_name=run.change_name,
+    )
+
+    assert result.status == "HUMAN_REQUIRED"
+    assert result.human_payload["gate"] == "proposal_correction_no_change"
+    assert len(result.human_payload["options"]) >= 1
+    assert result.human_payload["options_source"] == "system_generated"
+    assert run.stop_details.get("proposal_review_escalated") is True

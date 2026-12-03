@@ -600,7 +600,7 @@ export class TrabajoActualComponent {
       return false;
     }
     const gate = run.human_gate || run.status;
-    return gate === 'HUMAN_REQUIRED' || gate === 'NEEDS_HUMAN' || !!run.stop_details?.['human_payload'];
+    return gate === 'HUMAN_REQUIRED' || gate === 'NEEDS_HUMAN';
   }
 
   private humanGateIdentity(run: any): string {
