@@ -684,6 +684,75 @@ def request_cancel_cmd(
         typer.echo(f"Run {run_id} cancelled. Workspace cleanup: {result['workspace_cleanup']}.")
 
 
+def _resolve_watchdog_worktree_path(uow: Any, active_run: Any) -> str | None:
+    """Resolve an existing worktree or managed repo path for F3 and legacy runs."""
+    owner_repo = getattr(uow, "orchestration_worktree_ownerships", None)
+    if owner_repo is not None:
+        if getattr(active_run, "active_job_id", None):
+            owner = owner_repo.get_by_job_id(active_run.active_job_id)
+            if owner and owner.canonical_worktree_path and Path(owner.canonical_worktree_path).is_dir():
+                return str(owner.canonical_worktree_path)
+        list_by_project = getattr(owner_repo, "list_by_project", None)
+        if callable(list_by_project):
+            for owner in list_by_project(active_run.project_id):
+                if (
+                    getattr(owner, "run_id", None) == active_run.run_id
+                    and getattr(owner, "canonical_worktree_path", None)
+                    and Path(owner.canonical_worktree_path).is_dir()
+                ):
+                    return str(owner.canonical_worktree_path)
+    bindings_repo = getattr(uow, "project_managed_repository_bindings", None)
+    if bindings_repo is not None and callable(getattr(bindings_repo, "get_by_project_id", None)):
+        binding = bindings_repo.get_by_project_id(active_run.project_id)
+        root = getattr(binding, "managed_repository_root", None) if binding else None
+        if root and Path(root).is_dir():
+            return str(root)
+    return None
+
+
+def _pause_run_for_structural_improvement(
+    uow: Any,
+    active_run: Any,
+    observation: dict[str, Any],
+    structured: dict[str, Any],
+) -> None:
+    """Stop retrying a non-runtime blocker, record RCA in Mejora Continua, and notify operator."""
+    from uuid import uuid4
+    from minime.domain.enums import HumanGate, OrchestrationStopOutcome
+
+    notice = str(structured.get("human_notice") or "").strip() or (
+        "El Watchdog determinó que este bloqueo no puede resolverse en runtime y requiere un ajuste "
+        "a otro nivel (código, skill o infraestructura). El diagnóstico y la solución óptima quedaron "
+        "registrados en Mejora Continua."
+    )
+    details = dict(active_run.stop_details or {})
+    details["structural_improvement_recorded"] = {
+        "diagnosis_id": observation.get("id"),
+        "classification": "structural_improvement_required",
+        "what_is_happening": structured.get("what_is_happening"),
+        "why_it_is_happening": structured.get("why_it_is_happening"),
+        "optimal_solution": structured.get("optimal_solution"),
+        "recorded_at": utc_now().isoformat(),
+    }
+    stage_val = getattr(active_run.current_stage, "value", active_run.current_stage)
+    details["human_payload"] = {
+        "gate_id": str(uuid4()),
+        "gate": "structural_improvement_required",
+        "stage": stage_val,
+        "run_id": active_run.run_id,
+        "question": notice,
+        "question_es": notice,
+        "description": observation.get("improvement_suggestion") or notice,
+        "options": [],
+        "options_es": [],
+    }
+    active_run.stop_details = details
+    active_run.human_gate = HumanGate.NEEDS_HUMAN
+    active_run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
+    active_run.stop_reason = notice
+    uow.orchestration_runs.save(active_run)
+
+
 @scheduler_app.command("run")
 def scheduler_run_cmd(
     poll_interval: int = typer.Option(30, "--interval", "-i", help="Poll interval in seconds"),
@@ -800,11 +869,7 @@ def scheduler_run_cmd(
                                 observation = gate_observation
                             watchdog_observation = observation
                             if observation and observation.get("trigger") == "proposal_feasibility_human_gate":
-                                owner_repo = getattr(uow, "orchestration_worktree_ownerships", None)
-                                owner = (
-                                    owner_repo.get_by_job_id(active_run.active_job_id)
-                                    if owner_repo and active_run.active_job_id else None
-                                )
+                                worktree_for_wd = _resolve_watchdog_worktree_path(uow, active_run)
                                 gate_identity = hashlib.sha256(json.dumps({
                                     "run_id": active_run.run_id,
                                     "stage": active_run.current_stage.value,
@@ -812,8 +877,7 @@ def scheduler_run_cmd(
                                 }, sort_keys=True).encode()).hexdigest()[:40]
                                 attempt_key = f"sre-unblocker:gate-attempt:{gate_identity}"
                                 if (
-                                    owner
-                                    and Path(owner.canonical_worktree_path).is_dir()
+                                    worktree_for_wd
                                     and settings.get("provider_id")
                                     and not stage_events_repo.get_by_transition_key(attempt_key)
                                 ):
@@ -833,7 +897,7 @@ def scheduler_run_cmd(
                                     observation = asyncio.run(
                                         watchdog_service.add_semantic_diagnosis(
                                             observation, settings,
-                                            worktree_path=owner.canonical_worktree_path,
+                                            worktree_path=worktree_for_wd,
                                             human_payload=gate_payload,
                                         )
                                     )
@@ -876,16 +940,12 @@ def scheduler_run_cmd(
                             elif observation and not watchdog_service.has_persisted_event(
                                 watchdog_repo, observation
                             ):
-                                owner_repo = getattr(uow, "orchestration_worktree_ownerships", None)
-                                owner = (
-                                    owner_repo.get_by_job_id(active_run.active_job_id)
-                                    if owner_repo and active_run.active_job_id else None
-                                )
+                                worktree_for_wd = _resolve_watchdog_worktree_path(uow, active_run)
                                 observation = asyncio.run(
                                     WatchdogObservationService().add_semantic_diagnosis(
                                         observation,
                                         settings,
-                                        worktree_path=(owner.canonical_worktree_path if owner else None),
+                                        worktree_path=worktree_for_wd,
                                     )
                                 )
                                 if observation.get("evidence", {}).get("semantic_model_status") in {
@@ -906,10 +966,19 @@ def scheduler_run_cmd(
                                         },
                                     )
                                     observation["evidence"]["sre_intervention_transition_key"] = attempt_key
-                                    if not watchdog_service.has_prior_sre_pattern(
+                                    structured = observation.get("evidence", {}).get("semantic_structured")
+                                    is_structural = (
+                                        isinstance(structured, dict)
+                                        and structured.get("classification") == "structural_improvement_required"
+                                    )
+                                    if not is_structural and not watchdog_service.has_prior_sre_pattern(
                                         watchdog_repo, observation
                                     ):
                                         observation["improvement_suggestion"] = None
+                                    if is_structural:
+                                        _pause_run_for_structural_improvement(
+                                            uow, active_run, observation, structured
+                                        )
                                 watchdog_repo.save_diagnosis(observation)
                                 uow.commit()
 

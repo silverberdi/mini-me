@@ -503,10 +503,21 @@ class WatchdogObservationService:
                 "Usa la skill canónica minime-sre-unblocker disponible en este worktree para diagnosticar "
                 "este bloqueo. La skill limita las acciones a playbooks probados y preserva las decisiones "
                 "humanas. En esta invocación eres diagnóstico: no respondas gates, no cambies archivos ni "
-                "reintentes operaciones. Devuelve causa, playbook aplicable (A, B, C o ninguno), evidencia "
-                "concreta, acción segura recomendada y cualquier incertidumbre. Si la evidencia no basta, "
-                "dilo explícitamente. La pregunta y opciones originales se incluyen como evidencia; no las "
-                "parafrasees ni sustituyas.\n"
+                "reintentes operaciones. Clasifica el bloqueo en una de estas tres vías: "
+                "'runtime_remediation', 'human_decision_required' o 'structural_improvement_required'. "
+                "Si no puede resolverse en runtime ('structural_improvement_required'), analiza qué está pasando, "
+                "por qué está pasando y cuál es la solución óptima a nivel de código, skill o infraestructura para "
+                "registrarlo en Mejora Continua. La pregunta y opciones originales se incluyen como evidencia; "
+                "no las parafrasees ni sustituyas.\n"
+                "Responde en español con un único bloque JSON válido:\n"
+                '{"classification":"runtime_remediation|human_decision_required|structural_improvement_required",'
+                '"playbook":"A|B|C|none",'
+                '"what_is_happening":"...",'
+                '"why_it_is_happening":"...",'
+                '"optimal_solution":"...",'
+                '"recommended_action":"...",'
+                '"human_notice":"...",'
+                '"suggested_options":[]}\n'
                 + json.dumps(
                     {
                         "project_id": observation["project_id"],
@@ -537,9 +548,16 @@ class WatchdogObservationService:
                 and result.final_response
             ):
                 answer = redact_secrets(result.final_response).strip()[:4000]
+                structured = self._parse_semantic_diagnosis(answer)
                 observation["evidence"]["semantic_model_status"] = "COMPLETED"
                 observation["evidence"]["semantic_analysis"] = answer
-                observation["improvement_suggestion"] = answer
+                if structured is not None:
+                    observation["evidence"]["semantic_structured"] = structured
+                    observation["improvement_suggestion"] = self._format_improvement_suggestion(
+                        structured, fallback=answer
+                    )
+                else:
+                    observation["improvement_suggestion"] = answer
             else:
                 observation["evidence"]["semantic_model_status"] = "UNAVAILABLE"
                 observation["evidence"].update({
@@ -558,6 +576,52 @@ class WatchdogObservationService:
             observation["evidence"]["semantic_model_status"] = "UNAVAILABLE"
             observation["evidence"]["semantic_model_error"] = redact_secrets(type(exc).__name__)
         return observation
+
+    @staticmethod
+    def _parse_semantic_diagnosis(raw_text: str) -> dict[str, Any] | None:
+        """Extract structured RCA fields if the model returned JSON, else None."""
+        text = (raw_text or "").strip()
+        if not text:
+            return None
+        candidates = [text]
+        if "```" in text:
+            for block in text.split("```"):
+                cleaned = block.strip()
+                if cleaned.startswith("json"):
+                    cleaned = cleaned[4:].strip()
+                if cleaned.startswith("{"):
+                    candidates.insert(0, cleaned)
+        for candidate in candidates:
+            start = candidate.find("{")
+            end = candidate.rfind("}")
+            if start == -1 or end <= start:
+                continue
+            try:
+                parsed = json.loads(candidate[start : end + 1])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("classification") in {
+                "runtime_remediation",
+                "human_decision_required",
+                "structural_improvement_required",
+            }:
+                return parsed
+        return None
+
+    @staticmethod
+    def _format_improvement_suggestion(structured: dict[str, Any], *, fallback: str) -> str:
+        """Format RCA fields for Mejora Continua without losing key context."""
+        parts: list[str] = []
+        what = str(structured.get("what_is_happening") or "").strip()
+        why = str(structured.get("why_it_is_happening") or "").strip()
+        solution = str(structured.get("optimal_solution") or "").strip()
+        if what:
+            parts.append(f"Qué está pasando: {what}")
+        if why:
+            parts.append(f"Por qué está pasando: {why}")
+        if solution:
+            parts.append(f"Solución óptima: {solution}")
+        return ("\n\n".join(parts) if parts else fallback)[:4000]
 
     @staticmethod
     def _observation(
