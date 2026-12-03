@@ -466,3 +466,97 @@ def test_create_mechanical_recovery_action_attempt_bounds_exhaustion():
     assert run.stop_details.get("retry_exhausted") is True
     assert observation["status"] == "HUMAN_REQUIRED"
     assert observation["action_result"]["status"] == "EXHAUSTED"
+
+
+@pytest.mark.asyncio
+async def test_add_semantic_diagnosis_parses_structural_rca_for_mejora_continua(
+    monkeypatch, tmp_path
+):
+    from minime.config import CliInvocationProfile
+    import minime.config as config_module
+    import minime.services.agent_runner as agent_runner_module
+
+    run = _run(updated_at=datetime.now(UTC) - timedelta(minutes=6))
+    observation = WatchdogObservationService().observe(run, [], threshold_minutes=5)
+    assert observation is not None
+
+    monkeypatch.setattr(
+        config_module,
+        "resolve_cli_invocation",
+        lambda *_args, **_kwargs: CliInvocationProfile(
+            provider="codex", role="thinking", executable="codex", args=("exec", "-"),
+            prompt_transport="stdin",
+        ),
+    )
+
+    class StructuralRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def run(self, **_kwargs):
+            return SimpleNamespace(
+                exit_code=0,
+                final_response_status="COMPLETE",
+                final_response=(
+                    '```json\n'
+                    '{"classification":"structural_improvement_required",'
+                    '"playbook":"none",'
+                    '"what_is_happening":"Falta utc_now en cli.main",'
+                    '"why_it_is_happening":"No se importó utc_now desde minime.domain.models",'
+                    '"optimal_solution":"Importar utc_now y cubrir con test de recuperación",'
+                    '"recommended_action":"pause_and_record",'
+                    '"human_notice":"Requiere ajuste en código; registrado en Mejora Continua.",'
+                    '"suggested_options":[]}\n'
+                    '```'
+                ),
+            )
+
+    monkeypatch.setattr(agent_runner_module, "CliAgentRunner", StructuralRunner)
+    result = await WatchdogObservationService().add_semantic_diagnosis(
+        observation,
+        {"provider_id": "provider", "harness_id": "codex", "canonical_model_id": "model"},
+        worktree_path=tmp_path,
+    )
+
+    assert result["evidence"]["semantic_model_status"] == "COMPLETED"
+    assert result["evidence"]["semantic_structured"]["classification"] == "structural_improvement_required"
+    assert "Qué está pasando: Falta utc_now en cli.main" in result["improvement_suggestion"]
+    assert "Por qué está pasando: No se importó utc_now" in result["improvement_suggestion"]
+    assert "Solución óptima: Importar utc_now" in result["improvement_suggestion"]
+
+
+def test_resolve_watchdog_worktree_path_and_structural_pause(tmp_path):
+    from minime.cli.main import _pause_run_for_structural_improvement, _resolve_watchdog_worktree_path
+    from minime.domain.enums import HumanGate, OrchestrationStopOutcome
+
+    wt_dir = tmp_path / "wt"
+    wt_dir.mkdir()
+    run = _run(updated_at=datetime.now(UTC))
+    run.active_job_id = None
+
+    uow = SimpleNamespace(
+        orchestration_worktree_ownerships=SimpleNamespace(
+            get_by_job_id=lambda _jid: None,
+            list_by_project=lambda _pid: [
+                SimpleNamespace(run_id=run.run_id, canonical_worktree_path=str(wt_dir))
+            ],
+        ),
+        project_managed_repository_bindings=SimpleNamespace(get_by_project_id=lambda _pid: None),
+        orchestration_runs=SimpleNamespace(save=lambda _r: None),
+    )
+    assert _resolve_watchdog_worktree_path(uow, run) == str(wt_dir)
+
+    obs = {"id": "diag-struct-1", "improvement_suggestion": "RCA completo"}
+    structured = {
+        "classification": "structural_improvement_required",
+        "what_is_happening": "Fallo estructural",
+        "why_it_is_happening": "Causa raíz",
+        "optimal_solution": "Fix en orquestador",
+        "human_notice": "No resoluble en runtime; registrado en Mejora Continua.",
+    }
+    _pause_run_for_structural_improvement(uow, run, obs, structured)
+    assert run.human_gate == HumanGate.NEEDS_HUMAN
+    assert run.stop_outcome == OrchestrationStopOutcome.NEEDS_HUMAN
+    assert run.stop_reason == "No resoluble en runtime; registrado en Mejora Continua."
+    assert run.stop_details["structural_improvement_recorded"]["diagnosis_id"] == "diag-struct-1"
+    assert run.stop_details["human_payload"]["gate"] == "structural_improvement_required"

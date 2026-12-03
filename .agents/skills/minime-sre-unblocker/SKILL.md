@@ -30,4 +30,14 @@ Delegate to existing managed-worktree lock recovery only after process absence i
 
 ## Output
 
-Return the observed blocker, source evidence, playbook ID, action requested, actual result, and remaining uncertainty. When escalating, retain the full original gate payload and add this output in a separate diagnostic field. Do not claim recovery until canonical orchestration records the resulting state transition.
+Classify every diagnosis into exactly one `classification`:
+
+1. `runtime_remediation`: blocker is safely resolvable in runtime through an existing deterministic `mini me` recovery authority (e.g. `mechanical_retry`, `clear_stale_worktree_lock`, `refresh_mcp_oauth`).
+2. `human_decision_required`: blocker requires a business, product-scope, credential, or irreversible human decision. Preserve the original question/options unchanged and attach concrete `suggested_options` + technical context.
+3. `structural_improvement_required`: blocker cannot be resolved safely in runtime because it stems from a code bug, missing sandbox/host capability, or recurring orchestration/workflow gap. Always document:
+   - **Qué está pasando** (`what_is_happening`)
+   - **Por qué está pasando** (`why_it_is_happening`)
+   - **Solución óptima** (`optimal_solution`)
+   so it is persisted into Mejora Continua and the Run pauses cleanly with an explicit operator notice instead of looping.
+
+Return the observed blocker, source evidence, playbook ID, classification, action requested, actual result, and remaining uncertainty. When escalating, retain the full original gate payload and add this output in a separate diagnostic field. Do not claim recovery until canonical orchestration records the resulting state transition.
