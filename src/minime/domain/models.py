@@ -1137,12 +1137,16 @@ def get_active_human_payload(run: Any) -> dict[str, Any] | None:
     if not isinstance(stop_details, dict):
         return None
 
-    # 1. Primary active human_payload
-    human_payload = stop_details.get("human_payload")
-    if isinstance(human_payload, dict) and human_payload:
-        stage = human_payload.get("stage")
-        if not stage or stage == current_stage:
-            return dict(human_payload)
+    human_gate_raw = getattr(run, "human_gate", None) if not isinstance(run, dict) else run.get("human_gate")
+    human_gate = getattr(human_gate_raw, "value", human_gate_raw)
+
+    # 1. Primary active human_payload (only when the Run is actively gated)
+    if human_gate == "NEEDS_HUMAN" or stop_outcome == "NEEDS_HUMAN":
+        human_payload = stop_details.get("human_payload")
+        if isinstance(human_payload, dict) and human_payload:
+            stage = human_payload.get("stage")
+            if not stage or stage == current_stage:
+                return dict(human_payload)
 
     # 2. Explore checkpoint
     if current_stage == "EXPLORING":

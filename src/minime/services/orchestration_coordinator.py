@@ -123,6 +123,7 @@ _REVIEW_VERDICT_SCHEMA_HINT = (
     "- Usa CHANGES_REQUIRED con al menos un hallazgo concreto si detectas defectos sustantivos (severidad: BLOCKER, MAJOR o MINOR).\n"
     "- REQUISITO OBLIGATORIO DE IDIOMA: Todo texto de 'summary', 'violated_requirement' y "
     "'expected_correction' debe estar redactado obligatoriamente en español simple, claro y conciso. NO uses inglés.\n"
+    "- En 'expected_correction', indica UNA corrección concreta, unívoca y accionable (cuando existan alternativas, elige la opción más conservadora dentro del alcance autorizado, por ejemplo bloqueo fail-closed, en lugar de dejar opciones abiertas como 'haz A o haz B').\n"
     "- Si deseas incluir notas o análisis complementario, hazlo ÚNICAMENTE DESPUÉS del bloque JSON."
 )
 
@@ -7778,25 +7779,20 @@ class NativeOrchestrationCoordinator:
                     "El mismo Run reanudará Propose y la propuesta deberá pasar otra revisión "
                     "independiente; tu respuesta no la aprueba."
                 )
-                native_options = result.get("options") or []
-                review_options = list(native_options) if isinstance(native_options, (list, tuple)) else []
-                correction_option = self._proposal_review_correction_option(findings)
-                if correction_option:
-                    review_options.append(correction_option)
-                if native_options and correction_option:
-                    options_source = "mixed"
-                elif native_options:
-                    options_source = "native"
-                elif correction_option:
-                    options_source = "system_generated"
-                else:
-                    options_source = "free_text"
+                review_options, options_es, options_source = self._build_proposal_review_gate_options(
+                    result, findings
+                )
             else:
                 reason = (
                     self._review_pause_message("proposal", result)
                     + " No se recibieron hallazgos accionables."
                 )
                 review_options = result.get("options") or ()
+                options_es = (
+                    list(result.get("options_es") or ())
+                    if len(result.get("options_es") or ()) == len(review_options)
+                    else []
+                )
                 options_source = "native" if result.get("options") else "free_text"
             details = dict(run.stop_details or {})
             details["proposal_review_escalated"] = True
@@ -7808,12 +7804,7 @@ class NativeOrchestrationCoordinator:
                 question=reason,
                 options=review_options,
                 question_es=reason,
-                options_es=(
-                    list(result.get("options_es") or ())
-                    + ([str(correction_option.get("label") or correction_option)] if findings and correction_option else [])
-                    if len(result.get("options_es") or ()) == len(native_options if findings else review_options)
-                    else []
-                ),
+                options_es=options_es,
                 payload={
                     "review_findings": findings,
                     "reviewer_summary": result.get("summary") or "",
@@ -7889,9 +7880,25 @@ class NativeOrchestrationCoordinator:
             )
         if new_hashes == old_hashes:
             reason = "Proposal correction produced no artifact change; human decision required."
+            review_options, options_es, options_source = self._build_proposal_review_gate_options(
+                result, findings
+            )
+            details = dict(run.stop_details or {})
+            details["proposal_review_escalated"] = True
+            run.stop_details = details
             payload = self._record_current_human_gate(
-                uow, run, gate="proposal_correction_no_change", question=reason,
-                payload={"proposal_findings": findings, "correction_status": "no_change"},
+                uow,
+                run,
+                gate="proposal_correction_no_change",
+                question=reason,
+                options=review_options,
+                question_es=reason,
+                options_es=options_es,
+                payload={
+                    "proposal_findings": findings,
+                    "correction_status": "no_change",
+                    "options_source": options_source,
+                },
             )
             return OrchestrationCoordinationResult(
                 status="HUMAN_REQUIRED",
@@ -7911,6 +7918,32 @@ class NativeOrchestrationCoordinator:
                 "native OpenSpec correction completed and a second independent review is pending."
             ),
         )
+
+    def _build_proposal_review_gate_options(
+        self, result: dict[str, Any], findings: Any
+    ) -> tuple[list[Any], list[str], str]:
+        """Build actionable operator options for proposal review escalations and no-change gates."""
+        native_options = result.get("options") or []
+        review_options = list(native_options) if isinstance(native_options, (list, tuple)) else []
+        correction_option = self._proposal_review_correction_option(findings)
+        if correction_option:
+            review_options.append(correction_option)
+        if native_options and correction_option:
+            options_source = "mixed"
+        elif native_options:
+            options_source = "native"
+        elif correction_option:
+            options_source = "system_generated"
+        else:
+            options_source = "free_text"
+        native_es = result.get("options_es") or ()
+        if len(native_es) == len(native_options):
+            options_es = list(native_es) + (
+                [str(correction_option.get("label") or correction_option)] if correction_option else []
+            )
+        else:
+            options_es = []
+        return review_options, options_es, options_source
 
     @staticmethod
     def _proposal_review_correction_option(findings: Any) -> dict[str, str] | None:
