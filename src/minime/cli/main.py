@@ -15,7 +15,7 @@ import uvicorn
 from minime.config import discover_and_load_env_file, load_config
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.db.session import db_manager
-from minime.domain.models import ProjectConfigurationInput, ProjectConfigurationPatch
+from minime.domain.models import ProjectConfigurationInput, ProjectConfigurationPatch, utc_now
 from minime.logging import configure_logging
 from minime.services.budget_service import BudgetService
 from minime.services.context_discovery_service import ContextDiscoveryService
