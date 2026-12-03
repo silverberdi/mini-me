@@ -1114,3 +1114,54 @@ async def test_proposal_correction_no_change_surfaces_actionable_options_and_esc
     assert len(result.human_payload["options"]) >= 1
     assert result.human_payload["options_source"] == "system_generated"
     assert run.stop_details.get("proposal_review_escalated") is True
+
+
+@pytest.mark.asyncio
+async def test_proposal_correction_passes_allow_human_resume_and_failed_gate_has_options(
+    in_memory_uow, tmp_path
+):
+    run = _run(OrchestrationStage.PROPOSAL_REVIEW)
+    in_memory_uow.projects.save(
+        Project(
+            project_id=run.project_id,
+            display_name="Proposal failed correction test",
+            repository="org/test-repo",
+        )
+    )
+    in_memory_uow.orchestration_runs.save(run)
+    coordinator = _coordinator(in_memory_uow)
+    coordinator._review_round = MagicMock(return_value=(0, 2))
+    coordinator._compute_proposal_artifacts_hashes = MagicMock(
+        return_value={"proposal.md": "same-hash", "design.md": "same-hash"}
+    )
+    coordinator._run_native_boolean_stage = AsyncMock(return_value=False)
+
+    findings = [
+        {
+            "severity": "MAJOR",
+            "location": "design.md (Decisión 4)",
+            "violated_requirement": "El esquema de A3 no incluye group_id.",
+            "expected_correction": "Bloquear fail-closed el contexto grupal hasta A8.",
+        }
+    ]
+    result = await coordinator._route_proposal_changes_required(
+        uow=in_memory_uow,
+        project_id=run.project_id,
+        run=run,
+        result={
+            "summary": "Falta definir bloqueo fail-closed.",
+            "findings": findings,
+            "artifact_hashes": {"proposal.md": "same-hash", "design.md": "same-hash"},
+        },
+        worktree_path=tmp_path,
+        thinker_provider="codex",
+        change_name=run.change_name,
+    )
+
+    _, kwargs = coordinator._run_native_boolean_stage.call_args
+    assert kwargs.get("allow_human_resume") is True
+    assert result.status == "HUMAN_REQUIRED"
+    assert result.human_payload["gate"] == "proposal_correction_failed"
+    assert len(result.human_payload["options"]) >= 1
+    assert result.human_payload["options_source"] == "system_generated"
+    assert run.stop_details.get("proposal_review_escalated") is True

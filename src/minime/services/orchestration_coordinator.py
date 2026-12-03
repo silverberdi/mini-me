@@ -2406,10 +2406,13 @@ class NativeOrchestrationCoordinator:
         worktree_path: Path,
         stage: str,
         dispatch: Any,
+        *,
+        allow_human_resume: bool = False,
     ) -> bool:
         """Guard a native workflow whose existing caller consumes a boolean result."""
         invocation = await self._begin_stage_invocation(
             uow, run, worktree_path, stage,
+            allow_human_resume=allow_human_resume,
         )
         if invocation is None:
             return False
@@ -7845,6 +7848,7 @@ class NativeOrchestrationCoordinator:
                 project_id=project_id,
                 process_start_observer=observer,
             ),
+            allow_human_resume=True,
         )
         new_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
         old_hashes = result.get("artifact_hashes") or {}
@@ -7867,9 +7871,25 @@ class NativeOrchestrationCoordinator:
 
         if not correction_ok:
             reason = "Native OpenSpec update failed after independent proposal findings; human decision required."
+            review_options, options_es, options_source = self._build_proposal_review_gate_options(
+                result, findings
+            )
+            details = dict(run.stop_details or {})
+            details["proposal_review_escalated"] = True
+            run.stop_details = details
             payload = self._record_current_human_gate(
-                uow, run, gate="proposal_correction_failed", question=reason,
-                payload={"proposal_findings": findings, "correction_status": "failed"},
+                uow,
+                run,
+                gate="proposal_correction_failed",
+                question=reason,
+                options=review_options,
+                question_es=reason,
+                options_es=options_es,
+                payload={
+                    "proposal_findings": findings,
+                    "correction_status": "failed",
+                    "options_source": options_source,
+                },
             )
             return OrchestrationCoordinationResult(
                 status="HUMAN_REQUIRED",
