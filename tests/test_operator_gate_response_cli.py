@@ -44,7 +44,8 @@ def active_gated_run(run_id="run-1"):
         change_name="change-1",
         is_active=True,
         current_stage=OrchestrationStage.VALIDATING,
-        stop_outcome=None,
+        human_gate="NEEDS_HUMAN",
+        stop_outcome="NEEDS_HUMAN",
         stop_details={
             "human_payload": {
                 "gate_id": "gate-1",
