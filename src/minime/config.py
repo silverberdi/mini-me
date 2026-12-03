@@ -220,7 +220,7 @@ class SchedulerConfig(BaseModel):
     max_global_jobs: int = 1
     mode: str = "DISABLED"
     one_active_implementation_per_project: bool = True
-    max_review_rounds: int = 2
+    max_review_rounds: int = 3
 
 
 class ProbeConfig(BaseModel):

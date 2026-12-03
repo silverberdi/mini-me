@@ -4777,6 +4777,7 @@ class NativeOrchestrationCoordinator:
                 findings = list(verify_outcome.findings)
                 if findings:
                     details = dict(active_run.stop_details or {})
+                    details.pop("code_review", None)
                     details["pending_corrections"] = findings
                     active_run.stop_details = details
                     if hasattr(uow, "orchestration_runs"):
@@ -5897,14 +5898,14 @@ class NativeOrchestrationCoordinator:
         review_state = details.get(review_key)
         if isinstance(review_state, dict) and isinstance(review_state.get("round"), int):
             round_num = review_state["round"]
-        max_rounds = 2
+        max_rounds = 3
         if hasattr(uow, "projects"):
             proj = uow.projects.get_by_id(project_id)
             policy = getattr(proj, "execution_policy", {}) or {}
             if isinstance(policy, dict):
                 candidate = policy.get("max_review_rounds")
                 if isinstance(candidate, int) and candidate >= 1:
-                    max_rounds = min(candidate, 3)
+                    max_rounds = min(candidate, 5)
         return round_num, max_rounds
 
     def _apply_attempts(self, run: OrchestrationRun) -> int:
