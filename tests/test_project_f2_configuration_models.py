@@ -189,7 +189,7 @@ def test_project_execution_policy_contains_only_review_and_correction_limits():
     from minime.domain.models import ProjectExecutionPolicy
 
     defaults = ProjectExecutionPolicy()
-    assert defaults.max_review_rounds == 2
+    assert defaults.max_review_rounds == 3
     assert defaults.max_correction_attempts == 1
     with pytest.raises(ValidationError):
         ProjectExecutionPolicy(max_correction_attempts=100)

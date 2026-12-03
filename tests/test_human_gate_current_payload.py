@@ -329,6 +329,46 @@ def test_code_review_escalation_replaces_and_persists_payload(in_memory_uow):
     assert stored.human_gate == HumanGate.NEEDS_HUMAN
 
 
+def test_code_review_escalation_with_findings_surfaces_options_and_findings(in_memory_uow):
+    run = _run(
+        OrchestrationStage.CODE_REVIEW,
+        details={
+            "issue_number": 7,
+            "issue_title": "Boxio",
+            "code_review": {"round": 1},
+        },
+    )
+    in_memory_uow.orchestration_runs.save(run)
+    in_memory_uow.projects.save(
+        Project(
+            project_id=run.project_id,
+            display_name="Code review findings test",
+            repository="org/code-review-test",
+            execution_policy={"max_review_rounds": 1},
+        )
+    )
+
+    findings = [
+        {
+            "severity": "MAJOR",
+            "location": "src/boxio/routes.ts",
+            "violated_requirement": "Falta validar invitationCode.",
+            "expected_correction": "Exigir coincidencia exacta con room.invitationCode y devolver 404.",
+        }
+    ]
+    result = _coordinator(in_memory_uow)._route_changes_required(
+        in_memory_uow,
+        run.project_id,
+        run,
+        {"status": "changes_required", "summary": "Revisión completa.", "findings": findings},
+    )
+
+    assert result.human_payload["gate"] == "code_review_escalation"
+    assert result.human_payload["review_findings"] == findings
+    assert len(result.human_payload["options"]) >= 1
+    assert result.human_payload["options_source"] == "system_generated"
+
+
 @pytest.mark.parametrize(
     ("gate", "question"),
     [
