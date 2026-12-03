@@ -6265,26 +6265,36 @@ class NativeOrchestrationCoordinator:
                     "dispatching corrections to the implementer automatically."
                 ),
             )
+        if findings:
+            review_options, options_es, options_source = self._build_proposal_review_gate_options(
+                result, findings
+            )
+            reason_en = self._review_pause_message("code", result)
+            reason_es = reason_en
+        else:
+            review_options = result.get("options") or ()
+            options_es = result.get("options_es") or ()
+            options_source = "native" if result.get("options") else "free_text"
+            reason_en = self._review_pause_message("code", result) + " No actionable findings were returned."
+            reason_es = self._review_pause_message("code", result) + " No se recibieron hallazgos accionables."
         return OrchestrationCoordinationResult(
             status="PAUSED",
             run_id=run.run_id,
             current_stage=OrchestrationStage.CODE_REVIEW,
-            message=self._review_pause_message("code", result)
-            + ("" if findings else " No actionable findings were returned."),
+            message=reason_en,
             human_payload=self._record_current_human_gate(
                 uow,
                 run,
                 gate="code_review_escalation",
-                question=(
-                    self._review_pause_message("code", result)
-                    + ("" if findings else " No actionable findings were returned.")
-                ),
-                options=result.get("options") or (),
-                question_es=(
-                    self._review_pause_message("code", result)
-                    + ("" if findings else " No se recibieron hallazgos accionables.")
-                ),
-                options_es=result.get("options_es") or (),
+                question=reason_en,
+                options=review_options,
+                question_es=reason_es,
+                options_es=options_es,
+                payload={
+                    "review_findings": findings,
+                    "reviewer_summary": result.get("summary") or "",
+                    "options_source": options_source,
+                },
             ),
         )
 
