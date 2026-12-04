@@ -1,6 +1,5 @@
 import { Component, OnInit, effect } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { FormsModule } from '@angular/forms';
 import { RouterModule, Router } from '@angular/router';
 import { SwUpdate } from '@angular/service-worker';
 import { AuthService } from './core/auth.service';
@@ -11,7 +10,7 @@ import { VersionService } from './core/version.service';
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, RouterModule, FormsModule],
+  imports: [CommonModule, RouterModule],
   template: `
     <div *ngIf="updateAvailable" class="flex flex-col gap-3 border-b border-sky-400/30 bg-sky-500/10 px-4 py-3 text-sky-100 sm:flex-row sm:items-center sm:justify-center" role="status" aria-live="polite">
       <span class="text-sm">Hay una nueva versión de mini me disponible.</span>
@@ -51,35 +50,10 @@ import { VersionService } from './core/version.service';
           <span class="w-8 h-8 rounded-lg bg-sky-500/20 border border-sky-500/30 flex items-center justify-center text-lg">🤖</span>
           <span>mini me</span>
         </a>
-
-        <!-- Project Selector Dropdown -->
-        <div class="hidden sm:flex items-center gap-2">
-          <label for="projectSelector" class="text-xs text-slate-400 font-medium">Proyecto:</label>
-          <select id="projectSelector"
-                  [ngModel]="refresh.activeProject().project_id || ''"
-                  (ngModelChange)="onProjectChange($event)"
-                  class="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-sky-500">
-            <option *ngFor="let p of refresh.projects()"
-                    [value]="p.project_id"
-                    [selected]="p.project_id === (refresh.activeProject().project_id || '')">
-              {{ p.project_id }}{{ p.status && p.status !== 'ACTIVE' ? ' (' + p.status + ')' : '' }}
-            </option>
-          </select>
-        </div>
       </div>
 
       <!-- Controls & Session -->
       <div class="flex items-center gap-2 sm:gap-3">
-        <!-- Project Progress Bar in Top Bar -->
-        <div class="hidden md:flex items-center gap-3 px-3 py-1.5 rounded-xl bg-slate-800/60 border border-slate-700/50">
-          <span class="text-xs text-slate-400 font-medium">Avance:</span>
-          <div class="w-28 bg-slate-700 rounded-full h-2 overflow-hidden border border-slate-600">
-            <div class="bg-emerald-500 h-2 rounded-full transition-all duration-500" [style.width.%]="refresh.projectProgressPercent()"></div>
-          </div>
-          <span class="text-xs font-mono font-bold text-emerald-400">{{ refresh.projectProgressPercent() }}%</span>
-          <span class="text-[11px] text-slate-400 font-mono hidden xl:inline">({{ refresh.projectProgressSublabel() }})</span>
-        </div>
-
         <!-- Connection Status -->
         <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
               [ngClass]="refresh.isConnected() ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'">
@@ -341,12 +315,5 @@ export class AppComponent implements OnInit {
 
   onCategoryChange(category: any, event: any): void {
     this.pushService.updateCategory(category, event.target.checked);
-  }
-
-  onProjectChange(value: any) {
-    const pid = typeof value === 'string' ? value : value?.target?.value;
-    if (pid && pid !== this.refresh.selectedProjectId()) {
-      this.refresh.setSelectedProject(pid);
-    }
   }
 }

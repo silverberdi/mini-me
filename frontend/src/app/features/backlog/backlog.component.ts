@@ -23,7 +23,21 @@ import { RequestItem } from '../../core/models';
           <p class="text-sm text-slate-400 mt-1">Gestión y observabilidad de solicitudes remotas sincronizadas desde GitHub Issues.</p>
         </div>
 
-        <div class="flex items-center gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="flex items-center gap-2">
+            <label for="backlogProjectSelector" class="text-xs text-slate-400 font-medium">Proyecto:</label>
+            <select id="backlogProjectSelector"
+                    data-testid="backlog-project-selector"
+                    [ngModel]="refresh.activeProject().project_id || ''"
+                    (ngModelChange)="onProjectChange($event)"
+                    class="bg-slate-900 border border-slate-700 text-xs rounded-xl px-3 py-2 text-slate-200 focus:outline-none focus:border-sky-500">
+              <option *ngFor="let p of refresh.projects()"
+                      [value]="p.project_id"
+                      [selected]="p.project_id === (refresh.activeProject().project_id || '')">
+                {{ p.project_id }}{{ p.status && p.status !== 'ACTIVE' ? ' (' + p.status + ')' : '' }}
+              </option>
+            </select>
+          </div>
           <button
             (click)="showCreateModal.set(!showCreateModal())"
             class="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs tracking-wide shadow-md transition-all flex items-center gap-1.5 cursor-pointer">
@@ -361,6 +375,13 @@ export class BacklogComponent {
       this.actionMessage.set(`Error al reactivar: ${e.message || e}`);
     } finally {
       this.isSubmitting.set(false);
+    }
+  }
+
+  onProjectChange(value: any): void {
+    const pid = typeof value === 'string' ? value : value?.target?.value;
+    if (pid && pid !== this.refresh.selectedProjectId()) {
+      this.refresh.setSelectedProject(pid);
     }
   }
 }
