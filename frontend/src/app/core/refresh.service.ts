@@ -34,6 +34,7 @@ export class RefreshService implements OnDestroy {
   readonly selectedProjectId = signal<string | null>(RefreshService.getStoredProjectId());
   readonly projects = signal<Project[]>([]);
   readonly runs = signal<OrchestrationRun[]>([]);
+  readonly allRuns = signal<OrchestrationRun[]>([]);
   readonly requests = signal<RequestItem[]>([]);
   readonly allRequests = signal<RequestItem[]>([]);
   readonly closedRequests = signal<RequestItem[]>([]);
@@ -112,6 +113,7 @@ export class RefreshService implements OnDestroy {
     this.isRefreshing.set(true);
     this.syncState.set('syncing');
     const activeId = this.activeProject()?.project_id || this.selectedProjectId();
+    const query = activeId ? `?project_id=${encodeURIComponent(activeId)}` : "";
     const dashboardQuery = activeId
       ? `?project_id=${encodeURIComponent(activeId)}&window_days=${this.telemetryWindowDays()}`
       : `?window_days=${this.telemetryWindowDays()}`;
@@ -120,9 +122,10 @@ export class RefreshService implements OnDestroy {
     const shouldFetchDashboard = force || (now - this.lastDashboardFetchTime >= this.DASHBOARD_CACHE_TTL_MS);
 
     try {
-      const [projRes, runsRes, reqsRes, dashboardRes, quotaRes] = await Promise.all([
+      const [projRes, runsRes, allRunsRes, reqsRes, dashboardRes, quotaRes] = await Promise.all([
         this.api.get<Project[]>("/api/v1/projects", { signal }),
-        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`, { signal }),
+        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`, { signal }),
+        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`, { signal }) : Promise.resolve(null),
         activeId ? this.api.get<RequestItem[]>(`/api/v1/projects/${encodeURIComponent(activeId)}/requests`, { signal }) : Promise.resolve(null),
         shouldFetchDashboard
           ? this.api.get<{ cost: DashboardCost; temporal_telemetry?: Record<string, TemporalTelemetryProjection> }>(`/api/v1/dashboard/overview${dashboardQuery}`, { signal })
@@ -161,6 +164,12 @@ export class RefreshService implements OnDestroy {
 
       if (runsRes.ok && Array.isArray(runsRes.data)) {
         this.runs.set(runsRes.data);
+        if (!allRunsRes) {
+          this.allRuns.set(runsRes.data);
+        }
+      }
+      if (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data)) {
+        this.allRuns.set(allRunsRes.data);
       }
 
       if (dashboardRes && dashboardRes.ok && dashboardRes.data?.cost) {
@@ -227,21 +236,29 @@ export class RefreshService implements OnDestroy {
    */
   async refreshRuns(): Promise<void> {
     const activeId = this.activeProject()?.project_id || this.selectedProjectId();
+    const query = activeId ? `?project_id=${encodeURIComponent(activeId)}` : "";
 
     try {
-      const runsRes = await this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`);
+      const [runsRes, allRunsRes] = await Promise.all([
+        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
+        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
+      ]);
       if (!runsRes.ok || !Array.isArray(runsRes.data)) {
         this.stale.set(true);
         return;
       }
       this.runs.set(runsRes.data);
+      const effectiveAllRuns = (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data))
+        ? allRunsRes.data
+        : runsRes.data;
+      this.allRuns.set(effectiveAllRuns);
       this.lastUpdated.set(new Date());
       this.isConnected.set(true);
       this.stale.set(false);
 
       const targetProjectIds = new Set<string>();
       if (activeId) targetProjectIds.add(activeId);
-      const currentActiveRun = runsRes.data.find(r => r.is_active);
+      const currentActiveRun = effectiveAllRuns.find(r => r.is_active);
       if (currentActiveRun?.project_id) targetProjectIds.add(currentActiveRun.project_id);
 
       await Promise.all(

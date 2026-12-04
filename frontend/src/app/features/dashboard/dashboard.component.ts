@@ -353,7 +353,7 @@ export class DashboardComponent {
     this.refresh.projects().filter(p => (p.status || 'ACTIVE') === 'ACTIVE')
   );
   readonly activeRun = computed(() =>
-    this.refresh.runs().find(run => run.is_active) ?? null
+    this.refresh.allRuns().find(run => run.is_active) ?? null
   );
   readonly activeRequest = computed(() => {
     const run = this.activeRun();

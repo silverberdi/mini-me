@@ -29,8 +29,8 @@ describe('Dashboard multi-project layout and header cleanup', () => {
   });
 
   it('resolves activeRun independently of selected project and tracks per-project progress', () => {
-    assert.ok(dashboardSource.includes('this.refresh.runs().find(run => run.is_active) ?? null'));
-    assert.equal(refreshSource.includes('/api/v1/orchestration/runs${query}'), false);
+    assert.ok(dashboardSource.includes('this.refresh.allRuns().find(run => run.is_active) ?? null'));
+    assert.ok(refreshSource.includes("'/api/v1/orchestration/runs'") || refreshSource.includes('`/api/v1/orchestration/runs`'));
     assert.ok(refreshSource.includes('projectProgressMap'));
   });
 });
