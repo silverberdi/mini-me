@@ -496,7 +496,8 @@ export class TrabajoActualComponent {
   readonly pipelineStages = PIPELINE_STAGES;
 
   readonly targetRun = computed(() => {
-    const runs = this.refresh.runs();
+    const all = this.refresh.allRuns();
+    const runs = all.length > 0 ? all : this.refresh.runs();
     const queryRunId = this.route.snapshot.queryParamMap.get('run');
     if (queryRunId) {
       const found = runs.find(r => r.run_id === queryRunId);
