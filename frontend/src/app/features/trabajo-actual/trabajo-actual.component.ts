@@ -388,9 +388,13 @@ interface RunWatchdogData {
                   class="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-semibold">
             {{ isRecoveringNativeStage() ? 'Autorizando…' : 'Autorizar y reanudar este Run' }}
           </button>
-          <p *ngIf="nativeRecoveryMessage()" [ngClass]="nativeRecoverySuccess() ? 'text-emerald-300' : 'text-rose-300'"
-             class="text-xs" aria-live="polite">{{ nativeRecoveryMessage() }}</p>
+          <p *ngIf="nativeRecoveryMessage() && !nativeRecoverySuccess()"
+             class="text-xs text-rose-300" aria-live="polite">{{ nativeRecoveryMessage() }}</p>
         </section>
+
+        <div *ngIf="isNativeRecoveryPending()" class="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300" role="status" data-testid="native-stage-recovery-pending" aria-live="polite">
+          Autorización de {{ nativeRecoveryStageLabel() }} registrada; el agente está reanudando este Run en segundo plano.
+        </div>
 
         <!-- Technical Identity & Evidence Grid -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -475,6 +479,7 @@ export class TrabajoActualComponent {
   readonly submissionMessage = signal<string | null>(null);
   readonly submissionSuccess = signal<boolean>(false);
   readonly pendingGateAcknowledgement = signal<{ runId: string; identity: string } | null>(null);
+  readonly pendingNativeRecovery = signal<{ runId: string; stage: string; attemptId: string | null } | null>(null);
   readonly isRecoveringCodeReview = signal<boolean>(false);
   readonly codeReviewRecoveryMessage = signal<string | null>(null);
   readonly codeReviewRecoverySuccess = signal<boolean>(false);
@@ -555,6 +560,20 @@ export class TrabajoActualComponent {
         this.pendingGateAcknowledgement.set(null);
         this.submissionMessage.set(null);
         this.submissionSuccess.set(false);
+      }
+    });
+    effect(() => {
+      const pending = this.pendingNativeRecovery();
+      if (!pending) return;
+
+      const runs = this.refresh.allRuns().length > 0 ? this.refresh.allRuns() : this.refresh.runs();
+      const run = runs.find(candidate => candidate.run_id === pending.runId);
+      const hold = run?.stop_details?.['recovery_hold'];
+      const currentAttemptId = hold && typeof hold === 'object' ? (hold['attempt_id'] || null) : null;
+      if (!run || !run.is_active || !hold || hold['stage'] !== pending.stage || currentAttemptId !== pending.attemptId) {
+        this.pendingNativeRecovery.set(null);
+        this.nativeRecoveryMessage.set(null);
+        this.nativeRecoverySuccess.set(false);
       }
     });
   }
@@ -801,11 +820,22 @@ export class TrabajoActualComponent {
     return hold && typeof hold === 'object' ? hold : null;
   }
 
+  isNativeRecoveryPending(): boolean {
+    const pending = this.pendingNativeRecovery();
+    const run = this.targetRun();
+    const hold = this.nativeRecoveryHold();
+    if (!pending || !run || !run.is_active || !hold) return false;
+    return pending.runId === run.run_id
+      && hold['stage'] === pending.stage
+      && (hold['attempt_id'] || null) === pending.attemptId;
+  }
+
   canRecoverNativeStage(): boolean {
     const run = this.targetRun();
     const stage = this.nativeRecoveryHold()?.['stage'];
     return !!run?.is_active && (stage === 'explore' || stage === 'propose')
-      && run.stage === (stage === 'explore' ? 'EXPLORING' : 'PROPOSING');
+      && run.stage === (stage === 'explore' ? 'EXPLORING' : 'PROPOSING')
+      && !this.isNativeRecoveryPending();
   }
 
   nativeRecoveryStageLabel(): string {
@@ -833,6 +863,11 @@ export class TrabajoActualComponent {
         { target_run_id: run.run_id, [`${endpoint}_recovery_authorization_id`]: authorization.data.action_request_id }
       );
       if (!resumed.ok) throw new Error(resumed.error || 'No se pudo reanudar el Run');
+      this.pendingNativeRecovery.set({
+        runId: run.run_id,
+        stage,
+        attemptId: hold?.['attempt_id'] || null,
+      });
       this.nativeRecoverySuccess.set(true);
       this.nativeRecoveryMessage.set(`Autorización de ${endpoint} registrada; se reanuda el mismo Run.`);
       await this.refresh.refreshRuns();
