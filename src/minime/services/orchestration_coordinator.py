@@ -7158,9 +7158,9 @@ class NativeOrchestrationCoordinator:
         """Dispatch native Propose, Continue, or Update for a proposal."""
         if pending_revision:
             operation = "update"
-        elif continue_existing:
-            operation = "continue"
         else:
+            # Always invoke official Propose (not Continue) even when partial artifacts exist,
+            # because openspec-continue-change creates only a single artifact per invocation.
             operation = "propose"
 
         wf = self.agent_runner.resolve_workflow(
@@ -7195,13 +7195,14 @@ class NativeOrchestrationCoordinator:
             )
         else:
             prompt = (
-                f"Execute official OpenSpec {'Continue' if continue_existing else 'Propose'} for change '{change_name}'.\n"
+                f"Execute official OpenSpec Propose for change '{change_name}'.\n"
                 f"Workflow dispatch command: {wf.dispatch_command}\n\n"
                 f"Remote Request #{issue_number}: {issue_title}\n"
                 f"Description:\n{issue_body}\n"
                 + (
-                    f"Continue the existing native change workflow and preserve every valid artifact under "
-                    f"openspec/changes/{change_name}/; complete only the missing canonical planning artifacts."
+                    f"Preserve every valid existing artifact under openspec/changes/{change_name}/ "
+                    f"and generate all missing canonical planning artifacts in this run: "
+                    f"proposal.md, specs/, design.md, and tasks.md."
                     if continue_existing
                     else f"Generate canonical change planning artifacts under openspec/changes/{change_name}/: proposal.md, specs/, design.md, and tasks.md."
                 )
