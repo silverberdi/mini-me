@@ -290,8 +290,8 @@ async def test_partial_propose_requires_one_use_authorization_and_continues_nati
     assert resumed.status == "PAUSED"
     assert coordinator.agent_runner.run.await_count == 1
     prompt = coordinator.agent_runner.run.await_args.kwargs["prompt_context"]
-    assert "OpenSpec Continue" in prompt
-    assert "/opsx-continue req-101-add-caching-layer" in prompt
+    assert "OpenSpec Propose" in prompt
+    assert "/opsx-propose req-101-add-caching-layer" in prompt
     persisted = uow.orchestration_runs.get_by_id(run.run_id)
     assert persisted is not None
     assert uow.operator_actions.get_by_request_id(authorization_id).status.value == "COMPLETED"
