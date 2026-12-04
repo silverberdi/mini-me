@@ -8820,7 +8820,8 @@ class NativeOrchestrationCoordinator:
             "Use `openspec validate --type change --strict <change-name>` only for structural CLI validation. "
             "There is no `openspec verify` CLI command; execute Verify through the resolved native provider workflow above.\n\n"
             "Verify that all tasks and requirements are implemented and verified with green tests. "
-            "Pending post-merge operator reviews or human visual confirmation documented for the PR are NOT discrepancies or findings; do not block READY_TO_MERGE for them.\n\n"
+            "Pending post-merge operator reviews or human visual confirmation documented for the PR are NOT discrepancies or findings; do not block READY_TO_MERGE for them.\n"
+            "Do NOT require, audit, or flag embedded commit SHA strings inside markdown evidence files (a file committed in HEAD cannot contain HEAD's own SHA); verify the candidate directly against git rev-parse HEAD.\n\n"
             "After completing the native Verify workflow, return exactly one JSON object in the "
             "authorized final response channel matching this schema: "
             '{"verdict":"READY_TO_MERGE|CHANGES_REQUIRED",'
@@ -9112,7 +9113,7 @@ class NativeOrchestrationCoordinator:
             f"You are the independent reviewer agent (read-only). Perform code review on OpenSpec change '{change_name}'.\n\n"
             f"{_REVIEW_VERDICT_SCHEMA_HINT}\n\n"
             "Evaluate only substantive correctness, security, and scope defects. "
-            "Do NOT request wording or formatting changes. "
+            "Do NOT request wording or formatting changes, and do NOT require or audit embedded commit SHA strings inside markdown evidence files (verify directly against the candidate SHA). "
             "A BLOCKER means the change cannot be implemented safely at all; a MAJOR means a real "
             "correctness or security gap; a MINOR is a nit that must not block. Do not re-flag a "
             "requirement that is already covered by an existing task; report only findings that "
