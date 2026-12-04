@@ -8133,11 +8133,14 @@ class NativeOrchestrationCoordinator:
             f"Tasks Artifacts:\n{tasks_text}\n\n"
             f"Evaluate architectural soundness, correctness, security, and scope. Flag only "
             f"substantive defects that would make the change incorrect, unsafe, or out of scope. "
-            f"Do NOT flag documentation completeness, wording, or formatting. A BLOCKER must mean "
-            f"the change cannot be implemented safely at all; a MAJOR must mean a real "
-            f"correctness or security gap; a MINOR is a nit that must not block. Do not re-flag a "
-            f"requirement that is already covered by an existing task; report only findings that "
-            f"are new and material.\n"
+            "Do NOT flag documentation completeness, wording, or formatting. A BLOCKER must mean "
+            "the change cannot be implemented safely at all; a MAJOR must mean a real "
+            "correctness or security gap; a MINOR is a nit that must not block. Do not re-flag a "
+            "requirement that is already covered by an existing task; report only findings that "
+            "are new and material. "
+            "Stay strictly inside the current git worktree directory; git worktrees do not "
+            "contain gitignored directories like node_modules, so do NOT cd to or inspect "
+            "parent/sibling directories outside the worktree.\n"
         )
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
@@ -9118,7 +9121,10 @@ class NativeOrchestrationCoordinator:
             "A BLOCKER means the change cannot be implemented safely at all; a MAJOR means a real "
             "correctness or security gap; a MINOR is a nit that must not block. Do not re-flag a "
             "requirement that is already covered by an existing task; report only findings that "
-            "are new and material.\n"
+            "are new and material. "
+            "Stay strictly inside the current git worktree directory; git worktrees do not "
+            "contain gitignored directories like node_modules, so do NOT cd to or inspect "
+            "parent/sibling directories outside the worktree.\n"
             "Do not use APPROVED prose.\n\nCandidate Diff:\n"
         )
         prompt_suffix = "\n\n"

@@ -219,10 +219,17 @@ def _provider_failure_reason(
     """
     if timed_out:
         return "PROVIDER_TIMEOUT"
-    combined = "\n".join((*stderr, *stdout)).lower()
-    if any(marker in combined for marker in ("quota", "insufficient balance", "rate limit", "429", "402")):
+    # Inspect stderr only (and word-bounded HTTP codes) so project/OpenSpec text
+    # echoed on stdout (e.g., "rate limit", "quota", "429") is never misclassified
+    # as a provider quota or authentication failure.
+    stderr_text = "\n".join(stderr).lower()
+    if any(marker in stderr_text for marker in ("quota", "insufficient balance", "rate limit")) or re.search(
+        r"\b(?:429|402)\b", stderr_text
+    ):
         return "PROVIDER_QUOTA_OR_RATE_LIMIT"
-    if any(marker in combined for marker in ("authentication", "unauthorized", "invalid api key", "401", "403")):
+    if any(marker in stderr_text for marker in ("authentication", "unauthorized", "invalid api key")) or re.search(
+        r"\b(?:401|403)\b", stderr_text
+    ):
         return "PROVIDER_AUTHENTICATION_FAILURE"
     if returncode != 0:
         return "PROVIDER_PROCESS_FAILURE"
