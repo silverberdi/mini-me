@@ -5,15 +5,19 @@ import path from 'node:path';
 
 const appSource = fs.readFileSync(path.resolve('src/app/app.component.ts'), 'utf8');
 const backlogSource = fs.readFileSync(path.resolve('src/app/features/backlog/backlog.component.ts'), 'utf8');
+const trabajoSource = fs.readFileSync(path.resolve('src/app/features/trabajo/trabajo.component.ts'), 'utf8');
 const dashboardSource = fs.readFileSync(path.resolve('src/app/features/dashboard/dashboard.component.ts'), 'utf8');
 const refreshSource = fs.readFileSync(path.resolve('src/app/core/refresh.service.ts'), 'utf8');
 
 describe('Dashboard multi-project layout and header cleanup', () => {
-  it('removes project selector and progress bar from global header and places selector in Backlog', () => {
+  it('removes project selector, progress bar and nested scroll from global shell and places selector in Backlog and Trabajo', () => {
     assert.equal(appSource.includes('id="projectSelector"'), false);
     assert.equal(appSource.includes('Avance:'), false);
+    assert.equal(appSource.includes('overflow-y-auto'), false);
     assert.ok(backlogSource.includes('id="backlogProjectSelector"'));
     assert.ok(backlogSource.includes('data-testid="backlog-project-selector"'));
+    assert.ok(trabajoSource.includes('id="trabajoProjectSelector"'));
+    assert.ok(trabajoSource.includes('data-testid="trabajo-project-selector"'));
   });
 
   it('orders Dashboard sections as active change, active project progress, charts, and quota gauges', () => {
