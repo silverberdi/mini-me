@@ -290,6 +290,7 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
     [
         (b"", b"quota exhausted", 1, False, "PROVIDER_QUOTA_OR_RATE_LIMIT"),
         (b"", b"401 invalid api key", 1, False, "PROVIDER_AUTHENTICATION_FAILURE"),
+        (b"rate limit quota 429 in project spec", b"", 1, False, "PROVIDER_PROCESS_FAILURE"),
         (b"", b"", 1, False, "PROVIDER_PROCESS_FAILURE"),
         (b"", b"", 0, True, "PROVIDER_TIMEOUT"),
     ],
