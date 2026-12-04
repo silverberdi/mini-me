@@ -14,6 +14,8 @@ describe('Dashboard multi-project layout and header cleanup', () => {
     assert.equal(appSource.includes('id="projectSelector"'), false);
     assert.equal(appSource.includes('Avance:'), false);
     assert.equal(appSource.includes('overflow-y-auto'), false);
+    assert.equal(appSource.includes('overflow-x-hidden'), false);
+    assert.ok(appSource.includes('overflow-x-clip'));
     assert.ok(backlogSource.includes('id="backlogProjectSelector"'));
     assert.ok(backlogSource.includes('data-testid="backlog-project-selector"'));
     assert.ok(trabajoSource.includes('id="trabajoProjectSelector"'));
