@@ -84,9 +84,9 @@ async def test_run_propose_dispatches_continue_when_continue_existing_without_re
         pending_revision=False,
     )
 
-    assert "continue" in runner.resolved_operations
+    assert "propose" in runner.resolved_operations
     assert "update" not in runner.resolved_operations
-    assert "Execute official OpenSpec Continue" in runner.prompts[0]
+    assert "Execute official OpenSpec Propose" in runner.prompts[0]
 
 
 @pytest.mark.asyncio
