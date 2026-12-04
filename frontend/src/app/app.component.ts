@@ -236,7 +236,7 @@ import { VersionService } from './core/version.service';
       </aside>
 
       <!-- Main Content Area -->
-      <main class="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full overflow-y-auto">
+      <main class="flex-1 min-w-0 overflow-x-hidden p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
         <router-outlet></router-outlet>
       </main>
     </div>
