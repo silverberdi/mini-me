@@ -34,9 +34,12 @@ export class RefreshService implements OnDestroy {
   readonly selectedProjectId = signal<string | null>(RefreshService.getStoredProjectId());
   readonly projects = signal<Project[]>([]);
   readonly runs = signal<OrchestrationRun[]>([]);
+  readonly allRuns = signal<OrchestrationRun[]>([]);
   readonly requests = signal<RequestItem[]>([]);
   readonly allRequests = signal<RequestItem[]>([]);
   readonly closedRequests = signal<RequestItem[]>([]);
+  readonly projectProgressMap = signal<Record<string, { open: number; closed: number; total: number; percent: number }>>({});
+  readonly projectRequestsById = signal<Record<string, RequestItem[]>>({});
   readonly quotas = signal<QuotaObservation[]>([]);
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
@@ -119,9 +122,10 @@ export class RefreshService implements OnDestroy {
     const shouldFetchDashboard = force || (now - this.lastDashboardFetchTime >= this.DASHBOARD_CACHE_TTL_MS);
 
     try {
-      const [projRes, runsRes, reqsRes, dashboardRes, quotaRes] = await Promise.all([
+      const [projRes, runsRes, allRunsRes, reqsRes, dashboardRes, quotaRes] = await Promise.all([
         this.api.get<Project[]>("/api/v1/projects", { signal }),
         this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`, { signal }),
+        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`, { signal }) : Promise.resolve(null),
         activeId ? this.api.get<RequestItem[]>(`/api/v1/projects/${encodeURIComponent(activeId)}/requests`, { signal }) : Promise.resolve(null),
         shouldFetchDashboard
           ? this.api.get<{ cost: DashboardCost; temporal_telemetry?: Record<string, TemporalTelemetryProjection> }>(`/api/v1/dashboard/overview${dashboardQuery}`, { signal })
@@ -160,6 +164,12 @@ export class RefreshService implements OnDestroy {
 
       if (runsRes.ok && Array.isArray(runsRes.data)) {
         this.runs.set(runsRes.data);
+        if (!allRunsRes) {
+          this.allRuns.set(runsRes.data);
+        }
+      }
+      if (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data)) {
+        this.allRuns.set(allRunsRes.data);
       }
 
       if (dashboardRes && dashboardRes.ok && dashboardRes.data?.cost) {
@@ -172,6 +182,32 @@ export class RefreshService implements OnDestroy {
 
       if (reqsRes && reqsRes.ok && reqsRes.data) {
         this.applyRequestsPayload(reqsRes.data);
+        if (activeId) {
+          this.recordProjectRequests(activeId, reqsRes.data);
+        }
+      }
+
+      if (shouldFetchDashboard && projRes.ok && Array.isArray(projRes.data)) {
+        const activeOthers = projRes.data.filter(
+          p => (p.status || 'ACTIVE') === 'ACTIVE' && p.project_id !== activeId
+        );
+        if (activeOthers.length > 0) {
+          void Promise.all(
+            activeOthers.map(async (p) => {
+              try {
+                const res = await this.api.get<RequestItem[]>(
+                  `/api/v1/projects/${encodeURIComponent(p.project_id)}/requests`,
+                  { signal }
+                );
+                if (res.ok && res.data && currentGen === this.generation) {
+                  this.recordProjectRequests(p.project_id, res.data);
+                }
+              } catch {
+                // Best-effort per-project progress fetch
+              }
+            })
+          );
+        }
       }
 
       if (quotaRes.ok && quotaRes.data?.providers) {
@@ -203,24 +239,41 @@ export class RefreshService implements OnDestroy {
     const query = activeId ? `?project_id=${encodeURIComponent(activeId)}` : "";
 
     try {
-      const runsRes = await this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`);
+      const [runsRes, allRunsRes] = await Promise.all([
+        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
+        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
+      ]);
       if (!runsRes.ok || !Array.isArray(runsRes.data)) {
         this.stale.set(true);
         return;
       }
       this.runs.set(runsRes.data);
+      const effectiveAllRuns = (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data))
+        ? allRunsRes.data
+        : runsRes.data;
+      this.allRuns.set(effectiveAllRuns);
       this.lastUpdated.set(new Date());
       this.isConnected.set(true);
       this.stale.set(false);
 
-      if (activeId) {
-        const reqsRes = await this.api.get<RequestItem[]>(
-          `/api/v1/projects/${encodeURIComponent(activeId)}/requests`
-        );
-        if (reqsRes.ok && reqsRes.data) {
-          this.applyRequestsPayload(reqsRes.data);
-        }
-      }
+      const targetProjectIds = new Set<string>();
+      if (activeId) targetProjectIds.add(activeId);
+      const currentActiveRun = effectiveAllRuns.find(r => r.is_active);
+      if (currentActiveRun?.project_id) targetProjectIds.add(currentActiveRun.project_id);
+
+      await Promise.all(
+        Array.from(targetProjectIds).map(async (pid) => {
+          const reqsRes = await this.api.get<RequestItem[]>(
+            `/api/v1/projects/${encodeURIComponent(pid)}/requests`
+          );
+          if (reqsRes.ok && reqsRes.data) {
+            this.recordProjectRequests(pid, reqsRes.data);
+            if (pid === activeId) {
+              this.applyRequestsPayload(reqsRes.data);
+            }
+          }
+        })
+      );
     } catch {
       // Background targeted refresh failure does not overwrite healthy state
     }
@@ -274,6 +327,37 @@ export class RefreshService implements OnDestroy {
         this.closedRequests.set(payload.closed_requests);
       }
     }
+  }
+
+  private recordProjectRequests(projectId: string, payload: any): void {
+    let open = 0;
+    let closed = 0;
+    let combined: RequestItem[] = [];
+
+    if (Array.isArray(payload)) {
+      open = payload.length;
+      combined = payload;
+    } else if (payload && typeof payload === 'object') {
+      const allRequests: RequestItem[] = Array.isArray(payload.all_requests) ? payload.all_requests : [];
+      const eligibleRequests: RequestItem[] = Array.isArray(payload.eligible_requests)
+        ? payload.eligible_requests
+        : allRequests;
+      const closedRequests: RequestItem[] = Array.isArray(payload.closed_requests) ? payload.closed_requests : [];
+      open = eligibleRequests.length;
+      closed = closedRequests.length;
+      combined = [...(allRequests.length > 0 ? allRequests : eligibleRequests), ...closedRequests];
+    }
+
+    const total = open + closed;
+    const percent = total === 0 ? 0 : Math.round((closed / total) * 100);
+    this.projectProgressMap.update(prev => ({
+      ...prev,
+      [projectId]: { open, closed, total, percent },
+    }));
+    this.projectRequestsById.update(prev => ({
+      ...prev,
+      [projectId]: combined,
+    }));
   }
 
   stop(): void {

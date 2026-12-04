@@ -9,7 +9,7 @@ description = "Personal single-installation orchestration system for spec-driven
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.110.0",
+    "fastapi>=0.110.0,<0.130.0",
     "uvicorn[standard]>=0.28.0",
     "pydantic>=2.6.0",
     "pydantic-settings>=2.2.0",

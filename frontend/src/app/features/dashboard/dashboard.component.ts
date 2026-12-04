@@ -38,59 +38,108 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
         </a>
       </div>
 
-      <!-- Telemetry Capacity Gauges (4 Providers) -->
-      <div class="space-y-3">
-        <div class="flex items-center justify-between px-1">
-          <h2 class="text-sm font-bold text-white uppercase tracking-wider font-mono">Cuota Disponible por Agente / Proveedor</h2>
-          <span class="text-xs text-slate-500 font-mono">Telemetría de Capacidad en Tiempo Real</span>
+      <!-- Active Change Summary (Project-independent) -->
+      <section class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 sm:p-5 backdrop-blur-sm space-y-4" aria-labelledby="active-change-heading" data-testid="active-change-card">
+        <div class="flex items-center justify-between gap-3">
+          <h2 id="active-change-heading" class="text-base font-semibold text-white">Change activo</h2>
+          <span *ngIf="activeRun()?.project_id as runProjectId" class="text-xs font-mono px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20 truncate">{{ runProjectId }}</span>
         </div>
-        <p class="px-1 text-xs text-slate-400" data-testid="capacity-reference-note">Cuando no hay porcentaje informado, el saldo USD usa $20 como referencia visual del 100%.</p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <app-analog-gauge
-            label="Codex"
-            unit="%"
-            color="emerald"
-            [value]="capacityGaugeValue('codex')"
-            [max]="100"
-            [textValue]="capacityTextValue('codex')"
-            [detail]="capacitySecondaryDetail('codex')"
-            [sublabel]="capacitySublabel('codex', 'Codex')">
-          </app-analog-gauge>
 
-          <app-analog-gauge
-            label="Antigravity"
-            unit="%"
-            color="sky"
-            [value]="capacityGaugeValue('antigravity')"
-            [max]="100"
-            [textValue]="capacityTextValue('antigravity')"
-            [detail]="capacitySecondaryDetail('antigravity')"
-            [sublabel]="capacitySublabel('antigravity', 'Antigravity')">
-          </app-analog-gauge>
+        <ng-container *ngIf="activeRun() as run; else noActiveRun">
+          <div class="flex items-start gap-3 sm:gap-5 min-w-0">
+            <div class="flex-1 min-w-0 space-y-2">
+              <h3 class="text-sm sm:text-base font-bold text-white break-words" data-testid="active-change-name">
+                {{ run.change_name || 'Change sin nombre asignado' }}
+              </h3>
+              <div *ngIf="activeRequest() as request" class="text-xs sm:text-sm text-slate-300 break-words" data-testid="active-change-request">
+                <span *ngIf="request.issue_number || request.number" class="font-mono font-bold text-sky-400 mr-1">
+                  #{{ request.issue_number || request.number }}
+                </span>
+                <span>{{ request.title }}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="px-2.5 py-1 text-xs font-semibold rounded-lg border"
+                      [ngClass]="getStageBadgeClass(run.stage, run.stage)"
+                      [title]="run.stage"
+                      data-testid="active-change-stage">
+                  Etapa: {{ stageLabel(run.stage) }}
+                </span>
+                <span class="px-2.5 py-1 text-xs font-semibold rounded-lg border"
+                      [ngClass]="runStatusClass(run.status)"
+                      data-testid="active-change-status">
+                  {{ run.status }}
+                </span>
+              </div>
+            </div>
+            <div *ngIf="stageIllustrationPath(run.stage) as illustrationPath" class="h-20 w-24 sm:h-24 sm:w-32 shrink-0 flex items-center justify-center" data-testid="active-change-illustration-slot">
+              <img [src]="illustrationPath" [alt]="'Ilustración de la etapa ' + stageLabel(run.stage)" class="max-h-full max-w-full object-contain" data-testid="active-change-illustration" />
+            </div>
+          </div>
 
-          <app-analog-gauge
-            label="DeepSeek"
-            unit="%"
-            color="amber"
-            [value]="capacityGaugeValue('deepseek')"
-            [max]="100"
-            [textValue]="capacityTextValue('deepseek')"
-            [detail]="capacitySecondaryDetail('deepseek')"
-            [sublabel]="capacitySublabel('deepseek', 'DeepSeek')">
-          </app-analog-gauge>
+          <div *ngIf="activeStageIndex(run) !== -1" class="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2" role="list" aria-label="Avance por etapas" data-testid="active-change-stage-progress">
+            <div *ngFor="let stage of pipelineStages; let idx = index"
+                 class="p-2.5 rounded-xl border flex flex-col items-center text-center transition-all"
+                 [ngClass]="getStagePanelClass(stage.key, run.stage)"
+                 [attr.aria-current]="stage.key === run.stage ? 'step' : null"
+                 [attr.aria-label]="stage.label + (stage.key === run.stage ? ', etapa actual' : idx < activeStageIndex(run) ? ', completada' : ', pendiente')"
+                 [title]="stage.label"
+                 data-testid="active-change-stage-card"
+                 role="listitem">
+              <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold font-mono mb-1.5"
+                    [ngClass]="getStageBadgeClass(stage.key, run.stage)">
+                {{ idx + 1 }}
+              </span>
+              <span class="text-[11px] font-semibold leading-tight line-clamp-2">
+                {{ stage.label }}
+              </span>
+            </div>
+          </div>
 
-          <app-analog-gauge
-            label="OpenRouter"
-            unit="%"
-            color="sky"
-            [value]="capacityGaugeValue('openrouter')"
-            [max]="100"
-            [textValue]="capacityTextValue('openrouter')"
-            [detail]="capacitySecondaryDetail('openrouter')"
-            [sublabel]="capacitySublabel('openrouter', 'OpenRouter')">
-          </app-analog-gauge>
+          <div class="flex justify-end pt-1">
+            <a routerLink="/trabajo-actual" [queryParams]="{ run: run.run_id, project: run.project_id }"
+               class="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-300"
+               data-testid="active-change-link">
+              Supervisar en Trabajo Actual <span aria-hidden="true">&rarr;</span>
+            </a>
+          </div>
+        </ng-container>
+
+        <ng-template #noActiveRun>
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 py-1">
+            <p class="text-sm text-slate-300" role="status" data-testid="active-change-idle">Sin ejecución activa en este momento</p>
+            <a routerLink="/backlog" class="inline-flex min-h-10 items-center justify-center gap-1.5 self-start rounded-xl bg-slate-700 px-4 py-2 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-300" data-testid="active-change-backlog-link">
+              Iniciar o consultar en Backlog <span aria-hidden="true">&rarr;</span>
+            </a>
+          </div>
+        </ng-template>
+      </section>
+
+      <!-- Independent Progress Bars per Active Project -->
+      <section *ngIf="activeProjects().length > 0" class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 sm:p-5 backdrop-blur-sm space-y-3" aria-labelledby="active-projects-progress-heading" data-testid="active-projects-progress">
+        <div class="flex items-center justify-between gap-3">
+          <h2 id="active-projects-progress-heading" class="text-sm font-bold text-white uppercase tracking-wider font-mono">Avance por Proyecto Activo</h2>
+          <span class="text-xs text-slate-500 font-mono">{{ activeProjects().length }} activos</span>
         </div>
-      </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div *ngFor="let proj of activeProjects()" class="p-3.5 rounded-xl bg-slate-900/60 border border-slate-700/50 space-y-2" [attr.data-testid]="'project-progress-' + proj.project_id">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-sm font-semibold text-white truncate">{{ proj.display_name || proj.name || proj.project_id }}</span>
+                <span class="text-[11px] font-mono text-slate-400 shrink-0">{{ proj.project_id }}</span>
+              </div>
+              <span class="text-xs font-mono font-bold text-emerald-400 shrink-0">{{ progressPercent(proj.project_id) }}%</span>
+            </div>
+            <div class="w-full bg-slate-700/80 rounded-full h-2 overflow-hidden border border-slate-600/60">
+              <div class="bg-emerald-500 h-2 rounded-full transition-all duration-500" [style.width.%]="progressPercent(proj.project_id)"></div>
+            </div>
+            <div class="flex items-center justify-between text-[11px] font-mono text-slate-400">
+              <span>{{ progressSublabel(proj.project_id) }}</span>
+              <span *ngIf="proj.execution_policy?.effective_pause" class="text-amber-400">Pausado</span>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <!-- Temporal multi-series telemetry. Interaction state is intentionally local. -->
       <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-4 shadow-xl">
@@ -238,81 +287,59 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
         </div>
       </div>
 
-      <!-- Active Change Summary -->
-      <section class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 sm:p-5 backdrop-blur-sm space-y-4" aria-labelledby="active-change-heading" data-testid="active-change-card">
-        <div class="flex items-center justify-between gap-3">
-          <h2 id="active-change-heading" class="text-base font-semibold text-white">Change activo</h2>
-          <span *ngIf="refresh.activeProject().project_id" class="text-xs font-mono text-slate-400 truncate">{{ refresh.activeProject().project_id }}</span>
+      <!-- Telemetry Capacity Gauges (4 Providers) -->
+      <div class="space-y-3" data-testid="capacity-gauges-section">
+        <div class="flex items-center justify-between px-1">
+          <h2 class="text-sm font-bold text-white uppercase tracking-wider font-mono">Cuota Disponible por Agente / Proveedor</h2>
+          <span class="text-xs text-slate-500 font-mono">Telemetría de Capacidad en Tiempo Real</span>
         </div>
+        <p class="px-1 text-xs text-slate-400" data-testid="capacity-reference-note">Cuando no hay porcentaje informado, el saldo USD usa $20 como referencia visual del 100%.</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <app-analog-gauge
+            label="Codex"
+            unit="%"
+            color="emerald"
+            [value]="capacityGaugeValue('codex')"
+            [max]="100"
+            [textValue]="capacityTextValue('codex')"
+            [detail]="capacitySecondaryDetail('codex')"
+            [sublabel]="capacitySublabel('codex', 'Codex')">
+          </app-analog-gauge>
 
-        <ng-container *ngIf="activeRun() as run; else noActiveRun">
-          <div class="flex items-start gap-3 sm:gap-5 min-w-0">
-            <div class="flex-1 min-w-0 space-y-2">
-              <h3 class="text-sm sm:text-base font-bold text-white break-words" data-testid="active-change-name">
-                {{ run.change_name || 'Change sin nombre asignado' }}
-              </h3>
-              <div *ngIf="activeRequest() as request" class="text-xs sm:text-sm text-slate-300 break-words" data-testid="active-change-request">
-                <span *ngIf="request.issue_number || request.number" class="font-mono font-bold text-sky-400 mr-1">
-                  #{{ request.issue_number || request.number }}
-                </span>
-                <span>{{ request.title }}</span>
-              </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="px-2.5 py-1 text-xs font-semibold rounded-lg border"
-                      [ngClass]="getStageBadgeClass(run.stage, run.stage)"
-                      [title]="run.stage"
-                      data-testid="active-change-stage">
-                  Etapa: {{ stageLabel(run.stage) }}
-                </span>
-                <span class="px-2.5 py-1 text-xs font-semibold rounded-lg border"
-                      [ngClass]="runStatusClass(run.status)"
-                      data-testid="active-change-status">
-                  {{ run.status }}
-                </span>
-              </div>
-            </div>
-            <div *ngIf="stageIllustrationPath(run.stage) as illustrationPath" class="h-20 w-24 sm:h-24 sm:w-32 shrink-0 flex items-center justify-center" data-testid="active-change-illustration-slot">
-              <img [src]="illustrationPath" [alt]="'Ilustración de la etapa ' + stageLabel(run.stage)" class="max-h-full max-w-full object-contain" data-testid="active-change-illustration" />
-            </div>
-          </div>
+          <app-analog-gauge
+            label="Antigravity"
+            unit="%"
+            color="sky"
+            [value]="capacityGaugeValue('antigravity')"
+            [max]="100"
+            [textValue]="capacityTextValue('antigravity')"
+            [detail]="capacitySecondaryDetail('antigravity')"
+            [sublabel]="capacitySublabel('antigravity', 'Antigravity')">
+          </app-analog-gauge>
 
-          <div *ngIf="activeStageIndex(run) !== -1" class="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2" role="list" aria-label="Avance por etapas" data-testid="active-change-stage-progress">
-            <div *ngFor="let stage of pipelineStages; let idx = index"
-                 class="p-2.5 rounded-xl border flex flex-col items-center text-center transition-all"
-                 [ngClass]="getStagePanelClass(stage.key, run.stage)"
-                 [attr.aria-current]="stage.key === run.stage ? 'step' : null"
-                 [attr.aria-label]="stage.label + (stage.key === run.stage ? ', etapa actual' : idx < activeStageIndex(run) ? ', completada' : ', pendiente')"
-                 [title]="stage.label"
-                 data-testid="active-change-stage-card"
-                 role="listitem">
-              <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold font-mono mb-1.5"
-                    [ngClass]="getStageBadgeClass(stage.key, run.stage)">
-                {{ idx + 1 }}
-              </span>
-              <span class="text-[11px] font-semibold leading-tight line-clamp-2">
-                {{ stage.label }}
-              </span>
-            </div>
-          </div>
+          <app-analog-gauge
+            label="DeepSeek"
+            unit="%"
+            color="amber"
+            [value]="capacityGaugeValue('deepseek')"
+            [max]="100"
+            [textValue]="capacityTextValue('deepseek')"
+            [detail]="capacitySecondaryDetail('deepseek')"
+            [sublabel]="capacitySublabel('deepseek', 'DeepSeek')">
+          </app-analog-gauge>
 
-          <div class="flex justify-end pt-1">
-            <a routerLink="/trabajo-actual" [queryParams]="{ run: run.run_id, project: run.project_id }"
-               class="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-300"
-               data-testid="active-change-link">
-              Supervisar en Trabajo Actual <span aria-hidden="true">&rarr;</span>
-            </a>
-          </div>
-        </ng-container>
-
-        <ng-template #noActiveRun>
-          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 py-1">
-            <p class="text-sm text-slate-300" role="status" data-testid="active-change-idle">Sin ejecución activa en este momento</p>
-            <a routerLink="/backlog" class="inline-flex min-h-10 items-center justify-center gap-1.5 self-start rounded-xl bg-slate-700 px-4 py-2 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-300" data-testid="active-change-backlog-link">
-              Iniciar o consultar en Backlog <span aria-hidden="true">&rarr;</span>
-            </a>
-          </div>
-        </ng-template>
-      </section>
+          <app-analog-gauge
+            label="OpenRouter"
+            unit="%"
+            color="sky"
+            [value]="capacityGaugeValue('openrouter')"
+            [max]="100"
+            [textValue]="capacityTextValue('openrouter')"
+            [detail]="capacitySecondaryDetail('openrouter')"
+            [sublabel]="capacitySublabel('openrouter', 'OpenRouter')">
+          </app-analog-gauge>
+        </div>
+      </div>
     </div>
   `
 })
@@ -322,16 +349,29 @@ export class DashboardComponent {
   private readonly visibleSeriesIds = signal<Set<string>>(new Set());
   hoveredSeriesId: string | null = null;
   readonly pipelineStages = PIPELINE_STAGES;
-  readonly activeRun = computed(() => {
-    const projectId = this.refresh.activeProject()?.project_id;
-    return this.refresh.runs().find(run => run.is_active && (!projectId || run.project_id === projectId)) ?? null;
-  });
+  readonly activeProjects = computed(() =>
+    this.refresh.projects().filter(p => (p.status || 'ACTIVE') === 'ACTIVE')
+  );
+  readonly activeRun = computed(() =>
+    this.refresh.allRuns().find(run => run.is_active) ?? null
+  );
   readonly activeRequest = computed(() => {
-    const requestId = this.activeRun()?.request_id;
-    if (!requestId) return null;
-    return [...this.refresh.allRequests(), ...this.refresh.closedRequests()]
-      .find(request => request.request_id === requestId) ?? null;
+    const run = this.activeRun();
+    if (!run?.request_id) return null;
+    const projectReqs = this.refresh.projectRequestsById()[run.project_id] ?? [];
+    return [...projectReqs, ...this.refresh.allRequests(), ...this.refresh.closedRequests()]
+      .find(request => request.request_id === run.request_id) ?? null;
   });
+
+  progressPercent(projectId: string): number {
+    return this.refresh.projectProgressMap()[projectId]?.percent ?? 0;
+  }
+
+  progressSublabel(projectId: string): string {
+    const entry = this.refresh.projectProgressMap()[projectId];
+    if (!entry) return 'Cargando...';
+    return entry.total === 0 ? '0 solicitudes' : `${entry.closed} de ${entry.total} cerradas`;
+  }
 
   constructor(public refresh: RefreshService) {}
 

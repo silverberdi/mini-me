@@ -103,10 +103,8 @@ test.describe('Watchdog operator surfaces', () => {
       await page.reload();
       await expect(page.getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
 
-      await page.goto(`/trabajo-actual?run=watchdog-ui-${fixtureSuffix}-active`);
+      await page.goto(`/trabajo-actual?run=watchdog-ui-${fixtureSuffix}-active&project=${encodeURIComponent(projectOne)}`);
       await waitForAppMounted(page);
-      await page.getByLabel('Proyecto:').selectOption(projectOne);
-      await expect(page.getByLabel('Proyecto:')).toHaveValue(projectOne);
       await expect(page.getByRole('heading', { name: 'Diagnóstico & Supervisión' })).toBeVisible();
       await expect(page.getByText(/^Etapa:/)).toBeVisible();
       await expect(page.getByText(/Pulso de actividad:/)).toBeVisible();
