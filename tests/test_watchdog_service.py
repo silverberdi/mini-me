@@ -66,17 +66,10 @@ def test_recent_run_update_prevents_stale_prior_stage_events_from_marking_stall(
 def test_current_stage_stale_events_ignore_paused_run_updated_at_heartbeat():
     now = datetime.now(UTC)
     old = now - timedelta(minutes=30)
-    events = [
-        SimpleNamespace(
-            event_type="STAGE_INVOCATION_FAILED",
-            evidence_references={"attempt_id": "a2"},
-            created_at=old,
-            from_stage=OrchestrationStage.IMPLEMENTING,
-        )
-    ]
+    events = [_event("STAGE_INVOCATION_FAILED", {"attempt_id": "a2"}, old)]
 
     result = WatchdogObservationService().observe(
-        _run(stage=OrchestrationStage.IMPLEMENTING, updated_at=now),
+        _run(updated_at=now),
         events,
         threshold_minutes=15,
         now=now,
