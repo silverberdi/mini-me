@@ -27,6 +27,8 @@ class _CapturingRunner:
             exit_code=0,
             stdout='{"verdict": "READY_TO_MERGE", "summary": "ok", "findings": []}',
             stderr="",
+            timed_out=False,
+            duration_ms=10,
             final_response_status="COMPLETE",
         )
 
