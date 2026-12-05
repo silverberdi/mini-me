@@ -6947,9 +6947,13 @@ class NativeOrchestrationCoordinator:
         prompt += (
             "\nReport any unresolved decision that genuinely blocks Propose as a clear "
             "question with its original options and faithful Spanish translations in the "
-            "same order. Otherwise summarize the Explore findings. Do not emit a special "
-            "success token; completion is determined from the successful invocation and "
-            "its final response. Mentions of historical gates are not current questions.\n"
+            "same order. If the Request contains internal contradictions, blocking ambiguity, "
+            "or asks for actions prohibited by AGENTS.md (modifying other repositories, "
+            "deploying or modifying production, testing against live public URLs before merge, "
+            "or paid actions), do NOT proceed to Propose; report HUMAN_REQUIRED stating the "
+            "exact conflict or prohibited instruction. Otherwise summarize the Explore findings. "
+            "Do not emit a special success token; completion is determined from the successful "
+            "invocation and its final response. Mentions of historical gates are not current questions.\n"
         )
 
         res = await self.agent_runner.run(
@@ -8140,7 +8144,9 @@ class NativeOrchestrationCoordinator:
             "are new and material. "
             "Stay strictly inside the current git worktree directory; git worktrees do not "
             "contain gitignored directories like node_modules, so do NOT cd to or inspect "
-            "parent/sibling directories outside the worktree.\n"
+            "parent/sibling directories outside the worktree. "
+            "Deployment happens post-merge via CI/CD outside mini me; NEVER emit findings "
+            "requiring live verification against public production URLs before merge.\n"
         )
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
@@ -9124,7 +9130,9 @@ class NativeOrchestrationCoordinator:
             "are new and material. "
             "Stay strictly inside the current git worktree directory; git worktrees do not "
             "contain gitignored directories like node_modules, so do NOT cd to or inspect "
-            "parent/sibling directories outside the worktree.\n"
+            "parent/sibling directories outside the worktree. "
+            "Deployment happens post-merge via CI/CD outside mini me; NEVER emit findings "
+            "requiring live verification against public production URLs before merge.\n"
             "Do not use APPROVED prose.\n\nCandidate Diff:\n"
         )
         prompt_suffix = "\n\n"
