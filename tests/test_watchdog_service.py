@@ -603,19 +603,24 @@ def test_watchdog_observe_extracts_last_failure_error_from_stage_invocation_fail
 
 def test_watchdog_mechanical_recovery_eligibility_respects_semantic_classification():
     service = WatchdogObservationService()
+    run = _run(updated_at=datetime.now(UTC) - timedelta(minutes=6))
     for classification in ("human_decision_required", "structural_improvement_required"):
         eligible, reason = service.mechanical_recovery_eligibility(
+            run,
             {
                 "stage": "IMPLEMENTING",
+                "status": "OBSERVED",
+                "root_cause": "orphaned_stage_process",
                 "evidence": {
                     "semantic_structured": {
                         "classification": classification,
+                        "human_notice": f"Bloqueo {classification}",
                     }
                 },
-            }
+            },
         )
         assert eligible is False
-        assert classification in reason
+        assert classification in (reason or "")
 
 
 @pytest.mark.asyncio
@@ -632,7 +637,7 @@ async def test_watchdog_add_semantic_diagnosis_resolves_provider_role_dynamicall
         config_module,
         "load_config",
         lambda: SimpleNamespace(
-            cli_providers={
+            providers={
                 "custom-provider": SimpleNamespace(roles=("execution",)),
             }
         ),

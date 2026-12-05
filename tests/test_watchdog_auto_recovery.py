@@ -495,6 +495,9 @@ def test_watchdog_escalation_not_auto_recovered_when_semantic_requires_human_or_
     uow = InMemoryPersistenceUnitOfWork()
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
+        github_adapter=SimpleNamespace(),
+        worktree_manager=SimpleNamespace(),
+        agent_runner=SimpleNamespace(),
         watchdog_mechanical_remediation=True,
     )
     run = OrchestrationRun(

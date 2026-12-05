@@ -534,13 +534,18 @@ class WatchdogObservationService:
             from minime.services.agent_runner import CliAgentRunner
 
             provider_id, harness_id, model_id = selection
+            observation["evidence"].update({
+                "semantic_model_provider_id": str(provider_id),
+                "semantic_model_harness_id": str(harness_id),
+                "semantic_model_id": str(model_id),
+            })
             app_config = load_config()
             provider_key = str(harness_id).lower()
-            provider_cfg = app_config.providers.get(provider_key)
+            provider_cfg = (getattr(app_config, "providers", None) or {}).get(provider_key)
             if provider_cfg is None and provider_key == "agy":
-                provider_cfg = app_config.providers.get("antigravity")
+                provider_cfg = (getattr(app_config, "providers", None) or {}).get("antigravity")
             elif provider_cfg is None and provider_key == "antigravity":
-                provider_cfg = app_config.providers.get("agy")
+                provider_cfg = (getattr(app_config, "providers", None) or {}).get("agy")
             configured_roles = list(getattr(provider_cfg, "roles", ()) or ())
             chosen_role = next(
                 (r for r in ("watchdog", "thinking", "reviewer", "execution") if r in configured_roles),
@@ -554,11 +559,6 @@ class WatchdogObservationService:
                 canonical_provider_id=str(provider_id),
                 harness_id=str(harness_id),
             )
-            observation["evidence"].update({
-                "semantic_model_provider_id": str(provider_id),
-                "semantic_model_harness_id": str(harness_id),
-                "semantic_model_id": str(model_id),
-            })
             runner = CliAgentRunner(invocation=profile)
             prompt = (
                 "Usa la skill canónica minime-sre-unblocker disponible en este worktree para diagnosticar "
