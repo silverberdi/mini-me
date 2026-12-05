@@ -170,6 +170,22 @@ class WatchdogObservationService:
             )
             result["affected_component"] = self._component_for_stage(stage)
             return result
+        failed_events = [
+            event
+            for event in events
+            if getattr(event, "event_type", None) == "STAGE_INVOCATION_FAILED"
+        ]
+        last_failure_error = None
+        if failed_events:
+            latest_failure = max(
+                failed_events,
+                key=lambda event: _as_utc(getattr(event, "created_at", None)) or datetime.min.replace(tzinfo=UTC),
+            )
+            failure_ref = getattr(latest_failure, "evidence_references", None) or {}
+            if isinstance(failure_ref, dict):
+                result_block = failure_ref.get("result")
+                if isinstance(result_block, dict) and result_block.get("error"):
+                    last_failure_error = redact_secrets(str(result_block["error"]))[:1000]
         evidence = {
             "last_activity_at": last_activity.isoformat() if last_activity else None,
             "observed_at": now.isoformat(),
@@ -178,6 +194,7 @@ class WatchdogObservationService:
             "attempt_id": attempt_id,
             "child_process_state": process_state,
             "process_absence_proven": proven_absent,
+            **({"last_failure_error": last_failure_error} if last_failure_error else {}),
             "event_count": len(events),
             "job_log_count": len(job_logs or []),
         }
@@ -246,6 +263,18 @@ class WatchdogObservationService:
             return False, "El límite de reintentos de este Run ya fue agotado."
         if details.get("review_rejected") is True or details.get("unresolved_conflict") is True:
             return False, "El Run conserva un rechazo sustantivo o un conflicto sin resolver; requiere decisión humana."
+        semantic = (observation.get("evidence") or {}).get("semantic_structured")
+        if isinstance(semantic, dict) and semantic.get("classification") in {
+            "human_decision_required",
+            "structural_improvement_required",
+        }:
+            return False, redact_secrets(
+                str(
+                    semantic.get("human_notice")
+                    or semantic.get("why_it_is_happening")
+                    or "El diagnóstico agéntico del Watchdog determinó que este bloqueo no es recuperable mecánicamente."
+                )
+            )[:500]
         if stage in {"CODE_REVIEW", "PROPOSAL_REVIEW"}:
             review = details.get("code_review") or details.get("proposal_review") or {}
             if review.get("verdict") in {"REJECTED", "CHANGES_REQUESTED", "SUBSTANTIVE_REJECTION"} or review.get("conflict"):
@@ -505,8 +534,20 @@ class WatchdogObservationService:
             from minime.services.agent_runner import CliAgentRunner
 
             provider_id, harness_id, model_id = selection
+            app_config = load_config()
+            provider_key = str(harness_id).lower()
+            provider_cfg = app_config.providers.get(provider_key)
+            if provider_cfg is None and provider_key == "agy":
+                provider_cfg = app_config.providers.get("antigravity")
+            elif provider_cfg is None and provider_key == "antigravity":
+                provider_cfg = app_config.providers.get("agy")
+            configured_roles = list(getattr(provider_cfg, "roles", ()) or ())
+            chosen_role = next(
+                (r for r in ("watchdog", "thinking", "reviewer", "execution") if r in configured_roles),
+                configured_roles[0] if configured_roles else "thinking",
+            )
             profile = resolve_cli_invocation(
-                str(harness_id), "thinking", config=load_config(), model=str(model_id)
+                str(harness_id), chosen_role, config=app_config, model=str(model_id)
             )
             profile = replace(
                 profile,

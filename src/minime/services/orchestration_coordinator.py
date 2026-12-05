@@ -842,6 +842,21 @@ class NativeOrchestrationCoordinator:
         """Autonomously clear a mechanical watchdog escalation if the obstructing condition has cleared."""
         if not self.watchdog_mechanical_remediation:
             return False
+        watchdog_repo = getattr(uow, "watchdog", None)
+        if watchdog_repo is not None and callable(getattr(watchdog_repo, "get_by_run_stage_generation", None)):
+            stage_str_diag = run.current_stage.value if hasattr(run.current_stage, "value") else str(run.current_stage)
+            diagnosis = watchdog_repo.get_by_run_stage_generation(
+                run.run_id,
+                stage_str_diag,
+                int(run.current_generation or 1),
+            )
+            if isinstance(diagnosis, dict):
+                evidence = diagnosis.get("evidence") or {}
+                semantic_structured = evidence.get("semantic_structured") if isinstance(evidence, dict) else None
+                if isinstance(semantic_structured, dict):
+                    classification = str(semantic_structured.get("classification") or "").strip()
+                    if classification in {"human_decision_required", "structural_improvement_required"}:
+                        return False
         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
         if stage_events_repo is None or not callable(getattr(stage_events_repo, "list_by_run", None)):
             return False
@@ -4408,7 +4423,7 @@ class NativeOrchestrationCoordinator:
             while attempts < attempt_limit:
                 invocation = await self._begin_stage_invocation(
                     uow, active_run, worktree_path, "APPLY",
-                    allow_human_resume=bool(operator_clarification),
+                    allow_human_resume=bool(operator_clarification or accepted_checkpoint_recovery_response),
                     authorized_retry=bool(pending_corrections),
                     operator_action_id=(operator_action_id if accepted_apply_gate_response else None),
                 )
@@ -7227,6 +7242,8 @@ class NativeOrchestrationCoordinator:
                 "\nOpenSpec authoring reminder: every Requirement in every delta spec must contain at least one concrete Scenario. "
                 "CRITICAL: When updating existing requirements in specs/ (under ## MODIFIED Requirements), you MUST retain all "
                 "pre-existing scenarios verbatim unless explicitly marking them removed with '#### Scenario: ... [REMOVED]'. "
+                "Do NOT use the reserved [PUBLISHED_EVIDENCE ...] tag for external asset or bundle hashes (e.g. audio/media zips); "
+                "[PUBLISHED_EVIDENCE] is reserved solely for candidate git commit SHAs verified by the orchestrator. "
                 "Omitting an existing scenario causes strict validation failure. The native OpenSpec CLI remains the authority.\n"
             )
         if continue_existing and operator_clarification:

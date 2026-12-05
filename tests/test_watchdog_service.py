@@ -577,3 +577,109 @@ def test_resolve_watchdog_worktree_path_and_structural_pause(tmp_path):
     assert run.stop_reason == "No resoluble en runtime; registrado en Mejora Continua."
     assert run.stop_details["structural_improvement_recorded"]["diagnosis_id"] == "diag-struct-1"
     assert run.stop_details["human_payload"]["gate"] == "structural_improvement_required"
+
+
+def test_watchdog_observe_extracts_last_failure_error_from_stage_invocation_failed():
+    run = _run(updated_at=datetime.now(UTC) - timedelta(minutes=6))
+    events = [
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_FAILED",
+            created_at=datetime.now(UTC) - timedelta(minutes=6),
+            evidence_references={
+                "result": {
+                    "error": "Published-version evidence cannot complete candidate task(s) without an exact matching full SHA: 2.2",
+                }
+            },
+        )
+    ]
+
+    observation = WatchdogObservationService().observe(run, events, threshold_minutes=5)
+    assert observation is not None
+    assert (
+        observation["evidence"]["last_failure_error"]
+        == "Published-version evidence cannot complete candidate task(s) without an exact matching full SHA: 2.2"
+    )
+
+
+def test_watchdog_mechanical_recovery_eligibility_respects_semantic_classification():
+    service = WatchdogObservationService()
+    for classification in ("human_decision_required", "structural_improvement_required"):
+        eligible, reason = service.mechanical_recovery_eligibility(
+            {
+                "stage": "IMPLEMENTING",
+                "evidence": {
+                    "semantic_structured": {
+                        "classification": classification,
+                    }
+                },
+            }
+        )
+        assert eligible is False
+        assert classification in reason
+
+
+@pytest.mark.asyncio
+async def test_watchdog_add_semantic_diagnosis_resolves_provider_role_dynamically(monkeypatch, tmp_path):
+    from minime import config as config_module
+    from minime.config import CliInvocationProfile
+    from minime.services import agent_runner as agent_runner_module
+
+    run = _run(updated_at=datetime.now(UTC) - timedelta(minutes=6))
+    observation = WatchdogObservationService().observe(run, [], threshold_minutes=5)
+    assert observation is not None
+
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: SimpleNamespace(
+            cli_providers={
+                "custom-provider": SimpleNamespace(roles=("execution",)),
+            }
+        ),
+    )
+
+    captured: dict[str, str] = {}
+
+    def fake_resolve(provider, role, **_kwargs):
+        captured["provider"] = provider
+        captured["role"] = role
+        return CliInvocationProfile(
+            provider=provider,
+            role=role,
+            executable="custom-cli",
+            args=("run",),
+            prompt_transport="stdin",
+        )
+
+    monkeypatch.setattr(config_module, "resolve_cli_invocation", fake_resolve)
+
+    class CustomRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def run(self, **_kwargs):
+            return SimpleNamespace(
+                exit_code=0,
+                final_response_status="COMPLETE",
+                final_response=(
+                    '{"classification":"human_decision_required",'
+                    '"playbook":"none",'
+                    '"what_is_happening":"Tag inválido en tasks.md",'
+                    '"why_it_is_happening":"Propose usó PUBLISHED_EVIDENCE para un asset externo",'
+                    '"optimal_solution":"Reescribir tasks.md 2.2 sin tag reservado",'
+                    '"recommended_action":"pause_and_record",'
+                    '"human_notice":"Requiere corrección en tasks.md.",'
+                    '"suggested_options":[]}'
+                ),
+            )
+
+    monkeypatch.setattr(agent_runner_module, "CliAgentRunner", CustomRunner)
+    result = await WatchdogObservationService().add_semantic_diagnosis(
+        observation,
+        {"provider_id": "provider", "harness_id": "custom-provider", "canonical_model_id": "model"},
+        worktree_path=tmp_path,
+    )
+
+    assert captured == {"provider": "custom-provider", "role": "execution"}
+    assert result["evidence"]["semantic_model_status"] == "COMPLETED"
+    assert result["evidence"]["semantic_structured"]["classification"] == "human_decision_required"
