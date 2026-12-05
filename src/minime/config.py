@@ -453,7 +453,7 @@ def resolve_cli_invocation(
 ) -> CliInvocationProfile:
     """Resolve and validate one provider/role CLI invocation from app configuration."""
     app_config = config or load_config()
-    _, provider_config = resolve_provider_config(provider, config=app_config)
+    provider_key, provider_config = resolve_provider_config(provider, config=app_config)
     if provider_config is None:
         raise ValueError(f"CLI provider '{provider}' is not configured.")
     if not provider_config.enabled:
