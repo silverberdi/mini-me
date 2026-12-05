@@ -87,14 +87,24 @@ class WatchdogObservationService:
             )
             if isinstance(identity, dict):
                 process_state = process_identity_state(identity)
-        activity_timestamps = [
+        current_stage_events = [
             timestamp
-            for timestamp in (
-                *(_as_utc(event.created_at) for event in events),
-                _as_utc(getattr(run, "updated_at", None)),
-            )
+            for event in events
+            if getattr(getattr(event, "from_stage", None), "value", getattr(event, "from_stage", None)) == stage
+            for timestamp in (_as_utc(event.created_at),)
             if timestamp is not None
         ]
+        if current_stage_events:
+            activity_timestamps = list(current_stage_events)
+        else:
+            activity_timestamps = [
+                timestamp
+                for timestamp in (
+                    *(_as_utc(event.created_at) for event in events),
+                    _as_utc(getattr(run, "updated_at", None)),
+                )
+                if timestamp is not None
+            ]
         activity_timestamps.extend(
             timestamp
             for timestamp in (_as_utc(getattr(log, "timestamp", None)) for log in (job_logs or []))
