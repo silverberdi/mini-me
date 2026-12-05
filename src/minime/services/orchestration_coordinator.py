@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from pydantic import BaseModel, Field
+
 from minime.adapters.github import GitHubAdapter
 from minime.adapters.openspec import OpenSpecAdapter
 from minime.domain.enums import (
@@ -851,12 +853,9 @@ class NativeOrchestrationCoordinator:
                 int(run.current_generation or 1),
             )
             if isinstance(diagnosis, dict):
-                evidence = diagnosis.get("evidence") or {}
-                semantic_structured = evidence.get("semantic_structured") if isinstance(evidence, dict) else None
-                if isinstance(semantic_structured, dict):
-                    classification = str(semantic_structured.get("classification") or "").strip()
-                    if classification in {"human_decision_required", "structural_improvement_required"}:
-                        return False
+                blocked, _ = WatchdogObservationService.is_semantic_recovery_blocked(diagnosis)
+                if blocked:
+                    return False
         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
         if stage_events_repo is None or not callable(getattr(stage_events_repo, "list_by_run", None)):
             return False
@@ -6962,11 +6961,16 @@ class NativeOrchestrationCoordinator:
         prompt += (
             "\nReport any unresolved decision that genuinely blocks Propose as a clear "
             "question with its original options and faithful Spanish translations in the "
-            "same order. If the Request contains internal contradictions, blocking ambiguity, "
+            "same order. If OpenSpec provides no options, keep options empty and provide a "
+            "context-grounded recommended_answer without usurping human authorization. "
+            "If the Request contains internal contradictions, blocking ambiguity, "
             "or asks for actions prohibited by AGENTS.md (modifying other repositories, "
             "deploying or modifying production, testing against live public URLs before merge, "
             "or paid actions), do NOT proceed to Propose; report HUMAN_REQUIRED stating the "
-            "exact conflict or prohibited instruction. Otherwise summarize the Explore findings. "
+            "exact conflict or prohibited instruction and append a valid JSON block:\n"
+            '```json\n{"question":"...","question_es":"...","options":["..."],"options_es":["..."],'
+            '"recommended_answer":"...","recommended_answer_es":"..."}\n```\n'
+            "Otherwise summarize the Explore findings. "
             "Do not emit a special success token; completion is determined from the successful "
             "invocation and its final response. Mentions of historical gates are not current questions.\n"
         )
@@ -7000,50 +7004,128 @@ class NativeOrchestrationCoordinator:
                 "execution": res,
             }
         if disposition == "HUMAN_REQUIRED":
-            lines = output.splitlines()
-            spanish_marker = next(
-                (index for index, line in enumerate(lines) if line.strip() == "OPCIONES_ES:"),
-                None,
-            )
-            options = [
-                line.strip().lstrip("-• ").strip()[:500]
-                for line in lines[marker_line + 1 : spanish_marker]
-                if spanish_marker is not None
-                and line.strip().startswith(("- ", "• "))
-            ][:20]
-            if spanish_marker is None:
-                options = [
-                    line.strip().lstrip("-• ").strip()[:500]
-                    for line in lines[marker_line + 1 :]
-                    if line.strip().startswith(("- ", "• "))
-                ][:20]
-            options_es = [
-                line.strip().lstrip("-• ").strip()[:500]
-                for line in (lines[spanish_marker + 1 :] if spanish_marker is not None else [])
-                if line.strip().startswith(("- ", "• "))
-            ][:20]
-            if not options:
-                options = [
-                    "Proceder a la propuesta según los requisitos normalizados",
-                    "Aclarar el requerimiento mediante respuesta del operador",
-                ]
-                options_es = list(options)
-            elif not options_es or len(options_es) != len(options):
-                options_es = list(options)
+            parsed_gate = self._parse_explore_human_payload(output, marker_line)
+            if parsed_gate is None:
+                return {
+                    "status": "FAILED",
+                    "message": (
+                        "Explore reported HUMAN_REQUIRED without an identifiable blocking question; "
+                        "refusing to emit a synthetic fallback question."
+                    ),
+                    "execution": res,
+                }
             return {
                 "status": "HUMAN_REQUIRED",
                 "human_payload": self._safe_human_payload(
                     {
-                        "question": f"¿Cómo debe resolverse la ambigüedad en el Issue #{issue_number}?",
-                        "question_es": f"¿Cómo debe resolverse la ambigüedad en el Issue #{issue_number}?",
-                        "options": options,
-                        "options_es": options_es,
-                        "agent_output": output[:1000],
+                        **parsed_gate,
+                        "agent_output": output[:4000],
                     }
                 ),
                 "execution": res,
             }
         return {"status": "READY_TO_PROPOSE", "execution": res}
+
+    @staticmethod
+    def _parse_explore_human_payload(output: str, marker_line: int) -> dict[str, Any] | None:
+        """Extract original question and options from Explore HUMAN_REQUIRED output without synthetic fallbacks."""
+
+        class _ExploreHumanGateSchema(BaseModel):
+            question: str = Field(min_length=1)
+            question_es: str | None = None
+            options: list[str] = Field(default_factory=list)
+            options_es: list[str] = Field(default_factory=list)
+            recommended_answer: str | None = None
+            recommended_answer_es: str | None = None
+
+        fenced_matches = re.findall(r"```json\s*(\{.*?\})\s*```", output, flags=re.DOTALL | re.IGNORECASE)
+        for candidate in reversed(fenced_matches):
+            try:
+                parsed = _ExploreHumanGateSchema.model_validate_json(candidate)
+                question = parsed.question.strip()[:1000]
+                question_es = (parsed.question_es or parsed.question).strip()[:1000]
+                options = [opt.strip()[:500] for opt in parsed.options if opt and opt.strip()][:20]
+                options_es = [opt.strip()[:500] for opt in parsed.options_es if opt and opt.strip()][:20]
+                if not options_es or len(options_es) != len(options):
+                    options_es = list(options)
+                payload: dict[str, Any] = {
+                    "question": question,
+                    "question_es": question_es,
+                    "options": options,
+                    "options_es": options_es,
+                }
+                if parsed.recommended_answer and parsed.recommended_answer.strip():
+                    payload["recommended_answer"] = parsed.recommended_answer.strip()[:1000]
+                if parsed.recommended_answer_es and parsed.recommended_answer_es.strip():
+                    payload["recommended_answer_es"] = parsed.recommended_answer_es.strip()[:1000]
+                return payload
+            except Exception:
+                continue
+
+        lines = output.splitlines()[marker_line + 1 :]
+        question: str | None = None
+        question_es: str | None = None
+        question_re = re.compile(
+            r"^\s*(?:[-*•]\s*)?(?:\*\*)?(?:pregunta(?:\s+original)?|question(?:\s+original)?)(?:\*\*)?\s*:\s*(.+)$",
+            re.IGNORECASE,
+        )
+        for line in lines:
+            match = question_re.match(line)
+            if match:
+                extracted = match.group(1).strip().strip("«»\"'. ")
+                if extracted:
+                    question = extracted[:1000]
+                    question_es = question
+                    break
+        if not question:
+            for line in lines:
+                stripped = line.strip()
+                if stripped.endswith("?") and len(stripped) > 8:
+                    question = stripped.lstrip("-•0123456789. ").strip()[:1000]
+                    question_es = question
+                    break
+        if not question:
+            return None
+
+        option_headers = (
+            "OPCIONES:",
+            "OPCIONES ORIGINALES:",
+            "OPTIONS:",
+            "ORIGINAL OPTIONS:",
+        )
+        option_es_headers = ("OPCIONES_ES:", "OPCIONES EN ESPAÑOL:")
+        options: list[str] = []
+        options_es: list[str] = []
+        section: str | None = None
+        for line in lines:
+            stripped = line.strip()
+            upper = stripped.upper().rstrip("*")
+            if any(upper.startswith(h) for h in option_es_headers):
+                section = "es"
+                continue
+            if any(upper.startswith(h) for h in option_headers):
+                section = "en"
+                continue
+            if section in {"en", "es"}:
+                if not stripped:
+                    if options or options_es:
+                        section = None
+                    continue
+                if stripped.startswith(("- ", "• ")):
+                    item = stripped.lstrip("-• ").strip()[:500]
+                    if item:
+                        (options_es if section == "es" else options).append(item)
+                else:
+                    section = None
+
+        if not options_es or len(options_es) != len(options):
+            options_es = list(options)
+        return {
+            "question": question,
+            "question_es": question_es,
+            "options": options[:20],
+            "options_es": options_es[:20],
+        }
 
     @staticmethod
     def _explore_final_message(provider_response: str) -> str:
@@ -7279,8 +7361,8 @@ class NativeOrchestrationCoordinator:
                         {
                             "question": report.pending[0],
                             "question_es": (report.pending_es or ("",))[0] or None,
-                            "options": [],
-                            "options_es": [],
+                            "options": list(getattr(report, "options", ()) or ()),
+                            "options_es": list(getattr(report, "options_es", ()) or ()),
                             "pending": list(report.pending),
                             "pending_es": list(report.pending_es),
                             "agent_output": report.summary,
