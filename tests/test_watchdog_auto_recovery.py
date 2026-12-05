@@ -527,5 +527,20 @@ def test_watchdog_escalation_not_auto_recovered_when_semantic_requires_human_or_
             is False
         )
 
+    uow.watchdog = SimpleNamespace(
+        get_by_run_stage_generation=lambda _r, _s, _g: {
+            "id": "diag-2",
+            "evidence": {
+                "semantic_model_status": "UNAVAILABLE",
+            },
+        }
+    )
+    assert (
+        coordinator._can_auto_recover_watchdog_escalation(
+            uow, run, {"gate": "watchdog_escalation"}
+        )
+        is False
+    )
+
 
 

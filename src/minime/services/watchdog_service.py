@@ -251,6 +251,35 @@ class WatchdogObservationService:
         return result
 
     @staticmethod
+    def is_semantic_recovery_blocked(
+        observation_or_diagnosis: dict[str, Any] | None,
+    ) -> tuple[bool, str | None]:
+        """Single source of truth: block mechanical auto-recovery if semantic diagnosis failed or escalated."""
+        if not isinstance(observation_or_diagnosis, dict):
+            return False, None
+        evidence = observation_or_diagnosis.get("evidence") or {}
+        if not isinstance(evidence, dict):
+            return False, None
+        if str(evidence.get("semantic_model_status") or "").strip().upper() == "UNAVAILABLE":
+            return (
+                True,
+                "El diagnóstico agéntico del Watchdog no estuvo disponible (UNAVAILABLE); se aplica fail-closed sin recuperación automática.",
+            )
+        semantic = evidence.get("semantic_structured")
+        if isinstance(semantic, dict) and semantic.get("classification") in {
+            "human_decision_required",
+            "structural_improvement_required",
+        }:
+            return True, redact_secrets(
+                str(
+                    semantic.get("human_notice")
+                    or semantic.get("why_it_is_happening")
+                    or "El diagnóstico agéntico del Watchdog determinó que este bloqueo no es recuperable mecánicamente."
+                )
+            )[:500]
+        return False, None
+
+    @staticmethod
     def mechanical_recovery_eligibility(run: Any, observation: dict[str, Any]) -> tuple[bool, str | None]:
         """Return a conservative decision; this method never changes durable state."""
         details = getattr(run, "stop_details", None) or {}
@@ -263,18 +292,9 @@ class WatchdogObservationService:
             return False, "El límite de reintentos de este Run ya fue agotado."
         if details.get("review_rejected") is True or details.get("unresolved_conflict") is True:
             return False, "El Run conserva un rechazo sustantivo o un conflicto sin resolver; requiere decisión humana."
-        semantic = (observation.get("evidence") or {}).get("semantic_structured")
-        if isinstance(semantic, dict) and semantic.get("classification") in {
-            "human_decision_required",
-            "structural_improvement_required",
-        }:
-            return False, redact_secrets(
-                str(
-                    semantic.get("human_notice")
-                    or semantic.get("why_it_is_happening")
-                    or "El diagnóstico agéntico del Watchdog determinó que este bloqueo no es recuperable mecánicamente."
-                )
-            )[:500]
+        blocked, block_reason = WatchdogObservationService.is_semantic_recovery_blocked(observation)
+        if blocked:
+            return False, block_reason
         if stage in {"CODE_REVIEW", "PROPOSAL_REVIEW"}:
             review = details.get("code_review") or details.get("proposal_review") or {}
             if review.get("verdict") in {"REJECTED", "CHANGES_REQUESTED", "SUBSTANTIVE_REJECTION"} or review.get("conflict"):
@@ -530,7 +550,12 @@ class WatchdogObservationService:
             observation["evidence"]["semantic_model_status"] = "WORKTREE_UNAVAILABLE"
             return observation
         try:
-            from minime.config import load_config, resolve_cli_invocation
+            from minime.config import (
+                load_config,
+                resolve_cli_invocation,
+                resolve_provider_config,
+                resolve_provider_role,
+            )
             from minime.services.agent_runner import CliAgentRunner
 
             provider_id, harness_id, model_id = selection
@@ -540,16 +565,11 @@ class WatchdogObservationService:
                 "semantic_model_id": str(model_id),
             })
             app_config = load_config()
-            provider_key = str(harness_id).lower()
-            provider_cfg = (getattr(app_config, "providers", None) or {}).get(provider_key)
-            if provider_cfg is None and provider_key == "agy":
-                provider_cfg = (getattr(app_config, "providers", None) or {}).get("antigravity")
-            elif provider_cfg is None and provider_key == "antigravity":
-                provider_cfg = (getattr(app_config, "providers", None) or {}).get("agy")
-            configured_roles = list(getattr(provider_cfg, "roles", ()) or ())
-            chosen_role = next(
-                (r for r in ("watchdog", "thinking", "reviewer", "execution") if r in configured_roles),
-                configured_roles[0] if configured_roles else "thinking",
+            _, provider_cfg = resolve_provider_config(str(harness_id), config=app_config)
+            chosen_role = resolve_provider_role(
+                provider_cfg,
+                ("watchdog", "thinking", "reviewer", "execution"),
+                fallback="thinking",
             )
             profile = resolve_cli_invocation(
                 str(harness_id), chosen_role, config=app_config, model=str(model_id)

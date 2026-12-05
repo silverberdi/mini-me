@@ -409,6 +409,40 @@ class ResolvedStageProfile:
     cli_invocation: CliInvocationProfile | None = None
 
 
+_PROVIDER_ALIAS_MAP = {
+    "agy": "antigravity",
+    "antigravity": "agy",
+}
+
+
+def resolve_provider_config(
+    provider: str,
+    config: AppConfig | None = None,
+) -> tuple[str, ProviderConfig | None]:
+    """Resolve provider config by canonical id or known harness alias."""
+    app_config = config or load_config()
+    providers = getattr(app_config, "providers", None) or {}
+    provider_key = str(provider or "").strip().lower()
+    provider_config = providers.get(provider_key)
+    if provider_config is None and provider_key in _PROVIDER_ALIAS_MAP:
+        provider_config = providers.get(_PROVIDER_ALIAS_MAP[provider_key])
+    return provider_key, provider_config
+
+
+def resolve_provider_role(
+    provider_cfg: ProviderConfig | None,
+    preferred_roles: tuple[str, ...],
+    *,
+    fallback: str = "thinking",
+) -> str:
+    """Select the first allowed role matching preference order, else first configured role."""
+    configured_roles = list(getattr(provider_cfg, "roles", ()) or ())
+    return next(
+        (role for role in preferred_roles if role in configured_roles),
+        configured_roles[0] if configured_roles else fallback,
+    )
+
+
 def resolve_cli_invocation(
     provider: str,
     role: str,
@@ -419,12 +453,7 @@ def resolve_cli_invocation(
 ) -> CliInvocationProfile:
     """Resolve and validate one provider/role CLI invocation from app configuration."""
     app_config = config or load_config()
-    provider_key = provider.lower()
-    provider_config = app_config.providers.get(provider_key)
-    if provider_config is None and provider_key == "agy":
-        provider_config = app_config.providers.get("antigravity")
-    elif provider_config is None and provider_key == "antigravity":
-        provider_config = app_config.providers.get("agy")
+    provider_key, provider_config = resolve_provider_config(provider, config=app_config)
     if provider_config is None:
         raise ValueError(f"CLI provider '{provider}' is not configured.")
     if not provider_config.enabled:

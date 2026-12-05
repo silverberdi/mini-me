@@ -59,3 +59,41 @@ async def test_explore_and_review_prompts_enforce_scope_and_no_live_prod_checks(
     assert "internal contradictions" in runner.prompts[0]
     assert "HUMAN_REQUIRED" in runner.prompts[0]
     assert "NEVER emit findings requiring live verification against public production URLs before merge" in runner.prompts[1]
+
+
+def test_parse_explore_human_payload_prefers_json_and_preserves_original_question():
+    output = (
+        "HUMAN_REQUIRED\n\n"
+        "- No hay cambios activos; el worktree está limpio.\n\n"
+        '```json\n'
+        '{"question":"Verifiable consent mechanism and age rules?",'
+        '"question_es":"¿Qué mecanismo verificable de consentimiento y reglas de edad aplica?",'
+        '"options":["Email + micro-payment","Parent ID check"],'
+        '"options_es":["Correo + micropago","Verificación de documento"]}\n'
+        '```'
+    )
+    parsed = NativeOrchestrationCoordinator._parse_explore_human_payload(output, 0)
+    assert parsed == {
+        "question": "Verifiable consent mechanism and age rules?",
+        "question_es": "¿Qué mecanismo verificable de consentimiento y reglas de edad aplica?",
+        "options": ["Email + micro-payment", "Parent ID check"],
+        "options_es": ["Correo + micropago", "Verificación de documento"],
+    }
+
+
+def test_parse_explore_human_payload_does_not_capture_status_bullets_as_options():
+    output = (
+        "HUMAN_REQUIRED\n\n"
+        "- No hay cambios activos; el worktree está limpio.\n"
+        "- A2, A3 y A4 están disponibles localmente.\n\n"
+        "Pregunta original: «Mecanismo verificable de consentimiento y reglas de edad/jurisdicción».\n"
+    )
+    parsed = NativeOrchestrationCoordinator._parse_explore_human_payload(output, 0)
+    assert parsed is not None
+    assert parsed["question"] == "Mecanismo verificable de consentimiento y reglas de edad/jurisdicción"
+    assert parsed["options"] == []
+
+
+def test_parse_explore_human_payload_fails_closed_without_real_question():
+    output = "HUMAN_REQUIRED\n\n- El worktree está limpio.\n"
+    assert NativeOrchestrationCoordinator._parse_explore_human_payload(output, 0) is None
