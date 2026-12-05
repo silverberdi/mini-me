@@ -491,4 +491,41 @@ async def test_recover_dirty_apply_invocation_allows_worktree_fingerprint_change
     assert recovered.recovery_count == 1
 
 
+def test_watchdog_escalation_not_auto_recovered_when_semantic_requires_human_or_structural():
+    uow = InMemoryPersistenceUnitOfWork()
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=SimpleNamespace(),
+        worktree_manager=SimpleNamespace(),
+        agent_runner=SimpleNamespace(),
+        watchdog_mechanical_remediation=True,
+    )
+    run = OrchestrationRun(
+        project_id="test-proj",
+        change_name="test-change",
+        base_sha="main",
+        current_stage=OrchestrationStage.IMPLEMENTING,
+        current_generation=1,
+        is_active=True,
+    )
+
+    for classification in ("human_decision_required", "structural_improvement_required"):
+        uow.watchdog = SimpleNamespace(
+            get_by_run_stage_generation=lambda _r, _s, _g, c=classification: {
+                "id": "diag-1",
+                "evidence": {
+                    "semantic_structured": {
+                        "classification": c,
+                    }
+                },
+            }
+        )
+        assert (
+            coordinator._can_auto_recover_watchdog_escalation(
+                uow, run, {"gate": "watchdog_escalation"}
+            )
+            is False
+        )
+
+
 
