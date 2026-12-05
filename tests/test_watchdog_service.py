@@ -63,6 +63,23 @@ def test_recent_run_update_prevents_stale_prior_stage_events_from_marking_stall(
     assert result is None
 
 
+def test_current_stage_stale_events_ignore_paused_run_updated_at_heartbeat():
+    now = datetime.now(UTC)
+    old = now - timedelta(minutes=30)
+    events = [_event("STAGE_INVOCATION_FAILED", {"attempt_id": "a2"}, old)]
+
+    result = WatchdogObservationService().observe(
+        _run(updated_at=now),
+        events,
+        threshold_minutes=15,
+        now=now,
+    )
+
+    assert result is not None
+    assert result["status"] == "OBSERVED"
+    assert result["root_cause"] == "no_recent_activity"
+
+
 def test_ambiguous_invocations_wait_for_inactivity_threshold():
     now = datetime.now(UTC)
     started = now - timedelta(seconds=10)

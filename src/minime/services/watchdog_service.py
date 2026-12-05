@@ -87,14 +87,34 @@ class WatchdogObservationService:
             )
             if isinstance(identity, dict):
                 process_state = process_identity_state(identity)
-        activity_timestamps = [
-            timestamp
-            for timestamp in (
-                *(_as_utc(event.created_at) for event in events),
-                _as_utc(getattr(run, "updated_at", None)),
-            )
-            if timestamp is not None
+        current_stage_events = [
+            event
+            for event in events
+            if getattr(getattr(event, "from_stage", None), "value", getattr(event, "from_stage", None)) == stage
+            and _as_utc(event.created_at) is not None
         ]
+        latest_stage_event = (
+            max(current_stage_events, key=lambda event: _as_utc(event.created_at))
+            if current_stage_events
+            else None
+        )
+        if latest_stage_event is not None and getattr(latest_stage_event, "event_type", None) == "STAGE_INVOCATION_FAILED":
+            # A failed stage invocation followed only by repeated PAUSED scheduler
+            # heartbeats on run.updated_at must age toward the inactivity threshold.
+            activity_timestamps = [
+                timestamp
+                for timestamp in (_as_utc(event.created_at) for event in current_stage_events)
+                if timestamp is not None
+            ]
+        else:
+            activity_timestamps = [
+                timestamp
+                for timestamp in (
+                    *(_as_utc(event.created_at) for event in events),
+                    _as_utc(getattr(run, "updated_at", None)),
+                )
+                if timestamp is not None
+            ]
         activity_timestamps.extend(
             timestamp
             for timestamp in (_as_utc(getattr(log, "timestamp", None)) for log in (job_logs or []))
