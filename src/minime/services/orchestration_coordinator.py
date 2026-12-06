@@ -2457,6 +2457,7 @@ class NativeOrchestrationCoordinator:
         issue_title: str,
         issue_body: str,
         provider: str,
+        process_observer: Any | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Normalize once before Explore while retaining the same Run and Worktree."""
         details = dict(active_run.stop_details or {})
@@ -2659,6 +2660,7 @@ class NativeOrchestrationCoordinator:
                             "additionalProperties": False,
                         },
                         output_last_message_path=response_path,
+                        process_start_observer=process_observer,
                     )
                 except Exception as exc:
                     attempt.update(
@@ -2816,6 +2818,58 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_runs.save(stored)
             uow.commit()
         return persisted, normalized.normalized_body
+
+    async def _normalize_request_with_invocation(
+        self,
+        uow: Any,
+        active_run: OrchestrationRun,
+        *,
+        project_id: str,
+        repository: str,
+        worktree_path: Path,
+        issue_number: int,
+        issue_title: str,
+        issue_body: str,
+        provider: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Run pre-Explore normalization under the existing durable stage authority."""
+        invocation = await self._begin_stage_invocation(
+            uow, active_run, worktree_path, OrchestrationStage.PREPARING_EXECUTION.value
+        )
+        if invocation is None:
+            return None, "Normalization stage invocation is already active or ambiguous."
+        try:
+            result = await self._run_claimed(
+                uow,
+                invocation.claim,
+                lambda: self._normalize_request_before_explore(
+                    active_run=active_run,
+                    project_id=project_id,
+                    repository=repository,
+                    worktree_path=worktree_path,
+                    issue_number=issue_number,
+                    issue_title=issue_title,
+                    issue_body=issue_body,
+                    provider=provider,
+                    process_observer=self._observe_stage_process(uow, active_run, invocation),
+                ),
+            )
+            normalized, error = result
+            await self._finish_stage_invocation(
+                uow, active_run, invocation,
+                "COMPLETE" if normalized is not None else "FAILED",
+                {"status": "COMPLETE" if normalized is not None else "FAILED", "message": error},
+            )
+            return result
+        except Exception as exc:
+            try:
+                await self._finish_stage_invocation(
+                    uow, active_run, invocation, "FAILED", {"error": redact_secrets(str(exc))[:500]}
+                )
+            except Exception:
+                uow.claims.release_claim(invocation.claim)
+                uow.commit()
+            return None, "Request normalization invocation failed; retry is not automatic."
 
     def _persist_run_stop_details(
         self, active_run: OrchestrationRun, details: dict[str, Any]
@@ -3363,8 +3417,16 @@ class NativeOrchestrationCoordinator:
             OrchestrationStage.PREPARING_EXECUTION,
             OrchestrationStage.EXPLORING,
         ):
-            normalization, normalization_error = await self._normalize_request_before_explore(
-                active_run=active_run,
+            if active_run.current_stage in {
+                OrchestrationStage.ADMITTED,
+                OrchestrationStage.EXPLORING,
+            }:
+                self._update_stage(uow, active_run, OrchestrationStage.PREPARING_EXECUTION)
+            # Re-entry with an already persisted normalized body still needs
+            # the same durable invocation authority.  The inner normalizer is
+            # idempotent and returns the checkpoint without dispatching again.
+            normalization, normalization_error = await self._normalize_request_with_invocation(
+                uow, active_run,
                 project_id=project_id,
                 repository=repository,
                 worktree_path=worktree_path,

@@ -190,6 +190,33 @@ def test_proven_absent_child_is_detected_before_threshold(monkeypatch):
     assert result["evidence"]["process_absence_proven"] is True
 
 
+@pytest.mark.parametrize("state", ["ALIVE", "UNKNOWN"])
+def test_pending_normalization_does_not_emit_stall_before_absence_is_proven(monkeypatch, state):
+    now = datetime.now(UTC)
+    start = now - timedelta(minutes=30)
+    events = [
+        _event(
+            "STAGE_INVOCATION_STARTED",
+            {"attempt_id": "normalization-1", "candidate": {"stage": "PREPARING_EXECUTION"}},
+            start,
+            from_stage="PREPARING_EXECUTION",
+        ),
+        _event(
+            "STAGE_INVOCATION_PROCESS_STARTED",
+            {"attempt_id": "normalization-1", "process_identity": {"pid": 123}},
+            start,
+            from_stage="PREPARING_EXECUTION",
+        ),
+    ]
+    monkeypatch.setattr(watchdog_service, "process_identity_state", lambda _: state)
+    run = _run(updated_at=start)
+    run.current_stage = "PREPARING_EXECUTION"
+
+    assert WatchdogObservationService().observe(
+        run, events, threshold_minutes=15, now=now
+    ) is None
+
+
 def test_human_gate_is_not_reclassified_as_watchdog_stall():
     now = datetime.now(UTC)
     run = _run(updated_at=now - timedelta(hours=1))

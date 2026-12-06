@@ -1,6 +1,7 @@
 """Deterministic contracts for Codex's structured response channel."""
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 
 from minime.config import CliInvocationProfile
 from minime.domain.enums import ExternalOutcome, ExternalReasonCode, RetrySafety
+from minime.domain.enums import OrchestrationStage
 from minime.domain.models import ExternalActionResult, OrchestrationRun
 from minime.services import agent_runner as agent_runner_module
 from minime.services.agent_confinement import AgentProcessResult
@@ -17,6 +19,7 @@ from minime.services.request_normalization import (
     RequestNormalizationError,
     RequestNormalizationService,
 )
+from tests.conftest import InMemoryPersistenceUnitOfWork
 
 
 class _FakeConfinement:
@@ -52,6 +55,60 @@ def _runner(tmp_path, monkeypatch, response, diagnostic_line=""):
     )
     runner = CliAgentRunner(profile)
     return runner, tmp_path / "response.json"
+
+
+@pytest.mark.asyncio
+async def test_normalization_reentry_uses_durable_stage_invocation(tmp_path):
+    """A persisted normalization result must not bypass lifecycle evidence."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True
+    )
+    (tmp_path / "README.md").write_text("candidate\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "candidate"], check=True)
+
+    uow = InMemoryPersistenceUnitOfWork()
+    normalized_body = "Feature: Reentry\n\nScenario: Preserved\n  Given a checkpoint\n  When Explore resumes\n  Then the body is reused"
+    run = OrchestrationRun(
+        project_id="project",
+        change_name="issue-629",
+        base_sha="main",
+        current_stage=OrchestrationStage.PREPARING_EXECUTION,
+        stop_details={"request_normalization": {"normalized_body": normalized_body}},
+    )
+    uow.orchestration_runs.save(run)
+    runner = SimpleNamespace()
+    runner.run = lambda **_: pytest.fail("re-entry must not dispatch normalization again")
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=SimpleNamespace(),
+        worktree_manager=SimpleNamespace(),
+        agent_runner=runner,
+    )
+
+    result, error = await coordinator._normalize_request_with_invocation(
+        uow,
+        run,
+        project_id="project",
+        repository="org/repo",
+        worktree_path=tmp_path,
+        issue_number=629,
+        issue_title="Avoid false stalls",
+        issue_body="already normalized",
+        provider="codex",
+    )
+
+    assert error == normalized_body
+    assert result["normalized_body"] == normalized_body
+    events = uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert [event.event_type for event in events] == [
+        "STAGE_INVOCATION_STARTED",
+        "STAGE_INVOCATION_COMPLETED",
+    ]
+    assert events[0].evidence_references["attempt_id"]
+    assert events[1].evidence_references["attempt_id"] == events[0].evidence_references["attempt_id"]
 
 
 @pytest.mark.asyncio

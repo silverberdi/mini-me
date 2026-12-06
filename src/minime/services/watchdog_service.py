@@ -124,6 +124,11 @@ class WatchdogObservationService:
         elapsed = (now - last_activity).total_seconds() if last_activity else None
         proven_absent = bool(pending and process_state == "GONE")
         stale = forced or (elapsed is not None and elapsed >= max(1, threshold_minutes) * 60)
+        # A pending invocation is still in its initial transition until the
+        # recorded child identity is proven gone.  Do not turn an ALIVE or
+        # unavailable/unknown identity into a false no_recent_activity stall.
+        if pending and not proven_absent:
+            return None
         human_payload = self._current_human_payload(run)
         if forced and human_payload:
             return self.human_intervention_observation(
