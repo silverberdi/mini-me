@@ -7,7 +7,7 @@ Exposes job lifecycle status, execution logs, check results, review findings, an
 ## Requirements
 
 ### Requirement: Execution job API surface
-The system SHALL provide REST API endpoints to list, inspect, trigger, and cancel execution jobs for registered projects, including review and DeepSeek audit status, attempt histories, normalized outcomes, continuation decisions, blocker fingerprints and validation records, evidence diagnostics, handoffs, and NEEDS_HUMAN escalation details with secret redaction.
+The system SHALL provide REST API endpoints to list, inspect, trigger, and cancel execution jobs for registered projects, including review and DeepSeek audit status, attempt histories, normalized outcomes, continuation decisions, blocker fingerprints and validation records, evidence diagnostics, handoffs, and NEEDS_HUMAN escalation details with secret redaction. Native invocation output SHALL be captured as a bounded, redacted extract in the existing `job_logs` persistence and remain available to the job log and Watchdog observation surfaces without streaming individual lines to PostgreSQL.
 
 #### Scenario: Query job status via API
 - **WHEN** a client sends `GET /projects/{project_id}/jobs` or `GET /jobs/{job_id}`
@@ -24,6 +24,10 @@ The system SHALL provide REST API endpoints to list, inspect, trigger, and cance
 #### Scenario: Query review details via API
 - **WHEN** a client sends `GET /jobs/{job_id}/review`
 - **THEN** the API returns structured JSON containing review status, reviewer identity, verdict, candidate SHA, evidence diagnostics (including `REVIEW_ENVIRONMENT_INVALID` if present), mixed authorship disclosure, and individual structured findings with severities.
+
+#### Scenario: Native invocation output is persisted for diagnosis
+- **WHEN** a native invocation succeeds, fails, or is interrupted
+- **THEN** the runner persists a bounded redacted output extract in the existing `job_logs` table at periodic flush or attempt close/failure, and subsequent API and Watchdog observations can read that extract without a new table or line-by-line PostgreSQL stream.
 
 #### Scenario: Query audit details via API
 - **WHEN** a client sends `GET /jobs/{job_id}/audit`
