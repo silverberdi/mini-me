@@ -3422,29 +3422,19 @@ class NativeOrchestrationCoordinator:
                 OrchestrationStage.EXPLORING,
             }:
                 self._update_stage(uow, active_run, OrchestrationStage.PREPARING_EXECUTION)
-            normalized_details = (active_run.stop_details or {}).get("request_normalization")
-            if isinstance(normalized_details, dict) and normalized_details.get("normalized_body"):
-                normalization, normalization_error = await self._normalize_request_before_explore(
-                    active_run=active_run,
-                    project_id=project_id,
-                    repository=repository,
-                    worktree_path=worktree_path,
-                    issue_number=issue_number,
-                    issue_title=issue_title,
-                    issue_body=issue_body,
-                    provider=thinker_provider,
-                )
-            else:
-                normalization, normalization_error = await self._normalize_request_with_invocation(
-                    uow, active_run,
-                    project_id=project_id,
-                    repository=repository,
-                    worktree_path=worktree_path,
-                    issue_number=issue_number,
-                    issue_title=issue_title,
-                    issue_body=issue_body,
-                    provider=thinker_provider,
-                )
+            # Re-entry with an already persisted normalized body still needs
+            # the same durable invocation authority.  The inner normalizer is
+            # idempotent and returns the checkpoint without dispatching again.
+            normalization, normalization_error = await self._normalize_request_with_invocation(
+                uow, active_run,
+                project_id=project_id,
+                repository=repository,
+                worktree_path=worktree_path,
+                issue_number=issue_number,
+                issue_title=issue_title,
+                issue_body=issue_body,
+                provider=thinker_provider,
+            )
             if normalization is None:
                 return OrchestrationCoordinationResult(
                     status="PAUSED",
