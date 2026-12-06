@@ -57,12 +57,16 @@ def test_structured_spanish_fields_are_bounded_and_redacted(in_memory_uow):
         options=[{"id": "retry", "label": "Continue"}],
         payload={
             "blockers": ["Missing test evidence; secret sk-12345678901234567890"],
-            "option_explanations": [{"action": "Continue", "consequence": "Bearer abcdefghijklmnop"}],
+            "option_explanations": [
+                {"action": "Continue", "consequence": "Bearer abcdefghijklmnop"}
+            ],
         },
     )
 
     assert payload["summary_es"]
-    assert payload["pending_items"][0]["description"] == "Missing test evidence; secret [REDACTED_KEY]"
+    assert (
+        payload["pending_items"][0]["description"] == "Missing test evidence; secret [REDACTED_KEY]"
+    )
     assert "sk-12345678901234567890" not in repr(payload)
     assert "Bearer abcdefghijklmnop" not in repr(payload)
     assert run.stop_details["human_payload"] == payload
@@ -146,7 +150,10 @@ async def test_proposal_review_escalation_replaces_and_persists_payload(in_memor
     option = result.human_payload["options"][0]
     assert option["id"] == "apply_all_proposal_review_corrections"
     assert option["source"] == "system_generated"
-    assert "include provider aggregates for null or unrecognized model entries" in option["description"]
+    assert (
+        "include provider aggregates for null or unrecognized model entries"
+        in option["description"]
+    )
     assert option["response_text"] == option["description"]
     assert "Pedir corrección y nueva revisión" not in option["label"]
     assert stored.human_gate == HumanGate.NEEDS_HUMAN
@@ -213,12 +220,14 @@ async def test_proposal_review_escalation_preserves_supplied_options(in_memory_u
         run=run,
         result={
             "status": "changes_required",
-            "findings": [{
-                "severity": "MAJOR",
-                "location": "spec.md",
-                "violated_requirement": "preserve the required behavior",
-                "expected_correction": "include the missing case",
-            }],
+            "findings": [
+                {
+                    "severity": "MAJOR",
+                    "location": "spec.md",
+                    "violated_requirement": "preserve the required behavior",
+                    "expected_correction": "include the missing case",
+                }
+            ],
             "options": native_options,
         },
         worktree_path=Path("/tmp/human-gate-test"),
@@ -237,61 +246,95 @@ async def test_proposal_review_escalation_preserves_supplied_options(in_memory_u
 async def test_proposal_review_correction_directive_includes_all_findings_in_order(in_memory_uow):
     run = _run(OrchestrationStage.PROPOSAL_REVIEW)
     in_memory_uow.orchestration_runs.save(run)
-    in_memory_uow.projects.save(Project(
-        project_id=run.project_id,
-        display_name="Human gate test",
-        repository="org/human-gate-test",
-        execution_policy={"max_review_rounds": 1},
-    ))
+    in_memory_uow.projects.save(
+        Project(
+            project_id=run.project_id,
+            display_name="Human gate test",
+            repository="org/human-gate-test",
+            execution_policy={"max_review_rounds": 1},
+        )
+    )
     findings = [
-        {"severity": "BLOCKER", "location": "proposal.md", "violated_requirement": "scope", "expected_correction": "Keep the approved scope."},
-        {"severity": "MAJOR", "location": "spec.md", "violated_requirement": "coverage", "expected_correction": "Add the missing failure scenario."},
+        {
+            "severity": "BLOCKER",
+            "location": "proposal.md",
+            "violated_requirement": "scope",
+            "expected_correction": "Keep the approved scope.",
+        },
+        {
+            "severity": "MAJOR",
+            "location": "spec.md",
+            "violated_requirement": "coverage",
+            "expected_correction": "Add the missing failure scenario.",
+        },
     ]
 
     result = await _coordinator(in_memory_uow)._route_proposal_changes_required(
-        uow=in_memory_uow, project_id=run.project_id, run=run,
+        uow=in_memory_uow,
+        project_id=run.project_id,
+        run=run,
         result={"status": "changes_required", "findings": findings},
-        worktree_path=Path("/tmp/human-gate-test"), thinker_provider="codex", change_name=run.change_name,
+        worktree_path=Path("/tmp/human-gate-test"),
+        thinker_provider="codex",
+        change_name=run.change_name,
     )
 
     directive = result.human_payload["options"][0]["response_text"]
-    assert directive.index("Keep the approved scope.") < directive.index("Add the missing failure scenario.")
+    assert directive.index("Keep the approved scope.") < directive.index(
+        "Add the missing failure scenario."
+    )
     assert "proposal.md" in directive and "scope" in directive
     assert "spec.md" in directive and "coverage" in directive
     assert "no consideres esta instrucción como aprobación" in directive
-    revision_prompt = NativeOrchestrationCoordinator._proposal_revision_prompt({
-        "clarification": directive, "findings": findings
-    })
+    revision_prompt = NativeOrchestrationCoordinator._proposal_revision_prompt(
+        {"clarification": directive, "findings": findings}
+    )
     assert f"Operator guidance: {directive}" in revision_prompt
 
 
 @pytest.mark.asyncio
-async def test_incomplete_proposal_corrections_keep_native_options_without_generated_instruction(in_memory_uow):
+async def test_incomplete_proposal_corrections_keep_native_options_without_generated_instruction(
+    in_memory_uow,
+):
     run = _run(OrchestrationStage.PROPOSAL_REVIEW)
     in_memory_uow.orchestration_runs.save(run)
-    in_memory_uow.projects.save(Project(
-        project_id=run.project_id,
-        display_name="Human gate test",
-        repository="org/human-gate-test",
-        execution_policy={"max_review_rounds": 1},
-    ))
+    in_memory_uow.projects.save(
+        Project(
+            project_id=run.project_id,
+            display_name="Human gate test",
+            repository="org/human-gate-test",
+            execution_policy={"max_review_rounds": 1},
+        )
+    )
     native_options = [{"id": "revise", "label": "Revisar el cambio"}]
 
     result = await _coordinator(in_memory_uow)._route_proposal_changes_required(
-        uow=in_memory_uow, project_id=run.project_id, run=run,
-        result={"status": "changes_required", "options": native_options, "findings": [
-            {"severity": "MAJOR", "location": "spec.md", "expected_correction": "Add the missing case."},
-            {"severity": "BLOCKER", "location": "design.md", "expected_correction": " "},
-        ]},
-        worktree_path=Path("/tmp/human-gate-test"), thinker_provider="codex", change_name=run.change_name,
+        uow=in_memory_uow,
+        project_id=run.project_id,
+        run=run,
+        result={
+            "status": "changes_required",
+            "options": native_options,
+            "findings": [
+                {
+                    "severity": "MAJOR",
+                    "location": "spec.md",
+                    "expected_correction": "Add the missing case.",
+                },
+                {"severity": "BLOCKER", "location": "design.md", "expected_correction": " "},
+            ],
+        },
+        worktree_path=Path("/tmp/human-gate-test"),
+        thinker_provider="codex",
+        change_name=run.change_name,
     )
 
     assert result.human_payload["options"] == native_options
     assert result.human_payload["options_source"] == "native"
     assert "escribe la instrucción de corrección" in result.human_payload["question"]
-    assert NativeOrchestrationCoordinator._proposal_revision_prompt({
-        "clarification": "Exact accepted directive", "findings": []
-    }) .endswith("Operator guidance: Exact accepted directive")
+    assert NativeOrchestrationCoordinator._proposal_revision_prompt(
+        {"clarification": "Exact accepted directive", "findings": []}
+    ).endswith("Operator guidance: Exact accepted directive")
 
 
 def test_code_review_escalation_replaces_and_persists_payload(in_memory_uow):
@@ -319,7 +362,11 @@ def test_code_review_escalation_replaces_and_persists_payload(in_memory_uow):
         in_memory_uow,
         run.project_id,
         run,
-        {"status": "changes_required", "summary": "Review needs operator direction", "findings": []},
+        {
+            "status": "changes_required",
+            "summary": "Review needs operator direction",
+            "findings": [],
+        },
     )
 
     stored = in_memory_uow.orchestration_runs.get_by_id(run.run_id)
@@ -399,35 +446,160 @@ def test_apply_and_physical_validation_gates_replace_payload(in_memory_uow, gate
     assert stored.human_gate == HumanGate.NEEDS_HUMAN
 
 
-def test_pr1_acknowledgement_gate_persists_current_question_and_option(in_memory_uow):
+def test_record_current_human_gate_replaces_stale_payload(in_memory_uow):
     run = _run(
-        OrchestrationStage.PR1_PENDING,
+        OrchestrationStage.PROPOSING,
         details={"human_payload": {"question": "resolved review", "options": ["old"]}},
     )
     in_memory_uow.orchestration_runs.save(run)
 
-    payload = _coordinator(in_memory_uow)._record_pr1_acknowledgement_gate(
+    payload = _coordinator(in_memory_uow)._record_current_human_gate(
         in_memory_uow,
         run,
-        issue_number=262,
-        issue_title="Current human gate payload",
-        pr_number=272,
+        gate="propose_clarification",
+        question="Confirm scope?",
+        options=["Confirm"],
     )
 
     stored = in_memory_uow.orchestration_runs.get_by_id(run.run_id)
     assert stored.stop_details["human_payload"] == payload
-    assert payload["gate"] == "pr1_merge_acknowledgement"
-    assert payload["question"] == payload["prompt"]
-    assert payload["options"] == ["Estoy enterado"]
-    assert payload["question_es"] == payload["question"]
-    assert payload["options_es"] == payload["options"]
+    assert payload["gate"] == "propose_clarification"
+    assert payload["question"] == "Confirm scope?"
+
+
+@pytest.mark.asyncio
+async def test_high_complexity_pr1_pending_merges_without_acknowledgement_gate(
+    in_memory_uow, tmp_path
+):
+    from minime.domain.enums import ExternalOutcome, ExternalReasonCode, RetrySafety
+    from minime.domain.models import ExternalActionResult
+
+    assert not hasattr(NativeOrchestrationCoordinator, "_record_pr1_acknowledgement_gate")
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    worktrees_dir = tmp_path / "worktrees"
+    worktree_dir = worktrees_dir / "request-262-high-complexity"
+    worktree_dir.mkdir(parents=True, exist_ok=True)
+    setup_managed_repository_fixture(
+        in_memory_uow,
+        "project-human-gate",
+        repo_dir,
+        worktrees_dir,
+    )
+    gherkin_body = (
+        "# language: es\n"
+        "Característica: High complexity change\n"
+        "  Escenario: Ok\n"
+        "    Dado X\n"
+        "    Cuando Y\n"
+        "    Entonces Z\n"
+    )
+    candidate_sha = "a" * 40
+    run = OrchestrationRun(
+        run_id="run-high-pr1",
+        project_id="project-human-gate",
+        change_name="req-262-high-complexity-change",
+        base_sha="base-sha",
+        current_stage=OrchestrationStage.PR1_PENDING,
+        resumable_stage=OrchestrationStage.PR1_PENDING,
+        candidate_sha=candidate_sha,
+        stop_details={
+            "issue_number": 262,
+            "issue_title": "High complexity change",
+            "complexity": "high",
+            "request_normalization": {"normalized_body": gherkin_body},
+            "validated_normalization_response": {
+                "original_body": gherkin_body,
+                "normalized_body": gherkin_body,
+                "criteria": ["C1"],
+                "semantic_message": "ok",
+            },
+            "verify": {"status": "approved", "candidate_sha": candidate_sha},
+            "code_review": {"status": "approved", "candidate_sha": candidate_sha},
+            "pr1_number": 272,
+            "pr1_url": "https://github.com/org/repo/pull/272",
+        },
+    )
+    in_memory_uow.orchestration_runs.save(run)
+
+    github = MagicMock()
+    github.list_issues.return_value = ExternalActionResult(
+        outcome=ExternalOutcome.SUCCESS,
+        source_adapter="github",
+        reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+        retry_safety=RetrySafety.SAFE,
+        data=[
+            {
+                "number": 262,
+                "title": "High complexity change",
+                "body": gherkin_body,
+                "labels": [],
+                "created_at": "2026-10-20T10:00:00Z",
+                "updated_at": "2026-10-20T10:00:00Z",
+            }
+        ],
+    )
+    github.get_issue.return_value = ExternalActionResult(
+        outcome=ExternalOutcome.SUCCESS,
+        source_adapter="github",
+        reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+        retry_safety=RetrySafety.SAFE,
+        data={
+            "number": 262,
+            "title": "High complexity change",
+            "state": "open",
+            "body": gherkin_body,
+        },
+    )
+    github.merge_pull_request.return_value = ExternalActionResult(
+        outcome=ExternalOutcome.SUCCESS,
+        source_adapter="github",
+        reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+        retry_safety=RetrySafety.SAFE,
+        data={"merged": True, "sha": "m" * 40},
+    )
+
+    wt_manager = MagicMock()
+    wt_manager.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(
+            path=worktree_dir,
+            branch_name="request-262-high-complexity",
+            base_sha="base-sha",
+        )
+    )
+    wt_manager.create_documentation_worktree = AsyncMock(
+        side_effect=RuntimeError("stop-at-doc-closing")
+    )
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: in_memory_uow,
+        github_adapter=github,
+        worktree_manager=wt_manager,
+        agent_runner=MagicMock(),
+    )
+    coordinator._required_project_ci_before_merge = AsyncMock(return_value=None)
+    coordinator._get_git_head_sha = AsyncMock(return_value=candidate_sha)
+    coordinator._confirm_pr_merged = AsyncMock(return_value=True)
+
+    with pytest.raises(RuntimeError, match="stop-at-doc-closing"):
+        await coordinator.execute_project_request("project-human-gate")
+
+    github.merge_pull_request.assert_called_once()
+    stored = in_memory_uow.orchestration_runs.get_by_id(run.run_id)
+    assert stored.current_stage == OrchestrationStage.DOC_CLOSING
+    assert "human_payload" not in (stored.stop_details or {})
 
 
 def test_active_gate_persists_parallel_spanish_presentation_without_rewriting_source(in_memory_uow):
     run = _run(OrchestrationStage.PROPOSING)
     in_memory_uow.orchestration_runs.save(run)
     source_options = [
-        {"id": "continue", "label": "Continue with the current candidate", "response_text": "CONTINUE"},
+        {
+            "id": "continue",
+            "label": "Continue with the current candidate",
+            "response_text": "CONTINUE",
+        },
         {"id": "stop", "label": "Preservar el candidato", "response_text": "STOP"},
     ]
     payload = _coordinator(in_memory_uow)._record_current_human_gate(
@@ -442,7 +614,9 @@ def test_active_gate_persists_parallel_spanish_presentation_without_rewriting_so
 
     stored = in_memory_uow.orchestration_runs.get_by_id(run.run_id)
     assert payload["question"] == "The preview database has no public connection."
-    assert payload["question_es"] == "La base de datos de vista previa no tiene una conexión pública."
+    assert (
+        payload["question_es"] == "La base de datos de vista previa no tiene una conexión pública."
+    )
     assert payload["options"] == source_options
     assert payload["options_es"] == ["Continuar con el candidato actual", "Preservar el candidato"]
     assert stored.stop_details["human_payload"] == payload
@@ -528,7 +702,11 @@ def test_human_gate_projection_distinguishes_unavailable_artifact_diff(in_memory
         gate="proposal_review_escalation",
         question="The reviewer found a proposal issue.",
         options=[],
-        payload={"review_findings": [{"location": "spec.md", "violated_requirement": "Keep the behavior safe."}]},
+        payload={
+            "review_findings": [
+                {"location": "spec.md", "violated_requirement": "Keep the behavior safe."}
+            ]
+        },
     )
 
     assert payload["affected_items"] == [
@@ -736,7 +914,9 @@ def test_run_projection_exposes_only_active_payload(in_memory_uow):
     assert response.status_code == 200
     assert projected["status"] == "HUMAN_REQUIRED"
     assert projected["stop_details"]["human_payload"]["question"] == "Acknowledge PR1 merge"
-    assert projected["stop_details"]["human_payload"]["question_es"] == "Confirmar la fusión del PR1"
+    assert (
+        projected["stop_details"]["human_payload"]["question_es"] == "Confirmar la fusión del PR1"
+    )
     assert projected["stop_details"]["human_payload"]["options"] == ["Estoy enterado"]
     assert projected["stop_details"]["human_payload"]["options_es"] == ["Estoy enterado"]
 
@@ -747,7 +927,10 @@ def test_explore_checkpoint_is_promoted_to_active_payload(in_memory_uow):
         details={
             "explore_checkpoint": {
                 "status": "HUMAN_REQUIRED",
-                "human_payload": {"question": "Current Explore question", "options": ["one", "two"]},
+                "human_payload": {
+                    "question": "Current Explore question",
+                    "options": ["one", "two"],
+                },
             }
         },
     )
@@ -773,7 +956,10 @@ def test_resolved_explore_checkpoint_does_not_resurface(in_memory_uow):
         details={
             "explore_checkpoint": {
                 "status": "RESOLVED",
-                "human_payload": {"question": "Old resolved Explore question", "options": ["one", "two"]},
+                "human_payload": {
+                    "question": "Old resolved Explore question",
+                    "options": ["one", "two"],
+                },
             }
         },
     )
@@ -850,7 +1036,8 @@ def test_operator_response_endpoint_keeps_existing_run_response_path(
             action = in_memory_uow.operator_actions.list_by_run(run.run_id)[0]
             action.status = "COMPLETED"
             action.result_payload_json = {
-                "status": "HUMAN_REQUIRED", "run_id": run.run_id,
+                "status": "HUMAN_REQUIRED",
+                "run_id": run.run_id,
                 "current_stage": OrchestrationStage.PROPOSAL_REVIEW.value,
                 "message": "A later gate is waiting.",
             }
@@ -901,11 +1088,17 @@ def test_operator_response_endpoint_keeps_existing_run_response_path(
     assert later_gate_response.status_code == 202
     assert schedule.call_count == 2
     assert schedule.call_count == 2
-    assert schedule.call_args.args[1].operator_clarification == "Please address the current review finding."
+    assert (
+        schedule.call_args.args[1].operator_clarification
+        == "Please address the current review finding."
+    )
     action_records = in_memory_uow.operator_actions.list_by_run(run.run_id)
     assert len(action_records) == 2
     assert action_records[0].action_type.value == "RESOLVE_GATE"
-    assert action_records[0].parameters_json["accepted_response"] == "Please address the current review finding."
+    assert (
+        action_records[0].parameters_json["accepted_response"]
+        == "Please address the current review finding."
+    )
     from minime.api.app import _accepted_operations
 
     _accepted_operations.pop(("project-human-gate", schedule.call_args.args[2]), None)
@@ -959,7 +1152,10 @@ def test_explore_checkpoint_accepts_response_without_409_and_resolves(
             proj = get_resp.json()[0]
             assert proj["status"] == "HUMAN_REQUIRED"
             assert proj["human_gate"] == "HUMAN_REQUIRED"
-            assert proj["stop_details"]["human_payload"]["question"] == "¿Desea usar PostgreSQL o SQLite?"
+            assert (
+                proj["stop_details"]["human_payload"]["question"]
+                == "¿Desea usar PostgreSQL o SQLite?"
+            )
 
             # 2. Submit response to Explore gate - must be accepted without 409 Conflict
             post_resp = client.post(
@@ -1006,11 +1202,14 @@ def test_explore_checkpoint_accepts_response_without_409_and_resolves(
     finally:
         app.dependency_overrides.clear()
         from minime.api.app import _accepted_operations
+
         _accepted_operations.pop(("project-explore-test", "explore-clarification-key-1"), None)
 
 
 @pytest.mark.asyncio
-async def test_code_review_escalation_operator_clarification_resumes_to_implementing(in_memory_uow, tmp_path):
+async def test_code_review_escalation_operator_clarification_resumes_to_implementing(
+    in_memory_uow, tmp_path
+):
     run = _run(
         OrchestrationStage.CODE_REVIEW,
         details={
