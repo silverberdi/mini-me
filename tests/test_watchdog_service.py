@@ -8,6 +8,7 @@ import minime.services.agent_runner as agent_runner_module
 from minime.services import watchdog_service
 from minime.services.watchdog_service import WatchdogObservationService
 from minime.services.watchdog_repository import PostgresWatchdogRepository
+from minime.domain.models import JobLog
 
 
 def _run(*, updated_at):
@@ -22,6 +23,7 @@ def _run(*, updated_at):
         human_gate=None,
         stop_details={},
         updated_at=updated_at,
+        active_job_id="job-1",
     )
 
 
@@ -40,6 +42,19 @@ def test_recent_durable_activity_does_not_create_watchdog_observation():
 
     result = WatchdogObservationService().observe(
         _run(updated_at=now), events, threshold_minutes=15, now=now
+    )
+
+    assert result is None
+
+
+def test_recent_persisted_job_log_is_watchdog_activity():
+    now = datetime.now(UTC)
+    log = JobLog(
+        job_id="job-1", stream="stdout", message="native output", timestamp=now - timedelta(seconds=20)
+    )
+
+    result = WatchdogObservationService().observe(
+        _run(updated_at=now - timedelta(minutes=30)), [], job_logs=[log], threshold_minutes=15, now=now
     )
 
     assert result is None

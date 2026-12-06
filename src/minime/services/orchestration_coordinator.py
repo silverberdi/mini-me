@@ -51,6 +51,7 @@ from minime.services.agent_confinement import (
     process_identity_state,
 )
 from minime.services.agent_runner import (
+    BoundedJobLogCapture,
     CapacityExhaustedError,
     CliAgentRunner,
     NativeOpenSpecWorkflowUnavailable,
@@ -2383,6 +2384,7 @@ class NativeOrchestrationCoordinator:
                 uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS", str(exc)
             )
             raise
+        self._persist_agent_output_logs(uow, run, result)
         status = "COMPLETE" if complete(result) else "FAILED"
         native_status = (
             result.get("status") if isinstance(result, dict) else None
@@ -2435,6 +2437,7 @@ class NativeOrchestrationCoordinator:
                 uow, invocation.claim,
                 lambda: dispatch(self._observe_stage_process(uow, run, invocation)),
             )
+            self._persist_agent_output_logs(uow, run, result)
             complete = bool(result)
             await self._finish_stage_invocation(
                 uow, run, invocation, "COMPLETE" if complete else "FAILED",
@@ -2445,6 +2448,17 @@ class NativeOrchestrationCoordinator:
             uow.claims.release_claim(invocation.claim)
             uow.commit()
             return False
+
+    @staticmethod
+    def _persist_agent_output_logs(uow: Any, run: OrchestrationRun, result: Any) -> None:
+        """Flush bounded runner output into the existing job-log authority."""
+        job_id = getattr(run, "active_job_id", None)
+        repository = getattr(uow, "job_logs", None)
+        if not job_id or repository is None:
+            return
+        execution = result.get("execution") if isinstance(result, dict) else result
+        if execution is not None:
+            BoundedJobLogCapture(job_id, repository).flush_result(execution)
 
     async def _normalize_request_before_explore(
         self,
@@ -3691,6 +3705,11 @@ class NativeOrchestrationCoordinator:
             complete_proposal = (
                 isinstance(planning, dict) and planning.get("status") == "PASS"
             ) or (planning is None and self._proposal_artifacts_present(worktree_path, change_name))
+            reused_orphan_proposal = self._reuse_valid_orphaned_proposal(
+                active_run, worktree_path, change_name
+            )
+            if reused_orphan_proposal:
+                complete_proposal = True
             retryable_propose_attempt = (
                 isinstance(stored_propose_attempt, dict)
                 and stored_propose_attempt.get("status") in {"FAILED", "AMBIGUOUS", "IN_PROGRESS"}
@@ -3747,8 +3766,11 @@ class NativeOrchestrationCoordinator:
                     message="Propose recovery authorization is required before dispatch.",
                 )
             existing_proposal = (
-                active_run.current_stage == OrchestrationStage.VALIDATING and complete_proposal
+                (active_run.current_stage == OrchestrationStage.VALIDATING and complete_proposal)
+                or reused_orphan_proposal
             )
+            if reused_orphan_proposal:
+                self._update_stage(uow, active_run, OrchestrationStage.VALIDATING)
             if not existing_proposal:
                 self._update_stage(uow, active_run, OrchestrationStage.PROPOSING)
                 dispatch = self._prepare_native_dispatch(
@@ -6419,6 +6441,21 @@ class NativeOrchestrationCoordinator:
         change_dir = worktree_path / "openspec" / "changes" / change_name
         return change_dir.is_dir() and any(
             path.is_file() and path.suffix == ".md" for path in change_dir.rglob("*.md")
+        )
+
+    def _reuse_valid_orphaned_proposal(
+        self, run: OrchestrationRun, worktree_path: Path, change_name: str
+    ) -> bool:
+        """Observe and validate an orphaned proposal without dispatching Propose."""
+        if (
+            run.current_stage != OrchestrationStage.PROPOSING
+            or run.current_candidate_sha is not None
+            or not self._proposal_artifacts_any(worktree_path, change_name)
+        ):
+            return False
+        validation = self.openspec_adapter.validate_change_strict(change_name, worktree_path)
+        return validation.get("status") == "PASS" and self._proposal_artifacts_present(
+            worktree_path, change_name
         )
 
     @staticmethod

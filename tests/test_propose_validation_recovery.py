@@ -73,6 +73,49 @@ async def test_run_propose_returns_ready_to_validate_when_artifacts_present_desp
     assert res["execution"] == failed_result
 
 
+def test_orphaned_proposal_reuses_only_complete_native_validated_artifacts(test_setup):
+    uow, coordinator, tmp_path = test_setup
+    worktree = tmp_path / "orphaned-worktree"
+    change_dir = worktree / "openspec" / "changes" / "orphaned-change"
+    (change_dir / "specs").mkdir(parents=True)
+    for name in ("proposal.md", "design.md", "tasks.md"):
+        (change_dir / name).write_text(f"# {name}")
+    (change_dir / "specs" / "spec.md").write_text("# Spec")
+    run = OrchestrationRun(
+        project_id="proj-1", change_name="orphaned-change", base_sha="base",
+        current_stage=OrchestrationStage.PROPOSING, current_candidate_sha=None,
+    )
+    coordinator.openspec_adapter.validate_change_strict = MagicMock(
+        return_value={"status": "PASS", "returncode": 0}
+    )
+
+    assert coordinator._reuse_valid_orphaned_proposal(run, worktree, run.change_name) is True
+    coordinator.openspec_adapter.validate_change_strict.assert_called_once_with(
+        run.change_name, worktree
+    )
+
+
+def test_orphaned_invalid_proposal_is_preserved_and_not_reused(test_setup):
+    uow, coordinator, tmp_path = test_setup
+    worktree = tmp_path / "invalid-worktree"
+    change_dir = worktree / "openspec" / "changes" / "orphaned-change"
+    change_dir.mkdir(parents=True)
+    marker = change_dir / "unattributed.txt"
+    marker.write_text("preserve me")
+    (change_dir / "proposal.md").write_text("# Partial")
+    run = OrchestrationRun(
+        project_id="proj-1", change_name="orphaned-change", base_sha="base",
+        current_stage=OrchestrationStage.PROPOSING, current_candidate_sha=None,
+    )
+    coordinator.openspec_adapter.validate_change_strict = MagicMock(
+        return_value={"status": "FAIL", "returncode": 1, "stderr": "invalid"}
+    )
+
+    assert coordinator._reuse_valid_orphaned_proposal(run, worktree, run.change_name) is False
+    assert marker.read_text() == "preserve me"
+    assert not (change_dir / "design.md").exists()
+
+
 @pytest.mark.asyncio
 async def test_validation_failure_triggers_correction_loop(test_setup):
     uow, coordinator, tmp_path = test_setup
@@ -227,5 +270,4 @@ async def test_in_progress_complexity_attempt_does_not_pause_validation(test_set
 
     assert assessed is True
     assert result.message != "The same proposal and capability evidence were already assessed; no duplicate agent call was made."
-
 

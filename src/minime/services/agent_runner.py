@@ -10,7 +10,7 @@ import re
 import shutil
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ from minime.config import (
     resolve_cli_invocation,
 )
 from minime.domain.enums import ExternalOutcome
+from minime.domain.models import JobLog
 from minime.logging import get_logger, redact_secrets
 from minime.services.agent_confinement import AgentConfinementError, AgentProcessConfinement
 from minime.services.opencode_adapter import extract_execution_usage
@@ -66,6 +67,39 @@ class AgentWorkflowHandoff:
     pending: tuple[str, ...]
     summary_es: str | None = None
     pending_es: tuple[str, ...] = ()
+
+
+class BoundedJobLogCapture:
+    """Persist one bounded, redacted extract per output stream and invocation."""
+
+    MAX_MESSAGE_CHARS = 12_000
+
+    def __init__(self, job_id: str, repository: Any) -> None:
+        self.job_id = job_id
+        self.repository = repository
+        self._flushed: set[tuple[str, str]] = set()
+
+    def flush(self, stdout: str = "", stderr: str = "") -> int:
+        saved = 0
+        for stream, value in (("stdout", stdout), ("stderr", stderr)):
+            message = redact_secrets(str(value or ""))[-self.MAX_MESSAGE_CHARS :]
+            if not message:
+                continue
+            key = (stream, message)
+            if key in self._flushed:
+                continue
+            self.repository.save(
+                JobLog(job_id=self.job_id, stream=stream, message=message, timestamp=datetime.now(UTC))
+            )
+            self._flushed.add(key)
+            saved += 1
+        return saved
+
+    def flush_result(self, result: Any) -> int:
+        return self.flush(
+            "\n".join(getattr(result, "stdout", ()) or ()),
+            "\n".join(getattr(result, "stderr", ()) or ()),
+        )
 
 
 def parse_agent_workflow_handoff(answer: str) -> AgentWorkflowHandoff | None:
