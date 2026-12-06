@@ -1,12 +1,13 @@
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+
 import pytest
+from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
 
 from minime.domain.enums import OrchestrationStage
 from minime.domain.models import OrchestrationRun
 from minime.services.agent_runner import AgentExecutionResult
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
-from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
 
 
 @pytest.fixture
@@ -37,7 +38,9 @@ def test_setup(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_run_propose_returns_ready_to_validate_when_artifacts_present_despite_error(test_setup):
+async def test_run_propose_returns_ready_to_validate_when_artifacts_present_despite_error(
+    test_setup,
+):
     uow, coordinator, tmp_path = test_setup
     worktree = tmp_path / "worktree"
     change_dir = worktree / "openspec" / "changes" / "my-change"
@@ -58,7 +61,9 @@ async def test_run_propose_returns_ready_to_validate_when_artifacts_present_desp
         duration_ms=10,
     )
     coordinator.agent_runner.run = AsyncMock(return_value=failed_result)
-    coordinator.agent_runner.resolve_workflow = MagicMock(return_value=MagicMock(dispatch_command="opsx propose"))
+    coordinator.agent_runner.resolve_workflow = MagicMock(
+        return_value=MagicMock(dispatch_command="opsx propose")
+    )
 
     res = await coordinator._run_propose(
         worktree_path=worktree,
@@ -82,8 +87,11 @@ def test_orphaned_proposal_reuses_only_complete_native_validated_artifacts(test_
         (change_dir / name).write_text(f"# {name}")
     (change_dir / "specs" / "spec.md").write_text("# Spec")
     run = OrchestrationRun(
-        project_id="proj-1", change_name="orphaned-change", base_sha="base",
-        current_stage=OrchestrationStage.PROPOSING, current_candidate_sha=None,
+        project_id="proj-1",
+        change_name="orphaned-change",
+        base_sha="base",
+        current_stage=OrchestrationStage.PROPOSING,
+        current_candidate_sha=None,
     )
     coordinator.openspec_adapter.validate_change_strict = MagicMock(
         return_value={"status": "PASS", "returncode": 0}
@@ -104,8 +112,11 @@ def test_orphaned_invalid_proposal_is_preserved_and_not_reused(test_setup):
     marker.write_text("preserve me")
     (change_dir / "proposal.md").write_text("# Partial")
     run = OrchestrationRun(
-        project_id="proj-1", change_name="orphaned-change", base_sha="base",
-        current_stage=OrchestrationStage.PROPOSING, current_candidate_sha=None,
+        project_id="proj-1",
+        change_name="orphaned-change",
+        base_sha="base",
+        current_stage=OrchestrationStage.PROPOSING,
+        current_candidate_sha=None,
     )
     coordinator.openspec_adapter.validate_change_strict = MagicMock(
         return_value={"status": "FAIL", "returncode": 1, "stderr": "invalid"}
@@ -152,12 +163,15 @@ async def test_validation_failure_triggers_correction_loop(test_setup):
             {"status": "PASS", "stderr": ""},
         ]
     )
-    coordinator.worktree_manager.get_active_worktree = MagicMock(return_value=MagicMock(path=worktree))
+    coordinator.worktree_manager.get_active_worktree = MagicMock(
+        return_value=MagicMock(path=worktree)
+    )
     coordinator.worktree_manager.create_request_worktree = AsyncMock(
         return_value=MagicMock(path=worktree, branch="feature/req-101")
     )
 
     correction_called = False
+
     async def mock_correction(*args, **kwargs):
         nonlocal correction_called
         correction_called = True
@@ -176,11 +190,13 @@ async def test_validation_failure_triggers_correction_loop(test_setup):
             duration_ms=10,
         )
     )
-    coordinator.agent_runner.resolve_workflow = MagicMock(return_value=MagicMock(dispatch_command="opsx propose"))
+    coordinator.agent_runner.resolve_workflow = MagicMock(
+        return_value=MagicMock(dispatch_command="opsx propose")
+    )
     coordinator._get_git_head_sha = AsyncMock(return_value="candidate_sha_123")
     coordinator._git_run = AsyncMock(return_value=MagicMock(exit_code=0, stdout="clean"))
 
-    result = await coordinator.execute_project_request(
+    await coordinator.execute_project_request(
         "proj-1",
     )
 
@@ -230,7 +246,9 @@ async def test_in_progress_complexity_attempt_does_not_pause_validation(test_set
 
     coordinator.openspec_adapter.planning_status = MagicMock(return_value={"status": "PASS"})
     coordinator.openspec_adapter.validate_change_strict = MagicMock(return_value={"status": "PASS"})
-    coordinator.worktree_manager.get_active_worktree = MagicMock(return_value=MagicMock(path=worktree))
+    coordinator.worktree_manager.get_active_worktree = MagicMock(
+        return_value=MagicMock(path=worktree)
+    )
     coordinator.worktree_manager.create_request_worktree = AsyncMock(
         return_value=MagicMock(path=worktree, branch="feature/req-102")
     )
@@ -269,5 +287,7 @@ async def test_in_progress_complexity_attempt_does_not_pause_validation(test_set
     result = await coordinator.execute_project_request("proj-1")
 
     assert assessed is True
-    assert result.message != "The same proposal and capability evidence were already assessed; no duplicate agent call was made."
-
+    assert (
+        result.message
+        != "The same proposal and capability evidence were already assessed; no duplicate agent call was made."
+    )

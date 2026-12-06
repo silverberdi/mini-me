@@ -89,7 +89,9 @@ class BoundedJobLogCapture:
             if key in self._flushed:
                 continue
             self.repository.save(
-                JobLog(job_id=self.job_id, stream=stream, message=message, timestamp=datetime.now(UTC))
+                JobLog(
+                    job_id=self.job_id, stream=stream, message=message, timestamp=datetime.now(UTC)
+                )
             )
             self._flushed.add(key)
             saved += 1
@@ -105,8 +107,11 @@ class BoundedJobLogCapture:
 def parse_agent_workflow_handoff(answer: str) -> AgentWorkflowHandoff | None:
     """Accept one explicit handoff in the authoritative final message only."""
     prefix = "MINIME_WORKFLOW_RESULT:"
-    lines = [line.strip()[len(prefix):].strip() for line in answer.splitlines()
-             if line.strip().startswith(prefix)]
+    lines = [
+        line.strip()[len(prefix) :].strip()
+        for line in answer.splitlines()
+        if line.strip().startswith(prefix)
+    ]
     if len(lines) != 1:
         return None
     try:
@@ -124,9 +129,12 @@ def parse_agent_workflow_handoff(answer: str) -> AgentWorkflowHandoff | None:
         return None
     if not isinstance(summary, str) or not summary.strip() or len(summary) > 2000:
         return None
-    if not isinstance(pending, list) or len(pending) > 30 or not all(
-        isinstance(item, str) and bool(item.strip()) and len(item) <= 1000
-        for item in pending
+    if (
+        not isinstance(pending, list)
+        or len(pending) > 30
+        or not all(
+            isinstance(item, str) and bool(item.strip()) and len(item) <= 1000 for item in pending
+        )
     ):
         return None
     if (status == "COMPLETE" and pending) or (status != "COMPLETE" and not pending):
@@ -564,7 +572,9 @@ class CliAgentRunner:
                     getattr(self.capacity_service, "fallback_provider_for_inflight_apply", None)
                 )
             ):
-                if self.capacity_service.can_execute_inflight_apply(project_id, run_id, provider_id):
+                if self.capacity_service.can_execute_inflight_apply(
+                    project_id, run_id, provider_id
+                ):
                     return provider_id, None
                 fallback_provider = self.capacity_service.fallback_provider_for_inflight_apply(
                     project_id, run_id, provider_id
@@ -676,14 +686,18 @@ class CliAgentRunner:
         if normalized == "codex":
             # Codex accepts TOML overrides on exec; values contain only the local socket path.
             options = [
-                "-c", f"mcp_servers.mini_me.command={json.dumps(adapter['command'])}",
-                "-c", f"mcp_servers.mini_me.args={json.dumps(adapter['args'])}",
+                "-c",
+                f"mcp_servers.mini_me.command={json.dumps(adapter['command'])}",
+                "-c",
+                f"mcp_servers.mini_me.args={json.dumps(adapter['args'])}",
             ]
             if working_directory:
                 options.extend(["-c", f"mcp_servers.mini_me.cwd={json.dumps(working_directory)}"])
             insertion = command.index("exec") + 1 if "exec" in command else len(command)
             return [*command[:insertion], *options, *command[insertion:]]
-        raise ValueError("The selected agent CLI has no supported ephemeral MCP stdio configuration.")
+        raise ValueError(
+            "The selected agent CLI has no supported ephemeral MCP stdio configuration."
+        )
 
     @staticmethod
     def _antigravity_mcp_config(socket_path: str, working_directory: str | None) -> dict[str, Any]:
@@ -726,9 +740,14 @@ class CliAgentRunner:
         if mcp_profile and provider.lower() not in {"codex", "agy", "antigravity"}:
             MCPRuntimeProfileResolver.close_active(run_id)
             return AgentExecutionResult(
-                exit_code=-2, timed_out=False, stdout=[],
-                stderr=["The selected agent CLI has no supported ephemeral MCP stdio configuration."],
-                duration_ms=0, environment_error=True,
+                exit_code=-2,
+                timed_out=False,
+                stdout=[],
+                stderr=[
+                    "The selected agent CLI has no supported ephemeral MCP stdio configuration."
+                ],
+                duration_ms=0,
+                environment_error=True,
             )
         invocation_profile = self._profile_for(role, provider, profile_name=selected_profile_name)
         provider_evidence = (
@@ -736,7 +755,9 @@ class CliAgentRunner:
             if selected_profile_name and invocation_profile
             else (provider if selected_profile_name else None)
         )
-        model_evidence = invocation_profile.model if selected_profile_name and invocation_profile else None
+        model_evidence = (
+            invocation_profile.model if selected_profile_name and invocation_profile else None
+        )
         if selected_profile_name == "fallback" and workflow is not None:
             workflow = self.resolve_workflow(
                 worktree_path=worktree_path,
@@ -954,28 +975,32 @@ class CliAgentRunner:
                     output_path.write_text(candidate_json, encoding="utf-8")
 
             return AgentExecutionResult(
-                exit_code=outcome.evidence.exit_code if outcome.evidence.exit_code is not None else (0 if outcome.accepted else -1),
+                exit_code=outcome.evidence.exit_code
+                if outcome.evidence.exit_code is not None
+                else (0 if outcome.accepted else -1),
                 timed_out=outcome.evidence.timed_out,
                 stdout=list(outcome.evidence.stdout),
                 stderr=list(outcome.evidence.stderr),
                 duration_ms=0,
                 preflight_error=outcome.evidence.failure_reason if not outcome.accepted else None,
                 workflow=workflow,
-                final_response=candidate_json if candidate_json else (outcome.evidence.stdout[-1] if outcome.evidence.stdout else None),
+                final_response=candidate_json
+                if candidate_json
+                else (outcome.evidence.stdout[-1] if outcome.evidence.stdout else None),
                 final_response_status="COMPLETE" if outcome.accepted else "MISSING",
                 final_response_source="structured_file" if output_last_message_path else "stdout",
                 provider_used=provider_evidence,
                 profile_used=selected_profile_name,
                 model_used=model_evidence,
-                observed_cost_usd=getattr(outcome.evidence, 'observed_cost_usd', None),
-                usage_identity=getattr(outcome.evidence, 'usage_identity', None),
-                observed_at=getattr(outcome.evidence, 'observed_at', None),
-                cost_source=getattr(outcome.evidence, 'cost_source', None),
-                cost_model=getattr(outcome.evidence, 'cost_model', None) or model_evidence,
-                cost_provider=getattr(outcome.evidence, 'cost_provider', None) or provider_evidence,
-                prompt_tokens=getattr(outcome.evidence, 'input_tokens', None),
-                completion_tokens=getattr(outcome.evidence, 'output_tokens', None),
-                total_tokens=getattr(outcome.evidence, 'total_tokens', None),
+                observed_cost_usd=getattr(outcome.evidence, "observed_cost_usd", None),
+                usage_identity=getattr(outcome.evidence, "usage_identity", None),
+                observed_at=getattr(outcome.evidence, "observed_at", None),
+                cost_source=getattr(outcome.evidence, "cost_source", None),
+                cost_model=getattr(outcome.evidence, "cost_model", None) or model_evidence,
+                cost_provider=getattr(outcome.evidence, "cost_provider", None) or provider_evidence,
+                prompt_tokens=getattr(outcome.evidence, "input_tokens", None),
+                completion_tokens=getattr(outcome.evidence, "output_tokens", None),
+                total_tokens=getattr(outcome.evidence, "total_tokens", None),
             )
 
         profile = self._profile_for(role, provider, profile_name=selected_profile_name)
@@ -1057,9 +1082,15 @@ class CliAgentRunner:
             except ValueError as exc:
                 MCPRuntimeProfileResolver.close_active(run_id)
                 return AgentExecutionResult(
-                    exit_code=-2, timed_out=False, stdout=[], stderr=[str(exc)], duration_ms=0,
-                    environment_error=True, workflow=workflow,
-                    provider_used=provider_evidence, profile_used=selected_profile_name,
+                    exit_code=-2,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[str(exc)],
+                    duration_ms=0,
+                    environment_error=True,
+                    workflow=workflow,
+                    provider_used=provider_evidence,
+                    profile_used=selected_profile_name,
                     model_used=model_evidence,
                 )
 
@@ -1182,7 +1213,10 @@ class CliAgentRunner:
                         response_path.write_text(json.dumps(parsed), encoding="utf-8")
                 except Exception as exc:
                     import logging
-                    logging.getLogger(__name__).warning(f"Failed to materialize response_path: {exc}")
+
+                    logging.getLogger(__name__).warning(
+                        f"Failed to materialize response_path: {exc}"
+                    )
 
         structured_output_missing = bool(response_path and not response_path.is_file())
         structured_output_too_large = False
@@ -1291,9 +1325,7 @@ def validate_openai_strict_schema(schema: dict[str, Any], path: str = "root") ->
             properties = schema["properties"]
             required = schema.get("required") or []
             if not isinstance(required, list):
-                raise ValueError(
-                    f"Strict schema violation at {path}: 'required' must be an array."
-                )
+                raise ValueError(f"Strict schema violation at {path}: 'required' must be an array.")
             missing = set(properties.keys()) - set(required)
             if missing:
                 raise ValueError(

@@ -1,8 +1,9 @@
-from decimal import Decimal
 from datetime import UTC, datetime
+from decimal import Decimal
+
+from tests.conftest import InMemoryJobLogRepository
 
 from minime.services.agent_runner import AgentExecutionResult, BoundedJobLogCapture
-from tests.conftest import InMemoryJobLogRepository
 
 
 def test_agent_execution_result_carries_observed_provider_usage_contract():
@@ -43,7 +44,10 @@ def test_bounded_job_log_capture_redacts_truncates_and_deduplicates_streams():
     assert {log.stream for log in logs} == {"stdout", "stderr"}
     assert all(len(log.message) <= capture.MAX_MESSAGE_CHARS for log in logs)
     assert all("super-secret" not in log.message for log in logs)
-    assert capture.flush(
-        "prefix " + ("x" * 20_000) + " token=super-secret",
-        "stderr token=super-secret",
-    ) == 0
+    assert (
+        capture.flush(
+            "prefix " + ("x" * 20_000) + " token=super-secret",
+            "stderr token=super-secret",
+        )
+        == 0
+    )

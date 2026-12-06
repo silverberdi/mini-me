@@ -5,10 +5,10 @@ import pytest
 
 import minime.config as config_module
 import minime.services.agent_runner as agent_runner_module
-from minime.services import watchdog_service
-from minime.services.watchdog_service import WatchdogObservationService
-from minime.services.watchdog_repository import PostgresWatchdogRepository
 from minime.domain.models import JobLog
+from minime.services import watchdog_service
+from minime.services.watchdog_repository import PostgresWatchdogRepository
+from minime.services.watchdog_service import WatchdogObservationService
 
 
 def _run(*, updated_at):
@@ -50,11 +50,18 @@ def test_recent_durable_activity_does_not_create_watchdog_observation():
 def test_recent_persisted_job_log_is_watchdog_activity():
     now = datetime.now(UTC)
     log = JobLog(
-        job_id="job-1", stream="stdout", message="native output", timestamp=now - timedelta(seconds=20)
+        job_id="job-1",
+        stream="stdout",
+        message="native output",
+        timestamp=now - timedelta(seconds=20),
     )
 
     result = WatchdogObservationService().observe(
-        _run(updated_at=now - timedelta(minutes=30)), [], job_logs=[log], threshold_minutes=15, now=now
+        _run(updated_at=now - timedelta(minutes=30)),
+        [],
+        job_logs=[log],
+        threshold_minutes=15,
+        now=now,
     )
 
     assert result is None
@@ -174,9 +181,12 @@ def test_event_deduplication_does_not_hide_distinct_events_in_same_run_slot():
     )
 
     assert WatchdogObservationService.has_persisted_event(repo, diagnosis) is False
-    assert WatchdogObservationService.has_persisted_event(
-        repo, {**diagnosis, "evidence": {"event_identity": "event-1"}}
-    ) is True
+    assert (
+        WatchdogObservationService.has_persisted_event(
+            repo, {**diagnosis, "evidence": {"event_identity": "event-1"}}
+        )
+        is True
+    )
 
 
 def test_proven_absent_child_is_detected_before_threshold(monkeypatch):
@@ -227,9 +237,7 @@ def test_pending_normalization_does_not_emit_stall_before_absence_is_proven(monk
     run = _run(updated_at=start)
     run.current_stage = "PREPARING_EXECUTION"
 
-    assert WatchdogObservationService().observe(
-        run, events, threshold_minutes=15, now=now
-    ) is None
+    assert WatchdogObservationService().observe(run, events, threshold_minutes=15, now=now) is None
 
 
 def test_human_gate_is_not_reclassified_as_watchdog_stall():
@@ -285,9 +293,12 @@ def test_only_proposal_feasibility_gate_gets_sre_diagnostic_context():
     run.human_gate = "NEEDS_HUMAN"
     run.stop_details = {}
     gate = {
-        "gate": "proposal_feasibility", "gate_id": "gate-1",
-        "question": "Original question", "options": ["Option A", "Option B"],
-        "blockers": ["fallback warning"], "task_feasibility": [{"task_id": "1.1"}],
+        "gate": "proposal_feasibility",
+        "gate_id": "gate-1",
+        "question": "Original question",
+        "options": ["Option A", "Option B"],
+        "blockers": ["fallback warning"],
+        "task_feasibility": [{"task_id": "1.1"}],
     }
 
     observation = WatchdogObservationService().observe_human_gate(run, gate)
@@ -295,29 +306,46 @@ def test_only_proposal_feasibility_gate_gets_sre_diagnostic_context():
     assert observation["trigger"] == "proposal_feasibility_human_gate"
     assert observation["evidence"]["question"] == "Original question"
     assert observation["evidence"]["options"] == ["Option A", "Option B"]
-    assert WatchdogObservationService().observe_human_gate(run, {**gate, "gate": "business_decision"}) is None
+    assert (
+        WatchdogObservationService().observe_human_gate(run, {**gate, "gate": "business_decision"})
+        is None
+    )
 
 
 def test_intervention_event_write_is_idempotent():
+    from tests.conftest import InMemoryPersistenceUnitOfWork
+
     from minime.domain.enums import OrchestrationStage
     from minime.domain.models import OrchestrationRun
-    from tests.conftest import InMemoryPersistenceUnitOfWork
 
     uow = InMemoryPersistenceUnitOfWork()
     run = OrchestrationRun(
-        project_id="project", change_name="change", base_sha="main",
+        project_id="project",
+        change_name="change",
+        base_sha="main",
         current_stage=OrchestrationStage.IMPLEMENTING,
         current_candidate_sha="a" * 40,
     )
-    assert WatchdogObservationService.record_intervention_event(
-        uow, run, event_type="SRE_UNBLOCKER_ATTEMPTED",
-        transition_key="sre-unblocker:test-attempt",
-        evidence={"trigger": "test", "secret": "refresh_token=private"},
-    ) is True
-    assert WatchdogObservationService.record_intervention_event(
-        uow, run, event_type="SRE_UNBLOCKER_ATTEMPTED",
-        transition_key="sre-unblocker:test-attempt", evidence={"trigger": "test"},
-    ) is False
+    assert (
+        WatchdogObservationService.record_intervention_event(
+            uow,
+            run,
+            event_type="SRE_UNBLOCKER_ATTEMPTED",
+            transition_key="sre-unblocker:test-attempt",
+            evidence={"trigger": "test", "secret": "refresh_token=private"},
+        )
+        is True
+    )
+    assert (
+        WatchdogObservationService.record_intervention_event(
+            uow,
+            run,
+            event_type="SRE_UNBLOCKER_ATTEMPTED",
+            transition_key="sre-unblocker:test-attempt",
+            evidence={"trigger": "test"},
+        )
+        is False
+    )
     events = uow.orchestration_stage_events.list_by_run(run.run_id)
     assert len(events) == 1
     assert events[0].actor == "sre_unblocker"
@@ -326,40 +354,64 @@ def test_intervention_event_write_is_idempotent():
 
 def test_improvement_feed_requires_prior_run_with_linked_intervention():
     diagnosis = {
-        "project_id": "project", "run_id": "current", "root_cause": "no_recent_activity",
+        "project_id": "project",
+        "run_id": "current",
+        "root_cause": "no_recent_activity",
         "affected_component": "apply",
     }
     history = [
         {**diagnosis, "run_id": "old-unlinked", "evidence": {}},
-        {**diagnosis, "run_id": "old-linked", "evidence": {
-            "sre_intervention_transition_key": "sre-unblocker:attempt:123",
-        }},
+        {
+            **diagnosis,
+            "run_id": "old-linked",
+            "evidence": {
+                "sre_intervention_transition_key": "sre-unblocker:attempt:123",
+            },
+        },
     ]
     repo = SimpleNamespace(list_diagnoses=lambda **_kwargs: history)
     assert WatchdogObservationService.has_prior_sre_pattern(repo, diagnosis) is True
-    assert WatchdogObservationService.has_prior_sre_pattern(
-        SimpleNamespace(list_diagnoses=lambda **_kwargs: history[:1]), diagnosis
-    ) is False
+    assert (
+        WatchdogObservationService.has_prior_sre_pattern(
+            SimpleNamespace(list_diagnoses=lambda **_kwargs: history[:1]), diagnosis
+        )
+        is False
+    )
 
 
 def test_watchdog_suggestion_payload_exposes_source_intervention_event():
     from minime.services.watchdog_repository import PostgresWatchdogRepository
 
     row = SimpleNamespace(
-        id="diagnosis-1", project_id="project", run_id="run-1", change_name="change",
-        stage="APPLY", candidate_sha="a" * 40, candidate_generation=1,
-        status="OBSERVED", root_cause="no_recent_activity", affected_component="apply",
-        summary="Observed stall", evidence={
+        id="diagnosis-1",
+        project_id="project",
+        run_id="run-1",
+        change_name="change",
+        stage="APPLY",
+        candidate_sha="a" * 40,
+        candidate_generation=1,
+        status="OBSERVED",
+        root_cause="no_recent_activity",
+        affected_component="apply",
+        summary="Observed stall",
+        evidence={
             "sre_intervention_transition_key": "sre-unblocker:attempt:123",
-        }, action=None, action_result={}, improvement_suggestion="Improve prevention",
-        suggestion_status="pending", created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
+        },
+        action=None,
+        action_result={},
+        improvement_suggestion="Improve prevention",
+        suggestion_status="pending",
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
     payload = PostgresWatchdogRepository._diagnosis_payload(row)
     assert payload["source_intervention_transition_key"] == "sre-unblocker:attempt:123"
 
 
 @pytest.mark.asyncio
-async def test_unavailable_semantic_model_is_recorded_without_changing_observed_playbook(tmp_path, monkeypatch):
+async def test_unavailable_semantic_model_is_recorded_without_changing_observed_playbook(
+    tmp_path, monkeypatch
+):
     from minime.config import CliInvocationProfile
 
     observation = {
@@ -378,7 +430,10 @@ async def test_unavailable_semantic_model_is_recorded_without_changing_observed_
         config_module,
         "resolve_cli_invocation",
         lambda *_args, **_kwargs: CliInvocationProfile(
-            provider="codex", role="thinking", executable="codex", args=("exec", "-"),
+            provider="codex",
+            role="thinking",
+            executable="codex",
+            args=("exec", "-"),
             prompt_transport="stdin",
         ),
     )
@@ -418,7 +473,6 @@ async def test_unavailable_semantic_model_is_recorded_without_changing_observed_
 
 def test_create_mechanical_recovery_action_autonomous_success():
     from minime.domain.enums import OperatorActionStatus, OperatorActionType
-    from minime.domain.models import OperatorActionRecord
 
     run = _run(updated_at=datetime.now(UTC))
     run.active_job_id = "job-1"
@@ -471,8 +525,7 @@ def test_create_mechanical_recovery_action_autonomous_success():
 
 
 def test_create_mechanical_recovery_action_attempt_bounds_exhaustion():
-    from minime.domain.enums import OperatorActionStatus, OperatorActionType
-    from minime.domain.models import OperatorActionRecord
+    from minime.domain.enums import OperatorActionType
 
     run = _run(updated_at=datetime.now(UTC))
     run.active_job_id = "job-1"
@@ -531,9 +584,9 @@ def test_create_mechanical_recovery_action_attempt_bounds_exhaustion():
 async def test_add_semantic_diagnosis_parses_structural_rca_for_mejora_continua(
     monkeypatch, tmp_path
 ):
-    from minime.config import CliInvocationProfile
     import minime.config as config_module
     import minime.services.agent_runner as agent_runner_module
+    from minime.config import CliInvocationProfile
 
     run = _run(updated_at=datetime.now(UTC) - timedelta(minutes=6))
     observation = WatchdogObservationService().observe(run, [], threshold_minutes=5)
@@ -543,7 +596,10 @@ async def test_add_semantic_diagnosis_parses_structural_rca_for_mejora_continua(
         config_module,
         "resolve_cli_invocation",
         lambda *_args, **_kwargs: CliInvocationProfile(
-            provider="codex", role="thinking", executable="codex", args=("exec", "-"),
+            provider="codex",
+            role="thinking",
+            executable="codex",
+            args=("exec", "-"),
             prompt_transport="stdin",
         ),
     )
@@ -557,7 +613,7 @@ async def test_add_semantic_diagnosis_parses_structural_rca_for_mejora_continua(
                 exit_code=0,
                 final_response_status="COMPLETE",
                 final_response=(
-                    '```json\n'
+                    "```json\n"
                     '{"classification":"structural_improvement_required",'
                     '"playbook":"none",'
                     '"what_is_happening":"Falta utc_now en cli.main",'
@@ -566,7 +622,7 @@ async def test_add_semantic_diagnosis_parses_structural_rca_for_mejora_continua(
                     '"recommended_action":"pause_and_record",'
                     '"human_notice":"Requiere ajuste en código; registrado en Mejora Continua.",'
                     '"suggested_options":[]}\n'
-                    '```'
+                    "```"
                 ),
             )
 
@@ -578,14 +634,20 @@ async def test_add_semantic_diagnosis_parses_structural_rca_for_mejora_continua(
     )
 
     assert result["evidence"]["semantic_model_status"] == "COMPLETED"
-    assert result["evidence"]["semantic_structured"]["classification"] == "structural_improvement_required"
+    assert (
+        result["evidence"]["semantic_structured"]["classification"]
+        == "structural_improvement_required"
+    )
     assert "Qué está pasando: Falta utc_now en cli.main" in result["improvement_suggestion"]
     assert "Por qué está pasando: No se importó utc_now" in result["improvement_suggestion"]
     assert "Solución óptima: Importar utc_now" in result["improvement_suggestion"]
 
 
 def test_resolve_watchdog_worktree_path_and_structural_pause(tmp_path):
-    from minime.cli.main import _pause_run_for_structural_improvement, _resolve_watchdog_worktree_path
+    from minime.cli.main import (
+        _pause_run_for_structural_improvement,
+        _resolve_watchdog_worktree_path,
+    )
     from minime.domain.enums import HumanGate, OrchestrationStopOutcome
 
     wt_dir = tmp_path / "wt"
@@ -666,7 +728,9 @@ def test_watchdog_mechanical_recovery_eligibility_respects_semantic_classificati
 
 
 @pytest.mark.asyncio
-async def test_watchdog_add_semantic_diagnosis_resolves_provider_role_dynamically(monkeypatch, tmp_path):
+async def test_watchdog_add_semantic_diagnosis_resolves_provider_role_dynamically(
+    monkeypatch, tmp_path
+):
     from minime import config as config_module
     from minime.config import CliInvocationProfile
     from minime.services import agent_runner as agent_runner_module

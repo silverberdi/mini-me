@@ -66,7 +66,6 @@ from minime.services.apply_checkpoint_recovery import (
 )
 from minime.services.budget_service import ObservedCost, ObservedCostSettlementService
 from minime.services.human_gate_projection import project_human_gate
-from minime.services.openspec_tasks import OpenSpecTaskTracker
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
 from minime.services.remote_request_intake import RemoteRequestIntakeService
 from minime.services.request_normalization import (
@@ -411,13 +410,16 @@ class NativeOrchestrationCoordinator:
         }
         source_payload = dict(payload or {})
         description = str(
-            source_payload.get("description") or source_payload.get("explanation_es")
-            or question_es or question
+            source_payload.get("description")
+            or source_payload.get("explanation_es")
+            or question_es
+            or question
         ).strip()
         active_payload["description"] = description or question
         if "diff" not in active_payload or active_payload.get("diff") is None:
             has_artifact_findings = gate == "proposal_review_escalation" or bool(
-                source_payload.get("changed_tasks") or source_payload.get("changed_scenarios")
+                source_payload.get("changed_tasks")
+                or source_payload.get("changed_scenarios")
                 or source_payload.get("artifact_diff")
             )
             active_payload["diff"] = {
@@ -430,7 +432,9 @@ class NativeOrchestrationCoordinator:
                 ),
             }
         localized_question = question_es or (payload or {}).get("question_es")
-        localized_options = options_es if options_es is not None else (payload or {}).get("options_es")
+        localized_options = (
+            options_es if options_es is not None else (payload or {}).get("options_es")
+        )
         if isinstance(localized_question, str) and localized_question.strip():
             active_payload["question_es"] = localized_question.strip()
         if (
@@ -565,7 +569,9 @@ class NativeOrchestrationCoordinator:
                 "original_gate": {
                     "question": payload.get("question"),
                     "options": payload.get("options"),
-                } if preserve_existing_gate else None,
+                }
+                if preserve_existing_gate
+                else None,
                 "diagnosis": redact_secrets(evidence or {}),
             },
             commit=False,
@@ -578,16 +584,18 @@ class NativeOrchestrationCoordinator:
                 run.run_id, run.current_stage.value, int(run.current_generation or 1)
             )
             if diagnosis:
-                watchdog_repo.save_diagnosis({
-                    **diagnosis,
-                    "status": "ESCALATED",
-                    "action": "human_gate",
-                    "action_result": {
-                        "status": "NEEDS_HUMAN",
-                        "reason": reason[:1000],
-                        "gate_id": payload.get("gate_id"),
-                    },
-                })
+                watchdog_repo.save_diagnosis(
+                    {
+                        **diagnosis,
+                        "status": "ESCALATED",
+                        "action": "human_gate",
+                        "action_result": {
+                            "status": "NEEDS_HUMAN",
+                            "reason": reason[:1000],
+                            "gate_id": payload.get("gate_id"),
+                        },
+                    }
+                )
         if hasattr(uow, "commit"):
             uow.commit()
         return payload
@@ -613,9 +621,7 @@ class NativeOrchestrationCoordinator:
             return None
         observed_evidence = dict(diagnosis.get("evidence") or {})
         observed_evidence.update(evidence or {})
-        return self._record_watchdog_escalation(
-            uow, run, reason=reason, evidence=observed_evidence
-        )
+        return self._record_watchdog_escalation(uow, run, reason=reason, evidence=observed_evidence)
 
     def _can_auto_recover_watchdog_escalation(
         self,
@@ -627,8 +633,14 @@ class NativeOrchestrationCoordinator:
         if not self.watchdog_mechanical_remediation:
             return False
         watchdog_repo = getattr(uow, "watchdog", None)
-        if watchdog_repo is not None and callable(getattr(watchdog_repo, "get_by_run_stage_generation", None)):
-            stage_str_diag = run.current_stage.value if hasattr(run.current_stage, "value") else str(run.current_stage)
+        if watchdog_repo is not None and callable(
+            getattr(watchdog_repo, "get_by_run_stage_generation", None)
+        ):
+            stage_str_diag = (
+                run.current_stage.value
+                if hasattr(run.current_stage, "value")
+                else str(run.current_stage)
+            )
             diagnosis = watchdog_repo.get_by_run_stage_generation(
                 run.run_id,
                 stage_str_diag,
@@ -639,13 +651,20 @@ class NativeOrchestrationCoordinator:
                 if blocked:
                     return False
         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
-        if stage_events_repo is None or not callable(getattr(stage_events_repo, "list_by_run", None)):
+        if stage_events_repo is None or not callable(
+            getattr(stage_events_repo, "list_by_run", None)
+        ):
             return False
         events = stage_events_repo.list_by_run(run.run_id)
-        stage_str = run.current_stage.value if hasattr(run.current_stage, "value") else str(run.current_stage)
+        stage_str = (
+            run.current_stage.value
+            if hasattr(run.current_stage, "value")
+            else str(run.current_stage)
+        )
         prefix = f"stage-invocation:{run.run_id}:{stage_str}:"
         stage_events = [
-            e for e in events
+            e
+            for e in events
             if str((e.evidence_references or {}).get("claim_key") or "").startswith(prefix)
         ]
         starts: dict[str, dict[str, Any]] = {}
@@ -656,8 +675,10 @@ class NativeOrchestrationCoordinator:
             if e.event_type == "STAGE_INVOCATION_STARTED":
                 starts[attempt_id] = ev
             elif e.event_type in {
-                "STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_HUMAN_REQUIRED",
-                "STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_ABANDONED",
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_HUMAN_REQUIRED",
+                "STAGE_INVOCATION_FAILED",
+                "STAGE_INVOCATION_ABANDONED",
             }:
                 terminal.add(attempt_id)
         incomplete = [item for key, item in starts.items() if key not in terminal]
@@ -665,13 +686,21 @@ class NativeOrchestrationCoordinator:
             return True
         prev_attempt = incomplete[-1]
         prev_cand = prev_attempt.get("candidate") or {}
-        if prev_cand.get("candidate_sha") and run.current_candidate_sha and prev_cand["candidate_sha"] != run.current_candidate_sha:
+        if (
+            prev_cand.get("candidate_sha")
+            and run.current_candidate_sha
+            and prev_cand["candidate_sha"] != run.current_candidate_sha
+        ):
             return False
         prev_proc = prev_attempt.get("coordinator_process")
         proc_event = next(
-            (e.evidence_references for e in reversed(stage_events)
-             if e.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
-             and (e.evidence_references or {}).get("attempt_id") == prev_attempt.get("attempt_id")),
+            (
+                e.evidence_references
+                for e in reversed(stage_events)
+                if e.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                and (e.evidence_references or {}).get("attempt_id")
+                == prev_attempt.get("attempt_id")
+            ),
             None,
         )
         prev_child = (proc_event or {}).get("process_identity")
@@ -687,7 +716,10 @@ class NativeOrchestrationCoordinator:
 
     @staticmethod
     def _clear_current_human_gate(
-        uow: Any, run: OrchestrationRun, *, response_text: str | None = None,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        response_text: str | None = None,
         commit: bool = True,
     ) -> None:
         """Clear an active gate only after its existing flow confirms resolution."""
@@ -697,8 +729,14 @@ class NativeOrchestrationCoordinator:
             (isinstance(payload, dict) and bool(payload))
             or run.human_gate == HumanGate.NEEDS_HUMAN
             or run.stop_outcome == OrchestrationStopOutcome.NEEDS_HUMAN
-            or (isinstance(details.get("explore_checkpoint"), dict) and details["explore_checkpoint"].get("status") == "HUMAN_REQUIRED")
-            or (isinstance(details.get("propose_human_required"), dict) and details["propose_human_required"].get("status") == "HUMAN_REQUIRED")
+            or (
+                isinstance(details.get("explore_checkpoint"), dict)
+                and details["explore_checkpoint"].get("status") == "HUMAN_REQUIRED"
+            )
+            or (
+                isinstance(details.get("propose_human_required"), dict)
+                and details["propose_human_required"].get("status") == "HUMAN_REQUIRED"
+            )
         )
         if not has_active_gate:
             return
@@ -708,7 +746,9 @@ class NativeOrchestrationCoordinator:
             resolved_entry = {
                 "gate_id": payload.get("gate_id"),
                 "gate": payload.get("gate"),
-                "stage": run.current_stage.value if hasattr(run.current_stage, "value") else str(run.current_stage),
+                "stage": run.current_stage.value
+                if hasattr(run.current_stage, "value")
+                else str(run.current_stage),
                 "question": payload.get("question"),
                 "response": redact_secrets(response_text) if response_text else None,
                 "resolved_at": utc_now().isoformat(),
@@ -794,7 +834,8 @@ class NativeOrchestrationCoordinator:
         diff_text = getattr(diff, "stdout", str(diff))
         status_text = getattr(status, "stdout", str(status))
         candidate_fingerprint = hashlib.sha256(
-            diff_text.encode() + status_text.encode()
+            diff_text.encode()
+            + status_text.encode()
             + json.dumps(untracked_hashes, sort_keys=True).encode()
         ).hexdigest()
         branch_text = getattr(branch, "stdout", str(branch))
@@ -849,8 +890,15 @@ class NativeOrchestrationCoordinator:
         return fingerprints
 
     def _save_stage_invocation_event(
-        self, uow: Any, run: OrchestrationRun, event_type: str, evidence: dict[str, Any],
-        *, commit: bool = True, transition_key: str | None = None, actor: str = "system",
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        event_type: str,
+        evidence: dict[str, Any],
+        *,
+        commit: bool = True,
+        transition_key: str | None = None,
+        actor: str = "system",
     ) -> None:
         repository = getattr(uow, "orchestration_stage_events", None)
         if repository is None or not callable(getattr(repository, "save", None)):
@@ -960,7 +1008,11 @@ class NativeOrchestrationCoordinator:
             return False, None
         claims = getattr(uow, "claims", None)
         events_repo = getattr(uow, "orchestration_stage_events", None)
-        if claims is None or events_repo is None or not callable(getattr(events_repo, "list_by_run", None)):
+        if (
+            claims is None
+            or events_repo is None
+            or not callable(getattr(events_repo, "list_by_run", None))
+        ):
             return False, None
 
         prefix = f"stage-invocation:{run.run_id}:{stage}:"
@@ -972,18 +1024,23 @@ class NativeOrchestrationCoordinator:
         for event in events:
             evidence = event.evidence_references or {}
             attempt_id = str(evidence.get("attempt_id") or "")
-            if event.event_type == "STAGE_INVOCATION_STARTED" and str(evidence.get("claim_key") or "").startswith(prefix):
+            if event.event_type == "STAGE_INVOCATION_STARTED" and str(
+                evidence.get("claim_key") or ""
+            ).startswith(prefix):
                 starts[attempt_id] = evidence
                 start_stages[attempt_id] = getattr(event.from_stage, "value", event.from_stage)
             elif event.event_type == "STAGE_INVOCATION_PROCESS_STARTED":
                 process_events[attempt_id] = evidence
             elif event.event_type in {
-                "STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_HUMAN_REQUIRED",
-                "STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_ABANDONED",
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_HUMAN_REQUIRED",
+                "STAGE_INVOCATION_FAILED",
+                "STAGE_INVOCATION_ABANDONED",
             }:
                 terminal.add(attempt_id)
         incomplete = [
-            (attempt_id, evidence) for attempt_id, evidence in starts.items()
+            (attempt_id, evidence)
+            for attempt_id, evidence in starts.items()
             if attempt_id not in terminal
             and start_stages.get(attempt_id) == OrchestrationStage.DOC_CLOSING.value
         ]
@@ -1013,7 +1070,9 @@ class NativeOrchestrationCoordinator:
         current = process_identity()
         max_recoveries = 3 if self.watchdog_mechanical_remediation else 1
         if not self._stage_recovery_is_safe(
-            prior_start.get("coordinator_process"), previous_workflow, current,
+            prior_start.get("coordinator_process"),
+            previous_workflow,
+            current,
             candidate_matches=True,
             recovery_count=int(prior_start.get("recovery_count", 0)),
             max_recoveries=max_recoveries,
@@ -1083,15 +1142,21 @@ class NativeOrchestrationCoordinator:
             context = successor_context
             recovery_count = int(prior_start.get("recovery_count", 0)) + 1
             invocation = StageInvocation(
-                attempt_id=str(uuid4()), claim=context, claim_key=claim_key,
-                candidate=candidate, recovery_count=recovery_count,
+                attempt_id=str(uuid4()),
+                claim=context,
+                claim_key=claim_key,
+                candidate=candidate,
+                recovery_count=recovery_count,
                 started_monotonic=asyncio.get_running_loop().time(),
                 recovered_from_attempt_id=prior_attempt_id,
             )
             previous_coordinator = prior_start.get("coordinator_process") or {}
             previous_boot = previous_coordinator.get("boot_id") != current.get("boot_id")
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_ABANDONED", {
+                uow,
+                run,
+                "STAGE_INVOCATION_ABANDONED",
+                {
                     "attempt_id": prior_attempt_id,
                     "claim_key": prior_claim_key,
                     "fence_token": old_context.fence_token,
@@ -1100,7 +1165,8 @@ class NativeOrchestrationCoordinator:
                     "finished_at": utc_now().isoformat(),
                     "reason": (
                         "Prior coordinator and workflow process identities belong to the previous boot on this host."
-                        if previous_boot else "Expired lease; coordinator, workflow process, and process group proven absent."
+                        if previous_boot
+                        else "Expired lease; coordinator, workflow process, and process group proven absent."
                     ),
                     "recovery_proof": "previous_boot" if previous_boot else "processes_gone",
                     "worktree_reset": True,
@@ -1111,7 +1177,10 @@ class NativeOrchestrationCoordinator:
                 commit=False,
             )
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_STARTED", {
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {
                     "attempt_id": invocation.attempt_id,
                     "claim_key": claim_key,
                     "fence_token": context.fence_token,
@@ -1136,12 +1205,19 @@ class NativeOrchestrationCoordinator:
             except Exception:
                 if callable(getattr(uow, "rollback", None)):
                     uow.rollback()
-            logger.exception("DOC_CLOSING invocation recovery did not complete; preserving fail-closed state.")
+            logger.exception(
+                "DOC_CLOSING invocation recovery did not complete; preserving fail-closed state."
+            )
             return True, None
 
     async def _recover_dirty_apply_invocation(
-        self, uow: Any, run: OrchestrationRun, worktree_path: Path, stage: str,
-        *, allow_human_resume: bool = False,
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        worktree_path: Path,
+        stage: str,
+        *,
+        allow_human_resume: bool = False,
     ) -> tuple[bool, StageInvocation | None]:
         """Recover an abandoned APPLY operation whose worktree was left dirty by an interrupted runner."""
         stage = stage.upper()
@@ -1151,7 +1227,11 @@ class NativeOrchestrationCoordinator:
             return False, None
         claims = getattr(uow, "claims", None)
         events_repo = getattr(uow, "orchestration_stage_events", None)
-        if claims is None or events_repo is None or not callable(getattr(events_repo, "list_by_run", None)):
+        if (
+            claims is None
+            or events_repo is None
+            or not callable(getattr(events_repo, "list_by_run", None))
+        ):
             return False, None
 
         prefix = f"stage-invocation:{run.run_id}:{stage}:"
@@ -1163,18 +1243,23 @@ class NativeOrchestrationCoordinator:
         for event in events:
             evidence = event.evidence_references or {}
             attempt_id = str(evidence.get("attempt_id") or "")
-            if event.event_type == "STAGE_INVOCATION_STARTED" and str(evidence.get("claim_key") or "").startswith(prefix):
+            if event.event_type == "STAGE_INVOCATION_STARTED" and str(
+                evidence.get("claim_key") or ""
+            ).startswith(prefix):
                 starts[attempt_id] = evidence
                 start_stages[attempt_id] = getattr(event.from_stage, "value", event.from_stage)
             elif event.event_type == "STAGE_INVOCATION_PROCESS_STARTED":
                 process_events[attempt_id] = evidence
             elif event.event_type in {
-                "STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_HUMAN_REQUIRED",
-                "STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_ABANDONED",
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_HUMAN_REQUIRED",
+                "STAGE_INVOCATION_FAILED",
+                "STAGE_INVOCATION_ABANDONED",
             }:
                 terminal.add(attempt_id)
         incomplete = [
-            (attempt_id, evidence) for attempt_id, evidence in starts.items()
+            (attempt_id, evidence)
+            for attempt_id, evidence in starts.items()
             if attempt_id not in terminal
             and start_stages.get(attempt_id) == OrchestrationStage.IMPLEMENTING.value
         ]
@@ -1207,7 +1292,9 @@ class NativeOrchestrationCoordinator:
         reclaim_dead_claim = False
         if prior_claim is not None and prior_claim.is_active:
             if not self._stage_recovery_is_safe(
-                prior_start.get("coordinator_process"), previous_workflow, current,
+                prior_start.get("coordinator_process"),
+                previous_workflow,
+                current,
                 candidate_matches=True,
                 recovery_count=prior_recovery_count,
                 max_recoveries=max_recoveries,
@@ -1215,7 +1302,9 @@ class NativeOrchestrationCoordinator:
                 return True, None
             reclaim_dead_claim = True
         elif not self._stage_recovery_is_safe(
-            prior_start.get("coordinator_process"), previous_workflow, current,
+            prior_start.get("coordinator_process"),
+            previous_workflow,
+            current,
             candidate_matches=True,
             recovery_count=prior_recovery_count,
             max_recoveries=max_recoveries,
@@ -1224,7 +1313,10 @@ class NativeOrchestrationCoordinator:
 
         owner_id = f"stage:{stage}:{uuid4()}"
         acquired = claims.acquire_or_reacquire(
-            claim_key=prior_claim_key, owner_instance_id=owner_id, lease_seconds=120, force=reclaim_dead_claim
+            claim_key=prior_claim_key,
+            owner_instance_id=owner_id,
+            lease_seconds=120,
+            force=reclaim_dead_claim,
         )
         if acquired is None:
             return True, None
@@ -1295,15 +1387,21 @@ class NativeOrchestrationCoordinator:
             context = successor_context
             recovery_count = prior_recovery_count + 1
             invocation = StageInvocation(
-                attempt_id=str(uuid4()), claim=context, claim_key=claim_key,
-                candidate=candidate, recovery_count=recovery_count,
+                attempt_id=str(uuid4()),
+                claim=context,
+                claim_key=claim_key,
+                candidate=candidate,
+                recovery_count=recovery_count,
                 started_monotonic=asyncio.get_running_loop().time(),
                 recovered_from_attempt_id=prior_attempt_id,
             )
             previous_coordinator = prior_start.get("coordinator_process") or {}
             previous_boot = previous_coordinator.get("boot_id") != current.get("boot_id")
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_ABANDONED", {
+                uow,
+                run,
+                "STAGE_INVOCATION_ABANDONED",
+                {
                     "attempt_id": prior_attempt_id,
                     "claim_key": prior_claim_key,
                     "fence_token": old_context.fence_token,
@@ -1312,7 +1410,8 @@ class NativeOrchestrationCoordinator:
                     "finished_at": utc_now().isoformat(),
                     "reason": (
                         "Prior coordinator and workflow process identities belong to the previous boot on this host; apply worktree rebaselined."
-                        if previous_boot else "Expired lease; coordinator and workflow process proven absent; apply worktree rebaselined."
+                        if previous_boot
+                        else "Expired lease; coordinator and workflow process proven absent; apply worktree rebaselined."
                     ),
                     "recovery_proof": "previous_boot" if previous_boot else "processes_gone",
                     "worktree_reset": True,
@@ -1323,7 +1422,10 @@ class NativeOrchestrationCoordinator:
                 commit=False,
             )
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_STARTED", {
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {
                     "attempt_id": invocation.attempt_id,
                     "claim_key": claim_key,
                     "fence_token": context.fence_token,
@@ -1338,7 +1440,10 @@ class NativeOrchestrationCoordinator:
                 commit=False,
             )
             self._save_stage_invocation_event(
-                uow, run, "WATCHDOG_WORKTREE_REMEDIATED", {
+                uow,
+                run,
+                "WATCHDOG_WORKTREE_REMEDIATED",
+                {
                     "stage": stage,
                     "candidate_sha": str(prior_candidate["candidate_sha"]),
                     "remediated": True,
@@ -1368,7 +1473,9 @@ class NativeOrchestrationCoordinator:
             except Exception:
                 if callable(getattr(uow, "rollback", None)):
                     uow.rollback()
-            logger.exception("Apply invocation recovery did not complete; preserving fail-closed state.")
+            logger.exception(
+                "Apply invocation recovery did not complete; preserving fail-closed state."
+            )
             return True, None
 
     async def _recover_orphaned_stage_index_lock(
@@ -1497,7 +1604,8 @@ class NativeOrchestrationCoordinator:
             sre_attempt_key = f"sre-unblocker:watchdog-attempt:{sre_attempt_id}"
             if events_repo.get_by_transition_key(sre_attempt_key) is not None:
                 WatchdogObservationService.record_intervention_event(
-                    uow, run,
+                    uow,
+                    run,
                     event_type="SRE_UNBLOCKER_RESOLVED",
                     transition_key=f"sre-unblocker:watchdog-resolved:{sre_attempt_id}",
                     evidence={
@@ -1674,13 +1782,22 @@ class NativeOrchestrationCoordinator:
             except Exception:
                 if callable(getattr(uow, "rollback", None)):
                     uow.rollback()
-            logger.exception("Watchdog Verify recovery was not fully proven; preserving the worktree.")
+            logger.exception(
+                "Watchdog Verify recovery was not fully proven; preserving the worktree."
+            )
             return None, None
 
     async def _begin_stage_invocation(
-        self, uow: Any, run: OrchestrationRun, worktree_path: Path, stage: str,
-        *, allow_human_resume: bool = False, authorized_retry: bool = False,
-        operator_action_id: str | None = None, allow_doc_sync_replay: bool = False,
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        worktree_path: Path,
+        stage: str,
+        *,
+        allow_human_resume: bool = False,
+        authorized_retry: bool = False,
+        operator_action_id: str | None = None,
+        allow_doc_sync_replay: bool = False,
         preclaimed_recovery: RecoveryClaimContext | None = None,
     ) -> StageInvocation | None:
         claims = getattr(uow, "claims", None)
@@ -1703,9 +1820,9 @@ class NativeOrchestrationCoordinator:
             (preclaimed_recovery, None)
             if preclaimed_recovery is not None
             else (
-            await self._recover_orphaned_stage_index_lock(uow, run, worktree_path, stage)
-            if self.watchdog_mechanical_remediation
-            else (None, None)
+                await self._recover_orphaned_stage_index_lock(uow, run, worktree_path, stage)
+                if self.watchdog_mechanical_remediation
+                else (None, None)
             )
         )
 
@@ -1728,11 +1845,15 @@ class NativeOrchestrationCoordinator:
             return None
         prior_events = events_repo.list_by_run(run.run_id)
         all_stage_events = [
-            event for event in prior_events
-            if str((event.evidence_references or {}).get("claim_key") or "").startswith(claim_prefix)
+            event
+            for event in prior_events
+            if str((event.evidence_references or {}).get("claim_key") or "").startswith(
+                claim_prefix
+            )
         ]
         stage_events = [
-            event for event in all_stage_events
+            event
+            for event in all_stage_events
             if (event.evidence_references or {}).get("claim_key") == claim_key
         ]
         starts: dict[str, dict[str, Any]] = {}
@@ -1745,15 +1866,16 @@ class NativeOrchestrationCoordinator:
             if event.event_type == "STAGE_INVOCATION_STARTED":
                 starts[attempt_id] = evidence
             elif event.event_type in {
-                "STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_HUMAN_REQUIRED",
-                "STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_ABANDONED",
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_HUMAN_REQUIRED",
+                "STAGE_INVOCATION_FAILED",
+                "STAGE_INVOCATION_ABANDONED",
             }:
                 terminal.add(attempt_id)
                 terminal_status[attempt_id] = str(evidence.get("status") or "")
                 terminal_evidence[attempt_id] = evidence
         if operator_action_id and any(
-            evidence.get("operator_action_id") == operator_action_id
-            and attempt_id in terminal
+            evidence.get("operator_action_id") == operator_action_id and attempt_id in terminal
             for attempt_id, evidence in starts.items()
         ):
             # One durable operator response can authorize at most one native
@@ -1763,10 +1885,7 @@ class NativeOrchestrationCoordinator:
         recovery_count = 0
         recovered_from_attempt_id: str | None = None
         latest_terminal_attempt_id = next(
-            (
-                attempt_id for attempt_id in reversed(list(starts))
-                if attempt_id in terminal
-            ),
+            (attempt_id for attempt_id in reversed(list(starts)) if attempt_id in terminal),
             None,
         )
         latest_terminal_evidence = terminal_evidence.get(latest_terminal_attempt_id or "", {})
@@ -1779,9 +1898,9 @@ class NativeOrchestrationCoordinator:
             release_recovery_claim()
             return None
         prior_finished = [
-            terminal_status.get(attempt_id, "") for attempt_id in starts
-            if attempt_id in terminal
-            and starts[attempt_id].get("candidate") == candidate
+            terminal_status.get(attempt_id, "")
+            for attempt_id in starts
+            if attempt_id in terminal and starts[attempt_id].get("candidate") == candidate
         ]
         if prior_finished:
             last_status = prior_finished[-1]
@@ -1800,7 +1919,8 @@ class NativeOrchestrationCoordinator:
             ):
                 previous_attempt_id = next(
                     (
-                        attempt_id for attempt_id, start in reversed(list(starts.items()))
+                        attempt_id
+                        for attempt_id, start in reversed(list(starts.items()))
                         if start.get("candidate") == candidate
                         and terminal_status.get(attempt_id) == last_status
                     ),
@@ -1838,9 +1958,13 @@ class NativeOrchestrationCoordinator:
                 prev_attempt = incomplete[-1]
                 prev_proc = prev_attempt.get("coordinator_process")
                 proc_event = next(
-                    (event.evidence_references or {} for event in reversed(stage_events)
-                     if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
-                     and (event.evidence_references or {}).get("attempt_id") == prev_attempt.get("attempt_id")),
+                    (
+                        event.evidence_references or {}
+                        for event in reversed(stage_events)
+                        if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                        and (event.evidence_references or {}).get("attempt_id")
+                        == prev_attempt.get("attempt_id")
+                    ),
                     None,
                 )
                 child_proc = (proc_event or {}).get("process_identity")
@@ -1866,9 +1990,12 @@ class NativeOrchestrationCoordinator:
                 return None
             prior_attempt_id = previous.get("attempt_id")
             process_event = next(
-                (event.evidence_references or {} for event in reversed(stage_events)
-                 if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
-                 and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id),
+                (
+                    event.evidence_references or {}
+                    for event in reversed(stage_events)
+                    if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+                ),
                 None,
             )
             coordinator = previous.get("coordinator_process")
@@ -1894,7 +2021,10 @@ class NativeOrchestrationCoordinator:
             return None
         owner = f"stage:{stage}:{uuid4()}"
         claim = recovery_claim or claims.acquire_or_reacquire(
-            claim_key=claim_key, owner_instance_id=owner, lease_seconds=120, force=reclaim_dead_process_claim
+            claim_key=claim_key,
+            owner_instance_id=owner,
+            lease_seconds=120,
+            force=reclaim_dead_process_claim,
         )
         if claim is None:
             release_recovery_claim()
@@ -1906,8 +2036,11 @@ class NativeOrchestrationCoordinator:
             lease_expires_at=claim.lease_expires_at,
         )
         invocation = StageInvocation(
-            attempt_id=str(uuid4()), claim=context, claim_key=claim_key,
-            candidate=candidate, recovery_count=recovery_count,
+            attempt_id=str(uuid4()),
+            claim=context,
+            claim_key=claim_key,
+            candidate=candidate,
+            recovery_count=recovery_count,
             started_monotonic=asyncio.get_running_loop().time(),
             recovered_from_attempt_id=recovered_from_attempt_id,
         )
@@ -1920,7 +2053,10 @@ class NativeOrchestrationCoordinator:
                     "boot_id"
                 ) != coordinator_identity.get("boot_id")
                 self._save_stage_invocation_event(
-                    uow, run, "STAGE_INVOCATION_ABANDONED", {
+                    uow,
+                    run,
+                    "STAGE_INVOCATION_ABANDONED",
+                    {
                         "attempt_id": abandoned_attempt.get("attempt_id"),
                         "claim_key": claim_key,
                         "fence_token": context.fence_token,
@@ -1941,9 +2077,14 @@ class NativeOrchestrationCoordinator:
                     },
                 )
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_STARTED", {
-                    "attempt_id": invocation.attempt_id, "claim_key": claim_key,
-                    "fence_token": context.fence_token, "candidate": candidate,
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {
+                    "attempt_id": invocation.attempt_id,
+                    "claim_key": claim_key,
+                    "fence_token": context.fence_token,
+                    "candidate": candidate,
                     "started_at": utc_now().isoformat(),
                     "coordinator_process": coordinator_identity,
                     "recovery_proof": (
@@ -1956,11 +2097,14 @@ class NativeOrchestrationCoordinator:
                     "doc_archive_sync_replay": allow_doc_sync_replay,
                     "recovered_from_attempt_id": (
                         abandoned_attempt.get("attempt_id")
-                        if abandoned_attempt else invocation.recovered_from_attempt_id
+                        if abandoned_attempt
+                        else invocation.recovered_from_attempt_id
                     ),
                     "recovery_reason": (
-                        "expired_process_proven_absent" if abandoned_attempt
-                        else "known_preflight_failure" if invocation.recovered_from_attempt_id
+                        "expired_process_proven_absent"
+                        if abandoned_attempt
+                        else "known_preflight_failure"
+                        if invocation.recovered_from_attempt_id
                         else None
                     ),
                 },
@@ -1976,7 +2120,10 @@ class NativeOrchestrationCoordinator:
     ) -> Any:
         def observe(identity: dict[str, Any]) -> None:
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_PROCESS_STARTED", {
+                uow,
+                run,
+                "STAGE_INVOCATION_PROCESS_STARTED",
+                {
                     "attempt_id": invocation.attempt_id,
                     "claim_key": invocation.claim_key,
                     "process_identity": identity,
@@ -1986,34 +2133,52 @@ class NativeOrchestrationCoordinator:
                     "observed_at": utc_now().isoformat(),
                 },
             )
+
         return observe
 
     async def _finish_stage_invocation(
-        self, uow: Any, run: OrchestrationRun, invocation: StageInvocation,
-        status: str, result: dict[str, Any],
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        invocation: StageInvocation,
+        status: str,
+        result: dict[str, Any],
     ) -> None:
         claim = invocation.claim
-        if not uow.claims.validate_cas(
-            claim.claim_key, claim.owner_instance_id, claim.fence_token
-        ):
+        if not uow.claims.validate_cas(claim.claim_key, claim.owner_instance_id, claim.fence_token):
             raise RuntimeError("Stage invocation result rejected by stale fence")
         elapsed_ms = int((asyncio.get_running_loop().time() - invocation.started_monotonic) * 1000)
         event_type = {
             "COMPLETE": "STAGE_INVOCATION_COMPLETED",
             "HUMAN_REQUIRED": "STAGE_INVOCATION_HUMAN_REQUIRED",
         }.get(status, "STAGE_INVOCATION_FAILED")
-        settlement = self._settle_stage_cost(uow, run, invocation.stage if hasattr(invocation, "stage") else run.current_stage, result)
-        settlement_failed = settlement["status"] == "UNSETTLED" and settlement.get("reason") == "ledger_commit_required"
+        settlement = self._settle_stage_cost(
+            uow,
+            run,
+            invocation.stage if hasattr(invocation, "stage") else run.current_stage,
+            result,
+        )
+        settlement_failed = (
+            settlement["status"] == "UNSETTLED"
+            and settlement.get("reason") == "ledger_commit_required"
+        )
         if settlement_failed and callable(getattr(uow, "rollback", None)):
             uow.rollback()
             event_type = "STAGE_INVOCATION_FAILED"
             status = "FAILED"
         self._save_stage_invocation_event(
-            uow, run, event_type, {
-                "attempt_id": invocation.attempt_id, "claim_key": invocation.claim_key,
-                "fence_token": claim.fence_token, "candidate": invocation.candidate,
-                "status": status, "finished_at": utc_now().isoformat(),
-                "duration_ms": elapsed_ms, "result": redact_secrets(result),
+            uow,
+            run,
+            event_type,
+            {
+                "attempt_id": invocation.attempt_id,
+                "claim_key": invocation.claim_key,
+                "fence_token": claim.fence_token,
+                "candidate": invocation.candidate,
+                "status": status,
+                "finished_at": utc_now().isoformat(),
+                "duration_ms": elapsed_ms,
+                "result": redact_secrets(result),
                 "settlement": settlement,
             },
             commit=False,
@@ -2046,7 +2211,9 @@ class NativeOrchestrationCoordinator:
                 uow, run, "STAGE_INVOCATION_FAILED", failed_evidence, commit=False
             )
             uow.commit()
-            raise RuntimeError("Provider invocation completed but durable cost settlement failed") from exc
+            raise RuntimeError(
+                "Provider invocation completed but durable cost settlement failed"
+            ) from exc
         if settlement_failed:
             raise RuntimeError("Provider invocation completed but durable cost settlement failed")
 
@@ -2060,7 +2227,10 @@ class NativeOrchestrationCoordinator:
         """Persist a known pre-dispatch capacity failure and release its claim."""
         try:
             await self._finish_stage_invocation(
-                uow, run, invocation, "FAILED",
+                uow,
+                run,
+                invocation,
+                "FAILED",
                 {
                     "failure_kind": "capacity_preflight",
                     "preflight_failure_proven": True,
@@ -2137,21 +2307,34 @@ class NativeOrchestrationCoordinator:
         """Run one native agent call under the shared claim and close its intent."""
         attempt_id, action_key, claim = dispatch
         invocation = await self._begin_stage_invocation(
-            uow, run, worktree_path, operation.upper(),
+            uow,
+            run,
+            worktree_path,
+            operation.upper(),
             allow_human_resume=allow_human_resume,
             authorized_retry=authorized_retry,
         )
         if invocation is None:
             self._finish_native_dispatch(
-                uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS",
+                uow,
+                run,
+                operation,
+                attempt_id,
+                action_key,
+                claim,
+                "AMBIGUOUS",
                 f"{operation.title()} stage invocation is already active or ambiguous",
             )
-            raise RuntimeError(f"{operation.title()} stage invocation is already active or ambiguous")
+            raise RuntimeError(
+                f"{operation.title()} stage invocation is already active or ambiguous"
+            )
         try:
             result = await self._run_claimed(
-                uow, claim,
+                uow,
+                claim,
                 lambda: self._run_claimed(
-                    uow, invocation.claim,
+                    uow,
+                    invocation.claim,
                     lambda: work(self._observe_stage_process(uow, run, invocation)),
                 ),
             )
@@ -2167,15 +2350,16 @@ class NativeOrchestrationCoordinator:
             raise
         self._persist_agent_output_logs(uow, run, result)
         status = "COMPLETE" if complete(result) else "FAILED"
-        native_status = (
-            result.get("status") if isinstance(result, dict) else None
-        )
+        native_status = result.get("status") if isinstance(result, dict) else None
         if native_status == "HUMAN_REQUIRED":
             invocation_status = "HUMAN_REQUIRED"
         else:
             invocation_status = status
         await self._finish_stage_invocation(
-            uow, run, invocation, invocation_status,
+            uow,
+            run,
+            invocation,
+            invocation_status,
             {
                 "native_status": native_status,
                 "status": invocation_status,
@@ -2208,20 +2392,27 @@ class NativeOrchestrationCoordinator:
     ) -> bool:
         """Guard a native workflow whose existing caller consumes a boolean result."""
         invocation = await self._begin_stage_invocation(
-            uow, run, worktree_path, stage,
+            uow,
+            run,
+            worktree_path,
+            stage,
             allow_human_resume=allow_human_resume,
         )
         if invocation is None:
             return False
         try:
             result = await self._run_claimed(
-                uow, invocation.claim,
+                uow,
+                invocation.claim,
                 lambda: dispatch(self._observe_stage_process(uow, run, invocation)),
             )
             self._persist_agent_output_logs(uow, run, result)
             complete = bool(result)
             await self._finish_stage_invocation(
-                uow, run, invocation, "COMPLETE" if complete else "FAILED",
+                uow,
+                run,
+                invocation,
+                "COMPLETE" if complete else "FAILED",
                 {"observed_success": complete},
             )
             return complete
@@ -2651,7 +2842,9 @@ class NativeOrchestrationCoordinator:
             )
             normalized, error = result
             await self._finish_stage_invocation(
-                uow, active_run, invocation,
+                uow,
+                active_run,
+                invocation,
                 "COMPLETE" if normalized is not None else "FAILED",
                 {"status": "COMPLETE" if normalized is not None else "FAILED", "message": error},
             )
@@ -2891,7 +3084,9 @@ class NativeOrchestrationCoordinator:
                 if isinstance(request_revision, dict)
                 else (normalized.get("normalized_body") if isinstance(normalized, dict) else None)
             )
-            if isinstance(request_revision, dict) and isinstance(request_revision.get("title"), str):
+            if isinstance(request_revision, dict) and isinstance(
+                request_revision.get("title"), str
+            ):
                 issue_title = request_revision["title"]
             if isinstance(normalized_body, str) and normalized_body.strip():
                 issue_body = normalized_body
@@ -3011,7 +3206,10 @@ class NativeOrchestrationCoordinator:
                 status="HUMAN_REQUIRED",
                 run_id=active_run.run_id,
                 current_stage=active_run.current_stage,
-                message=str(pending_gate.get("question") or "El Run sigue detenido; se conserva el worktree."),
+                message=str(
+                    pending_gate.get("question")
+                    or "El Run sigue detenido; se conserva el worktree."
+                ),
                 human_payload=self._safe_human_payload(pending_gate),
             )
         recovery = (active_run.stop_details or {}).get("apply_checkpoint_recovery") or {}
@@ -3024,7 +3222,8 @@ class NativeOrchestrationCoordinator:
             replayed_apply = any(
                 event.event_type == "STAGE_INVOCATION_STARTED"
                 and ":APPLY:" in str((event.evidence_references or {}).get("claim_key") or "")
-                and (event.evidence_references or {}).get("operator_action_id") == operator_action_id
+                and (event.evidence_references or {}).get("operator_action_id")
+                == operator_action_id
                 for event in uow.orchestration_stage_events.list_by_run(active_run.run_id)
             )
             if replayed_apply:
@@ -3061,7 +3260,11 @@ class NativeOrchestrationCoordinator:
             )
             watchdog_repo = getattr(uow, "watchdog", None)
             if watchdog_repo is not None:
-                stage_val = active_run.current_stage.value if hasattr(active_run.current_stage, "value") else str(active_run.current_stage)
+                stage_val = (
+                    active_run.current_stage.value
+                    if hasattr(active_run.current_stage, "value")
+                    else str(active_run.current_stage)
+                )
                 diagnosis = watchdog_repo.get_by_run_stage_generation(
                     active_run.run_id,
                     stage_val,
@@ -3094,13 +3297,15 @@ class NativeOrchestrationCoordinator:
         if gate_pending and not accepted_response and not operator_ack:
             if isinstance(pending_gate, dict):
                 return OrchestrationCoordinationResult(
-                    status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                    status="HUMAN_REQUIRED",
+                    run_id=active_run.run_id,
                     current_stage=active_run.current_stage,
                     message=str(pending_gate.get("question") or "A human gate is still pending."),
                     human_payload=self._safe_human_payload(pending_gate),
                 )
             return OrchestrationCoordinationResult(
-                status="PAUSED", run_id=active_run.run_id,
+                status="PAUSED",
+                run_id=active_run.run_id,
                 current_stage=active_run.current_stage,
                 message="A human gate is pending but its durable payload is unavailable; no stage was dispatched.",
             )
@@ -3152,31 +3357,41 @@ class NativeOrchestrationCoordinator:
             # connections remain opt-in. Preparation is fail-closed before dispatch.
             from minime.mcp.runtime import MCPRuntimeProfileResolver
             from minime.mcp.security import CredentialCipher
+
             try:
-                profile = MCPRuntimeProfileResolver(
-                    uow.session, CredentialCipher()
-                ).prepare(
-                    project_id, active_run.run_id, implementer_provider, mcp_connection_id,
+                profile = MCPRuntimeProfileResolver(uow.session, CredentialCipher()).prepare(
+                    project_id,
+                    active_run.run_id,
+                    implementer_provider,
+                    mcp_connection_id,
                     relay_parent=str(worktree_path / ".minime"),
                     agent_cwd=str(worktree_path),
                 )
             except Exception as exc:
                 active_run.stop_details = {
                     **(active_run.stop_details or {}),
-                    "mcp_runtime": {"status": "BLOCKED", "connection_id": mcp_connection_id, "reason": type(exc).__name__},
+                    "mcp_runtime": {
+                        "status": "BLOCKED",
+                        "connection_id": mcp_connection_id,
+                        "reason": type(exc).__name__,
+                    },
                 }
                 uow.orchestration_runs.save(active_run)
                 if hasattr(uow, "commit"):
                     uow.commit()
                 return OrchestrationCoordinationResult(
-                    status="BLOCKED", run_id=active_run.run_id, current_stage=active_run.current_stage,
+                    status="BLOCKED",
+                    run_id=active_run.run_id,
+                    current_stage=active_run.current_stage,
                     message="MCP runtime preparation failed closed; the agent was not started.",
                 )
             active_run.stop_details = {
                 **(active_run.stop_details or {}),
                 "mcp_runtime": {
-                    "status": "PREPARED", "connection_id": profile.connection_id,
-                    "transport": profile.transport, "capabilities": list(profile.capabilities),
+                    "status": "PREPARED",
+                    "connection_id": profile.connection_id,
+                    "transport": profile.transport,
+                    "capabilities": list(profile.capabilities),
                     "relay_path": profile.relay_path,
                 },
             }
@@ -3190,25 +3405,34 @@ class NativeOrchestrationCoordinator:
                 recovery_gate = recovery_gate_payload(active_run, recovery_diagnosis)
                 if current_gate.get("gate") != RECOVERY_GATE:
                     payload = self._record_current_human_gate(
-                        uow, active_run, gate=RECOVERY_GATE,
+                        uow,
+                        active_run,
+                        gate=RECOVERY_GATE,
                         question=recovery_gate["question"],
                         options=recovery_gate["options"],
                         question_es=recovery_gate.get("question_es") or recovery_gate["question"],
                         options_es=recovery_gate.get("options_es") or recovery_gate["options"],
-                        payload={key: value for key, value in recovery_gate.items()
-                                 if key not in {"gate_id", "gate", "stage", "run_id", "question", "options"}},
+                        payload={
+                            key: value
+                            for key, value in recovery_gate.items()
+                            if key
+                            not in {"gate_id", "gate", "stage", "run_id", "question", "options"}
+                        },
                     )
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
-                        message=payload["question"], human_payload=payload,
+                        message=payload["question"],
+                        human_payload=payload,
                     )
                 if (
                     recovery_diagnosis.get("status") != "RECOVERABLE"
                     or (operator_clarification or "").strip() != REBASELINE_RESPONSE
                 ):
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
                         message=current_gate.get("question", recovery_gate["question"]),
                         human_payload=current_gate,
@@ -3228,7 +3452,8 @@ class NativeOrchestrationCoordinator:
                 accepted_checkpoint_recovery_response = True
             elif current_gate.get("gate") == RECOVERY_GATE:
                 return OrchestrationCoordinationResult(
-                    status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                    status="HUMAN_REQUIRED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.IMPLEMENTING,
                     message="La evidencia del checkpoint dejó de ser verificable; el Run permanece detenido.",
                     human_payload=current_gate,
@@ -3250,7 +3475,8 @@ class NativeOrchestrationCoordinator:
             # the same durable invocation authority.  The inner normalizer is
             # idempotent and returns the checkpoint without dispatching again.
             normalization, normalization_error = await self._normalize_request_with_invocation(
-                uow, active_run,
+                uow,
+                active_run,
                 project_id=project_id,
                 repository=repository,
                 worktree_path=worktree_path,
@@ -3471,7 +3697,10 @@ class NativeOrchestrationCoordinator:
                     uow,
                     active_run,
                     gate="explore_clarification",
-                    question=str(raw_payload.get("question") or "Explore stage requires operator clarification."),
+                    question=str(
+                        raw_payload.get("question")
+                        or "Explore stage requires operator clarification."
+                    ),
                     options=raw_payload.get("options", []),
                     question_es=raw_payload.get("question_es"),
                     options_es=raw_payload.get("options_es"),
@@ -3520,10 +3749,9 @@ class NativeOrchestrationCoordinator:
             )
             if reused_orphan_proposal:
                 complete_proposal = True
-            retryable_propose_attempt = (
-                isinstance(stored_propose_attempt, dict)
-                and stored_propose_attempt.get("status") in {"FAILED", "AMBIGUOUS", "IN_PROGRESS"}
-            )
+            retryable_propose_attempt = isinstance(
+                stored_propose_attempt, dict
+            ) and stored_propose_attempt.get("status") in {"FAILED", "AMBIGUOUS", "IN_PROGRESS"}
             continue_existing_proposal = (
                 active_run.current_stage == OrchestrationStage.PROPOSING
                 and self._proposal_artifacts_any(worktree_path, change_name)
@@ -3576,9 +3804,8 @@ class NativeOrchestrationCoordinator:
                     message="Propose recovery authorization is required before dispatch.",
                 )
             existing_proposal = (
-                (active_run.current_stage == OrchestrationStage.VALIDATING and complete_proposal)
-                or reused_orphan_proposal
-            )
+                active_run.current_stage == OrchestrationStage.VALIDATING and complete_proposal
+            ) or reused_orphan_proposal
             if reused_orphan_proposal:
                 self._update_stage(uow, active_run, OrchestrationStage.VALIDATING)
             if not existing_proposal:
@@ -3630,7 +3857,9 @@ class NativeOrchestrationCoordinator:
                         issue_body=issue_body,
                         project_id=project_id,
                         tooling_inventory=proposal_tooling,
-                        continue_existing=continue_existing_proposal or propose_recovery_needed or bool(pending_revision),
+                        continue_existing=continue_existing_proposal
+                        or propose_recovery_needed
+                        or bool(pending_revision),
                         operator_clarification=(
                             self._proposal_revision_prompt(pending_revision)
                             if pending_revision
@@ -3642,8 +3871,7 @@ class NativeOrchestrationCoordinator:
                     lambda result: result.get("status") in {"READY_TO_VALIDATE", "HUMAN_REQUIRED"},
                     worktree_path=worktree_path,
                     allow_human_resume=bool(
-                        (verified_propose_human_gate and operator_clarification)
-                        or pending_revision
+                        (verified_propose_human_gate and operator_clarification) or pending_revision
                     ),
                     authorized_retry=propose_recovery_needed and not pending_revision,
                 )
@@ -3655,7 +3883,11 @@ class NativeOrchestrationCoordinator:
                         uow,
                         active_run,
                         gate="propose_clarification",
-                        question=str(raw_payload.get("question") or propose_result.get("message") or "Propose requires operator clarification."),
+                        question=str(
+                            raw_payload.get("question")
+                            or propose_result.get("message")
+                            or "Propose requires operator clarification."
+                        ),
                         options=raw_payload.get("options") or [],
                         question_es=raw_payload.get("question_es"),
                         options_es=raw_payload.get("options_es"),
@@ -3678,7 +3910,9 @@ class NativeOrchestrationCoordinator:
                     )
                 if propose_result.get("status") != "READY_TO_VALIDATE":
                     return OrchestrationCoordinationResult(
-                        status="RUNNING" if propose_result.get("status") == "INCOMPLETE" else "PAUSED",
+                        status="RUNNING"
+                        if propose_result.get("status") == "INCOMPLETE"
+                        else "PAUSED",
                         run_id=active_run.run_id,
                         current_stage=OrchestrationStage.PROPOSING,
                         message=propose_result.get(
@@ -3703,7 +3937,10 @@ class NativeOrchestrationCoordinator:
                     f"OpenSpec strict validation failed on attempt {attempt + 1}. Running correction pass..."
                 )
                 correction_ok = await self._run_native_boolean_stage(
-                    uow, active_run, worktree_path, "UPDATE",
+                    uow,
+                    active_run,
+                    worktree_path,
+                    "UPDATE",
                     lambda observer: self._run_propose_correction(
                         worktree_path,
                         thinker_provider,
@@ -3743,14 +3980,14 @@ class NativeOrchestrationCoordinator:
                 )
                 completed_complexity_attempts = [
                     attempt
-                    for attempt in ((active_run.stop_details or {}).get("complexity_attempts") or [])
+                    for attempt in (
+                        (active_run.stop_details or {}).get("complexity_attempts") or []
+                    )
                     if isinstance(attempt, dict)
-                    and attempt.get("status") not in ("IN_PROGRESS", "PREFLIGHT_FAILED", "EXECUTION_FAILED", None)
+                    and attempt.get("status")
+                    not in ("IN_PROGRESS", "PREFLIGHT_FAILED", "EXECUTION_FAILED", None)
                 ]
-                if (
-                    completed_complexity_attempts
-                    and previous_context == context_hashes
-                ):
+                if completed_complexity_attempts and previous_context == context_hashes:
                     return OrchestrationCoordinationResult(
                         status="PAUSED",
                         run_id=active_run.run_id,
@@ -3946,13 +4183,17 @@ class NativeOrchestrationCoordinator:
                 # Record dispatch intent before executing I/O
                 attempt_id = str(uuid4())
                 review_invocation = await self._begin_stage_invocation(
-                    uow, active_run, worktree_path, "PROPOSAL_REVIEW",
+                    uow,
+                    active_run,
+                    worktree_path,
+                    "PROPOSAL_REVIEW",
                     allow_human_resume=bool(operator_clarification or action == _REVIEW_STALE),
                     authorized_retry=needs_auth,
                 )
                 if review_invocation is None:
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.PROPOSAL_REVIEW,
                         message="Proposal review invocation is already active or recovery evidence is ambiguous. Worktree preserved.",
                     )
@@ -3979,10 +4220,14 @@ class NativeOrchestrationCoordinator:
 
                 try:
                     review_res = await self._run_claimed(
-                        uow, review_invocation.claim,
+                        uow,
+                        review_invocation.claim,
                         lambda: self._run_proposal_review(
-                            worktree_path, reviewer_provider, change_name,
-                            project_id=project_id, uow=uow,
+                            worktree_path,
+                            reviewer_provider,
+                            change_name,
+                            project_id=project_id,
+                            uow=uow,
                             process_start_observer=self._observe_stage_process(
                                 uow, active_run, review_invocation
                             ),
@@ -3994,17 +4239,23 @@ class NativeOrchestrationCoordinator:
                         else "FAILED"
                     )
                     await self._finish_stage_invocation(
-                        uow, active_run, review_invocation, review_status,
-                        {"status": review_res.get("status"),
-                         "verdict": review_res.get("verdict"),
-                         "findings": review_res.get("findings"),
-                         "error": review_res.get("error")},
+                        uow,
+                        active_run,
+                        review_invocation,
+                        review_status,
+                        {
+                            "status": review_res.get("status"),
+                            "verdict": review_res.get("verdict"),
+                            "findings": review_res.get("findings"),
+                            "error": review_res.get("error"),
+                        },
                     )
                 except Exception:
                     uow.claims.release_claim(review_invocation.claim)
                     uow.commit()
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.PROPOSAL_REVIEW,
                         message="Proposal review invocation failed or lost its durable claim. Worktree preserved.",
                     )
@@ -4037,7 +4288,8 @@ class NativeOrchestrationCoordinator:
                         uow.orchestration_runs.save(active_run)
                         uow.commit()
                         return OrchestrationCoordinationResult(
-                            status="PAUSED", run_id=active_run.run_id,
+                            status="PAUSED",
+                            run_id=active_run.run_id,
                             current_stage=OrchestrationStage.PROPOSAL_REVIEW,
                             message="Proposal artifacts changed while independent review was running; approval remains bound to the reviewed snapshot and must be repeated.",
                         )
@@ -4102,18 +4354,15 @@ class NativeOrchestrationCoordinator:
         ):
             self._update_stage(uow, active_run, OrchestrationStage.IMPLEMENTING)
             current_gate = get_active_human_payload(active_run)
-            accepted_apply_gate_response = (
-                accepted_checkpoint_recovery_response
-                or (
-                    entry_stage == OrchestrationStage.IMPLEMENTING
-                    and gate_pending
-                    and accepted_response
-                    and operator_action_id
-                    and isinstance(current_gate, dict)
-                    and current_gate.get("gate") == "apply_escalation"
-                    and isinstance(current_gate.get("attempts"), int)
-                    and isinstance(current_gate.get("hard_limit"), int)
-                )
+            accepted_apply_gate_response = accepted_checkpoint_recovery_response or (
+                entry_stage == OrchestrationStage.IMPLEMENTING
+                and gate_pending
+                and accepted_response
+                and operator_action_id
+                and isinstance(current_gate, dict)
+                and current_gate.get("gate") == "apply_escalation"
+                and isinstance(current_gate.get("attempts"), int)
+                and isinstance(current_gate.get("hard_limit"), int)
             )
             accepted_update_gate_response = (
                 entry_stage == OrchestrationStage.IMPLEMENTING
@@ -4131,8 +4380,10 @@ class NativeOrchestrationCoordinator:
             if tasks_path.is_file():
                 tasks_text = tasks_path.read_text(encoding="utf-8", errors="replace")
                 automated_pending, not_verified = self._classify_pending_tasks(tasks_text)
-                if not automated_pending and not_verified and not (
-                    accepted_apply_gate_response or accepted_update_gate_response
+                if (
+                    not automated_pending
+                    and not_verified
+                    and not (accepted_apply_gate_response or accepted_update_gate_response)
                 ):
                     reason = (
                         "Physical validation required: task(s) "
@@ -4158,7 +4409,8 @@ class NativeOrchestrationCoordinator:
                 )
                 if identity_mismatches:
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
                         message=(
                             "Reviewer corrections are bound to a different "
@@ -4173,14 +4425,20 @@ class NativeOrchestrationCoordinator:
                     .get("apply_checkpoint_recovery", {})
                     .get("apply_baseline")
                 )
-            attempts = int((active_run.stop_details or {}).get("apply_total_attempts", self._apply_attempts(active_run)))
+            attempts = int(
+                (active_run.stop_details or {}).get(
+                    "apply_total_attempts", self._apply_attempts(active_run)
+                )
+            )
             no_progress = int((active_run.stop_details or {}).get("apply_no_progress", 0))
             outcome = None
             policy = {}
             if hasattr(uow, "projects"):
                 project = uow.projects.get_by_id(project_id)
                 policy = getattr(project, "execution_policy", {}) or {}
-            hard_limit = self._positive_policy_limit(policy, "apply_max_attempts", max(1, min(self.max_correction_attempts, 5)))
+            hard_limit = self._positive_policy_limit(
+                policy, "apply_max_attempts", max(1, min(self.max_correction_attempts, 5))
+            )
             no_progress_limit = self._positive_policy_limit(policy, "apply_max_no_progress", 2)
             details = dict(active_run.stop_details or {})
             if accepted_apply_gate_response:
@@ -4193,7 +4451,10 @@ class NativeOrchestrationCoordinator:
                     self._persist_run_stop_details(active_run, details)
                     attempts = 0
                     no_progress = 0
-            details["apply_limits"] = {"max_attempts": hard_limit, "max_no_progress": no_progress_limit}
+            details["apply_limits"] = {
+                "max_attempts": hard_limit,
+                "max_no_progress": no_progress_limit,
+            }
             self._persist_run_stop_details(active_run, details)
             if accepted_update_gate_response:
                 update_checkpoint = details.get("apply_gate_update") or {}
@@ -4207,7 +4468,10 @@ class NativeOrchestrationCoordinator:
                             "validado durable. Se conserva el candidato y no se repite Update ni Apply."
                         ),
                     }
-                elif update_checkpoint.get("operator_action_id") == operator_action_id and update_checkpoint.get("status") == "VALIDATED":
+                elif (
+                    update_checkpoint.get("operator_action_id") == operator_action_id
+                    and update_checkpoint.get("status") == "VALIDATED"
+                ):
                     update_result = {"status": "VALIDATED"}
                 else:
                     update_result = await self._run_apply_gate_update(
@@ -4222,9 +4486,7 @@ class NativeOrchestrationCoordinator:
                         gate_payload=current_gate,
                     )
                 if update_result["status"] != "VALIDATED":
-                    fallback_question = (
-                        "OpenSpec Update no pudo validar la decisión humana. Revisa el detalle y elige cómo continuar."
-                    )
+                    fallback_question = "OpenSpec Update no pudo validar la decisión humana. Revisa el detalle y elige cómo continuar."
                     question = update_result.get("question") or fallback_question
                     fallback_options = [
                         "Revisar el detalle y responder cómo continuar",
@@ -4237,14 +4499,15 @@ class NativeOrchestrationCoordinator:
                         question=question,
                         options=update_result.get("options") or fallback_options,
                         question_es=update_result.get("question_es") or fallback_question,
-                        options_es=update_result.get("options_es") or (
-                            fallback_options if not update_result.get("options") else None
-                        ),
+                        options_es=update_result.get("options_es")
+                        or (fallback_options if not update_result.get("options") else None),
                     )
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
-                        message=payload["question"], human_payload=payload,
+                        message=payload["question"],
+                        human_payload=payload,
                     )
                 self._clear_current_human_gate(
                     uow, active_run, response_text=operator_clarification
@@ -4286,9 +4549,11 @@ class NativeOrchestrationCoordinator:
                         ],
                     )
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
-                        message=payload["question"], human_payload=payload,
+                        message=payload["question"],
+                        human_payload=payload,
                     )
                 self._clear_current_human_gate(
                     uow, active_run, response_text=operator_clarification
@@ -4305,7 +4570,11 @@ class NativeOrchestrationCoordinator:
                 )
             else:
                 authorized_reclassifications = set()
-            attempt_limit = min(hard_limit, attempts + 1) if accepted_checkpoint_recovery_response else hard_limit
+            attempt_limit = (
+                min(hard_limit, attempts + 1)
+                if accepted_checkpoint_recovery_response
+                else hard_limit
+            )
             recovery_context = self._apply_recovery_context(prior)
             if accepted_checkpoint_recovery_response:
                 recovery_context += (
@@ -4315,10 +4584,17 @@ class NativeOrchestrationCoordinator:
                 )
             while attempts < attempt_limit:
                 invocation = await self._begin_stage_invocation(
-                    uow, active_run, worktree_path, "APPLY",
-                    allow_human_resume=bool(operator_clarification or accepted_checkpoint_recovery_response),
+                    uow,
+                    active_run,
+                    worktree_path,
+                    "APPLY",
+                    allow_human_resume=bool(
+                        operator_clarification or accepted_checkpoint_recovery_response
+                    ),
                     authorized_retry=bool(pending_corrections),
-                    operator_action_id=(operator_action_id if accepted_apply_gate_response else None),
+                    operator_action_id=(
+                        operator_action_id if accepted_apply_gate_response else None
+                    ),
                 )
                 if invocation is None:
                     gate = self._escalate_observed_watchdog_stall(
@@ -4329,23 +4605,31 @@ class NativeOrchestrationCoordinator:
                     )
                     if gate:
                         return OrchestrationCoordinationResult(
-                            status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                            status="HUMAN_REQUIRED",
+                            run_id=active_run.run_id,
                             current_stage=OrchestrationStage.IMPLEMENTING,
-                            message=gate["question"], human_payload=gate,
+                            message=gate["question"],
+                            human_payload=gate,
                         )
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
                         message="Apply invocation is already active or recovery evidence is ambiguous. Worktree preserved.",
                     )
                 try:
                     outcome = await self._run_claimed(
-                        uow, invocation.claim,
+                        uow,
+                        invocation.claim,
                         lambda: self._run_apply(
-                            worktree_path, implementer_provider, change_name,
-                            project_id=project_id, corrections=pending_corrections,
+                            worktree_path,
+                            implementer_provider,
+                            change_name,
+                            project_id=project_id,
+                            corrections=pending_corrections,
                             recovery_context=recovery_context,
-                            run_id=active_run.run_id, base_branch=base_branch,
+                            run_id=active_run.run_id,
+                            base_branch=base_branch,
                             operator_response=operator_clarification,
                             process_start_observer=self._observe_stage_process(
                                 uow, active_run, invocation
@@ -4353,10 +4637,21 @@ class NativeOrchestrationCoordinator:
                         ),
                     )
                     if isinstance(outcome, bool):
-                        outcome = ApplyOutcome("COMPLETE" if outcome else "FAILED", (), (), None, (), None,
-                                               None, "Legacy boolean Apply result; no structured evidence.")
+                        outcome = ApplyOutcome(
+                            "COMPLETE" if outcome else "FAILED",
+                            (),
+                            (),
+                            None,
+                            (),
+                            None,
+                            None,
+                            "Legacy boolean Apply result; no structured evidence.",
+                        )
                     await self._finish_stage_invocation(
-                        uow, active_run, invocation, outcome.status,
+                        uow,
+                        active_run,
+                        invocation,
+                        outcome.status,
                         {
                             "candidate_sha": outcome.candidate_sha,
                             "changed_files": list(outcome.changed_files),
@@ -4377,12 +4672,14 @@ class NativeOrchestrationCoordinator:
                             uow, active_run, invocation, exc
                         ):
                             return OrchestrationCoordinationResult(
-                                status="PAUSED", run_id=active_run.run_id,
+                                status="PAUSED",
+                                run_id=active_run.run_id,
                                 current_stage=OrchestrationStage.IMPLEMENTING,
                                 message="Apply preflight failed and its terminal event or claim could not be closed; worktree preserved.",
                             )
                         return OrchestrationCoordinationResult(
-                            status="WAITING_CAPACITY", run_id=active_run.run_id,
+                            status="WAITING_CAPACITY",
+                            run_id=active_run.run_id,
                             current_stage=OrchestrationStage.IMPLEMENTING,
                             message=(
                                 "Apply was not dispatched because capacity preflight rejected it. "
@@ -4391,7 +4688,8 @@ class NativeOrchestrationCoordinator:
                             ),
                         )
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
                         message="Apply invocation failed or lost its durable claim. Worktree preserved.",
                     )
@@ -4401,13 +4699,16 @@ class NativeOrchestrationCoordinator:
                         uow,
                         active_run,
                         gate="apply_escalation",
-                        question=outcome.human_question or "OpenSpec Apply requires operator input.",
+                        question=outcome.human_question
+                        or "OpenSpec Apply requires operator input.",
                         options=outcome.human_options,
-                        question_es=outcome.human_question_es or "OpenSpec Apply requiere intervención del operador.",
+                        question_es=outcome.human_question_es
+                        or "OpenSpec Apply requiere intervención del operador.",
                         options_es=outcome.human_options_es,
                     )
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.IMPLEMENTING,
                         message=payload["question"],
                         human_payload=payload,
@@ -4435,8 +4736,11 @@ class NativeOrchestrationCoordinator:
                     no_progress = 0
                 prior = self._apply_snapshot(outcome)
                 details = dict(active_run.stop_details or {})
-                details.update(apply_snapshot=prior, apply_total_attempts=attempts,
-                               apply_no_progress=no_progress)
+                details.update(
+                    apply_snapshot=prior,
+                    apply_total_attempts=attempts,
+                    apply_no_progress=no_progress,
+                )
                 active_run.stop_details = details
                 self._persist_run_stop_details(active_run, details)
                 if outcome.status == "FAILED" or no_progress >= no_progress_limit:
@@ -4484,7 +4788,9 @@ class NativeOrchestrationCoordinator:
             self._update_stage(uow, active_run, OrchestrationStage.RUNNING_TESTS)
 
         if active_run.current_stage == OrchestrationStage.RUNNING_TESTS:
-            tests_ok, test_evidence = (outcome.tests_passed, outcome.test_evidence) if outcome else (None, "")
+            tests_ok, test_evidence = (
+                (outcome.tests_passed, outcome.test_evidence) if outcome else (None, "")
+            )
             if tests_ok is None:
                 try:
                     tests_ok, test_evidence = await self._run_automated_tests(
@@ -4511,11 +4817,18 @@ class NativeOrchestrationCoordinator:
                 clean = await self._git_run(
                     worktree_path, ["status", "--porcelain", "--untracked-files=all"]
                 )
-                if not re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha, re.IGNORECASE) or clean.stdout.strip():
-                    raise GitOperationError(GitCommandResult(
-                        ("status", "--porcelain"), 1, clean.stdout,
-                        "Candidate is not a clean, immutable commit after tests.",
-                    ))
+                if (
+                    not re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha, re.IGNORECASE)
+                    or clean.stdout.strip()
+                ):
+                    raise GitOperationError(
+                        GitCommandResult(
+                            ("status", "--porcelain"),
+                            1,
+                            clean.stdout,
+                            "Candidate is not a clean, immutable commit after tests.",
+                        )
+                    )
                 active_run.current_candidate_sha = candidate_sha
                 active_run.candidate_sha = candidate_sha
                 details = dict(active_run.stop_details or {})
@@ -4529,7 +4842,8 @@ class NativeOrchestrationCoordinator:
                 uow.commit()
             except (GitOperationError, AttributeError) as exc:
                 return OrchestrationCoordinationResult(
-                    status="PAUSED", run_id=active_run.run_id,
+                    status="PAUSED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.RUNNING_TESTS,
                     message=f"Candidate could not be frozen after successful tests; Verify was not started: {exc}",
                 )
@@ -4538,9 +4852,10 @@ class NativeOrchestrationCoordinator:
 
         if active_run.current_stage == OrchestrationStage.VERIFYING:
             verify_candidate = (active_run.stop_details or {}).get("verify_candidate")
-            watchdog_recovery_claim, watchdog_recovery_evidence = (
-                await self._recover_abandoned_verify_outputs(uow, active_run, worktree_path)
-            )
+            (
+                watchdog_recovery_claim,
+                watchdog_recovery_evidence,
+            ) = await self._recover_abandoned_verify_outputs(uow, active_run, worktree_path)
             current_sha = await self._get_git_head_sha(worktree_path)
             current_status = await self._git_run(
                 worktree_path, ["status", "--porcelain", "--untracked-files=all"]
@@ -4560,18 +4875,23 @@ class NativeOrchestrationCoordinator:
                     reason="Verify dejó cambios que no se pueden atribuir con seguridad al intento abandonado; se preserva el worktree.",
                     evidence={
                         "candidate_sha": current_sha,
-                        "verify_candidate_sha": verify_candidate.get("sha") if isinstance(verify_candidate, dict) else None,
+                        "verify_candidate_sha": verify_candidate.get("sha")
+                        if isinstance(verify_candidate, dict)
+                        else None,
                         "dirty_paths_present": bool(current_status.stdout.strip()),
                     },
                 )
                 if gate:
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.VERIFYING,
-                        message=gate["question"], human_payload=gate,
+                        message=gate["question"],
+                        human_payload=gate,
                     )
                 return OrchestrationCoordinationResult(
-                    status="PAUSED", run_id=active_run.run_id,
+                    status="PAUSED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.VERIFYING,
                     message="Verify was not dispatched: the worktree is not clean at the exact tested candidate SHA. Any correction must return through Apply and tests before a new candidate is verified.",
                 )
@@ -4583,7 +4903,10 @@ class NativeOrchestrationCoordinator:
             )
             # Step 8: Verify Stage (Executed by implementer)
             invocation = await self._begin_stage_invocation(
-                uow, active_run, worktree_path, "VERIFY",
+                uow,
+                active_run,
+                worktree_path,
+                "VERIFY",
                 allow_human_resume=bool(operator_clarification),
                 authorized_retry=has_valid_candidate,
                 preclaimed_recovery=watchdog_recovery_claim,
@@ -4593,18 +4916,25 @@ class NativeOrchestrationCoordinator:
                     uow.claims.release_claim(watchdog_recovery_claim)
                     uow.commit()
                 gate = self._escalate_observed_watchdog_stall(
-                    uow, active_run,
+                    uow,
+                    active_run,
                     reason="El coordinador nativo no pudo adquirir de forma segura la invocación Verify.",
-                    evidence={"candidate_sha": current_sha, "recovery_evidence": watchdog_recovery_evidence},
+                    evidence={
+                        "candidate_sha": current_sha,
+                        "recovery_evidence": watchdog_recovery_evidence,
+                    },
                 )
                 if gate:
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.VERIFYING,
-                        message=gate["question"], human_payload=gate,
+                        message=gate["question"],
+                        human_payload=gate,
                     )
                 return OrchestrationCoordinationResult(
-                    status="PAUSED", run_id=active_run.run_id,
+                    status="PAUSED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.VERIFYING,
                     message="Verify invocation is already active or recovery evidence is ambiguous. Worktree preserved.",
                 )
@@ -4629,22 +4959,27 @@ class NativeOrchestrationCoordinator:
                         int(active_run.current_generation or 1),
                     )
                     if diagnosis:
-                        watchdog_repo.save_diagnosis({
-                            **diagnosis,
-                            "status": "RECOVERED",
-                            "action": "preserve_verify_outputs_and_resume_same_candidate",
-                            "action_result": {
-                                "status": "SUCCEEDED",
-                                **watchdog_recovery_evidence,
-                                "recovery_attempt_id": invocation.attempt_id,
-                            },
-                        })
+                        watchdog_repo.save_diagnosis(
+                            {
+                                **diagnosis,
+                                "status": "RECOVERED",
+                                "action": "preserve_verify_outputs_and_resume_same_candidate",
+                                "action_result": {
+                                    "status": "SUCCEEDED",
+                                    **watchdog_recovery_evidence,
+                                    "recovery_attempt_id": invocation.attempt_id,
+                                },
+                            }
+                        )
                 uow.commit()
             try:
                 verify_outcome = await self._run_claimed(
-                    uow, invocation.claim,
+                    uow,
+                    invocation.claim,
                     lambda: self._run_verify(
-                        worktree_path, implementer_provider, change_name,
+                        worktree_path,
+                        implementer_provider,
+                        change_name,
                         project_id=project_id,
                         candidate_sha=current_sha,
                         operator_response=operator_clarification,
@@ -4655,31 +4990,43 @@ class NativeOrchestrationCoordinator:
                     ),
                 )
                 await self._finish_stage_invocation(
-                    uow, active_run, invocation, verify_outcome.status,
-                    {"summary": verify_outcome.summary,
-                     "human_question": verify_outcome.human_question,
-                     "human_options": list(verify_outcome.human_options),
-                     "findings": list(verify_outcome.findings)},
+                    uow,
+                    active_run,
+                    invocation,
+                    verify_outcome.status,
+                    {
+                        "summary": verify_outcome.summary,
+                        "human_question": verify_outcome.human_question,
+                        "human_options": list(verify_outcome.human_options),
+                        "findings": list(verify_outcome.findings),
+                    },
                 )
             except Exception as exc:
                 logger.warning("Verify invocation failed: %s", exc)
                 return OrchestrationCoordinationResult(
-                    status="PAUSED", run_id=active_run.run_id,
+                    status="PAUSED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.VERIFYING,
                     message="Verify invocation failed or lost its durable claim. Worktree preserved.",
                 )
             if verify_outcome.status == "HUMAN_REQUIRED":
                 payload = self._record_current_human_gate(
-                    uow, active_run, gate="apply_escalation",
-                    question=verify_outcome.human_question or "OpenSpec Verify requires operator input.",
+                    uow,
+                    active_run,
+                    gate="apply_escalation",
+                    question=verify_outcome.human_question
+                    or "OpenSpec Verify requires operator input.",
                     options=verify_outcome.human_options,
-                    question_es=verify_outcome.human_question_es or "OpenSpec Verify requiere intervención del operador.",
+                    question_es=verify_outcome.human_question_es
+                    or "OpenSpec Verify requiere intervención del operador.",
                     options_es=verify_outcome.human_options_es,
                 )
                 return OrchestrationCoordinationResult(
-                    status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                    status="HUMAN_REQUIRED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.VERIFYING,
-                    message=payload["question"], human_payload=payload,
+                    message=payload["question"],
+                    human_payload=payload,
                 )
             if not verify_outcome:
                 findings = list(verify_outcome.findings)
@@ -4712,7 +5059,8 @@ class NativeOrchestrationCoordinator:
             )
             if verified_sha != verify_candidate.get("sha") or verify_status.stdout.strip():
                 return OrchestrationCoordinationResult(
-                    status="PAUSED", run_id=active_run.run_id,
+                    status="PAUSED",
+                    run_id=active_run.run_id,
                     current_stage=OrchestrationStage.VERIFYING,
                     message="Verify changed the candidate or left a dirty worktree; the verified SHA is invalid. Return any correction through Apply and tests before verifying a new SHA.",
                 )
@@ -4748,9 +5096,7 @@ class NativeOrchestrationCoordinator:
                 == await self._get_git_head_sha(worktree_path)
                 and not (isinstance(operator_clarification, str) and operator_clarification.strip())
             ):
-                return self._route_changes_required(
-                    uow, project_id, active_run, stored_code_review
-                )
+                return self._route_changes_required(uow, project_id, active_run, stored_code_review)
             try:
                 await self._ensure_candidate_commit(worktree_path, issue_number)
                 candidate_sha = await self._get_git_head_sha(worktree_path)
@@ -4789,7 +5135,9 @@ class NativeOrchestrationCoordinator:
                         "operator_clarification": operator_clarification.strip(),
                     }
                     active_run.stop_details = details
-                    self._clear_current_human_gate(uow, active_run, response_text=operator_clarification)
+                    self._clear_current_human_gate(
+                        uow, active_run, response_text=operator_clarification
+                    )
                     self._update_stage(uow, active_run, OrchestrationStage.IMPLEMENTING)
                     return OrchestrationCoordinationResult(
                         status="RUNNING",
@@ -4800,9 +5148,7 @@ class NativeOrchestrationCoordinator:
                             "dispatching corrections to the implementer."
                         ),
                     )
-                return self._route_changes_required(
-                    uow, project_id, active_run, stored_code_review
-                )
+                return self._route_changes_required(uow, project_id, active_run, stored_code_review)
             elif action == _REVIEW_CORRUPT:
                 return OrchestrationCoordinationResult(
                     status="PAUSED",
@@ -4858,13 +5204,17 @@ class NativeOrchestrationCoordinator:
 
                 attempt_id = str(uuid4())
                 review_invocation = await self._begin_stage_invocation(
-                    uow, active_run, worktree_path, "CODE_REVIEW",
+                    uow,
+                    active_run,
+                    worktree_path,
+                    "CODE_REVIEW",
                     allow_human_resume=bool(operator_clarification or action == _REVIEW_STALE),
                     authorized_retry=needs_auth,
                 )
                 if review_invocation is None:
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.CODE_REVIEW,
                         message="Code review invocation is already active or recovery evidence is ambiguous. Worktree preserved.",
                     )
@@ -4891,7 +5241,8 @@ class NativeOrchestrationCoordinator:
 
                 try:
                     code_review_res = await self._run_claimed(
-                        uow, review_invocation.claim,
+                        uow,
+                        review_invocation.claim,
                         lambda: self._run_code_review(
                             worktree_path,
                             reviewer_provider,
@@ -4911,18 +5262,24 @@ class NativeOrchestrationCoordinator:
                         else "FAILED"
                     )
                     await self._finish_stage_invocation(
-                        uow, active_run, review_invocation, review_status,
-                        {"status": code_review_res.get("status"),
-                         "verdict": code_review_res.get("verdict"),
-                         "candidate_sha": candidate_sha,
-                         "findings": code_review_res.get("findings"),
-                         "error": code_review_res.get("error")},
+                        uow,
+                        active_run,
+                        review_invocation,
+                        review_status,
+                        {
+                            "status": code_review_res.get("status"),
+                            "verdict": code_review_res.get("verdict"),
+                            "candidate_sha": candidate_sha,
+                            "findings": code_review_res.get("findings"),
+                            "error": code_review_res.get("error"),
+                        },
                     )
                 except Exception:
                     uow.claims.release_claim(review_invocation.claim)
                     uow.commit()
                     return OrchestrationCoordinationResult(
-                        status="PAUSED", run_id=active_run.run_id,
+                        status="PAUSED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.CODE_REVIEW,
                         message="Code review invocation failed or lost its durable claim. Worktree preserved.",
                     )
@@ -4944,7 +5301,9 @@ class NativeOrchestrationCoordinator:
                     "candidate_change_name": active_run.change_name,
                     "candidate_branch": review_invocation.candidate.get("branch"),
                     "candidate_worktree": review_invocation.candidate.get("worktree"),
-                    "candidate_fingerprint": review_invocation.candidate.get("candidate_fingerprint"),
+                    "candidate_fingerprint": review_invocation.candidate.get(
+                        "candidate_fingerprint"
+                    ),
                     "round": prior_round,
                 }
                 active_run.stop_details = details
@@ -5123,14 +5482,20 @@ class NativeOrchestrationCoordinator:
             complexity = (active_run.stop_details or {}).get("complexity", "moderate")
             current_gate = get_active_human_payload(active_run)
             if complexity == "high":
-                if isinstance(current_gate, dict) and current_gate.get("gate") == "pr1_merge_acknowledgement":
+                if (
+                    isinstance(current_gate, dict)
+                    and current_gate.get("gate") == "pr1_merge_acknowledgement"
+                ):
                     if not accepted_response and not operator_ack:
                         return OrchestrationCoordinationResult(
                             status="HUMAN_REQUIRED",
                             run_id=active_run.run_id,
                             current_stage=OrchestrationStage.PR1_PENDING,
                             pr1_url=pr1_url,
-                            message=str(current_gate.get("question") or "PR1 merge acknowledgement is required."),
+                            message=str(
+                                current_gate.get("question")
+                                or "PR1 merge acknowledgement is required."
+                            ),
                             human_payload=self._safe_human_payload(current_gate),
                         )
                     self._clear_current_human_gate(
@@ -5224,8 +5589,12 @@ class NativeOrchestrationCoordinator:
 
             try:
                 sync_archive_ok, state_detail = await self._ensure_doc_closing_sync_archive(
-                    doc_path, thinker_provider, change_name, project_id=project_id,
-                    uow=uow, run=active_run,
+                    doc_path,
+                    thinker_provider,
+                    change_name,
+                    project_id=project_id,
+                    uow=uow,
+                    run=active_run,
                     operator_response=operator_clarification,
                     operator_action_id=operator_action_id,
                 )
@@ -5239,15 +5608,19 @@ class NativeOrchestrationCoordinator:
                 )
             if not sync_archive_ok:
                 current_gate = (active_run.stop_details or {}).get("human_payload")
-                if (
-                    active_run.human_gate == HumanGate.NEEDS_HUMAN
-                    and isinstance(current_gate, dict)
+                if active_run.human_gate == HumanGate.NEEDS_HUMAN and isinstance(
+                    current_gate, dict
                 ):
                     return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED", run_id=active_run.run_id,
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
                         current_stage=OrchestrationStage.DOC_CLOSING,
                         pr1_url=pr1_url,
-                        message=str(current_gate.get("question") or state_detail or "DOC_CLOSING requires operator input."),
+                        message=str(
+                            current_gate.get("question")
+                            or state_detail
+                            or "DOC_CLOSING requires operator input."
+                        ),
                         human_payload=self._safe_human_payload(current_gate),
                     )
                 return OrchestrationCoordinationResult(
@@ -5475,7 +5848,9 @@ class NativeOrchestrationCoordinator:
             logger.warning(f"Worktree cleanup for completed run {active_run.run_id} failed: {exc}")
 
         try:
-            doc_branch = self.worktree_manager.format_documentation_branch_name(issue_number, issue_title)
+            doc_branch = self.worktree_manager.format_documentation_branch_name(
+                issue_number, issue_title
+            )
             doc_parent = self.worktree_manager.resolve_worktree_parent_dir(project_id)
             doc_worktree_path = (doc_parent / doc_branch).resolve()
             if doc_worktree_path.exists():
@@ -5483,7 +5858,9 @@ class NativeOrchestrationCoordinator:
                     doc_worktree_path, active_run.run_id, project_id
                 )
         except Exception as exc:
-            logger.warning(f"Documentation worktree cleanup for completed run {active_run.run_id} failed: {exc}")
+            logger.warning(
+                f"Documentation worktree cleanup for completed run {active_run.run_id} failed: {exc}"
+            )
 
         # Apply any pending deferred transitions for this project or global pause
         applied_transitions = self._apply_deferred_transitions(uow, project_id)
@@ -5527,7 +5904,7 @@ class NativeOrchestrationCoordinator:
                 projects = uow.projects.list_all() if hasattr(uow.projects, "list_all") else []
                 for p_item in projects:
                     pol = dict(p_item.execution_policy or {})
-                    pol["is_executor"] = (p_item.project_id == transition.target_project_id)
+                    pol["is_executor"] = p_item.project_id == transition.target_project_id
                     p_item.execution_policy = pol
                     p_item.updated_at = now
                     uow.projects.save(p_item)
@@ -5635,7 +6012,11 @@ class NativeOrchestrationCoordinator:
         return (
             bool(data.get("is_merged") or data.get("merged"))
             and data.get("merge_commit_sha") is not None
-            and (not candidate_sha or not data.get("head_sha") or data.get("head_sha") == candidate_sha)
+            and (
+                not candidate_sha
+                or not data.get("head_sha")
+                or data.get("head_sha") == candidate_sha
+            )
         )
 
     async def _confirm_pr_open(
@@ -5673,12 +6054,14 @@ class NativeOrchestrationCoordinator:
         project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None
         if project is None:
             return OrchestrationCoordinationResult(
-                status="PAUSED", run_id=run.run_id,
+                status="PAUSED",
+                run_id=run.run_id,
                 current_stage=OrchestrationStage.PR1_PENDING,
                 message="Implementation PR merge is waiting because project check configuration is unavailable.",
             )
         checks = [
-            item for item in (getattr(project, "checks", None) or [])
+            item
+            for item in (getattr(project, "checks", None) or [])
             if isinstance(item, dict) and item.get("pr_ci_check_name")
         ]
         if not checks:
@@ -5687,20 +6070,23 @@ class NativeOrchestrationCoordinator:
         if any(not name for name in mapped_names) or len(mapped_names) != len(set(mapped_names)):
             reason = "Configured project CI check names are empty or duplicated."
             return OrchestrationCoordinationResult(
-                status="PAUSED", run_id=run.run_id,
+                status="PAUSED",
+                run_id=run.run_id,
                 current_stage=OrchestrationStage.PR1_PENDING,
                 message=f"Implementation PR merge is blocked: {reason}",
             )
         if not re.fullmatch(r"[0-9a-f]{40,64}", candidate_sha or "", re.IGNORECASE):
             return OrchestrationCoordinationResult(
-                status="PAUSED", run_id=run.run_id,
+                status="PAUSED",
+                run_id=run.run_id,
                 current_stage=OrchestrationStage.PR1_PENDING,
                 message="Implementation PR merge is waiting for an immutable candidate SHA.",
             )
         getter = getattr(self.github_adapter, "get_check_run_status", None)
         if not callable(getter):
             return OrchestrationCoordinationResult(
-                status="PAUSED", run_id=run.run_id,
+                status="PAUSED",
+                run_id=run.run_id,
                 current_stage=OrchestrationStage.PR1_PENDING,
                 message="Implementation PR merge is waiting because the configured GitHub checks cannot be observed.",
             )
@@ -5719,7 +6105,11 @@ class NativeOrchestrationCoordinator:
                 observations.append({"check_name": check_name, "status": "unobservable"})
                 break
             data = result.data if hasattr(result, "data") else result
-            if not isinstance(data, dict) or data.get("head_sha") != candidate_sha or data.get("check_name") != check_name:
+            if (
+                not isinstance(data, dict)
+                or data.get("head_sha") != candidate_sha
+                or data.get("check_name") != check_name
+            ):
                 wait_message = f"Implementation PR merge is blocked: GitHub result identity for '{check_name}' does not match candidate {candidate_sha}."
                 observations.append({"check_name": check_name, "status": "identity_mismatch"})
                 break
@@ -5746,7 +6136,8 @@ class NativeOrchestrationCoordinator:
                 uow.commit()
         if wait_message:
             return OrchestrationCoordinationResult(
-                status="PAUSED", run_id=run.run_id,
+                status="PAUSED",
+                run_id=run.run_id,
                 current_stage=OrchestrationStage.PR1_PENDING,
                 pr1_url=(run.stop_details or {}).get("pr1_url"),
                 message=wait_message,
@@ -5775,6 +6166,7 @@ class NativeOrchestrationCoordinator:
         if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
             try:
                 from minime.db.notifications import notify_scheduler_wakeup
+
                 notify_scheduler_wakeup(
                     uow.session,
                     project_id=run.project_id,
@@ -5786,7 +6178,6 @@ class NativeOrchestrationCoordinator:
                     uow.commit()
             except Exception as exc:
                 logger.warning("Stage transition notification failed: %s", exc)
-
 
     def _review_round(
         self,
@@ -5894,11 +6285,13 @@ class NativeOrchestrationCoordinator:
             return set()
         if before.get("run_id") != run_id or prior.get("run_id") != run_id:
             return set()
-        if (before.get("candidate_sha") != prior.get("sha")
-                or after.get("candidate_sha") != prior.get("sha")):
+        if before.get("candidate_sha") != prior.get("sha") or after.get(
+            "candidate_sha"
+        ) != prior.get("sha"):
             return set()
-        if (before.get("branch") != prior.get("branch")
-                or before.get("worktree") != prior.get("worktree")):
+        if before.get("branch") != prior.get("branch") or before.get("worktree") != prior.get(
+            "worktree"
+        ):
             return set()
         reported = checkpoint["reclassified_tasks"]
         before_states = checkpoint.get("task_dispositions_before")
@@ -5982,17 +6375,26 @@ class NativeOrchestrationCoordinator:
 
     @staticmethod
     def _apply_snapshot(outcome: ApplyOutcome) -> dict[str, Any]:
-        return {"pending": list(outcome.pending_tasks), "completed": list(outcome.completed_tasks),
-                "sha": outcome.candidate_sha, "files": list(outcome.changed_files),
-                "fingerprint": outcome.diff_fingerprint, "tests_passed": outcome.tests_passed,
-                "test_evidence": outcome.test_evidence, "branch": outcome.branch,
-                "worktree": outcome.worktree, "run_id": outcome.run_id}
+        return {
+            "pending": list(outcome.pending_tasks),
+            "completed": list(outcome.completed_tasks),
+            "sha": outcome.candidate_sha,
+            "files": list(outcome.changed_files),
+            "fingerprint": outcome.diff_fingerprint,
+            "tests_passed": outcome.tests_passed,
+            "test_evidence": outcome.test_evidence,
+            "branch": outcome.branch,
+            "worktree": outcome.worktree,
+            "run_id": outcome.run_id,
+        }
 
     @staticmethod
     def _apply_made_progress(previous: dict[str, Any], current: ApplyOutcome) -> bool:
-        return (len(current.pending_tasks) < len(previous.get("pending", [])) or
-                (current.diff_fingerprint is not None and current.changed_files and
-                 current.diff_fingerprint != previous.get("fingerprint")))
+        return len(current.pending_tasks) < len(previous.get("pending", [])) or (
+            current.diff_fingerprint is not None
+            and current.changed_files
+            and current.diff_fingerprint != previous.get("fingerprint")
+        )
 
     @staticmethod
     def _apply_regressed(
@@ -6001,13 +6403,18 @@ class NativeOrchestrationCoordinator:
         *,
         ignored_task_losses: set[str] | None = None,
     ) -> bool:
-        identity_changed = any((previous.get(key) and value and previous[key] != value)
-                               for key, value in (("branch", current.branch),
-                                                  ("worktree", current.worktree),
-                                                  ("run_id", current.run_id)))
+        identity_changed = any(
+            (previous.get(key) and value and previous[key] != value)
+            for key, value in (
+                ("branch", current.branch),
+                ("worktree", current.worktree),
+                ("run_id", current.run_id),
+            )
+        )
         files_removed = set(previous.get("files", ())) - set(current.changed_files)
         tasks_lost = (
-            set(previous.get("completed", ())) - set(current.completed_tasks)
+            set(previous.get("completed", ()))
+            - set(current.completed_tasks)
             - set(ignored_task_losses or ())
         )
         tests_regressed = previous.get("tests_passed") is True and current.tests_passed is False
@@ -6024,19 +6431,21 @@ class NativeOrchestrationCoordinator:
     def _apply_recovery_context(previous: dict[str, Any] | None) -> str:
         if not previous:
             return ""
-        return ("\n\nApply recovery context (observed by coordinator):\n"
-                f"Completed tasks: {previous.get('completed', [])}\n"
-                f"Pending tasks: {previous.get('pending', [])}\n"
-                f"Git changed files: {previous.get('files', [])}\n"
-                f"Candidate SHA: {previous.get('sha')}\n"
-                f"Prior test result: {previous.get('tests_passed')}\n"
-                f"Prior test evidence: {previous.get('test_evidence', '')[-3000:]}\n"
-                "Inspect and preserve valid existing work. Mark [x] only tasks supported by observed diff and passing relevant tests. "
-                "During Apply, do not wait for the coordinator's final immutable candidate SHA to mark implementation progress; use the active worktree diff and passing relevant tests. "
-                "An immutable external asset or intentionally untracked fixture may be supported by a deterministic expected SHA-256 check and passing local tests without a Git commit for that excluded file. "
-                "Keep published application/build/version evidence bound to its source and require an exact candidate SHA match for candidate-specific claims. "
-                "Task checkboxes do not certify Apply or Change completion. "
-                "Do not redo or discard valid work. This recovery context is separate from reviewer corrections.")
+        return (
+            "\n\nApply recovery context (observed by coordinator):\n"
+            f"Completed tasks: {previous.get('completed', [])}\n"
+            f"Pending tasks: {previous.get('pending', [])}\n"
+            f"Git changed files: {previous.get('files', [])}\n"
+            f"Candidate SHA: {previous.get('sha')}\n"
+            f"Prior test result: {previous.get('tests_passed')}\n"
+            f"Prior test evidence: {previous.get('test_evidence', '')[-3000:]}\n"
+            "Inspect and preserve valid existing work. Mark [x] only tasks supported by observed diff and passing relevant tests. "
+            "During Apply, do not wait for the coordinator's final immutable candidate SHA to mark implementation progress; use the active worktree diff and passing relevant tests. "
+            "An immutable external asset or intentionally untracked fixture may be supported by a deterministic expected SHA-256 check and passing local tests without a Git commit for that excluded file. "
+            "Keep published application/build/version evidence bound to its source and require an exact candidate SHA match for candidate-specific claims. "
+            "Task checkboxes do not certify Apply or Change completion. "
+            "Do not redo or discard valid work. This recovery context is separate from reviewer corrections."
+        )
 
     def _escalate_apply_to_human(
         self,
@@ -6073,15 +6482,19 @@ class NativeOrchestrationCoordinator:
                 pending_tasks = automated + not_ver + self._deferred_task_ids(tasks_text)
 
         candidate_sha = (
-            getattr(outcome, "candidate_sha", None)
-            or run.current_candidate_sha
-            or "No generado"
+            getattr(outcome, "candidate_sha", None) or run.current_candidate_sha or "No generado"
         )
         tests_passed = getattr(outcome, "tests_passed", None) if outcome else None
         test_evidence = getattr(outcome, "test_evidence", "") if outcome else ""
 
         pending_str = ", ".join(pending_tasks) if pending_tasks else "Ver tasks.md"
-        test_str = "Aprobadas" if tests_passed else "No aprobadas" if tests_passed is False else "Sin ejecutar"
+        test_str = (
+            "Aprobadas"
+            if tests_passed
+            else "No aprobadas"
+            if tests_passed is False
+            else "Sin ejecutar"
+        )
 
         explanation_es = (
             f"La implementación automática (Apply) se detuvo tras alcanzar el límite de recuperación "
@@ -6184,8 +6597,14 @@ class NativeOrchestrationCoordinator:
             review_options = result.get("options") or ()
             options_es = result.get("options_es") or ()
             options_source = "native" if result.get("options") else "free_text"
-            reason_en = self._review_pause_message("code", result) + " No actionable findings were returned."
-            reason_es = self._review_pause_message("code", result) + " No se recibieron hallazgos accionables."
+            reason_en = (
+                self._review_pause_message("code", result)
+                + " No actionable findings were returned."
+            )
+            reason_es = (
+                self._review_pause_message("code", result)
+                + " No se recibieron hallazgos accionables."
+            )
         return OrchestrationCoordinationResult(
             status="PAUSED",
             run_id=run.run_id,
@@ -6746,13 +7165,13 @@ class NativeOrchestrationCoordinator:
         )
         structured_schema: dict[str, Any] = {
             "type": "object",
-                "properties": {
-                    "complexity": {"type": "string", "enum": ["low", "moderate", "high"]},
-                    "evidence": {"type": "string", "minLength": 1},
-                },
-                "required": ["complexity", "evidence"],
-                "additionalProperties": False,
-            }
+            "properties": {
+                "complexity": {"type": "string", "enum": ["low", "moderate", "high"]},
+                "evidence": {"type": "string", "minLength": 1},
+            },
+            "required": ["complexity", "evidence"],
+            "additionalProperties": False,
+        }
         result = await self.agent_runner.run(
             worktree_path=worktree_path,
             prompt_context=prompt_context,
@@ -6947,14 +7366,18 @@ class NativeOrchestrationCoordinator:
             recommended_answer: str | None = None
             recommended_answer_es: str | None = None
 
-        fenced_matches = re.findall(r"```json\s*(\{.*?\})\s*```", output, flags=re.DOTALL | re.IGNORECASE)
+        fenced_matches = re.findall(
+            r"```json\s*(\{.*?\})\s*```", output, flags=re.DOTALL | re.IGNORECASE
+        )
         for candidate in reversed(fenced_matches):
             try:
                 parsed = _ExploreHumanGateSchema.model_validate_json(candidate)
                 question = parsed.question.strip()[:1000]
                 question_es = (parsed.question_es or parsed.question).strip()[:1000]
                 options = [opt.strip()[:500] for opt in parsed.options if opt and opt.strip()][:20]
-                options_es = [opt.strip()[:500] for opt in parsed.options_es if opt and opt.strip()][:20]
+                options_es = [
+                    opt.strip()[:500] for opt in parsed.options_es if opt and opt.strip()
+                ][:20]
                 if not options_es or len(options_es) != len(options):
                     options_es = list(options)
                 payload: dict[str, Any] = {
@@ -7094,7 +7517,9 @@ class NativeOrchestrationCoordinator:
         if getattr(result, "exit_code", None) not in (0, None):
             stderr = getattr(result, "stderr", None) or []
             detail = " | ".join(str(line) for line in stderr[-3:])[:400]
-            return f"{stage} process exited with code {result.exit_code}" + (f": {redact_secrets(detail)}" if detail else ".")
+            return f"{stage} process exited with code {result.exit_code}" + (
+                f": {redact_secrets(detail)}" if detail else "."
+            )
         if getattr(result, "final_response_status", None) != "COMPLETE":
             return f"{stage} did not produce a complete final response (status: {getattr(result, 'final_response_status', 'unknown')}). The Run is preserved."
         return f"{stage} execution failed its process or environment checks. The Run is preserved."
@@ -7131,7 +7556,9 @@ class NativeOrchestrationCoordinator:
             return "AMBIGUOUS", -1
         if human_matches:
             return human_matches[0]
-        return ("READY_TO_PROPOSE", ready_matches[0][1]) if ready_matches else ("READY_TO_PROPOSE", -1)
+        return (
+            ("READY_TO_PROPOSE", ready_matches[0][1]) if ready_matches else ("READY_TO_PROPOSE", -1)
+        )
 
     @staticmethod
     def _proposal_revision_prompt(revision: dict[str, Any] | None) -> str:
@@ -7186,7 +7613,11 @@ class NativeOrchestrationCoordinator:
                 schema_name=None,
             )
             if isinstance(preflight, dict) and preflight.get("status") not in {"CREATED", "EXISTS"}:
-                diagnostic = preflight.get("stderr") or preflight.get("stdout") or "unknown OpenSpec preflight failure"
+                diagnostic = (
+                    preflight.get("stderr")
+                    or preflight.get("stdout")
+                    or "unknown OpenSpec preflight failure"
+                )
                 return {
                     "status": "FAILED",
                     "message": redact_secrets(
@@ -7324,9 +7755,11 @@ class NativeOrchestrationCoordinator:
         before = await self._stage_candidate_identity(run, worktree_path, "UPDATE")
         files_before = await self._candidate_file_fingerprints(worktree_path)
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
-        task_dispositions_before = self._task_dispositions(
-            tasks_path.read_text(encoding="utf-8", errors="replace")
-        ) if tasks_path.is_file() else {}
+        task_dispositions_before = (
+            self._task_dispositions(tasks_path.read_text(encoding="utf-8", errors="replace"))
+            if tasks_path.is_file()
+            else {}
+        )
         details = dict(run.stop_details or {})
         checkpoint = {
             "status": "UPDATE_STARTED",
@@ -7343,14 +7776,20 @@ class NativeOrchestrationCoordinator:
         self._persist_run_stop_details(run, details)
         try:
             invocation = await self._begin_stage_invocation(
-                uow, run, worktree_path, "UPDATE",
+                uow,
+                run,
+                worktree_path,
+                "UPDATE",
                 allow_human_resume=bool(operator_response),
                 operator_action_id=operator_action_id,
             )
             if invocation is None:
-                checkpoint.update(status="BLOCKED", error=(
-                    "OpenSpec Update has an active invocation or ambiguous recovery evidence."
-                ))
+                checkpoint.update(
+                    status="BLOCKED",
+                    error=(
+                        "OpenSpec Update has an active invocation or ambiguous recovery evidence."
+                    ),
+                )
                 return self._persist_apply_gate_update(run, checkpoint)
             try:
                 workflow = self.agent_runner.resolve_workflow(
@@ -7373,7 +7812,7 @@ class NativeOrchestrationCoordinator:
                     "published-version evidence, record its source identity and exact SHA when "
                     "verifiable; otherwise explicitly record that SHA as unknown. Preserve the "
                     "original task and evidence history. Use this exact task note form: "
-                    "[PUBLISHED_EVIDENCE source=\"<source identity>\"; sha=<full immutable SHA|unknown>]. "
+                    '[PUBLISHED_EVIDENCE source="<source identity>"; sha=<full immutable SHA|unknown>]. '
                     "Represent an authorized deferment only on an unchecked task line with the "
                     "literal [DEFERRED] marker, followed by its reason and future evidence needed.\n\n"
                     f"Current gate (authoritative question/options): {json.dumps(gate_payload, ensure_ascii=False)}\n"
@@ -7383,7 +7822,8 @@ class NativeOrchestrationCoordinator:
                     "report completion only after native OpenSpec strict validation can pass."
                 )
                 result = await self._run_claimed(
-                    uow, invocation.claim,
+                    uow,
+                    invocation.claim,
                     lambda: self.agent_runner.run(
                         worktree_path=worktree_path,
                         prompt_context=prompt,
@@ -7403,23 +7843,30 @@ class NativeOrchestrationCoordinator:
                         for key in ("run_id", "worktree", "branch", "generation")
                     )
                     changed_outside_change = sorted(
-                        path for path in set(files_before) | set(files_after)
+                        path
+                        for path in set(files_before) | set(files_after)
                         if not path.startswith(f"openspec/changes/{change_name}/")
                         and files_before.get(path) != files_after.get(path)
                     )
                     if identity_changed or changed_outside_change:
                         error = (
                             "Update changed the Run/worktree/branch identity."
-                            if identity_changed else
-                            "Native Update changed files outside the active Change: "
+                            if identity_changed
+                            else "Native Update changed files outside the active Change: "
                             + ", ".join(changed_outside_change[:20])
                         )
                         checkpoint.update(
-                            status="BLOCKED", error=error, after=after,
+                            status="BLOCKED",
+                            error=error,
+                            after=after,
                             file_fingerprints_after=files_after,
                         )
                         await self._finish_stage_invocation(
-                            uow, run, invocation, "FAILED", {"error": error, "after": after},
+                            uow,
+                            run,
+                            invocation,
+                            "FAILED",
+                            {"error": error, "after": after},
                         )
                         return self._persist_apply_gate_update(run, checkpoint)
                     status = "HUMAN_REQUIRED"
@@ -7428,28 +7875,36 @@ class NativeOrchestrationCoordinator:
                         after=after,
                         file_fingerprints_after=files_after,
                         deferred_tasks=self._deferred_task_ids(
-                            (worktree_path / "openspec" / "changes" / change_name / "tasks.md")
-                            .read_text(encoding="utf-8", errors="replace")
+                            (
+                                worktree_path / "openspec" / "changes" / change_name / "tasks.md"
+                            ).read_text(encoding="utf-8", errors="replace")
                         ),
                         deferred_task_details=self._deferred_task_details(
-                            (worktree_path / "openspec" / "changes" / change_name / "tasks.md")
-                            .read_text(encoding="utf-8", errors="replace")
+                            (
+                                worktree_path / "openspec" / "changes" / change_name / "tasks.md"
+                            ).read_text(encoding="utf-8", errors="replace")
                         ),
                         question=handoff.pending[0],
                         pending=list(handoff.pending),
                         summary=handoff.summary,
                     )
                     await self._finish_stage_invocation(
-                        uow, run, invocation, status,
+                        uow,
+                        run,
+                        invocation,
+                        status,
                         {"summary": handoff.summary, "pending": list(handoff.pending)},
                     )
                     return self._persist_apply_gate_update(run, checkpoint)
                 if not self._execution_is_successful(result):
-                    checkpoint.update(status="FAILED", error=redact_secrets(
-                        getattr(result, "preflight_error", None)
-                        or getattr(result, "response_output", "")
-                        or "Native OpenSpec Update did not complete successfully."
-                    )[:1500])
+                    checkpoint.update(
+                        status="FAILED",
+                        error=redact_secrets(
+                            getattr(result, "preflight_error", None)
+                            or getattr(result, "response_output", "")
+                            or "Native OpenSpec Update did not complete successfully."
+                        )[:1500],
+                    )
                     await self._finish_stage_invocation(
                         uow, run, invocation, "FAILED", {"error": checkpoint["error"]}
                     )
@@ -7460,16 +7915,25 @@ class NativeOrchestrationCoordinator:
                     before.get(key) != after.get(key)
                     for key in ("run_id", "worktree", "branch", "generation")
                 ):
-                    checkpoint.update(status="BLOCKED", error=(
-                        "Run, worktree, branch, or generation identity changed during Update."
-                    ), after=after)
+                    checkpoint.update(
+                        status="BLOCKED",
+                        error=(
+                            "Run, worktree, branch, or generation identity changed during Update."
+                        ),
+                        after=after,
+                    )
                     await self._finish_stage_invocation(
-                        uow, run, invocation, "FAILED", {"error": checkpoint["error"], "after": after}
+                        uow,
+                        run,
+                        invocation,
+                        "FAILED",
+                        {"error": checkpoint["error"], "after": after},
                     )
                     return self._persist_apply_gate_update(run, checkpoint)
                 change_prefix = f"openspec/changes/{change_name}/"
                 changed_outside_change = sorted(
-                    path for path in set(files_before) | set(files_after)
+                    path
+                    for path in set(files_before) | set(files_after)
                     if not path.startswith(change_prefix)
                     and files_before.get(path) != files_after.get(path)
                 )
@@ -7477,19 +7941,28 @@ class NativeOrchestrationCoordinator:
                     checkpoint.update(
                         status="BLOCKED",
                         error="Native Update changed files outside the active Change: "
-                              + ", ".join(changed_outside_change[:20]),
+                        + ", ".join(changed_outside_change[:20]),
                         after=after,
                         file_fingerprints_after=files_after,
                     )
                     await self._finish_stage_invocation(
-                        uow, run, invocation, "FAILED",
+                        uow,
+                        run,
+                        invocation,
+                        "FAILED",
                         {"error": checkpoint["error"], "after": after},
                     )
                     return self._persist_apply_gate_update(run, checkpoint)
-                validation = self.openspec_adapter.validate_change_strict(change_name, worktree_path)
-                task_dispositions_after = self._task_dispositions(
-                    tasks_path.read_text(encoding="utf-8", errors="replace")
-                ) if tasks_path.is_file() else {}
+                validation = self.openspec_adapter.validate_change_strict(
+                    change_name, worktree_path
+                )
+                task_dispositions_after = (
+                    self._task_dispositions(
+                        tasks_path.read_text(encoding="utf-8", errors="replace")
+                    )
+                    if tasks_path.is_file()
+                    else {}
+                )
                 reclassified_tasks = sorted(
                     task_id
                     for task_id in set(task_dispositions_before) | set(task_dispositions_after)
@@ -7498,11 +7971,14 @@ class NativeOrchestrationCoordinator:
                 checkpoint.update(
                     after=after,
                     file_fingerprints_after=files_after,
-                    changed=(before.get("candidate_fingerprint") != after.get("candidate_fingerprint")
-                             or before.get("candidate_sha") != after.get("candidate_sha")),
+                    changed=(
+                        before.get("candidate_fingerprint") != after.get("candidate_fingerprint")
+                        or before.get("candidate_sha") != after.get("candidate_sha")
+                    ),
                     deferred_tasks=self._deferred_task_ids(
-                        (worktree_path / "openspec" / "changes" / change_name / "tasks.md")
-                        .read_text(encoding="utf-8", errors="replace")
+                        (
+                            worktree_path / "openspec" / "changes" / change_name / "tasks.md"
+                        ).read_text(encoding="utf-8", errors="replace")
                     ),
                     deferred_task_details=self._deferred_task_details(
                         tasks_path.read_text(encoding="utf-8", errors="replace")
@@ -7517,15 +7993,24 @@ class NativeOrchestrationCoordinator:
                     },
                 )
                 if validation.get("status") != "PASS":
-                    checkpoint.update(status="INVALID", error="OpenSpec strict validation did not pass.")
+                    checkpoint.update(
+                        status="INVALID", error="OpenSpec strict validation did not pass."
+                    )
                     await self._finish_stage_invocation(
                         uow, run, invocation, "FAILED", {"validation": checkpoint["validation"]}
                     )
                     return self._persist_apply_gate_update(run, checkpoint)
                 checkpoint.update(status="VALIDATED", validated_at=utc_now().isoformat())
                 await self._finish_stage_invocation(
-                    uow, run, invocation, "COMPLETE",
-                    {"after": after, "changed": checkpoint["changed"], "validation": checkpoint["validation"]},
+                    uow,
+                    run,
+                    invocation,
+                    "COMPLETE",
+                    {
+                        "after": after,
+                        "changed": checkpoint["changed"],
+                        "validation": checkpoint["validation"],
+                    },
                 )
                 return self._persist_apply_gate_update(run, checkpoint)
             except NativeOpenSpecWorkflowUnavailable as exc:
@@ -7615,17 +8100,25 @@ class NativeOrchestrationCoordinator:
             run.stop_details = details
             projected = recovery_gate_payload(run, blocked)
             payload = self._record_current_human_gate(
-                uow, run, gate=RECOVERY_GATE, question=projected["question"],
+                uow,
+                run,
+                gate=RECOVERY_GATE,
+                question=projected["question"],
                 options=projected["options"],
                 question_es=projected.get("question_es") or projected["question"],
                 options_es=projected.get("options_es"),
-                payload={key: value for key, value in projected.items()
-                         if key not in {"gate_id", "gate", "stage", "run_id", "question", "options"}},
+                payload={
+                    key: value
+                    for key, value in projected.items()
+                    if key not in {"gate_id", "gate", "stage", "run_id", "question", "options"}
+                },
             )
             return False, OrchestrationCoordinationResult(
-                status="HUMAN_REQUIRED", run_id=run.run_id,
+                status="HUMAN_REQUIRED",
+                run_id=run.run_id,
                 current_stage=OrchestrationStage.IMPLEMENTING,
-                message=payload["question"], human_payload=payload,
+                message=payload["question"],
+                human_payload=payload,
             )
 
         if diagnosis.get("status") != "RECOVERABLE":
@@ -7644,17 +8137,26 @@ class NativeOrchestrationCoordinator:
             or (action.parameters_json or {}).get("response_fingerprint")
             != hashlib.sha256(operator_response.strip().encode()).hexdigest()
         ):
-            return await block("La autorización no corresponde al gate vigente o no es de un solo uso.")
+            return await block(
+                "La autorización no corresponde al gate vigente o no es de un solo uso."
+            )
 
         identity = await self._stage_candidate_identity(run, worktree_path, "UPDATE")
         expected = diagnosis.get("identity") or {}
         if (
-            any(identity.get(key) != expected.get(key) for key in
-                ("run_id", "branch", "worktree", "generation", "candidate_sha"))
+            any(
+                identity.get(key) != expected.get(key)
+                for key in ("run_id", "branch", "worktree", "generation", "candidate_sha")
+            )
             or identity.get("candidate_fingerprint") != diagnosis.get("candidate_fingerprint")
-            or (run.current_candidate_sha and identity.get("candidate_sha") != run.current_candidate_sha)
+            or (
+                run.current_candidate_sha
+                and identity.get("candidate_sha") != run.current_candidate_sha
+            )
         ):
-            return await block("La identidad o huella actual del candidato no coincide con la evidencia.")
+            return await block(
+                "La identidad o huella actual del candidato no coincide con la evidencia."
+            )
 
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
         if not tasks_path.is_file():
@@ -7664,19 +8166,27 @@ class NativeOrchestrationCoordinator:
         if (
             dispositions != diagnosis.get("current_dispositions")
             or not dispositions
-            or self._invalid_published_evidence_completions(tasks_text, identity.get("candidate_sha"))
+            or self._invalid_published_evidence_completions(
+                tasks_text, identity.get("candidate_sha")
+            )
         ):
-            return await block("Las disposiciones actuales o la procedencia SHA no coinciden con el checkpoint.")
+            return await block(
+                "Las disposiciones actuales o la procedencia SHA no coinciden con el checkpoint."
+            )
         try:
             validation = self.openspec_adapter.validate_change_strict(change_name, worktree_path)
         except Exception as exc:
-            return await block(f"La validación estricta de OpenSpec no pudo ejecutarse: {redact_secrets(str(exc))[:400]}.")
+            return await block(
+                f"La validación estricta de OpenSpec no pudo ejecutarse: {redact_secrets(str(exc))[:400]}."
+            )
         if validation.get("status") != "PASS":
             return await block("La validación estricta del Change no pasó.")
 
         transition_key = f"apply-checkpoint-recovery:{run.run_id}:{operator_action_id}"
         if uow.orchestration_stage_events.get_by_transition_key(transition_key) is not None:
-            return await block("Esta autorización ya tiene una transición de recuperación registrada.")
+            return await block(
+                "Esta autorización ya tiene una transición de recuperación registrada."
+            )
         consumed = uow.operator_actions.consume_single_use(
             operator_action_id,
             run_id=run.run_id,
@@ -7688,9 +8198,7 @@ class NativeOrchestrationCoordinator:
         )
         if consumed is None:
             return await block("La autorización ya fue consumida o no coincide con este Run.")
-        self._clear_current_human_gate(
-            uow, run, response_text=operator_response, commit=False
-        )
+        self._clear_current_human_gate(uow, run, response_text=operator_response, commit=False)
         details = dict(run.stop_details or {})
         baseline = {
             "status": "AUTHORIZED",
@@ -7727,25 +8235,27 @@ class NativeOrchestrationCoordinator:
         details["apply_checkpoint_recovery"] = baseline
         run.stop_details = details
         uow.orchestration_runs.save(run)
-        uow.orchestration_stage_events.save(OrchestrationStageEvent(
-            run_id=run.run_id,
-            from_stage=run.current_stage,
-            to_stage=run.current_stage,
-            event_type="APPLY_CHECKPOINT_REBASELINED",
-            transition_key=transition_key,
-            actor=consumed.actor_identity,
-            evidence_references={
-                "operator_action_id": operator_action_id,
-                "change_name": change_name,
-                "identity": identity,
-                "task_dispositions": dispositions,
-                "tasks_sha256": baseline["tasks_sha256"],
-                "prior_snapshot": diagnosis["prior_snapshot"],
-                "prior_update": diagnosis["prior_update"],
-                "no_op_update": diagnosis["no_op_update"],
-                "strict_validation": baseline["strict_validation"],
-            },
-        ))
+        uow.orchestration_stage_events.save(
+            OrchestrationStageEvent(
+                run_id=run.run_id,
+                from_stage=run.current_stage,
+                to_stage=run.current_stage,
+                event_type="APPLY_CHECKPOINT_REBASELINED",
+                transition_key=transition_key,
+                actor=consumed.actor_identity,
+                evidence_references={
+                    "operator_action_id": operator_action_id,
+                    "change_name": change_name,
+                    "identity": identity,
+                    "task_dispositions": dispositions,
+                    "tasks_sha256": baseline["tasks_sha256"],
+                    "prior_snapshot": diagnosis["prior_snapshot"],
+                    "prior_update": diagnosis["prior_update"],
+                    "no_op_update": diagnosis["no_op_update"],
+                    "strict_validation": baseline["strict_validation"],
+                },
+            )
+        )
         uow.commit()
         return True, None
 
@@ -7806,8 +8316,8 @@ class NativeOrchestrationCoordinator:
                     "El mismo Run reanudará Propose y la propuesta deberá pasar otra revisión "
                     "independiente; tu respuesta no la aprueba."
                 )
-                review_options, options_es, options_source = self._build_proposal_review_gate_options(
-                    result, findings
+                review_options, options_es, options_source = (
+                    self._build_proposal_review_gate_options(result, findings)
                 )
             else:
                 reason = (
@@ -7863,7 +8373,10 @@ class NativeOrchestrationCoordinator:
                 uow.commit()
 
         correction_ok = await self._run_native_boolean_stage(
-            uow, run, worktree_path, "UPDATE",
+            uow,
+            run,
+            worktree_path,
+            "UPDATE",
             lambda observer: self._run_propose_correction(
                 worktree_path,
                 thinker_provider,
@@ -7983,7 +8496,9 @@ class NativeOrchestrationCoordinator:
         native_es = result.get("options_es") or ()
         if len(native_es) == len(native_options):
             options_es = list(native_es) + (
-                [str(correction_option.get("label") or correction_option)] if correction_option else []
+                [str(correction_option.get("label") or correction_option)]
+                if correction_option
+                else []
             )
         else:
             options_es = []
@@ -8074,7 +8589,9 @@ class NativeOrchestrationCoordinator:
             diag = result.get("raw_diagnostic")
             if diag:
                 return f"Independent {kind} review produced invalid response: {err} [{diag}]. Worktree preserved."
-            return f"Independent {kind} review produced invalid response: {err}. Worktree preserved."
+            return (
+                f"Independent {kind} review produced invalid response: {err}. Worktree preserved."
+            )
         return f"Independent {kind} review did not approve. Worktree preserved."
 
     @staticmethod
@@ -8213,7 +8730,11 @@ class NativeOrchestrationCoordinator:
             raw_text = res.response_output or ("\n".join(res.stdout) if res.stdout else "")
             diag_prefix = raw_text[:500]
             diag_suffix = raw_text[-500:] if len(raw_text) > 500 else ""
-            raw_diagnostic = f"Prefix: {diag_prefix!r} | Suffix: {diag_suffix!r}" if raw_text else "Empty response"
+            raw_diagnostic = (
+                f"Prefix: {diag_prefix!r} | Suffix: {diag_suffix!r}"
+                if raw_text
+                else "Empty response"
+            )
             return ReviewResult(
                 {
                     **base_record,
@@ -8272,14 +8793,17 @@ class NativeOrchestrationCoordinator:
             "This does not let evidence from a published application, build, or version satisfy a candidate-specific criterion unless its immutable SHA matches the candidate being verified. "
             "Task checkboxes record implementation progress and do not by themselves certify Apply or Change completion. "
             " For any evidence from a published version, preserve a task note using "
-            "[PUBLISHED_EVIDENCE source=\"<source identity>\"; sha=<full immutable SHA|unknown>]. "
+            '[PUBLISHED_EVIDENCE source="<source identity>"; sha=<full immutable SHA|unknown>]. '
             "Never mark such published-version evidence complete for this candidate unless its full SHA exactly "
             "matches the candidate SHA; otherwise keep that candidate-specific task unchecked and identify the missing candidate evidence."
             f"{correction_instruction}"
             f"{recovery_context}"
         )
         if operator_response and operator_response.strip():
-            prompt += "\n\nAccepted operator response for the current gate (context only):\n" + operator_response.strip()
+            prompt += (
+                "\n\nAccepted operator response for the current gate (context only):\n"
+                + operator_response.strip()
+            )
         try:
             await self._git_run(worktree_path, ["rev-parse", "HEAD"])
             await self._git_run(worktree_path, ["status", "--porcelain"])
@@ -8297,8 +8821,12 @@ class NativeOrchestrationCoordinator:
         )
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
         if not tasks_path.is_file():
-            return ApplyOutcome("FAILED", (), (), None, (), None, None, "", error="tasks.md missing")
-        tasks_text = tasks_path.read_text(encoding="utf-8", errors="replace") if tasks_path.is_file() else ""
+            return ApplyOutcome(
+                "FAILED", (), (), None, (), None, None, "", error="tasks.md missing"
+            )
+        tasks_text = (
+            tasks_path.read_text(encoding="utf-8", errors="replace") if tasks_path.is_file() else ""
+        )
         automated_pending, not_verified = self._classify_pending_tasks(tasks_text)
         deferred_pending = self._deferred_task_ids(tasks_text)
         pending = automated_pending + not_verified + deferred_pending
@@ -8310,7 +8838,9 @@ class NativeOrchestrationCoordinator:
             paths = await self._git_run(worktree_path, ["status", "--porcelain"])
             branch = await self._git_run(worktree_path, ["branch", "--show-current"])
         except GitOperationError as exc:
-            return ApplyOutcome("FAILED", completed_ids, tuple(pending), None, (), None, None, "", error=str(exc))
+            return ApplyOutcome(
+                "FAILED", completed_ids, tuple(pending), None, (), None, None, "", error=str(exc)
+            )
         sha_text = sha.stdout if hasattr(sha, "stdout") else str(sha)
         diff_text = diff.stdout if hasattr(diff, "stdout") else str(diff)
         paths_text = paths.stdout if hasattr(paths, "stdout") else str(paths)
@@ -8320,16 +8850,25 @@ class NativeOrchestrationCoordinator:
         )
         if invalid_published_tasks:
             return ApplyOutcome(
-                "FAILED", completed_ids, tuple(pending),
+                "FAILED",
+                completed_ids,
+                tuple(pending),
                 sha_text.strip() if getattr(sha, "ok", True) else None,
-                (), None, None, "",
+                (),
+                None,
+                None,
+                "",
                 error=(
                     "Published-version evidence cannot complete candidate task(s) without an exact "
                     "matching full SHA: " + ", ".join(invalid_published_tasks)
                 ),
-                branch=branch_text.strip(), worktree=str(worktree_path), run_id=run_id,
+                branch=branch_text.strip(),
+                worktree=str(worktree_path),
+                run_id=run_id,
             )
-        changed_files = tuple(sorted({line[3:].strip() for line in paths_text.splitlines() if len(line) > 3}))
+        changed_files = tuple(
+            sorted({line[3:].strip() for line in paths_text.splitlines() if len(line) > 3})
+        )
         diff_ok = getattr(diff, "ok", getattr(diff, "returncode", 0) == 0)
         digest = hashlib.sha256(diff_text.encode()).hexdigest() if diff_ok and diff_text else None
         handoff = getattr(result, "workflow_handoff", None)
@@ -8356,16 +8895,31 @@ class NativeOrchestrationCoordinator:
                 tests_passed, test_evidence = await self._run_automated_tests(
                     worktree_path, base_branch
                 )
-        if getattr(result, "workflow_handoff_required", False) and handoff and handoff.status == "HUMAN_REQUIRED":
-            return ApplyOutcome("HUMAN_REQUIRED", completed_ids, tuple(pending), sha_text.strip() if getattr(sha, "ok", True) else None,
-                                changed_files, digest, tests_passed, test_evidence,
-                                human_question=handoff.summary, human_options=handoff.pending,
-                                human_question_es=getattr(handoff, "summary_es", None),
-                                human_options_es=getattr(handoff, "pending_es", ()),
-                                branch=branch_text.strip(), worktree=str(worktree_path), run_id=run_id,
-                                provider_used=getattr(result, "provider_used", None) or provider,
-                                profile_used=getattr(result, "profile_used", None),
-                                model_used=getattr(result, "model_used", None))
+        if (
+            getattr(result, "workflow_handoff_required", False)
+            and handoff
+            and handoff.status == "HUMAN_REQUIRED"
+        ):
+            return ApplyOutcome(
+                "HUMAN_REQUIRED",
+                completed_ids,
+                tuple(pending),
+                sha_text.strip() if getattr(sha, "ok", True) else None,
+                changed_files,
+                digest,
+                tests_passed,
+                test_evidence,
+                human_question=handoff.summary,
+                human_options=handoff.pending,
+                human_question_es=getattr(handoff, "summary_es", None),
+                human_options_es=getattr(handoff, "pending_es", ()),
+                branch=branch_text.strip(),
+                worktree=str(worktree_path),
+                run_id=run_id,
+                provider_used=getattr(result, "provider_used", None) or provider,
+                profile_used=getattr(result, "profile_used", None),
+                model_used=getattr(result, "model_used", None),
+            )
         successful = self._execution_is_successful(result)
         # Truth resides in deterministic evidence: if execution succeeded and
         # candidate tests passed in green, implementation is complete and ready
@@ -8374,12 +8928,23 @@ class NativeOrchestrationCoordinator:
         ready = successful and (not automated_pending or bool(tests_passed))
         status = "COMPLETE" if ready else ("PARTIAL" if successful else "FAILED")
         error = None if successful else self._review_failure_error(result)
-        return ApplyOutcome(status, completed_ids, tuple(pending), sha_text.strip() if getattr(sha, "ok", True) else None,
-                            changed_files, digest, tests_passed, test_evidence, error=error,
-                            branch=branch_text.strip(), worktree=str(worktree_path), run_id=run_id,
-                            provider_used=getattr(result, "provider_used", None) or provider,
-                            profile_used=getattr(result, "profile_used", None),
-                            model_used=getattr(result, "model_used", None))
+        return ApplyOutcome(
+            status,
+            completed_ids,
+            tuple(pending),
+            sha_text.strip() if getattr(sha, "ok", True) else None,
+            changed_files,
+            digest,
+            tests_passed,
+            test_evidence,
+            error=error,
+            branch=branch_text.strip(),
+            worktree=str(worktree_path),
+            run_id=run_id,
+            provider_used=getattr(result, "provider_used", None) or provider,
+            profile_used=getattr(result, "profile_used", None),
+            model_used=getattr(result, "model_used", None),
+        )
 
     async def _git_changed_paths_for_tests(
         self, worktree_path: Path, base_branch: str
@@ -8438,17 +9003,21 @@ class NativeOrchestrationCoordinator:
         cls, worktree_path: Path, changed_paths: set[str], candidate_paths: set[str]
     ) -> list[str]:
         changed_tests = {
-            path for path in changed_paths
+            path
+            for path in changed_paths
             if cls._is_pytest_file(path) and (worktree_path / path).is_file()
         }
         changed_sources = [
-            path for path in changed_paths
-            if path.endswith(".py") and not cls._is_pytest_file(path)
+            path
+            for path in changed_paths
+            if path.endswith(".py")
+            and not cls._is_pytest_file(path)
             and (worktree_path / path).is_file()
         ]
         source_stems = {Path(path).stem for path in changed_sources}
         source_modules = {
-            module for path in changed_sources
+            module
+            for path in changed_sources
             if (module := cls._python_module_name(path)) is not None
         }
         import_index: dict[str, set[str]] = {}
@@ -8469,14 +9038,14 @@ class NativeOrchestrationCoordinator:
             test_path = Path(test)
             test_name = test_path.name
             mapped_by_name = any(
-                test_name in {f"test_{stem}.py", f"{stem}_test.py"}
-                for stem in source_stems
+                test_name in {f"test_{stem}.py", f"{stem}_test.py"} for stem in source_stems
             )
             mapped_by_path = any(
                 len(Path(module).parts) > 1
-                and test_path.parent.parts[-(len(Path(module).parts) - 1):]
+                and test_path.parent.parts[-(len(Path(module).parts) - 1) :]
                 == Path(module).parts[:-1]
-                and test_name in {
+                and test_name
+                in {
                     f"test_{Path(module).stem}.py",
                     f"{Path(module).stem}_test.py",
                 }
@@ -8589,7 +9158,8 @@ class NativeOrchestrationCoordinator:
                     (item for item in res.diagnostics if item.check_name == r.check_name), None
                 )
                 diagnostic_status = getattr(
-                    getattr(diagnostic, "diagnostic_status", None), "value",
+                    getattr(diagnostic, "diagnostic_status", None),
+                    "value",
                     getattr(diagnostic, "diagnostic_status", "UNKNOWN"),
                 )
                 evidence_lines.append(
@@ -8713,16 +9283,29 @@ class NativeOrchestrationCoordinator:
                 if plan.kind == CandidateTestStrategyKind.PYTHON_PYTEST:
                     normalized = evidence.lower()
                     has_execution = bool(
-                        re.search(r"\b\d+\s+(?:passed|failed|skipped|xfailed|xpassed)\b", normalized)
+                        re.search(
+                            r"\b\d+\s+(?:passed|failed|skipped|xfailed|xpassed)\b", normalized
+                        )
                         or re.search(r"collected\s+[1-9]\d*\s+items?", normalized)
                     )
                     if has_execution and "no tests ran" not in normalized:
-                        return True, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence
-                    return False, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence or "Tests produced no collection/execution evidence."
-                return True, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence
+                        return True, (
+                            migration_evidence + "\n---\n" + evidence
+                        ) if migration_evidence else evidence
+                    return (
+                        False,
+                        (migration_evidence + "\n---\n" + evidence)
+                        if migration_evidence
+                        else evidence or "Tests produced no collection/execution evidence.",
+                    )
+                return True, (
+                    migration_evidence + "\n---\n" + evidence
+                ) if migration_evidence else evidence
             if "no tests ran" in evidence.lower() or proc.returncode == 5:
                 return False, evidence
-            return False, (migration_evidence + "\n---\n" + evidence) if migration_evidence else evidence
+            return False, (
+                migration_evidence + "\n---\n" + evidence
+            ) if migration_evidence else evidence
         except OSError as exc:
             logger.warning(f"Automated test runner exception: {exc}")
             return False, (
@@ -8761,9 +9344,7 @@ class NativeOrchestrationCoordinator:
                 except (TypeError, ValueError):
                     max_attempts = 1
         excerpt = (
-            evidence[:1200] + "\n...\n" + evidence[-1200:]
-            if len(evidence) > 2500
-            else evidence
+            evidence[:1200] + "\n...\n" + evidence[-1200:] if len(evidence) > 2500 else evidence
         )
         if attempts > max_attempts:
             return self._escalate_apply_to_human(
@@ -8851,10 +9432,11 @@ class NativeOrchestrationCoordinator:
             " Use READY_TO_MERGE only when the native Verify result is positive and findings is empty."
         )
         if operator_response and operator_response.strip():
-            prompt += "\n\nAccepted operator response for the current gate (context only):\n" + operator_response.strip()
-        attempt_dir = worktree_path / ".minime" / "verify-attempts" / (
-            attempt_id or str(uuid4())
-        )
+            prompt += (
+                "\n\nAccepted operator response for the current gate (context only):\n"
+                + operator_response.strip()
+            )
+        attempt_dir = worktree_path / ".minime" / "verify-attempts" / (attempt_id or str(uuid4()))
         response_path = attempt_dir / "last-message.json"
         res = await self.agent_runner.run(
             worktree_path=worktree_path,
@@ -8904,7 +9486,8 @@ class NativeOrchestrationCoordinator:
             and handoff.status == "HUMAN_REQUIRED"
         ):
             return VerifyOutcome(
-                "HUMAN_REQUIRED", handoff.summary,
+                "HUMAN_REQUIRED",
+                handoff.summary,
                 human_question=handoff.summary,
                 human_options=tuple(handoff.pending),
                 human_question_es=getattr(handoff, "summary_es", None),
@@ -8969,10 +9552,7 @@ class NativeOrchestrationCoordinator:
                 ":(exclude,glob)frontend/dist/**",
                 ":(exclude,glob)**/*.map",
                 ":(exclude,glob)**/*.min.js",
-                *(
-                    f":(exclude,glob)**/{lockfile}"
-                    for lockfile in sorted(lockfiles)
-                ),
+                *(f":(exclude,glob)**/{lockfile}" for lockfile in sorted(lockfiles)),
             ]
             diff_result = await self._git_run(
                 worktree_path, ["diff", diff_range, "--", ".", *exclusions]
@@ -9022,12 +9602,21 @@ class NativeOrchestrationCoordinator:
                 continue
             pieces = [section]
             if size(section) > byte_budget:
-                hunk_starts = [match.start() for match in re.finditer(r"^@@ ", section, re.MULTILINE)]
+                hunk_starts = [
+                    match.start() for match in re.finditer(r"^@@ ", section, re.MULTILINE)
+                ]
                 if not hunk_starts:
-                    return [], f"A changed-file diff section exceeds the context budget: {section.splitlines()[0]}"
+                    return (
+                        [],
+                        f"A changed-file diff section exceeds the context budget: {section.splitlines()[0]}",
+                    )
                 header = section[: hunk_starts[0]]
                 hunks = [
-                    section[start : hunk_starts[index + 1] if index + 1 < len(hunk_starts) else len(section)]
+                    section[
+                        start : hunk_starts[index + 1]
+                        if index + 1 < len(hunk_starts)
+                        else len(section)
+                    ]
                     for index, start in enumerate(hunk_starts)
                 ]
                 pieces = []
@@ -9035,7 +9624,10 @@ class NativeOrchestrationCoordinator:
                 for hunk in hunks:
                     candidate = header + hunk_group + hunk
                     if size(header + hunk) > byte_budget:
-                        return [], f"A single diff hunk exceeds the context budget: {section.splitlines()[0]}"
+                        return (
+                            [],
+                            f"A single diff hunk exceeds the context budget: {section.splitlines()[0]}",
+                        )
                     if hunk_group and size(candidate) > byte_budget:
                         pieces.append(header + hunk_group)
                         hunk_group = hunk
@@ -9046,7 +9638,10 @@ class NativeOrchestrationCoordinator:
 
             for piece in pieces:
                 if size(piece) > byte_budget:
-                    return [], f"A changed-file diff section exceeds the context budget: {section.splitlines()[0]}"
+                    return (
+                        [],
+                        f"A changed-file diff section exceeds the context budget: {section.splitlines()[0]}",
+                    )
                 if current and size(current + piece) > byte_budget:
                     partitions.append(current)
                     current = piece
@@ -9055,20 +9650,30 @@ class NativeOrchestrationCoordinator:
 
         if current:
             partitions.append(current)
+
         def changed_hunks(value: str) -> list[str]:
             result: list[str] = []
             for file_section in re.split(r"(?=^diff --git )", value, flags=re.MULTILINE):
-                starts = [match.start() for match in re.finditer(r"^@@ ", file_section, re.MULTILINE)]
+                starts = [
+                    match.start() for match in re.finditer(r"^@@ ", file_section, re.MULTILINE)
+                ]
                 result.extend(
-                    file_section[start : starts[index + 1] if index + 1 < len(starts) else len(file_section)]
+                    file_section[
+                        start : starts[index + 1] if index + 1 < len(starts) else len(file_section)
+                    ]
                     for index, start in enumerate(starts)
                 )
             return result
 
         original_files = set(re.findall(r"^diff --git .+$", diff, re.MULTILINE))
         partition_files = set(re.findall(r"^diff --git .+$", "".join(partitions), re.MULTILINE))
-        if not original_files.issubset(partition_files) or changed_hunks("".join(partitions)) != changed_hunks(diff):
-            return [], "The reviewer diff could not be partitioned without losing changed-file evidence."
+        if not original_files.issubset(partition_files) or changed_hunks(
+            "".join(partitions)
+        ) != changed_hunks(diff):
+            return (
+                [],
+                "The reviewer diff could not be partitioned without losing changed-file evidence.",
+            )
         return partitions, None
 
     @classmethod
@@ -9096,7 +9701,9 @@ class NativeOrchestrationCoordinator:
         except (LookupError, ValueError):
             return None
         limit = getattr(model, "max_context_tokens", None)
-        return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else None
+        return (
+            limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else None
+        )
 
     async def _run_code_review(
         self,
@@ -9116,7 +9723,9 @@ class NativeOrchestrationCoordinator:
                 diff_range = f"{base_sha}..HEAD"
             else:
                 try:
-                    mb_res = await self._git_run(worktree_path, ["merge-base", "origin/main", "HEAD"])
+                    mb_res = await self._git_run(
+                        worktree_path, ["merge-base", "origin/main", "HEAD"]
+                    )
                     if mb_res.returncode == 0 and mb_res.stdout.strip():
                         diff_range = f"{mb_res.stdout.strip()}..HEAD"
                 except Exception:
@@ -9185,26 +9794,34 @@ class NativeOrchestrationCoordinator:
                 + len(re.findall(r"^@@ ", diff, re.MULTILINE)),
             )
             diff_byte_budget = effective_prompt_budget - len(
-                (prompt_prefix + prompt_suffix + partition_note(max_partition_count, max_partition_count)).encode("utf-8")
+                (
+                    prompt_prefix
+                    + prompt_suffix
+                    + partition_note(max_partition_count, max_partition_count)
+                ).encode("utf-8")
             )
             partitions, partition_error = self._partition_review_diff(diff, diff_byte_budget)
         if partition_error:
-            review_input.update({
-                "coverage_complete": False,
-                "partition_count": 0,
-                "coverage_error": partition_error,
-            })
-            return ReviewResult({
-                "reviewer_provider": provider,
-                "reviewer_model": model,
-                "candidate_sha": candidate_sha,
-                "review_input": review_input,
-                "recorded_at": utc_now().isoformat(),
-                "status": "coverage_incomplete",
-                "verdict": None,
-                "findings": [],
-                "error": partition_error,
-            })
+            review_input.update(
+                {
+                    "coverage_complete": False,
+                    "partition_count": 0,
+                    "coverage_error": partition_error,
+                }
+            )
+            return ReviewResult(
+                {
+                    "reviewer_provider": provider,
+                    "reviewer_model": model,
+                    "candidate_sha": candidate_sha,
+                    "review_input": review_input,
+                    "recorded_at": utc_now().isoformat(),
+                    "status": "coverage_incomplete",
+                    "verdict": None,
+                    "findings": [],
+                    "error": partition_error,
+                }
+            )
 
         review_input["partition_count"] = len(partitions)
         parsed_partitions = []
@@ -9221,34 +9838,38 @@ class NativeOrchestrationCoordinator:
             )
             if not self._execution_is_successful(res):
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
-                return ReviewResult({
-                    "reviewer_provider": provider,
-                    "reviewer_model": model,
-                    "candidate_sha": candidate_sha,
-                    "review_input": review_input,
-                    "recorded_at": utc_now().isoformat(),
-                    "status": "provider_error",
-                    "verdict": None,
-                    "findings": [],
-                    "error": self._review_failure_error(res),
-                })
+                return ReviewResult(
+                    {
+                        "reviewer_provider": provider,
+                        "reviewer_model": model,
+                        "candidate_sha": candidate_sha,
+                        "review_input": review_input,
+                        "recorded_at": utc_now().isoformat(),
+                        "status": "provider_error",
+                        "verdict": None,
+                        "findings": [],
+                        "error": self._review_failure_error(res),
+                    }
+                )
             try:
                 parsed_partitions.append(parse_review_verdict(res.response_output))
             except MalformedReviewOutputError as exc:
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
                 raw_text = res.response_output or ("\n".join(res.stdout) if res.stdout else "")
-                return ReviewResult({
-                    "reviewer_provider": provider,
-                    "reviewer_model": model,
-                    "candidate_sha": candidate_sha,
-                    "review_input": review_input,
-                    "recorded_at": utc_now().isoformat(),
-                    "status": "invalid_response",
-                    "verdict": None,
-                    "findings": [],
-                    "error": str(exc),
-                    "raw_diagnostic": raw_text[:500],
-                })
+                return ReviewResult(
+                    {
+                        "reviewer_provider": provider,
+                        "reviewer_model": model,
+                        "candidate_sha": candidate_sha,
+                        "review_input": review_input,
+                        "recorded_at": utc_now().isoformat(),
+                        "status": "invalid_response",
+                        "verdict": None,
+                        "findings": [],
+                        "error": str(exc),
+                        "raw_diagnostic": raw_text[:500],
+                    }
+                )
 
         base_record = {
             "reviewer_provider": provider,
@@ -9269,24 +9890,30 @@ class NativeOrchestrationCoordinator:
         findings_data = list(unique_findings.values())
         review_input["coverage_complete"] = True
         review_input["completed_partitions"] = len(parsed_partitions)
-        summary = "Revisión completa." if len(parsed_partitions) == 1 else (
-            f"Revisión completa en {len(parsed_partitions)} partes del mismo candidato."
+        summary = (
+            "Revisión completa."
+            if len(parsed_partitions) == 1
+            else (f"Revisión completa en {len(parsed_partitions)} partes del mismo candidato.")
         )
         if findings_data:
-            return ReviewResult({
+            return ReviewResult(
+                {
+                    **base_record,
+                    "status": "changes_required",
+                    "verdict": "CHANGES_REQUIRED",
+                    "findings": findings_data,
+                    "summary": summary,
+                }
+            )
+        return ReviewResult(
+            {
                 **base_record,
-                "status": "changes_required",
-                "verdict": "CHANGES_REQUIRED",
-                "findings": findings_data,
+                "status": "approved",
+                "verdict": "READY_TO_MERGE",
+                "findings": [],
                 "summary": summary,
-            })
-        return ReviewResult({
-            **base_record,
-            "status": "approved",
-            "verdict": "READY_TO_MERGE",
-            "findings": [],
-            "summary": summary,
-        })
+            }
+        )
 
     @staticmethod
     def _doc_archive_reset_requires_sync_replay(
@@ -9368,7 +9995,10 @@ class NativeOrchestrationCoordinator:
             if uow is None or run is None:
                 raise RuntimeError("Durable stage invocation context is required for DOC_CLOSING")
             invocation = await self._begin_stage_invocation(
-                uow, run, doc_path, operation.upper(),
+                uow,
+                run,
+                doc_path,
+                operation.upper(),
                 allow_human_resume=bool(operator_response),
                 operator_action_id=operator_action_id,
                 allow_doc_sync_replay=allow_doc_sync_replay,
@@ -9383,7 +10013,8 @@ class NativeOrchestrationCoordinator:
                 )
             try:
                 result = await self._run_claimed(
-                    uow, invocation.claim,
+                    uow,
+                    invocation.claim,
                     lambda: self.agent_runner.run(
                         worktree_path=doc_path,
                         prompt_context=dispatch_prompt,
@@ -9395,11 +10026,10 @@ class NativeOrchestrationCoordinator:
                     ),
                 )
                 handoff = getattr(result, "workflow_handoff", None)
-                if (
-                    handoff is not None
-                    and handoff.status == "HUMAN_REQUIRED"
-                ):
-                    question = str(handoff.summary or "El workflow nativo requiere una decisión humana.")
+                if handoff is not None and handoff.status == "HUMAN_REQUIRED":
+                    question = str(
+                        handoff.summary or "El workflow nativo requiere una decisión humana."
+                    )
                     options = tuple(handoff.pending or ())
                     question_es = str(
                         getattr(handoff, "summary_es", None)
@@ -9407,7 +10037,10 @@ class NativeOrchestrationCoordinator:
                     )
                     options_es = tuple(getattr(handoff, "pending_es", ()) or ())
                     await self._finish_stage_invocation(
-                        uow, run, invocation, "HUMAN_REQUIRED",
+                        uow,
+                        run,
+                        invocation,
+                        "HUMAN_REQUIRED",
                         {
                             "operation": operation,
                             "question": question,
@@ -9425,11 +10058,16 @@ class NativeOrchestrationCoordinator:
                     effect_verified = bool(await postcondition())
                 status = "COMPLETE" if success and effect_verified else "FAILED"
                 await self._finish_stage_invocation(
-                    uow, run, invocation, status,
-                    {"exit_code": getattr(result, "exit_code", None),
-                     "timed_out": getattr(result, "timed_out", None),
-                     "final_response_status": getattr(result, "final_response_status", None),
-                     "effect_verified": effect_verified},
+                    uow,
+                    run,
+                    invocation,
+                    status,
+                    {
+                        "exit_code": getattr(result, "exit_code", None),
+                        "timed_out": getattr(result, "timed_out", None),
+                        "final_response_status": getattr(result, "final_response_status", None),
+                        "effect_verified": effect_verified,
+                    },
                 )
                 return result if status == "COMPLETE" else None
             except Exception:
@@ -9440,7 +10078,8 @@ class NativeOrchestrationCoordinator:
 
         gate = (run.stop_details or {}).get("human_payload") if run else None
         archive_resume = (
-            isinstance(gate, dict) and gate.get("gate") == "doc_closing_archive"
+            isinstance(gate, dict)
+            and gate.get("gate") == "doc_closing_archive"
             and bool(operator_response)
         )
         sync_already_completed = False
@@ -9453,7 +10092,8 @@ class NativeOrchestrationCoordinator:
                     str((event.evidence_references or {}).get("attempt_id"))
                     for event in prior_events
                     if event.event_type == "STAGE_INVOCATION_STARTED"
-                    and (event.evidence_references or {}).get("operator_action_id") == operator_action_id
+                    and (event.evidence_references or {}).get("operator_action_id")
+                    == operator_action_id
                     and str((event.evidence_references or {}).get("claim_key") or "").startswith(
                         f"stage-invocation:{run.run_id}:SYNC:"
                     )
@@ -9461,16 +10101,15 @@ class NativeOrchestrationCoordinator:
                 sync_already_completed = any(
                     event.event_type == "STAGE_INVOCATION_COMPLETED"
                     and str((event.evidence_references or {}).get("attempt_id")) in sync_starts
-                    and (event.evidence_references or {}).get("result", {}).get("effect_verified") is True
+                    and (event.evidence_references or {}).get("result", {}).get("effect_verified")
+                    is True
                     for event in prior_events
                 )
             sync_replay_required = self._doc_archive_reset_requires_sync_replay(
                 prior_events, run.run_id, doc_path
             )
         if sync_replay_required or (not archive_resume and not sync_already_completed):
-            expected_main_specs = self._doc_closing_expected_main_specs(
-                doc_path, change_name
-            )
+            expected_main_specs = self._doc_closing_expected_main_specs(doc_path, change_name)
             sync_paths_before = await self._doc_closing_changed_spec_paths(doc_path)
 
             async def sync_effect_observed() -> bool:
@@ -9481,7 +10120,8 @@ class NativeOrchestrationCoordinator:
                 )
 
             sync_result = await dispatch(
-                "sync", sync_wf,
+                "sync",
+                sync_wf,
                 (
                     f"Execute ONLY the official OpenSpec Sync workflow for '{change_name}'.\n"
                     f"Dispatch: {sync_wf.dispatch_command}\n"
@@ -9502,14 +10142,18 @@ class NativeOrchestrationCoordinator:
             "Return evidence of the resulting archive."
         )
         if operator_response and operator_response.strip():
-            archive_prompt += "\n\nAccepted operator response for the current gate (context only):\n" + operator_response.strip()
+            archive_prompt += (
+                "\n\nAccepted operator response for the current gate (context only):\n"
+                + operator_response.strip()
+            )
 
         async def archive_effect_observed() -> bool:
             state, _detail = self._observe_doc_closing_change(doc_path, change_name)
             return state == "archived_complete"
 
         archive_result = await dispatch(
-            "archive", archive_wf,
+            "archive",
+            archive_wf,
             archive_prompt,
             postcondition=archive_effect_observed,
         )
@@ -9535,11 +10179,7 @@ class NativeOrchestrationCoordinator:
             doc_path,
             ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "openspec/specs/"],
         )
-        return {
-            Path(entry[3:])
-            for entry in result.stdout.split("\0")
-            if len(entry) >= 4
-        }
+        return {Path(entry[3:]) for entry in result.stdout.split("\0") if len(entry) >= 4}
 
     async def _ensure_doc_closing_sync_archive(
         self,
@@ -9569,48 +10209,49 @@ class NativeOrchestrationCoordinator:
             return False, f"Documentation Change state is {state}: {detail}."
         try:
             completed = await self._run_sync_and_archive(
-                doc_path, provider, change_name, project_id=project_id, uow=uow, run=run,
+                doc_path,
+                provider,
+                change_name,
+                project_id=project_id,
+                uow=uow,
+                run=run,
                 operator_response=operator_response,
                 operator_action_id=operator_action_id,
             )
         except NativeStageHumanRequired as handoff:
             if uow is not None and run is not None:
                 self._record_current_human_gate(
-                    uow, run, gate=f"doc_closing_{handoff.operation}",
-                    question=handoff.question, options=handoff.options,
-                    question_es=handoff.question_es, options_es=handoff.options_es,
+                    uow,
+                    run,
+                    gate=f"doc_closing_{handoff.operation}",
+                    question=handoff.question,
+                    options=handoff.options,
+                    question_es=handoff.question_es,
+                    options_es=handoff.options_es,
                 )
             return False, handoff.question
         if not completed:
             return False, "Native Sync or Archive failed."
-        verified_state, verified_detail = self._observe_doc_closing_change(
-            doc_path, change_name
-        )
+        verified_state, verified_detail = self._observe_doc_closing_change(doc_path, change_name)
         if verified_state != "archived_complete":
             return False, f"Native archive result is {verified_state}: {verified_detail}."
         try:
             await self._commit_doc_closing_openspec_changes(doc_path, change_name)
         except GitOperationError as exc:
             return False, f"Unable to commit verified OpenSpec archive state: {exc}."
-        verified_state, verified_detail = self._observe_doc_closing_change(
-            doc_path, change_name
-        )
+        verified_state, verified_detail = self._observe_doc_closing_change(doc_path, change_name)
         if verified_state != "archived_complete":
             return False, f"OpenSpec archive changed during commit: {verified_detail}."
         return True, None
 
-    async def _commit_doc_closing_openspec_changes(
-        self, doc_path: Path, change_name: str
-    ) -> str:
+    async def _commit_doc_closing_openspec_changes(self, doc_path: Path, change_name: str) -> str:
         """Commit only verified OpenSpec changes before a documentation PR."""
         pending_result = await self._git_run(
             doc_path,
             ["status", "--porcelain", "--untracked-files=all", "--", "openspec/"],
         )
         if pending_result.stdout.strip():
-            staged_result = await self._git_run(
-                doc_path, ["diff", "--cached", "--name-only", "-z"]
-            )
+            staged_result = await self._git_run(doc_path, ["diff", "--cached", "--name-only", "-z"])
             staged_paths = [path for path in staged_result.stdout.split("\0") if path]
             unrelated_staged = [path for path in staged_paths if not path.startswith("openspec/")]
             if unrelated_staged:
@@ -9625,9 +10266,7 @@ class NativeOrchestrationCoordinator:
                 )
 
             await self._git_run(doc_path, ["add", "-A", "--", "openspec/"])
-            staged_result = await self._git_run(
-                doc_path, ["diff", "--cached", "--name-only", "-z"]
-            )
+            staged_result = await self._git_run(doc_path, ["diff", "--cached", "--name-only", "-z"])
             staged_paths = [path for path in staged_result.stdout.split("\0") if path]
             unrelated_staged = [path for path in staged_paths if not path.startswith("openspec/")]
             if unrelated_staged:
@@ -9670,8 +10309,7 @@ class NativeOrchestrationCoordinator:
         return [
             entry
             for entry in archive_root.iterdir()
-            if entry.is_dir()
-            and (entry.name == change_name or dated_name.fullmatch(entry.name))
+            if entry.is_dir() and (entry.name == change_name or dated_name.fullmatch(entry.name))
         ]
 
     @classmethod
@@ -9704,7 +10342,10 @@ class NativeOrchestrationCoordinator:
         required = ("proposal.md", "design.md", "tasks.md")
         missing = [name for name in required if not (archived_change / name).is_file()]
         if missing:
-            return "incomplete", f"archived Change is missing required artifacts: {', '.join(missing)}"
+            return (
+                "incomplete",
+                f"archived Change is missing required artifacts: {', '.join(missing)}",
+            )
 
         delta_root = archived_change / "specs"
         if not delta_root.is_dir() or delta_root.is_symlink():
@@ -9722,9 +10363,15 @@ class NativeOrchestrationCoordinator:
             relative_spec = delta_spec.relative_to(delta_root)
             main_spec = main_specs_root / relative_spec
             if main_spec.is_symlink() or not main_spec.is_file():
-                return "incomplete", f"corresponding main spec is missing: {relative_spec.as_posix()}"
+                return (
+                    "incomplete",
+                    f"corresponding main spec is missing: {relative_spec.as_posix()}",
+                )
             if not main_spec.resolve().is_relative_to(main_specs_root.resolve()):
-                return "incomplete", f"corresponding main spec escapes specs/: {relative_spec.as_posix()}"
+                return (
+                    "incomplete",
+                    f"corresponding main spec escapes specs/: {relative_spec.as_posix()}",
+                )
 
         return "archived_complete", "archived Change and corresponding main specs are present"
 
@@ -9763,30 +10410,43 @@ class NativeOrchestrationCoordinator:
             worktree_path, ["diff", "--cached", "--name-only", "-z"]
         )
         if staged_before.stdout.strip("\0"):
-            raise GitOperationError(GitCommandResult(
-                ("diff", "--cached", "--name-only"), 1, staged_before.stdout,
-                "Refusing to commit a candidate with paths staged before the coordinator boundary.",
-            ))
+            raise GitOperationError(
+                GitCommandResult(
+                    ("diff", "--cached", "--name-only"),
+                    1,
+                    staged_before.stdout,
+                    "Refusing to commit a candidate with paths staged before the coordinator boundary.",
+                )
+            )
         tracked = await self._git_run(worktree_path, ["diff", "--name-only", "-z"])
         untracked = await self._git_run(
             worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
         )
-        paths = sorted({
-            path for path in (*tracked.stdout.split("\0"), *untracked.stdout.split("\0"))
-            if path and not path.endswith((".pyc",))
-            and "__pycache__/" not in path
-        })
+        paths = sorted(
+            {
+                path
+                for path in (*tracked.stdout.split("\0"), *untracked.stdout.split("\0"))
+                if path and not path.endswith((".pyc",)) and "__pycache__/" not in path
+            }
+        )
         unsafe_paths = [
-            path for path in paths
-            if Path(path).name.lower() in {".env", ".env.local", "credentials.json", "service-account.json"}
-            or Path(path).suffix.lower() in {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".dump"}
+            path
+            for path in paths
+            if Path(path).name.lower()
+            in {".env", ".env.local", "credentials.json", "service-account.json"}
+            or Path(path).suffix.lower()
+            in {".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".dump"}
         ]
         if unsafe_paths:
-            raise GitOperationError(GitCommandResult(
-                ("git", "add"), 1, "",
-                "Refusing candidate commit because sensitive or local-state paths changed: "
-                + ", ".join(unsafe_paths),
-            ))
+            raise GitOperationError(
+                GitCommandResult(
+                    ("git", "add"),
+                    1,
+                    "",
+                    "Refusing candidate commit because sensitive or local-state paths changed: "
+                    + ", ".join(unsafe_paths),
+                )
+            )
         if not paths:
             return
         await self._git_run(worktree_path, ["add", "-A", "--", *paths])
@@ -9801,10 +10461,14 @@ class NativeOrchestrationCoordinator:
             worktree_path, ["status", "--porcelain", "--untracked-files=all"]
         )
         if remaining.stdout.strip():
-            raise GitOperationError(GitCommandResult(
-                ("status", "--porcelain"), 1, remaining.stdout,
-                "Candidate commit did not leave a clean worktree.",
-            ))
+            raise GitOperationError(
+                GitCommandResult(
+                    ("status", "--porcelain"),
+                    1,
+                    remaining.stdout,
+                    "Candidate commit did not leave a clean worktree.",
+                )
+            )
 
     async def _get_git_head_sha(self, worktree_path: Path) -> str:
         result = await self._git_run(worktree_path, ["rev-parse", "HEAD"])
