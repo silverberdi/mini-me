@@ -62,13 +62,13 @@ def test_structured_spanish_fields_are_bounded_and_redacted(in_memory_uow):
     )
 
     assert payload["summary_es"]
-    assert payload["pending_items"] == ["Missing test evidence; secret [REDACTED_KEY]"]
+    assert payload["pending_items"][0]["description"] == "Missing test evidence; secret [REDACTED_KEY]"
     assert "sk-12345678901234567890" not in repr(payload)
     assert "Bearer abcdefghijklmnop" not in repr(payload)
     assert run.stop_details["human_payload"] == payload
 
 
-def test_structured_fields_are_not_added_to_ambiguous_or_legacy_gates(in_memory_uow):
+def test_legacy_explore_gate_uses_shared_presentation_projection(in_memory_uow):
     run = _run(OrchestrationStage.EXPLORING)
     coordinator = _coordinator(in_memory_uow)
     in_memory_uow.orchestration_runs.save(run)
@@ -80,7 +80,8 @@ def test_structured_fields_are_not_added_to_ambiguous_or_legacy_gates(in_memory_
         options=["Keep"],
     )
 
-    assert "summary_es" not in payload
+    assert payload["summary_es"]
+    assert payload["option_explanations"][0]["action"]
     assert payload["question"] == "Legacy question; keep the original response"
     assert payload["options"] == ["Keep"]
 
@@ -485,7 +486,7 @@ def test_every_gate_projection_includes_description_evidence_diff_and_option_con
     assert payload["diff"]["status"] == (
         "UNAVAILABLE" if gate == "proposal_review_escalation" else "NOT_APPLICABLE"
     )
-    assert payload["option_explanations"][0]["action"] == "Continue"
+    assert payload["option_explanations"][0]["action"] == "Continuar el workflow"
     assert payload["option_explanations"][0]["consequence"]
     assert payload["options"] == options
     assert payload["options"][0]["response_text"] == "CONTINUE"
@@ -500,7 +501,7 @@ def test_every_gate_projection_includes_description_evidence_diff_and_option_con
         ("proposal_correction_failed", "Correct findings", "workflow nativo OpenSpec Update"),
         ("proposal_correction_no_change", "Correct findings", "workflow nativo OpenSpec Update"),
         ("apply_escalation", "Continue", "validaciones y límites de Apply"),
-        ("physical_validation", "Mark done", "solo se satisface con evidencia observada"),
+        ("physical_validation", "Mark done", "evidencia observada satisface la tarea"),
         ("apply_gate_update", "Conservar el candidato detenido", "no inicia Update ni Apply"),
         ("code_review_escalation", "Correct and review", "revisión independiente del código"),
         ("doc_closing_sync", "Continue Sync", "workflow nativo OpenSpec Sync"),
@@ -510,11 +511,11 @@ def test_every_gate_projection_includes_description_evidence_diff_and_option_con
 def test_gate_option_explanations_describe_stage_specific_consequences(
     gate, option, expected_consequence
 ):
-    projected = NativeOrchestrationCoordinator._human_gate_option_explanations(
-        gate, [option], {}
-    )
+    from minime.services.human_gate_projection import project_human_gate
 
-    assert projected[0]["action"] == option
+    projected = project_human_gate({"gate": gate, "options": [option]})["option_explanations"]
+
+    assert projected[0]["action"]
     assert expected_consequence in projected[0]["consequence"]
 
 

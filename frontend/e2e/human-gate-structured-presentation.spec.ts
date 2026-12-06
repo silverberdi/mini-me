@@ -30,8 +30,35 @@ test('structured Human Gate keeps audit collapsed and submits the authoritative 
   await expect(page.getByText('Pendientes y advertencias')).toBeVisible();
   await expect(page.getByText('Confirmar la validación del candidato antes de continuar')).toBeVisible();
   await expect(page.getByText(/Fuente: tasks\.md#2\.1/)).toBeVisible();
+  await expect(page.getByTestId('human-gate-recommendation')).toContainText('Revisar la evidencia y continuar solo si el candidato cumple la validación.');
+  await expect(page.locator('textarea#clarificationInput')).toHaveValue('');
   await expect(page.getByText('Etapa Actual', { exact: true })).toBeVisible();
   await expect(page.getByText('PROPOSING').first()).toBeVisible();
+
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.getByTestId('copy-human-gate').click();
+  await expect(page.getByTestId('human-gate-clipboard-feedback')).toContainText('Gate copiado al portapapeles.');
+  const copiedGate = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copiedGate).toContain('Proyecto: e2e-human-gate-project');
+  expect(copiedGate).toContain('Run: e2e-human-gate-run');
+  expect(copiedGate).toContain('Change: structured-human-gate-e2e');
+  expect(copiedGate).toContain('Etapa: PROPOSING');
+  expect(copiedGate).toContain('Elige cómo continuar con el candidato.');
+  expect(copiedGate).toContain('Confirmar la validación del candidato antes de continuar');
+  expect(copiedGate).toContain('CONTINUE_CANDIDATE');
+  expect(copiedGate).toContain('Reintenta la validación del candidato.');
+  expect(copiedGate).toContain('Revisar la evidencia y continuar solo si el candidato cumple la validación.');
+  await expect(page.locator('textarea#clarificationInput')).toHaveValue('');
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => { throw new Error('clipboard denied'); } },
+    });
+  });
+  await page.getByTestId('copy-human-gate').click();
+  await expect(page.getByTestId('human-gate-clipboard-feedback')).toContainText('No se pudo copiar el gate.');
+  await expect(page.locator('textarea#clarificationInput')).toHaveValue('');
 
   const audit = page.getByTestId('human-gate-audit');
   await expect(audit).toBeVisible();

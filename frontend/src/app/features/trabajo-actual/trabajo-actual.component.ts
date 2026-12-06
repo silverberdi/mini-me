@@ -10,7 +10,7 @@ import {
   getStagePanelClass,
   PIPELINE_STAGES,
 } from '../../shared/pipeline-stage-presentation';
-import { normalizeHumanGatePayload, HumanGateDisplayOption, HumanGateDisplayItem } from './human-gate-presentation';
+import { formatHumanGateForClipboard, normalizeHumanGatePayload, HumanGateDisplayOption, HumanGateDisplayItem } from './human-gate-presentation';
 
 interface RunWatchdogData {
   run_id: string;
@@ -176,7 +176,13 @@ interface RunWatchdogData {
               ⚠️
             </div>
             <div>
-              <h3 class="text-base font-bold text-white">Atención Humana Requerida (HUMAN_REQUIRED)</h3>
+              <div class="flex items-start justify-between gap-3 w-full">
+                <h3 class="text-base font-bold text-white">Atención Humana Requerida (HUMAN_REQUIRED)</h3>
+                <button type="button" data-testid="copy-human-gate" (click)="copyHumanGate()"
+                        class="shrink-0 rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800">
+                  Copiar gate
+                </button>
+              </div>
               <p class="text-xs text-slate-300 mt-1">
                 El workflow se encuentra detenido a la espera de una aclaración o decisión explícita del operador para continuar.
               </p>
@@ -185,11 +191,23 @@ interface RunWatchdogData {
 
           <div class="p-4 rounded-xl bg-slate-900/90 border border-amber-500/30 space-y-2" data-testid="human-gate-summary">
             <span class="text-xs font-semibold uppercase tracking-wider text-amber-400 font-mono">Resumen para decidir:</span>
-            <p class="text-sm text-slate-100 font-medium whitespace-pre-wrap">{{ humanGatePresentation().summary || humanGateExplanationEs() || humanGateQuestion() }}</p>
+            <p class="text-sm text-slate-100 font-medium whitespace-pre-wrap">{{ humanGatePresentation().summary }}</p>
             <p class="text-xs text-slate-300 whitespace-pre-wrap"><strong>Contexto:</strong> {{ humanGateStageContext() }} {{ humanGateCandidateContext() }}</p>
             <p *ngIf="humanGateOriginalQuestion()" class="text-xs text-slate-400 whitespace-pre-wrap">
               <strong>Pregunta original del workflow:</strong> {{ humanGateOriginalQuestion() }}
             </p>
+          </div>
+
+          <div *ngIf="humanGatePresentation().recommendation" class="p-4 rounded-xl bg-sky-500/10 border border-sky-500/30 space-y-1" data-testid="human-gate-recommendation">
+            <span class="text-xs font-semibold uppercase tracking-wider text-sky-300">Recomendación informativa</span>
+            <p class="text-sm text-slate-100 whitespace-pre-wrap">{{ humanGatePresentation().recommendation }}</p>
+            <p class="text-xs text-slate-400">No responde el gate ni autoriza una acción; envía tu respuesta explícita para continuar.</p>
+          </div>
+
+          <div *ngIf="clipboardMessage()" role="status" aria-live="polite" data-testid="human-gate-clipboard-feedback"
+               class="rounded-lg border p-3 text-sm"
+               [ngClass]="clipboardSuccess() ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-rose-500/30 bg-rose-500/10 text-rose-200'">
+            {{ clipboardMessage() }}
           </div>
 
           <section *ngIf="humanGatePendingItems().length" class="space-y-2" aria-label="Pendientes del gate">
@@ -244,6 +262,7 @@ interface RunWatchdogData {
                   <strong>Valor original:</strong> {{ opt.original }}
                 </div>
                 <div *ngIf="opt.source === 'system_generated'" class="text-[10px] uppercase tracking-wide text-sky-300 mt-1">Sugerencia del sistema</div>
+                <div *ngIf="opt.source === 'native'" class="text-[10px] uppercase tracking-wide text-slate-500 mt-1">Opción nativa del workflow</div>
               </button>
             </div>
           </section>
@@ -475,6 +494,8 @@ export class TrabajoActualComponent {
   public refresh = inject(RefreshService);
 
   readonly operatorResponse = signal<string>('');
+  readonly clipboardMessage = signal<string | null>(null);
+  readonly clipboardSuccess = signal<boolean>(false);
   readonly isSubmitting = signal<boolean>(false);
   readonly submissionMessage = signal<string | null>(null);
   readonly submissionSuccess = signal<boolean>(false);
@@ -496,6 +517,7 @@ export class TrabajoActualComponent {
   readonly watchdogData = signal<RunWatchdogData | null>(null);
   readonly watchdogRequestState = signal<'idle' | 'running' | 'accepted' | 'completed' | 'error'>('idle');
   readonly watchdogRequestMessage = signal<string | null>(null);
+  private clipboardFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogFetchKey = '';
 
   readonly pipelineStages = PIPELINE_STAGES;
@@ -880,15 +902,29 @@ export class TrabajoActualComponent {
     }
   }
 
-  humanGateQuestion(): string {
-    const run = this.targetRun();
-    if (!run) return '';
-    const payload = run.stop_details?.['human_payload'];
-    return payload?.question_es || 'La pregunta del workflow aún no tiene una presentación en español.';
-  }
-
   humanGatePresentation(): ReturnType<typeof normalizeHumanGatePayload> {
     return normalizeHumanGatePayload(this.targetRun()?.stop_details?.['human_payload']);
+  }
+
+  async copyHumanGate(): Promise<void> {
+    const run = this.targetRun();
+    if (!run) return;
+    const payload = run.stop_details?.['human_payload'];
+    try {
+      const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
+      if (!clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await clipboard.writeText(formatHumanGateForClipboard(run, payload));
+      this.showClipboardFeedback('Gate copiado al portapapeles.', true);
+    } catch {
+      this.showClipboardFeedback('No se pudo copiar el gate. Revisa el permiso del navegador e inténtalo de nuevo.', false);
+    }
+  }
+
+  private showClipboardFeedback(message: string, success: boolean): void {
+    if (this.clipboardFeedbackTimer) clearTimeout(this.clipboardFeedbackTimer);
+    this.clipboardSuccess.set(success);
+    this.clipboardMessage.set(message);
+    this.clipboardFeedbackTimer = setTimeout(() => this.clipboardMessage.set(null), 4000);
   }
 
   humanGatePendingItems(): HumanGateDisplayItem[] {
@@ -909,42 +945,17 @@ export class TrabajoActualComponent {
     if (!run) return '';
     const payload = run.stop_details?.['human_payload'];
     const original = payload?.question || payload?.prompt || '';
-    return original && original !== this.humanGateQuestion() ? original : '';
+    return original && original !== payload?.question_es ? original : '';
   }
 
   humanGateStageContext(): string {
     const value = this.targetRun()?.stop_details?.['human_payload']?.stage_context_es;
-    return typeof value === 'string' && value.trim() ? value : `Etapa afectada: ${this.targetRun()?.stage || 'no disponible'}.`;
+    return typeof value === 'string' ? value : '';
   }
 
   humanGateCandidateContext(): string {
     const value = this.targetRun()?.stop_details?.['human_payload']?.candidate_context_es;
-    return typeof value === 'string' && value.trim() ? value : 'La identidad del candidato no está disponible en el contexto durable.';
-  }
-
-  humanGateOptions(): any[] {
-    const run = this.targetRun();
-    if (!run) return [];
-    const payload = run.stop_details?.['human_payload'];
-    return Array.isArray(payload?.options) ? payload.options : [];
-  }
-
-  humanGateOptionLabel(option: any, index: number): string {
-    const run = this.targetRun();
-    const payload = run?.stop_details?.['human_payload'];
-    const translated = payload?.options_es?.[index] || option?.label_es;
-    return typeof translated === 'string' && translated.trim()
-      ? translated
-      : 'Esta opción todavía no tiene una presentación en español.';
-  }
-
-  humanGateOptionOriginalLabel(option: any, index: number): string {
-    const run = this.targetRun();
-    const payload = run?.stop_details?.['human_payload'];
-    const original = typeof option === 'string'
-      ? option
-      : option?.label || option?.id || option?.response_text || '';
-    return original && original !== this.humanGateOptionLabel(option, index) ? original : '';
+    return typeof value === 'string' ? value : '';
   }
 
   selectHumanGateOption(option: any): void {
@@ -991,41 +1002,11 @@ export class TrabajoActualComponent {
       : `No se pudo observar el diff textual. Evidencia disponible:\n${summary}`;
   }
 
-  humanGateOptionExplanation(option: any, index: number): string {
-    const explanations = this.targetRun()?.stop_details?.['human_payload']?.option_explanations;
-    const value = Array.isArray(explanations)
-      ? explanations[index]
-      : explanations && typeof explanations === 'object'
-        ? explanations[option?.id || option?.response_text || index]
-        : undefined;
-    if (typeof value === 'string') return value;
-    if (value && typeof value === 'object') {
-      return [value.explanation, value.consequence, value.description]
-        .find(item => typeof item === 'string' && item.trim()) || '';
-    }
-    return '';
-  }
-
   humanGateReviewerSummary(): string {
     const run = this.targetRun();
     if (!run) return '';
     const payload = run.stop_details?.['human_payload'];
     return typeof payload?.reviewer_summary === 'string' ? payload.reviewer_summary : '';
-  }
-
-  humanGateOptionsSource(): string {
-    const run = this.targetRun();
-    if (!run) return '';
-    const payload = run.stop_details?.['human_payload'];
-    return typeof payload?.options_source === 'string' ? payload.options_source : '';
-  }
-
-  humanGateExplanationEs(): string {
-    const run = this.targetRun();
-    if (!run) return '';
-    const payload = run.stop_details?.['human_payload'];
-    const expl = payload?.explanation_es || payload?.explanation || run.stop_details?.['explanation_es'];
-    return typeof expl === 'string' ? expl : '';
   }
 
   humanGateAttempts(): number | null {
