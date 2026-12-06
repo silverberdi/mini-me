@@ -785,31 +785,6 @@ class NativeOrchestrationCoordinator:
         if commit and hasattr(uow, "commit"):
             uow.commit()
 
-    def _record_pr1_acknowledgement_gate(
-        self,
-        uow: Any,
-        run: OrchestrationRun,
-        *,
-        issue_number: int,
-        issue_title: str,
-        pr_number: int,
-    ) -> dict[str, Any]:
-        question = "Por favor confirme con «Estoy enterado» para proceder a la fusión remota."
-        return self._record_current_human_gate(
-            uow,
-            run,
-            gate="pr1_merge_acknowledgement",
-            question=question,
-            options=["Estoy enterado"],
-            question_es=question,
-            options_es=["Estoy enterado"],
-            payload={
-                "action": "operator_ack",
-                "summary_es": f"Cambio de alta complejidad para el Issue #{issue_number}: {issue_title}. PR #{pr_number} listo para fusión.",
-                "prompt": question,
-            },
-        )
-
     async def _stage_candidate_identity(
         self, run: OrchestrationRun, worktree_path: Path, stage: str
     ) -> dict[str, Any]:
@@ -5477,46 +5452,8 @@ class NativeOrchestrationCoordinator:
                     worktree_path
                 )
 
-        # Differentiated Merge Policy for PR1
+        # Merge PR1 automatically after approved verification and independent review (Contrato 2.1 §4).
         if active_run.current_stage == OrchestrationStage.PR1_PENDING:
-            complexity = (active_run.stop_details or {}).get("complexity", "moderate")
-            current_gate = get_active_human_payload(active_run)
-            if complexity == "high":
-                if (
-                    isinstance(current_gate, dict)
-                    and current_gate.get("gate") == "pr1_merge_acknowledgement"
-                ):
-                    if not accepted_response and not operator_ack:
-                        return OrchestrationCoordinationResult(
-                            status="HUMAN_REQUIRED",
-                            run_id=active_run.run_id,
-                            current_stage=OrchestrationStage.PR1_PENDING,
-                            pr1_url=pr1_url,
-                            message=str(
-                                current_gate.get("question")
-                                or "PR1 merge acknowledgement is required."
-                            ),
-                            human_payload=self._safe_human_payload(current_gate),
-                        )
-                    self._clear_current_human_gate(
-                        uow, active_run, response_text=operator_clarification or operator_ack
-                    )
-                else:
-                    payload = self._record_pr1_acknowledgement_gate(
-                        uow,
-                        active_run,
-                        issue_number=issue_number,
-                        issue_title=issue_title,
-                        pr_number=pr1_number,
-                    )
-                    return OrchestrationCoordinationResult(
-                        status="HUMAN_REQUIRED",
-                        run_id=active_run.run_id,
-                        current_stage=OrchestrationStage.PR1_PENDING,
-                        pr1_url=pr1_url,
-                        message=payload["question"],
-                        human_payload=payload,
-                    )
             ci_wait = await self._required_project_ci_before_merge(
                 uow,
                 active_run,
