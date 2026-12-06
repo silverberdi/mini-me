@@ -55,7 +55,7 @@ Las regresiones unitarias se añadirán a `tests/test_watchdog_service.py` y `te
 
 1. Implementar la ruta de invocación y la observación usando eventos, modelos, repositorios y comprobaciones existentes; no requiere migración de esquema.
 2. Ejecutar las pruebas enfocadas y la integración pertinente, verificando invocación, resultado y efectos sobre el Run/diagnóstico.
-3. Verificar el fix en el candidato y confirmar el cierre en Mejora Continua mediante el repositorio existente, en la PostgreSQL autoritativa del servidor, actualizando ambos IDs a `converted` y releyéndolos en una sesión independiente.
+3. Verificar el fix en el candidato mediante las pruebas enfocadas (`tests/test_watchdog_service.py`, `tests/test_watchdog_auto_recovery.py`); el cierre operativo de Mejora Continua en la BD productiva es una acción operativa fuera del sandbox read-only de Verify.
 4. Si la verificación falla, conservar el candidato y no cambiar esos registros; rollback consiste en revertir el commit del Change, sin deshacer migraciones porque no se crea ninguna.
 
 ## Removal Ledger
