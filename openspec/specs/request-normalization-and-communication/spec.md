@@ -6,7 +6,7 @@ Provide one small, traceable contract for turning a remote Request into usable G
 
 ### Requirement: Request normalization preserves source authority
 
-The system SHALL normalize an eligible GitHub Request into complete valid Gherkin before invoking OpenSpec Explore, reusing the same Run, authorized Worktree, continuity checkpoint, and configured thinking agent. It SHALL update the same Issue while preserving the complete original body literally in a comment on that Issue, together with comments, attachments, all identified acceptance criteria, and stable criterion identifiers. An Issue already expressed as complete precise Gherkin SHALL continue without semantic rewrite.
+The system SHALL normalize an eligible GitHub Request into complete valid Gherkin before invoking OpenSpec Explore, reusing the same Run, authorized Worktree, continuity checkpoint, and configured thinking agent. The normalization invocation SHALL be observable under the existing `PREPARING_EXECUTION` stage, or through the existing `STAGE_INVOCATION_STARTED` and `STAGE_INVOCATION_PROCESS_STARTED` lifecycle, with a durable `attempt_id` and child `process_identity` recorded before the thinking agent performs the normalization. It SHALL update the same Issue while preserving the complete original body literally in a comment on that Issue, together with comments, attachments, all identified acceptance criteria, and stable criterion identifiers. An Issue already expressed as complete precise Gherkin SHALL continue without semantic rewrite.
 
 #### Scenario: Informal Request becomes a vertical slice
 
@@ -49,6 +49,13 @@ The system SHALL normalize an eligible GitHub Request into complete valid Gherki
 - **AND** SHALL create or reconcile one idempotent provenance comment containing the original body literally
 - **AND** SHALL confirm the updated body and comment remotely before Explore starts
 - **AND** SHALL leave the candidate and checkpoint intact if the version or postcondition cannot be confirmed
+
+#### Scenario: Normalization process is visible before the agent call
+
+- **WHEN** pre-Explore normalization starts while the Run is admitted or preparing execution
+- **THEN** the Run SHALL expose the normalization as an invocation of `PREPARING_EXECUTION` through the existing lifecycle evidence
+- **AND** the invocation SHALL contain a non-empty `attempt_id` and the child process `process_identity` before the normalization work begins
+- **AND** the Run SHALL not remain observable only as `ADMITTED` while an untracked normalization process is executing
 
 ### Requirement: Delivery communication is concise Spanish
 
