@@ -55,7 +55,7 @@ Las regresiones unitarias se añadirán a `tests/test_watchdog_service.py` y `te
 
 1. Implementar la ruta de invocación y la observación usando eventos, modelos, repositorios y comprobaciones existentes; no requiere migración de esquema.
 2. Ejecutar las pruebas enfocadas y la integración pertinente, verificando invocación, resultado y efectos sobre el Run/diagnóstico.
-3. Verificar el fix en el candidato y, mediante el endpoint existente, actualizar únicamente `6958ae6718d34147b33df09b12f39a26` y `dbd82898979a4d12bf2efa3a459cc637` a `converted`.
+3. Verificar el fix en el candidato y confirmar el cierre en Mejora Continua mediante el repositorio existente, en la PostgreSQL autoritativa del servidor, actualizando ambos IDs a `converted` y releyéndolos en una sesión independiente.
 4. Si la verificación falla, conservar el candidato y no cambiar esos registros; rollback consiste en revertir el commit del Change, sin deshacer migraciones porque no se crea ninguna.
 
 ## Removal Ledger
