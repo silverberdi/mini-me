@@ -13,7 +13,13 @@ describe('Dashboard multi-project layout and header cleanup', () => {
   it('removes project selector, progress bar and nested scroll from global shell and places selector in Backlog and Trabajo', () => {
     assert.equal(appSource.includes('id="projectSelector"'), false);
     assert.equal(appSource.includes('Avance:'), false);
-    assert.equal(appSource.includes('overflow-y-auto'), false);
+    const mobileDrawerStart = appSource.indexOf('<!-- Mobile Navigation Drawer -->');
+    const mainContentStart = appSource.indexOf('<!-- Main Content Area -->');
+    assert.ok(mobileDrawerStart > -1);
+    assert.ok(mainContentStart > mobileDrawerStart);
+    const outsideMobileDrawer = appSource.slice(0, mobileDrawerStart) + appSource.slice(mainContentStart);
+    assert.equal(outsideMobileDrawer.includes('overflow-y-auto'), false);
+    assert.ok(appSource.slice(mobileDrawerStart, mainContentStart).includes('overflow-y-auto'));
     assert.equal(appSource.includes('overflow-x-hidden'), false);
     assert.ok(appSource.includes('overflow-x-clip'));
     assert.ok(backlogSource.includes('id="backlogProjectSelector"'));
