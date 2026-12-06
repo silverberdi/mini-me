@@ -11,7 +11,7 @@ from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_reposito
 from minime.domain.enums import ExternalOutcome, OrchestrationStage
 from minime.domain.models import ExternalActionResult, OrchestrationRun, Project
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
-from minime.services.worktree_manager import WorktreeInfo
+from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
 
 
 def _archived_change(doc_path: Path, change_name: str = "issue-263-doc-closing-idempotency") -> Path:
@@ -55,6 +55,40 @@ def _init_git_repo(path: Path) -> str:
         capture_output=True,
         text=True,
     ).stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_completed_doc_close_cleanup_is_force_safe_and_idempotent(tmp_path: Path):
+    from minime.domain.enums import OrchestrationStopOutcome
+
+    repo = tmp_path / "doc-close-cleanup-repo"
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow, "doc-close-project", repo, repo / ".minime" / "worktrees",
+        canonical_repository_identity="github.com/example/doc-close-project",
+    )
+    run = OrchestrationRun(
+        run_id="doc-close-run", project_id="doc-close-project",
+        change_name="req-631-doc-close", base_sha="main",
+        current_stage=OrchestrationStage.DOC_CLOSING,
+    )
+    uow.orchestration_runs.save(run)
+    manager = WorktreeManager(repo, uow=uow)
+    info = await manager.create_documentation_worktree(
+        project_id=run.project_id, issue_number=631, issue_title="Doc Close",
+        change_name=run.change_name, run_id=run.run_id,
+    )
+    (info.path / "doc-close.cache").write_text("dirty", encoding="utf-8")
+    run.current_stage = OrchestrationStage.COMPLETED
+    run.stop_outcome = OrchestrationStopOutcome.COMPLETED
+    run.is_active = False
+    uow.orchestration_runs.save(run)
+
+    result = await manager.remove_clean_worktree_path(info.path, run.run_id, run.project_id)
+    assert result.outcome == ExternalOutcome.SUCCESS
+    assert not info.path.exists()
+    repeated = await manager.remove_clean_worktree_path(info.path, run.run_id, run.project_id)
+    assert repeated.reason_code.value == "ALREADY_ABSENT"
 
 
 def test_doc_closing_probe_keeps_active_change_on_native_workflow_path(tmp_path: Path):

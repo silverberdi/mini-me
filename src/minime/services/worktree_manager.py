@@ -4276,13 +4276,51 @@ class WorktreeManager:
                 )
 
         state = await self.inspect_worktree_state(path)
-        if state.dirty:
-            logger.warning(f"Refusing to remove dirty managed worktree at '{path}': POLICY_DENIED.")
+        run_repo = getattr(self.uow, "orchestration_runs", None)
+        owner_run = run_repo.get_by_id(ownership.run_id) if run_repo else None
+        terminal = bool(
+            owner_run
+            and (
+                not owner_run.is_active
+                or getattr(owner_run.stop_outcome, "value", owner_run.stop_outcome)
+                in {OrchestrationStopOutcome.COMPLETED.value, OrchestrationStopOutcome.CANCELLED.value}
+                or getattr(owner_run.current_stage, "value", owner_run.current_stage)
+                == OrchestrationStage.COMPLETED.value
+            )
+        )
+
+        if state.dirty and not terminal:
+            logger.warning(
+                f"Refusing to remove dirty non-terminal managed worktree at '{path}': POLICY_DENIED."
+            )
             return WorktreeCleanupResult(
                 outcome=ExternalOutcome.FAILURE,
                 reason_code=ExternalReasonCode.POLICY_DENIED,
-                provider_detail=f"Managed worktree at '{path}' is dirty.",
+                provider_detail=f"Managed worktree at '{path}' is dirty and its Run is not terminal.",
             )
+
+        if state.dirty and terminal:
+            active_refs = []
+            if run_repo and hasattr(run_repo, "list_runs"):
+                for run in run_repo.list_runs(project_id=project_id):
+                    if not run.is_active or run.run_id == ownership.run_id:
+                        continue
+                    for other in ownership_repo.list_by_project(project_id):
+                        if (
+                            other.run_id == run.run_id
+                            and str(Path(other.canonical_worktree_path).resolve()) == canonical_path
+                        ):
+                            active_refs.append(run.run_id)
+                            break
+            if active_refs:
+                return WorktreeCleanupResult(
+                    outcome=ExternalOutcome.FAILURE,
+                    reason_code=ExternalReasonCode.CONFLICT,
+                    provider_detail=(
+                        f"Active Run references managed worktree '{path}': "
+                        f"{', '.join(sorted(active_refs))}."
+                    ),
+                )
 
         # Transition DELETING
         ownership.creation_state = WorktreeCreationState.DELETING
@@ -4291,8 +4329,12 @@ class WorktreeManager:
         self._flush_uow()
 
         # Remove git worktree
+        remove_args = ["worktree", "remove"]
+        if state.dirty:
+            remove_args.append("--force")
+        remove_args.append(str(path))
         await self._git(
-            ["worktree", "remove", "--force", str(path)],
+            remove_args,
             cwd=self.project_root,
             job_id=job_id,
             project_id=project_id,
@@ -4300,12 +4342,31 @@ class WorktreeManager:
             managed_worktree_path=path,
         )
 
-        # Verify physical removal
+        # Verify physical removal and stale Git metadata removal.
         if path.exists():
             return WorktreeCleanupResult(
                 outcome=ExternalOutcome.FAILURE,
                 reason_code=ExternalReasonCode.POSTCONDITION_NOT_PROVEN,
                 provider_detail=f"Failed to verify physical removal of worktree path '{path}'.",
+            )
+        await self._git(
+            ["worktree", "prune"],
+            cwd=self.project_root,
+            job_id=job_id,
+            project_id=project_id,
+            operation_type="worktree_prune",
+            managed_worktree_path=path,
+        )
+        remaining = await self._git(["worktree", "list", "--porcelain"], cwd=self.project_root)
+        if canonical_path in {
+            str(Path(line[9:].strip()).resolve())
+            for line in remaining.splitlines()
+            if line.startswith("worktree ")
+        }:
+            return WorktreeCleanupResult(
+                outcome=ExternalOutcome.FAILURE,
+                reason_code=ExternalReasonCode.POSTCONDITION_NOT_PROVEN,
+                provider_detail=f"Git still lists removed worktree path '{path}'.",
             )
 
         # Transition DELETED
@@ -4317,8 +4378,42 @@ class WorktreeManager:
         return WorktreeCleanupResult(
             outcome=ExternalOutcome.SUCCESS,
             reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
-            provider_detail=f"Successfully removed clean worktree at '{path}'.",
+            provider_detail=(
+                f"Successfully removed {'dirty terminal' if state.dirty else 'clean'} worktree "
+                f"and pruned Git metadata at '{path}'."
+            ),
         )
+
+    async def _prune_terminal_worktree_before_admission(
+        self, path: Path, project_id: str, run_id: str | None
+    ) -> None:
+        """Remove only a durably terminal owner before a new worktree is admitted."""
+        ownership_repo = getattr(self.uow, "orchestration_worktree_ownerships", None)
+        ownership = ownership_repo.get_by_canonical_path(str(path)) if ownership_repo else None
+        if ownership is None:
+            return
+        if ownership.project_id != project_id:
+            raise RuntimeError("Existing worktree owner belongs to another project; preserving path.")
+        if run_id and ownership.run_id == run_id:
+            return
+        run_repo = getattr(self.uow, "orchestration_runs", None)
+        owner_run = run_repo.get_by_id(ownership.run_id) if run_repo else None
+        if owner_run is None:
+            raise RuntimeError("Existing worktree owner cannot be verified; preserving path.")
+        outcome = getattr(owner_run.stop_outcome, "value", owner_run.stop_outcome)
+        terminal = (
+            not owner_run.is_active
+            or outcome in {OrchestrationStopOutcome.COMPLETED.value, OrchestrationStopOutcome.CANCELLED.value}
+            or getattr(owner_run.current_stage, "value", owner_run.current_stage)
+            == OrchestrationStage.COMPLETED.value
+        )
+        if not terminal:
+            raise RuntimeError("Existing worktree is owned by an active Run; preserving path.")
+        result = await self.remove_clean_worktree_path(
+            path, ownership.job_id, project_id
+        )
+        if result.outcome != ExternalOutcome.SUCCESS:
+            raise RuntimeError(result.provider_detail or "Terminal worktree pruning failed.")
 
     async def remove_review_worktree(
         self,
@@ -4703,6 +4798,10 @@ class WorktreeManager:
             base_sha_str = (await self._git(["rev-parse", base_branch], project_id=project_id)).strip()
 
         if worktree_path.exists() and reuse_existing:
+            await self._prune_terminal_worktree_before_admission(
+                worktree_path, project_id, run_id
+            )
+        if worktree_path.exists() and reuse_existing:
             await self._reconcile_existing_request_worktree(
                 project_id=project_id,
                 run_id=run_id,
@@ -4836,6 +4935,10 @@ class WorktreeManager:
         canonical_path = str(worktree_path)
         ownership = ownership_repo.get_by_canonical_path(canonical_path)
 
+        if worktree_path.exists() and reuse_existing:
+            await self._prune_terminal_worktree_before_admission(
+                worktree_path, project_id, run_id
+            )
         if worktree_path.exists() and reuse_existing:
             if ownership is None:
                 ownership = await self._adopt_legacy_documentation_worktree(

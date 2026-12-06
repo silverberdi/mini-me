@@ -7,6 +7,8 @@ import pytest
 from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome
 from minime.domain.models import OrchestrationRun, OrchestrationWorktreeOwnership
 from minime.services.run_cancellation_service import RunCancellationError, RunCancellationService
+from minime.services.worktree_manager import WorktreeManager
+from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
 
 
 def _run(uow, *, run_id="run-1", project_id="project-1", **changes):
@@ -140,3 +142,28 @@ def test_cleanup_without_verified_binding_preserves_ownership_and_reports_pendin
     stored = in_memory_uow.orchestration_runs.get_by_id("run-1")
     assert stored.is_active is False
     assert stored.stop_details["cancellation"]["workspace_cleanup"] == "PENDING"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_removes_dirty_owned_worktree_after_terminal_transition(tmp_path):
+    repo = tmp_path / "cancel-repo"
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow, "project-1", repo, repo / ".minime" / "worktrees",
+        canonical_repository_identity="github.com/example/project-1",
+    )
+    run = _run(uow, stop_outcome=None, human_gate=None)
+    manager = WorktreeManager(repo, uow=uow)
+    info = await manager.create_worktree(
+        run.run_id, run.change_name, "main", project_id=run.project_id, run_id=run.run_id
+    )
+    (info.path / "dirty.cache").write_text("cancel me", encoding="utf-8")
+
+    result = await RunCancellationService(uow).cancel(
+        project_id="project-1", run_id=run.run_id, reason="Stop dirty workspace",
+        actor_identity="operator@example.test", source_interface="test",
+        idempotency_key="cancel-dirty-real",
+    )
+    assert result["status"] == "CANCELLED"
+    assert result["workspace_cleanup"] == "CLEANED"
+    assert not info.path.exists()
