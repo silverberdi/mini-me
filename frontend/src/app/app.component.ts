@@ -1,4 +1,4 @@
-import { Component, OnInit, effect } from '@angular/core';
+import { Component, HostListener, OnInit, effect } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule, Router } from '@angular/router';
 import { SwUpdate } from '@angular/service-worker';
@@ -54,6 +54,18 @@ import { VersionService } from './core/version.service';
 
       <!-- Controls & Session -->
       <div class="flex items-center gap-2 sm:gap-3">
+        <button type="button"
+                (click)="toggleMobileNavigation()"
+                [attr.aria-label]="mobileNavigationOpen ? 'Cerrar menú de navegación' : 'Abrir menú de navegación'"
+                [attr.aria-expanded]="mobileNavigationOpen"
+                aria-controls="mobile-navigation-drawer"
+                class="inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-200 hover:bg-slate-700 focus:outline-none focus:ring-2 focus:ring-sky-300 sm:hidden"
+                data-testid="mobile-navigation-toggle">
+          <svg aria-hidden="true" class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
+          </svg>
+        </button>
+
         <!-- Connection Status -->
         <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
               [ngClass]="refresh.isConnected() ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'">
@@ -181,59 +193,83 @@ import { VersionService } from './core/version.service';
     <div class="flex min-h-[calc(100vh-4rem)]">
       <!-- Sidebar Navigation -->
       <aside class="w-64 border-r border-slate-800 bg-slate-900/50 p-4 hidden sm:flex flex-col justify-between">
-        <nav class="space-y-1.5" aria-label="Navegación principal">
-          <a routerLink="/dashboard" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>
-            Dashboard
-          </a>
-
-          <a routerLink="/backlog" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
-            Backlog
-          </a>
-
-          <a routerLink="/trabajo" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
-            Trabajo
-          </a>
-
-          <a routerLink="/trabajo-actual" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-            Trabajo Actual
-          </a>
-          <a routerLink="/mejora-continua" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3zm7 11l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z"/></svg>
-            Mejora Continua
-          </a>
-
-          <a routerLink="/proyectos" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
-            Proyectos
-          </a>
-
-          <a routerLink="/administracion/modelos-proveedores" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-            Administración
-          </a>
-          <a routerLink="/conexiones-mcp" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"/></svg>
-            Conexiones MCP
-          </a>
-        </nav>
+        <ng-container *ngTemplateOutlet="globalNavigation"></ng-container>
 
         <div class="p-3 bg-slate-800/40 border border-slate-700/40 rounded-xl text-xs text-slate-400 space-y-1">
           <div class="font-medium text-slate-300">v{{ version.info()?.version || '—' }}</div>
           <div class="text-[11px] text-slate-500 font-mono">{{ version.info()?.commit_sha?.slice(0, 7) || '' }}</div>
         </div>
       </aside>
+
+      <!-- Mobile Navigation Drawer -->
+      <div *ngIf="mobileNavigationOpen" class="fixed inset-x-0 bottom-0 top-16 z-40 sm:hidden" data-testid="mobile-navigation-layer">
+        <button type="button"
+                (click)="closeMobileNavigation()"
+                aria-label="Cerrar menú de navegación"
+                class="absolute inset-0 h-full w-full bg-slate-950/70 backdrop-blur-[1px]"
+                data-testid="mobile-navigation-backdrop"></button>
+        <aside id="mobile-navigation-drawer" class="relative z-10 h-full w-72 max-w-full overflow-y-auto border-r border-slate-800 bg-slate-900 p-4 shadow-2xl" aria-label="Menú de navegación móvil">
+          <ng-container *ngTemplateOutlet="globalNavigation"></ng-container>
+        </aside>
+      </div>
+
+      <ng-template #globalNavigation>
+        <nav class="space-y-1.5" aria-label="Navegación principal">
+          <a routerLink="/dashboard" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>
+            Dashboard
+          </a>
+
+          <a routerLink="/backlog" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
+            Backlog
+          </a>
+
+          <a routerLink="/trabajo" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
+            Trabajo
+          </a>
+
+          <a routerLink="/trabajo-actual" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            Trabajo Actual
+          </a>
+          <a routerLink="/mejora-continua" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3zm7 11l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z"/></svg>
+            Mejora Continua
+          </a>
+
+          <a routerLink="/proyectos" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
+            Proyectos
+          </a>
+
+          <a routerLink="/administracion/modelos-proveedores" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+            Administración
+          </a>
+          <a routerLink="/conexiones-mcp" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
+             (click)="closeMobileNavigation()"
+             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"/></svg>
+            Conexiones MCP
+          </a>
+        </nav>
+      </ng-template>
 
       <!-- Main Content Area -->
       <main class="flex-1 min-w-0 overflow-x-clip p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
@@ -246,6 +282,7 @@ import { VersionService } from './core/version.service';
 export class AppComponent implements OnInit {
   showPushModal = false;
   updateAvailable = false;
+  mobileNavigationOpen = false;
 
   constructor(
     public auth: AuthService,
@@ -282,6 +319,21 @@ export class AppComponent implements OnInit {
 
   beginLogin(): void {
     window.location.assign('/api/v1/auth/google/login');
+  }
+
+  toggleMobileNavigation(): void {
+    this.mobileNavigationOpen = !this.mobileNavigationOpen;
+  }
+
+  closeMobileNavigation(): void {
+    this.mobileNavigationOpen = false;
+  }
+
+  @HostListener('document:keydown.escape')
+  closeMobileNavigationOnEscape(): void {
+    if (this.mobileNavigationOpen) {
+      this.closeMobileNavigation();
+    }
   }
 
   async checkForUpdate(): Promise<void> {
