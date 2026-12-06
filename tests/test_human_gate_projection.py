@@ -21,6 +21,33 @@ def test_projection_preserves_native_values_and_resolves_task_text_and_source():
     assert len(projected["option_explanations"]) == 2
 
 
+def test_projection_is_idempotent_for_affected_item_source_metadata():
+    payload = {
+        "gate": "proposal_review",
+        "question": "Pedir corrección",
+        "options": ["changes_required"],
+        "affected_items": [
+            {
+                "id": "Design Decision #2",
+                "text": "Conservar trazabilidad",
+                "description": "Conservar trazabilidad",
+            }
+        ],
+        "affected_items_detail": [
+            {
+                "id": "Design Decision #2",
+                "text": "Conservar trazabilidad",
+                "description": "Conservar trazabilidad",
+                "source": "Design Decision #2",
+            }
+        ],
+    }
+
+    projected = project_human_gate(project_human_gate(payload))
+
+    assert projected["affected_items_detail"] == payload["affected_items_detail"]
+
+
 def test_projection_reports_unresolved_reference_without_approval_or_transition():
     projected = project_human_gate(
         {"gate": "verify", "question": "Falta evidencia", "options": ["retry"], "pending_tasks": ["9.9"]},

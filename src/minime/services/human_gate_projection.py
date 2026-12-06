@@ -299,7 +299,16 @@ def project_human_gate(
         "La identidad del candidato no está disponible en el contexto durable; el Run permanece detenido."
     )
 
-    affected = _resolve_items(source, ("affected_items", "blockers", "findings", "review_findings", "proposal_findings"))
+    # Keep an earlier detailed projection when this payload crosses another
+    # API boundary. The legacy affected_items field can intentionally omit
+    # navigation metadata such as source, so rebuilding from it would lose
+    # information on every projection pass.
+    existing_affected_detail = source.get("affected_items_detail")
+    affected = (
+        existing_affected_detail
+        if isinstance(existing_affected_detail, list) and existing_affected_detail
+        else _resolve_items(source, ("affected_items", "blockers", "findings", "review_findings", "proposal_findings"))
+    )
     pending_keys = ("pending_items", "pending_tasks", "preconditions")
     pending = _resolve_items(source, pending_keys)
     # Keep the legacy projection byte-compatible for existing durable readers;
@@ -321,7 +330,7 @@ def project_human_gate(
         pending = [fallback]
     projected["affected_items"] = affected
     projected["pending_items"] = pending
-    projected.setdefault("affected_items_detail", _resolve_items(source, ("affected_items", "blockers", "findings", "review_findings", "proposal_findings")))
+    projected.setdefault("affected_items_detail", affected)
     # Do not manufacture pending-work detail from review findings.  The native
     # payload may intentionally have no pending items even when a finding is
     # present; preserve that payload exactly at the API boundary.
