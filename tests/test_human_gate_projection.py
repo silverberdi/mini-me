@@ -49,3 +49,59 @@ def test_projection_does_not_turn_review_findings_into_pending_details():
 
     assert "pending_items_detail" not in projected
     assert projected["review_findings"] == payload["review_findings"]
+
+
+def test_projection_preserves_recommendations_and_marks_option_origin():
+    options = [
+        {"id": "continue", "label": "Continue", "response_text": "CONTINUE"},
+        {"id": "continue_with_corrections", "label_es": "Continuar con correcciones", "response_text": "CONTINUE_WITH_CORRECTIONS", "source": "system_generated"},
+    ]
+    payload = {
+        "gate": "explore_clarification",
+        "question": "Keep exploring?",
+        "options": options,
+        "recommended_answer": "Review the evidence first.",
+        "recommended_answer_es": "Revisar primero la evidencia.",
+    }
+
+    projected = project_human_gate(payload, stage="EXPLORING")
+
+    assert projected["options"] == options
+    assert projected["recommended_answer"] == payload["recommended_answer"]
+    assert projected["recommended_answer_es"] == payload["recommended_answer_es"]
+    assert projected["summary_es"].startswith("El Run está detenido en la etapa Explore")
+    assert projected["options_es"] == ["Continuar el workflow", "Continuar con correcciones"]
+    assert projected["option_sources"] == ["native", "system_generated"]
+    assert projected["option_explanations"][0]["consequence"]
+    assert projected["option_explanations"][1]["source"] == "system_generated"
+
+
+def test_projection_uses_stage_specific_option_effects_for_all_active_gate_families():
+    gates = [
+        "explore_clarification",
+        "propose_clarification",
+        "proposal_review_escalation",
+        "proposal_correction_failed",
+        "proposal_correction_no_change",
+        "apply_escalation",
+        "apply_gate_update",
+        "apply_checkpoint_recovery",
+        "physical_validation",
+        "code_review_escalation",
+        "pr1_merge_acknowledgement",
+        "watchdog_escalation",
+        "doc_closing_sync",
+        "doc_closing_archive",
+    ]
+    projections = [
+        project_human_gate(
+            {"gate": gate, "options": [{"id": "continue", "label": "Continue"}]},
+            stage="IMPLEMENTING",
+        )
+        for gate in gates
+    ]
+
+    assert all(projected["summary_es"].startswith("El Run está detenido") for projected in projections)
+    assert all(projected["options_es"] == ["Continuar el workflow"] for projected in projections)
+    assert all(projected["option_explanations"][0]["consequence"] for projected in projections)
+    assert len({projected["option_explanations"][0]["consequence"] for projected in projections}) >= len(gates) - 1
