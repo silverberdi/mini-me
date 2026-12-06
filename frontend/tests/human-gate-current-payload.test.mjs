@@ -17,13 +17,12 @@ test('Trabajo actual reads the current Run payload without stale fallbacks', () 
 });
 
 test('current gate question and options are rendered from the same payload', () => {
-  assert.match(component, /humanGateQuestion\(\)/);
-  assert.match(component, /humanGateOptions\(\)/);
+  assert.match(component, /humanGatePresentation\(\)\.summary/);
+  assert.match(component, /humanGateOriginalQuestion\(\)/);
   assert.match(component, /Opciones para responder a este gate/);
 });
 
 test('gate uses Spanish presentation while preserving exact source text and response values', () => {
-  assert.match(component, /payload\?\.question_es \|\| 'La pregunta del workflow aún no tiene una presentación en español\.'/);
   assert.match(component, /humanGateOriginalQuestion\(\)/);
   assert.match(component, /humanGateDisplayOptions\(\)/);
   assert.match(component, /normalizeHumanGatePayload/);
@@ -51,8 +50,8 @@ test('proposal-review gate renders structured findings and original reviewer evi
 });
 
 test('proposal-review options identify system suggestions and retain free-text response', () => {
-  assert.match(component, /humanGateOptionsSource\(\)/);
   assert.match(component, /Sugerencia del sistema/);
+  assert.match(component, /Opción nativa del workflow/);
   assert.match(component, /Valor original:/);
   assert.match(component, /name="operatorResponse"/);
   assert.match(component, /submitHumanResponse\(\$event\)/);
@@ -62,12 +61,12 @@ test('proposal-review options identify system suggestions and retain free-text r
 test('optional gate evidence fields render only when present and preserve old payload compatibility', () => {
   assert.match(component, /humanGateAffectedItems\(\): any\[\] \{[\s\S]*?Array\.isArray\(payload\?\.affected_items\) \? payload\.affected_items : \[\]/);
   assert.match(component, /humanGateDiff\(\): string \{[\s\S]*?if \(!diff \|\| typeof diff !== 'object'\) return ''[\s\S]*?diff\.status === 'NOT_APPLICABLE'[\s\S]*?diff\.status === 'UNAVAILABLE'/);
-  assert.match(component, /humanGateOptionExplanation\(option: any, index: number\): string/);
+  assert.doesNotMatch(component, /humanGateOptionExplanation\(/);
   assert.match(component, /humanGateDescription\(\): string/);
   assert.match(component, /data-testid="human-gate-audit"/);
   assert.match(component, /\*ngIf="humanGateAffectedItems\(\)\.length"/);
   assert.match(component, /\*ngIf="humanGateDiff\(\)"/);
-  assert.match(component, /const value = Array\.isArray\(explanations\)/);
+  assert.match(component, /opt\.description/);
 });
 
 test('selecting a generated correction places its complete response text in the clarification', () => {
@@ -100,7 +99,8 @@ test('operator response submits through the existing authorized request endpoint
 });
 
 test('Trabajo actual renders Spanish explanation and Apply diagnostic context', () => {
-  assert.match(component, /humanGateExplanationEs\(\)/);
+  assert.match(component, /Recomendación informativa/);
+  assert.match(component, /humanGatePresentation\(\)\.summary/);
   assert.match(component, /Resumen para decidir:/);
   assert.match(component, /humanGateAttempts\(\)/);
   assert.match(component, /Diagnóstico de Implementación \(Apply\):/);

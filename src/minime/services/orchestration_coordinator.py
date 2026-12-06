@@ -349,214 +349,6 @@ class NativeOrchestrationCoordinator:
         return clean if isinstance(clean, dict) else {}
 
     @staticmethod
-    def _human_gate_option_explanations(
-        gate: str, options: list[Any], payload: dict[str, Any]
-    ) -> list[dict[str, str]]:
-        """Explain choices without changing their native response values."""
-        supplied = payload.get("option_explanations")
-        if (
-            isinstance(supplied, list)
-            and len(supplied) == len(options)
-            and all(
-                isinstance(item, dict)
-                and isinstance(item.get("action"), str)
-                and item.get("action", "").strip()
-                and isinstance(item.get("consequence"), str)
-                and item.get("consequence", "").strip()
-                for item in supplied
-            )
-        ):
-            return supplied
-
-        explanations: list[dict[str, str]] = []
-        for option in options:
-            if isinstance(option, dict):
-                action = str(option.get("label") or option.get("id") or option.get("response_text") or "").strip()
-                consequence = str(option.get("consequence") or option.get("description") or "").strip()
-                option_id = str(option.get("id") or "").strip().lower()
-            else:
-                action = str(option).strip()
-                consequence = ""
-                option_id = ""
-
-            if not consequence and gate == "pr1_merge_acknowledgement":
-                consequence = (
-                    "Confirma que conoces el PR de implementación; según la política de alta complejidad, "
-                    "permite que Mini Me lo fusione. El Issue sigue abierto hasta el cierre documental."
-                )
-            elif not consequence and gate == "apply_checkpoint_recovery":
-                consequence = (
-                    "El Run permanece detenido y conserva el worktree. Esta opción no autoriza a repetir Apply."
-                    if option_id == "preserve"
-                    else "Autoriza guardar el estado observado como baseline y reanudar Apply una vez en el mismo Run y candidato."
-                )
-            elif not consequence and gate in {"apply_escalation", "physical_validation"}:
-                if option_id == "retry" or "reintentar" in action.lower():
-                    consequence = "Solicita un nuevo ciclo Apply en el Run y candidato actuales; siguen vigentes las pruebas y el límite de intentos."
-                elif option_id == "cancel" or "cancelar" in action.lower():
-                    consequence = "Cancela el Run y conserva el worktree para recuperación; no fusiona ni despliega el candidato."
-                elif gate == "physical_validation":
-                    consequence = (
-                        "Registra la respuesta del operador para las validaciones físicas pendientes. "
-                        "La tarea solo se satisface con evidencia observada; el candidato no se marca "
-                        "como validado por responder al gate."
-                    )
-                else:
-                    consequence = (
-                        "Entrega esta decisión al gate nativo de Apply en el Run y candidato actuales. "
-                        "El resultado vuelve a pasar por las validaciones y límites de Apply; la respuesta "
-                        "no los omite."
-                    )
-            elif not consequence and gate == "apply_gate_update":
-                if "conservar" in action.lower() or "detenido" in action.lower():
-                    consequence = "Mantiene el Run y el candidato detenidos; no inicia Update ni Apply."
-                else:
-                    consequence = "Pasa la respuesta al flujo nativo de OpenSpec Update; solo una validación estricta satisfactoria permite reanudar Apply."
-            elif not consequence and gate in {"explore_clarification", "propose_clarification"}:
-                workflow = "Explore" if gate == "explore_clarification" else "Propose"
-                consequence = (
-                    f"Añade esta respuesta como contexto al workflow nativo {workflow} del Change actual. "
-                    "El resultado sigue sujeto a las validaciones y revisiones de su etapa; no aprueba ni fusiona el cambio."
-                )
-            elif not consequence and gate == "proposal_review_escalation":
-                consequence = (
-                    "Aplica la instrucción a los hallazgos de revisión de propuesta del Change actual y solicita "
-                    "una nueva revisión independiente; la respuesta no aprueba la propuesta."
-                )
-            elif not consequence and gate in {"proposal_correction_failed", "proposal_correction_no_change"}:
-                consequence = (
-                    "Entrega la instrucción al workflow nativo OpenSpec Update para corregir los hallazgos; "
-                    "después se compara el artefacto y se repite la revisión independiente."
-                )
-            elif not consequence and gate == "code_review_escalation":
-                consequence = (
-                    "Entrega la instrucción a la corrección del candidato y vuelve a solicitar revisión "
-                    "independiente del código; no aprueba el candidato ni el PR."
-                )
-            elif not consequence and gate == "doc_closing_sync":
-                consequence = (
-                    "Entrega la respuesta al workflow nativo OpenSpec Sync del Change. Después se verifica "
-                    "el resultado antes de continuar con Archive; no fusiona ni cierra el Issue por sí sola."
-                )
-            elif not consequence and gate == "doc_closing_archive":
-                consequence = (
-                    "Entrega la respuesta al workflow nativo OpenSpec Archive del Change y verifica su resultado. "
-                    "No fusiona el PR documental ni cierra el Issue por sí sola."
-                )
-            if not consequence:
-                consequence = (
-                    f"La respuesta se registra literalmente para el gate {gate}; no cambia por sí sola el estado "
-                    "del Run. La transición requiere una acción nativa identificable y sus validaciones."
-                )
-            explanations.append({"action": action, "consequence": consequence})
-        return explanations
-
-    @staticmethod
-    def _human_gate_affected_items(gate: str, question: str, payload: dict[str, Any]) -> list[dict[str, str]]:
-        """Project available blocker evidence into a compact operator-facing list."""
-        supplied = payload.get("affected_items")
-        if (
-            isinstance(supplied, list)
-            and supplied
-            and all(isinstance(item, dict) for item in supplied)
-        ):
-            return supplied
-
-        for key in ("blockers", "pending_tasks", "review_findings", "proposal_findings", "findings"):
-            values = payload.get(key)
-            if not isinstance(values, list) or not values:
-                continue
-            items: list[dict[str, str]] = []
-            for index, value in enumerate(values, start=1):
-                if isinstance(value, dict):
-                    identifier = str(
-                        value.get("task_id") or value.get("scenario_id") or value.get("location")
-                        or value.get("id") or f"{key}:{index}"
-                    )
-                    description = str(
-                        value.get("description") or value.get("violated_requirement")
-                        or value.get("expected_correction") or value.get("reason") or identifier
-                    )
-                else:
-                    identifier = str(value)
-                    description = str(value)
-                items.append({"id": identifier[:200], "description": description[:1000]})
-            if items:
-                return items
-
-        return [{"id": gate, "description": question[:1000]}]
-
-    @staticmethod
-    def _structured_spanish_human_gate(gate: str, question: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Build bounded presentation fields without changing gate authority."""
-        if gate != "apply_escalation":
-            return {}
-
-        def text(value: Any) -> str:
-            return value.strip() if isinstance(value, str) else ""
-
-        def items(value: Any) -> list[str]:
-            if isinstance(value, str):
-                return [part.strip() for part in value.split(";") if part.strip()]
-            if not isinstance(value, (list, tuple)):
-                return []
-            result: list[str] = []
-            for item in value:
-                if isinstance(item, dict):
-                    item_text = next(
-                        (text(item.get(key)) for key in ("description", "reason", "text", "title", "task_id") if text(item.get(key))),
-                        "",
-                    )
-                else:
-                    item_text = text(item)
-                if item_text:
-                    result.append(item_text)
-            return result
-
-        pending = items(payload.get("pending_items"))
-        if not pending:
-            for key in ("blockers", "pending_tasks", "findings", "review_findings"):
-                pending = items(payload.get(key))
-                if pending:
-                    break
-        if not pending:
-            pending = items(payload.get("description"))
-
-        summary = text(payload.get("summary_es"))
-        if not summary:
-            summary = "Apply se detuvo y requiere una decisión explícita para continuar con las validaciones."
-        summary = " ".join(summary.split())[:240].rstrip()
-
-        option_explanations = NativeOrchestrationCoordinator._human_gate_option_explanations(
-            gate, list(payload.get("options") or []), payload
-        )
-        supplied_options = payload.get("options_es")
-        options_es = (
-            [text(option) for option in supplied_options if text(option)]
-            if isinstance(supplied_options, (list, tuple))
-            else []
-        )
-        if len(options_es) != len(payload.get("options") or []):
-            options_es = []
-            for index, option in enumerate(payload.get("options") or []):
-                original = text(option.get("label") or option.get("id") or option.get("response_text")) if isinstance(option, dict) else text(option)
-                lowered = original.lower()
-                if "update" in lowered:
-                    label = "Actualizar la propuesta"
-                elif "retry" in lowered or "reintentar" in lowered or "continue" in lowered:
-                    label = "Reintentar Apply"
-                elif "cancel" in lowered or "cancelar" in lowered:
-                    label = "Cancelar el Run"
-                elif original:
-                    label = original
-                else:
-                    label = f"Opción {index + 1}"
-                consequence = text(option_explanations[index].get("consequence")) if index < len(option_explanations) else ""
-                options_es.append(f"{label}: {consequence}" if consequence else label)
-
-        return {"summary_es": summary, "pending_items": pending[:20], "options_es": options_es}
-
-    @staticmethod
     def _stage_recovery_is_safe(
         coordinator: Any,
         workflow_process: Any,
@@ -623,10 +415,6 @@ class NativeOrchestrationCoordinator:
             or question_es or question
         ).strip()
         active_payload["description"] = description or question
-        active_payload.setdefault(
-            "affected_items",
-            self._human_gate_affected_items(gate, question, source_payload),
-        )
         if "diff" not in active_payload or active_payload.get("diff") is None:
             has_artifact_findings = gate == "proposal_review_escalation" or bool(
                 source_payload.get("changed_tasks") or source_payload.get("changed_scenarios")
@@ -641,10 +429,6 @@ class NativeOrchestrationCoordinator:
                     else "Este gate no está asociado a cambios observados en tareas o requisitos OpenSpec."
                 ),
             }
-        active_payload["option_explanations"] = self._human_gate_option_explanations(
-            gate, choice_list, source_payload
-        )
-        active_payload.update(self._structured_spanish_human_gate(gate, question, active_payload))
         localized_question = question_es or (payload or {}).get("question_es")
         localized_options = options_es if options_es is not None else (payload or {}).get("options_es")
         if isinstance(localized_question, str) and localized_question.strip():
@@ -656,17 +440,14 @@ class NativeOrchestrationCoordinator:
         ):
             active_payload["options_es"] = [option.strip() for option in localized_options]
         active_payload = self._safe_human_payload(active_payload)
-        # A bare legacy Explore gate is kept byte-compatible at persistence;
-        # the API boundary enriches it for every operator projection.
-        if not (gate == "explore_clarification" and payload is None):
-            active_payload = project_human_gate(
-                active_payload,
-                gate=gate,
-                stage=run.current_stage.value,
-                run_id=run.run_id,
-                candidate_sha=run.current_candidate_sha,
-                change_name=run.change_name,
-            )
+        active_payload = project_human_gate(
+            active_payload,
+            gate=gate,
+            stage=run.current_stage.value,
+            run_id=run.run_id,
+            candidate_sha=run.current_candidate_sha,
+            change_name=run.change_name,
+        )
         active_payload = self._safe_human_payload(active_payload)
         details = dict(run.stop_details or {})
         details["human_payload"] = active_payload

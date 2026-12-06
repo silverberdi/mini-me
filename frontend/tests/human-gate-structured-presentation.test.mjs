@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const normalizer = fs.readFileSync(path.join(root, 'src/app/features/trabajo-actual/human-gate-presentation.ts'), 'utf8');
+const presentation = fs.readFileSync(path.join(root, 'src/app/features/trabajo-actual/human-gate-presentation.ts'), 'utf8');
 const component = fs.readFileSync(path.join(root, 'src/app/features/trabajo-actual/trabajo-actual.component.ts'), 'utf8');
 
 function split(value) {
@@ -13,15 +13,17 @@ function split(value) {
   return value.split(';').map(item => item.trim()).filter(Boolean);
 }
 
-test('normalizer defines safe legacy parsing and does not mutate payload values', () => {
-  assert.match(normalizer, /export function normalizeHumanGatePayload/);
-  assert.match(normalizer, /value\.split/);
+test('view adapter consumes the canonical API projection without adding gate semantics', () => {
+  assert.match(presentation, /export function normalizeHumanGatePayload/);
+  assert.match(presentation, /value\.split/);
   assert.deepEqual(split('  Falta A; ; Falta B  '), ['Falta A', 'Falta B']);
   assert.deepEqual(split(''), []);
-  assert.match(normalizer, /source\['pending_items'\]/);
-  assert.match(normalizer, /source\['options_es'\]/);
-  assert.match(normalizer, /contexto funcional para explicar/);
-  assert.match(normalizer, /consecuencia de esta opción no está disponible/);
+  assert.match(presentation, /source\['summary_es'\]/);
+  assert.match(presentation, /source\['pending_items'\]/);
+  assert.match(presentation, /source\['options_es'\]/);
+  assert.match(presentation, /source\['option_sources'\]/);
+  assert.match(presentation, /export function formatHumanGateForClipboard/);
+  assert.match(presentation, /Sugerencia del sistema/);
 });
 
 test('structured card separates summary, warning items, choices and collapsed audit', () => {
@@ -35,6 +37,9 @@ test('structured card separates summary, warning items, choices and collapsed au
   assert.match(component, /selectHumanGateOption\(opt\)/);
   assert.match(component, /humanGateStageContext\(\)/);
   assert.match(component, /humanGateCandidateContext\(\)/);
+  assert.match(component, /humanGatePresentation\(\)\.recommendation/);
+  assert.match(component, /copyHumanGate\(\)/);
+  assert.match(component, /navigator\.clipboard/);
 });
 
 test('technical diagnostics are only inside the collapsed disclosure', () => {

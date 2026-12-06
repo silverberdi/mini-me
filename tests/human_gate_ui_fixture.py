@@ -96,6 +96,7 @@ def create(engine) -> None:
                     "question": "Choose CONTINUE_CANDIDATE or preserve the candidate.",
                     "question_es": "Elige cómo continuar con el candidato.",
                     "summary_es": "La propuesta está detenida hasta confirmar cómo continuar.",
+                    "recommended_answer_es": "Revisar la evidencia y continuar solo si el candidato cumple la validación.",
                     "pending_items": [{
                         "id": "2.1",
                         "text": "Confirmar la validación del candidato antes de continuar (Fuente: tasks.md#2.1)",
