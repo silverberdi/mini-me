@@ -3324,6 +3324,35 @@ class NativeOrchestrationCoordinator:
                 message="A human gate is pending but its durable payload is unavailable; no stage was dispatched.",
             )
 
+        # Legacy Runs created before Explore checkpoints were durable must not
+        # silently spend a new agent turn.  The normal Explore branch below can
+        # only dispatch after it has observed a verified checkpoint or an
+        # explicit, Run-bound recovery authorization; preserve that boundary
+        # before preparing the worktree as well.
+        if (
+            entry_stage == OrchestrationStage.EXPLORING
+            and not isinstance((active_run.stop_details or {}).get("explore_checkpoint"), dict)
+            and not explore_recovery_authorization_id
+            and not operator_action_id
+        ):
+            details = dict(active_run.stop_details or {})
+            details["recovery_hold"] = {
+                "stage": "explore",
+                "reason": "La evidencia previa de Explore está incompleta o no se pudo verificar.",
+                "action": "Autorizar una única repetición de Explore para este Run.",
+                "attempt_id": (details.get("explore_attempt") or {}).get("attempt_id"),
+            }
+            self._persist_run_stop_details(active_run, details)
+            return OrchestrationCoordinationResult(
+                status="PAUSED",
+                run_id=active_run.run_id,
+                current_stage=OrchestrationStage.EXPLORING,
+                message=(
+                    "Explore has incomplete or unverified prior evidence; "
+                    "an explicit, Run-bound recovery authorization is required."
+                ),
+            )
+
         # Step 3: Git Workspace Isolation
         base_branch = "main"
         worktree_info = await self.worktree_manager.create_request_worktree(

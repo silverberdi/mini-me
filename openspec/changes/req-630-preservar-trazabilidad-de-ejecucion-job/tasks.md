@@ -14,6 +14,6 @@
 
 ## 3. Evidencia de integración y cierre del Change
 
-- [ ] 3.1 Añadir o ajustar una prueba de integración PostgreSQL enfocada que observe la invocación, sus filas `job_logs`, la lectura por Watchdog/API y los efectos de recuperación; verificar con `python -m pytest tests/test_stage_invocation_lifecycle_postgres_e2e.py tests/test_watchdog_postgres_e2e.py -k 'job_log or proposing or recovery'` y exit code 0.
+- [x] 3.1 Añadir o ajustar una prueba de integración PostgreSQL enfocada que observe la invocación, sus filas `job_logs`, la lectura por Watchdog/API y los efectos de recuperación; verificar con `python -m pytest tests/test_stage_invocation_lifecycle_postgres_e2e.py tests/test_watchdog_postgres_e2e.py -k 'job_log or proposing or recovery'` y exit code 0. Evidencia Apply: 1 passed, 10 deselected, exit code 0.
 - [ ] 3.2 Ejecutar la suite enfocada completa del Change después de cualquier retiro o ajuste: `python -m pytest tests/test_agent_runner.py tests/test_native_propose_lifecycle.py tests/test_propose_validation_recovery.py tests/test_watchdog_service.py tests/test_watchdog_api.py`; conservar stdout/stderr, exit code y evidencia de filas/efectos observables.
 - [x] 3.3 Validar los artefactos del Change con `openspec validate req-630-preservar-trazabilidad-de-ejecucion-job --strict --no-interactive` y verificar que el diff no introduce tablas, generadores OpenSpec ni writers duplicados; registrar el resultado CLI y el SHA candidato.
