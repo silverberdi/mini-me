@@ -51,7 +51,11 @@ test.describe('Trabajo actual card against the served Angular production build',
       await expect(page.getByTestId('stage-illustration')).toHaveAttribute('src', stages[currentStage]);
       await expect(page.getByTestId('stage-illustration')).toHaveAttribute('alt', '');
       await expect(page.getByTestId('back-to-work')).toHaveCSS('white-space', 'nowrap');
-      await expect(page.getByText('Etapa actual observada:')).toBeVisible();
+      const summary = page.getByTestId('run-summary-pipeline');
+      await expect(summary.getByTestId('selected-run-id')).toHaveText('run-301-ui');
+      await expect(summary.getByTestId('current-run-stage')).toHaveText(currentStage);
+      await expect(page.getByText('run-301-ui', { exact: true })).toHaveCount(1);
+      await expect(page.getByRole('heading', { name: 'Identidad & Control de Versiones' })).toHaveCount(0);
       expect(await page.locator('body').evaluate(element => element.scrollWidth)).toBeLessThanOrEqual(viewport.width);
       expect(await page.getByTestId('back-to-work').evaluate(element => element.getBoundingClientRect().height)).toBeLessThan(40);
 
@@ -68,10 +72,11 @@ test.describe('Trabajo actual card against the served Angular production build',
     await page.goto('/trabajo-actual');
     await expect(page.getByText('No hay un Run disponible para supervisión')).toBeVisible();
     await expect(page.getByTestId('stage-illustration')).toHaveCount(0);
+    await expect(page.getByTestId('run-summary-pipeline')).toHaveCount(0);
 
     hasRun = true;
     await page.reload();
-    await expect(page.getByText('Etapa actual observada:')).toBeVisible();
+    await expect(page.getByTestId('current-run-stage')).toHaveText('UNKNOWN');
     await expect(page.getByTestId('stage-illustration')).toHaveCount(0);
   });
 

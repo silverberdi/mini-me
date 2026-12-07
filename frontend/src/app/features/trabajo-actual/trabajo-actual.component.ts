@@ -36,9 +36,6 @@ interface RunWatchdogData {
         <div class="min-w-0">
           <h1 class="text-2xl font-bold tracking-tight text-white flex items-center gap-3">
             <span>Trabajo Actual</span>
-            <span *ngIf="targetRun()" class="text-xs font-mono font-bold px-2.5 py-1 rounded-md bg-sky-500/10 text-sky-400 border border-sky-500/20">
-              {{ targetRun()?.run_id }}
-            </span>
           </h1>
           <p class="text-sm text-slate-400 mt-1">Supervisión detallada de la ejecución, avance de fases y resolución de atención humana.</p>
           <a routerLink="/trabajo" data-testid="back-to-work" class="mt-1 inline-flex max-w-full shrink-0 items-center gap-1.5 whitespace-nowrap px-3.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-300 transition-colors">
@@ -70,12 +67,13 @@ interface RunWatchdogData {
 
       <!-- Run Content -->
       <div *ngIf="targetRun()" class="space-y-6">
-        <!-- Main Run Header -->
-        <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm">
-          <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
+        <!-- Consolidated Run Summary and Pipeline -->
+        <section class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-4"
+                 aria-label="Resumen y pipeline del Run" data-testid="run-summary-pipeline">
+          <div class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(12rem,15rem)] lg:items-start">
+            <div class="min-w-0">
               <div class="flex items-center gap-3 flex-wrap">
-                <span class="font-mono text-sm font-bold text-white">{{ targetRun()?.run_id }}</span>
+                <span class="font-mono text-sm font-bold text-white" data-testid="selected-run-id">{{ targetRun()?.run_id }}</span>
                 <span class="px-2.5 py-1 text-xs font-semibold rounded-lg"
                       [ngClass]="{
                         'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': targetRun()?.status === 'SUCCEEDED' || targetRun()?.status === 'COMPLETED',
@@ -96,23 +94,34 @@ interface RunWatchdogData {
                 <span>Inicio: <strong class="text-slate-300">{{ targetRun()?.created_at || 'N/A' }}</strong></span>
               </div>
             </div>
-            <div class="flex flex-col items-start md:items-end gap-1">
-              <span class="text-xs text-slate-400 uppercase font-mono">Etapa Actual</span>
-              <span class="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-sm font-bold text-sky-400 font-mono">
+            <div class="grid grid-cols-2 gap-2 lg:grid-cols-1">
+              <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2">
+                <span class="block text-[10px] uppercase tracking-wide text-slate-400 font-mono">Etapa actual</span>
+                <span class="mt-1 block text-sm font-bold text-sky-400 font-mono" data-testid="current-run-stage">
                 {{ targetRun()?.stage }}
-              </span>
+                </span>
+              </div>
+              <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2" aria-label="Complejidad asignada" data-testid="assigned-complexity-summary">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[10px] uppercase tracking-wide text-slate-400 font-mono">Complejidad</span>
+                  <strong class="text-xs font-bold text-sky-300 font-mono">{{ assignedComplexity() }}</strong>
+                </div>
+                <p *ngIf="complexityEvidence()" class="mt-1 text-[11px] text-slate-300 whitespace-pre-wrap">
+                  <strong class="text-slate-400">Evidencia:</strong> {{ complexityEvidence() }}
+                </p>
+                <p *ngIf="isHighComplexity()" class="mt-1 text-[11px] text-amber-200" role="status">
+                  La complejidad alta requiere revisión de propuesta y revisión de código; esta indicación no confirma que esas revisiones ya hayan ocurrido.
+                </p>
+              </div>
             </div>
           </div>
-        </div>
 
-        <!-- 10-Stage Pipeline Stepper -->
-        <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-4">
-          <div class="flex items-center justify-between">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-700/60 pt-3">
             <h2 class="text-sm font-bold text-white uppercase tracking-wider font-mono">Fases del Pipeline de Orquestación</h2>
             <span class="text-xs text-slate-500 font-mono">10 Etapas Verificables</span>
           </div>
 
-          <div class="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2">
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-5 lg:grid-cols-10">
             <div *ngFor="let stage of pipelineStages; let idx = index"
                  class="p-2.5 rounded-xl border flex flex-col items-center text-center transition-all"
                  [ngClass]="getStageClass(stage.key)">
@@ -126,9 +135,8 @@ interface RunWatchdogData {
             </div>
           </div>
 
-          <div class="text-xs text-slate-400 font-mono pt-2 border-t border-slate-800 flex items-center justify-between">
-            <span>Etapa actual observada: <strong class="text-sky-400">{{ targetRun()?.stage || 'UNKNOWN' }}</strong></span>
-            <span>Salidas y evidencias vinculadas a SHA duradero</span>
+          <div class="text-xs text-slate-500 font-mono pt-2 border-t border-slate-800">
+            Salidas y evidencias vinculadas a SHA duradero
           </div>
 
           <div *ngIf="activeApplyCycle() as cycle" class="p-3 rounded-xl bg-slate-900/70 border border-sky-500/20 text-xs font-mono text-slate-300" role="status" aria-label="Ciclo activo de Apply">
@@ -149,21 +157,7 @@ interface RunWatchdogData {
             </div>
           </div>
 
-          <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-700/50 space-y-2" aria-label="Complejidad asignada">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold uppercase tracking-wider text-slate-300 font-mono">Complejidad asignada</span>
-              <span class="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-sky-300 font-mono">
-                {{ assignedComplexity() }}
-              </span>
-            </div>
-            <p *ngIf="complexityEvidence()" class="text-xs text-slate-300 whitespace-pre-wrap">
-              <strong class="text-slate-400">Evidencia:</strong> {{ complexityEvidence() }}
-            </p>
-            <p *ngIf="isHighComplexity()" class="text-xs text-amber-200" role="status">
-              La complejidad alta requiere revisión de propuesta y revisión de código; esta indicación no confirma que esas revisiones ya hayan ocurrido.
-            </p>
-          </div>
-        </div>
+        </section>
 
         <div *ngIf="isGateResponsePending()" class="p-4 rounded-xl bg-sky-500/10 border border-sky-500/30 text-sm text-sky-200" role="status" aria-live="polite">
           {{ submissionMessage() || 'Respuesta enviada, procesando…' }}
@@ -415,31 +409,8 @@ interface RunWatchdogData {
           Autorización de {{ nativeRecoveryStageLabel() }} registrada; el agente está reanudando este Run en segundo plano.
         </div>
 
-        <!-- Technical Identity & Evidence Grid -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-4">
-            <h3 class="text-base font-semibold text-white">Identidad & Control de Versiones</h3>
-            <div class="space-y-3 text-xs font-mono">
-              <div class="flex justify-between py-2 border-b border-slate-700/40">
-                <span class="text-slate-400 font-sans">Run ID:</span>
-                <span class="text-slate-200 font-bold">{{ targetRun()?.run_id }}</span>
-              </div>
-              <div class="flex justify-between py-2 border-b border-slate-700/40">
-                <span class="text-slate-400 font-sans">Base SHA:</span>
-                <span class="text-slate-300 truncate max-w-[200px]">{{ targetRun()?.base_sha || 'No disponible' }}</span>
-              </div>
-              <div class="flex justify-between py-2 border-b border-slate-700/40">
-                <span class="text-slate-400 font-sans">Candidate SHA:</span>
-                <span class="text-slate-300 truncate max-w-[200px]">{{ targetRun()?.candidate_sha || targetRun()?.current_candidate_sha || 'Pendiente de generación' }}</span>
-              </div>
-              <div class="flex justify-between py-2 border-b border-slate-700/40">
-                <span class="text-slate-400 font-sans">Agente Ejecutor:</span>
-                <span class="text-slate-200">{{ targetRun()?.active_agent_id || 'Autónomo / Ninguno' }}</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-4">
+        <!-- Diagnosis and supervision remain available after retiring the redundant identity card. -->
+        <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-4">
             <h3 class="text-base font-semibold text-white">Diagnóstico & Supervisión</h3>
             <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
               <div *ngIf="watchdogData() as supervision" class="space-y-1">
@@ -482,7 +453,6 @@ interface RunWatchdogData {
             <div class="text-xs text-slate-500 font-mono">
               Última actualización: {{ targetRun()?.updated_at || 'Reciente' }}
             </div>
-          </div>
         </div>
       </div>
     </div>

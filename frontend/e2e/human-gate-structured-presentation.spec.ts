@@ -32,7 +32,10 @@ test('structured Human Gate keeps audit collapsed and submits the authoritative 
   await expect(page.getByText(/Fuente: tasks\.md#2\.1/)).toBeVisible();
   await expect(page.getByTestId('human-gate-recommendation')).toContainText('Revisar la evidencia y continuar solo si el candidato cumple la validación.');
   await expect(page.locator('textarea#clarificationInput')).toHaveValue('');
-  await expect(page.getByText('Etapa Actual', { exact: true })).toBeVisible();
+  await expect(page.getByTestId('selected-run-id')).toHaveText('e2e-human-gate-run');
+  await expect(page.getByTestId('current-run-stage')).toHaveText('PROPOSING');
+  await expect(page.getByText('e2e-human-gate-run', { exact: true })).toHaveCount(1);
+  await expect(page.getByRole('heading', { name: 'Identidad & Control de Versiones' })).toHaveCount(0);
   await expect(page.getByText('PROPOSING').first()).toBeVisible();
 
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
