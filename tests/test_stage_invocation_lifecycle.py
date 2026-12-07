@@ -58,7 +58,12 @@ def test_watchdog_only_escalates_persisted_stalls_through_current_human_gate():
     assert run.human_gate.value == "NEEDS_HUMAN"
     assert gate["gate"] == "watchdog_escalation"
     assert len(gate["options"]) == 2
-    assert uow.orchestration_stage_events.list_by_run(run.run_id)[0].event_type == "WATCHDOG_ESCALATED_TO_HUMAN"
+    event_types = {
+        event.event_type
+        for event in uow.orchestration_stage_events.list_by_run(run.run_id)
+    }
+    assert "HUMAN_GATE_WAIT_STARTED" in event_types
+    assert "WATCHDOG_ESCALATED_TO_HUMAN" in event_types
     assert saved_diagnoses[0]["status"] == "ESCALATED"
 
 
