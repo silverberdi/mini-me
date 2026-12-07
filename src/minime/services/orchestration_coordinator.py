@@ -3441,33 +3441,59 @@ class NativeOrchestrationCoordinator:
             OrchestrationStage.PREPARING_EXECUTION,
             OrchestrationStage.EXPLORING,
         ):
-            if active_run.current_stage in {
-                OrchestrationStage.ADMITTED,
-                OrchestrationStage.EXPLORING,
-            }:
-                self._update_stage(uow, active_run, OrchestrationStage.PREPARING_EXECUTION)
-            # Re-entry with an already persisted normalized body still needs
-            # the same durable invocation authority.  The inner normalizer is
-            # idempotent and returns the checkpoint without dispatching again.
-            normalization, normalization_error = await self._normalize_request_with_invocation(
-                uow,
-                active_run,
-                project_id=project_id,
-                repository=repository,
-                worktree_path=worktree_path,
-                issue_number=issue_number,
-                issue_title=issue_title,
-                issue_body=issue_body,
-                provider=thinker_provider,
-            )
-            if normalization is None:
-                return OrchestrationCoordinationResult(
-                    status="PAUSED",
-                    run_id=active_run.run_id,
-                    current_stage=active_run.current_stage,
-                    message=normalization_error or "Request normalization was not verified.",
+            details_for_norm = dict(active_run.stop_details or {})
+            persisted_norm = details_for_norm.get("request_normalization")
+            validated_norm = details_for_norm.get("validated_normalization_response")
+            revision_norm = details_for_norm.get("request_revision_source")
+            reusable_norm_body = (
+                (revision_norm.get("body") if isinstance(revision_norm, dict) else None)
+                or (
+                    persisted_norm.get("normalized_body")
+                    if isinstance(persisted_norm, dict)
+                    else None
                 )
-            issue_body = str(normalization.get("normalized_body") or issue_body)
+                or (
+                    validated_norm.get("normalized_body")
+                    if isinstance(validated_norm, dict)
+                    else None
+                )
+            )
+            normalization_already_completed = (
+                isinstance(persisted_norm, dict)
+                and (
+                    persisted_norm.get("normalized") is True
+                    or bool(persisted_norm.get("normalized_body"))
+                )
+                and isinstance(reusable_norm_body, str)
+                and bool(reusable_norm_body.strip())
+            )
+            if normalization_already_completed:
+                issue_body = str(reusable_norm_body)
+            else:
+                if active_run.current_stage in {
+                    OrchestrationStage.ADMITTED,
+                    OrchestrationStage.EXPLORING,
+                }:
+                    self._update_stage(uow, active_run, OrchestrationStage.PREPARING_EXECUTION)
+                normalization, normalization_error = await self._normalize_request_with_invocation(
+                    uow,
+                    active_run,
+                    project_id=project_id,
+                    repository=repository,
+                    worktree_path=worktree_path,
+                    issue_number=issue_number,
+                    issue_title=issue_title,
+                    issue_body=issue_body,
+                    provider=thinker_provider,
+                )
+                if normalization is None:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=active_run.current_stage,
+                        message=normalization_error or "Request normalization was not verified.",
+                    )
+                issue_body = str(normalization.get("normalized_body") or issue_body)
 
         # Step 5: Explore Stage
         if active_run.current_stage in (
@@ -5777,19 +5803,28 @@ class NativeOrchestrationCoordinator:
             cleanup = await self.worktree_manager.remove_clean_worktree_path(
                 worktree_path, active_run.run_id, project_id
             )
-            cleanup_results.append({
-                "kind": "candidate",
-                "outcome": cleanup.outcome.value,
-                "reason_code": cleanup.reason_code.value if cleanup.reason_code else None,
-                "detail": cleanup.provider_detail,
-            })
+            cleanup_results.append(
+                {
+                    "kind": "candidate",
+                    "outcome": cleanup.outcome.value,
+                    "reason_code": cleanup.reason_code.value if cleanup.reason_code else None,
+                    "detail": cleanup.provider_detail,
+                }
+            )
             if cleanup.outcome != ExternalOutcome.SUCCESS:
                 logger.warning(
                     f"Worktree cleanup for completed run {active_run.run_id} did not succeed: "
                     f"{cleanup.reason_code} — {cleanup.provider_detail}"
                 )
         except Exception as exc:  # cleanup is best-effort; never block completion on it
-            cleanup_results.append({"kind": "candidate", "outcome": "UNKNOWN", "reason_code": type(exc).__name__, "detail": str(exc)})
+            cleanup_results.append(
+                {
+                    "kind": "candidate",
+                    "outcome": "UNKNOWN",
+                    "reason_code": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            )
             logger.warning(f"Worktree cleanup for completed run {active_run.run_id} failed: {exc}")
 
         try:
@@ -5802,14 +5837,25 @@ class NativeOrchestrationCoordinator:
                 doc_cleanup = await self.worktree_manager.remove_clean_worktree_path(
                     doc_worktree_path, active_run.run_id, project_id
                 )
-                cleanup_results.append({
-                    "kind": "doc-close",
-                    "outcome": doc_cleanup.outcome.value,
-                    "reason_code": doc_cleanup.reason_code.value if doc_cleanup.reason_code else None,
-                    "detail": doc_cleanup.provider_detail,
-                })
+                cleanup_results.append(
+                    {
+                        "kind": "doc-close",
+                        "outcome": doc_cleanup.outcome.value,
+                        "reason_code": doc_cleanup.reason_code.value
+                        if doc_cleanup.reason_code
+                        else None,
+                        "detail": doc_cleanup.provider_detail,
+                    }
+                )
         except Exception as exc:
-            cleanup_results.append({"kind": "doc-close", "outcome": "UNKNOWN", "reason_code": type(exc).__name__, "detail": str(exc)})
+            cleanup_results.append(
+                {
+                    "kind": "doc-close",
+                    "outcome": "UNKNOWN",
+                    "reason_code": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            )
             logger.warning(
                 f"Documentation worktree cleanup for completed run {active_run.run_id} failed: {exc}"
             )
