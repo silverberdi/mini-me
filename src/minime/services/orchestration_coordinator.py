@@ -5772,16 +5772,24 @@ class NativeOrchestrationCoordinator:
         self._update_stage(uow, active_run, OrchestrationStage.COMPLETED)
 
         # Clean up the managed worktrees now that the change is complete and merged.
+        cleanup_results: list[dict[str, str | None]] = []
         try:
             cleanup = await self.worktree_manager.remove_clean_worktree_path(
                 worktree_path, active_run.run_id, project_id
             )
+            cleanup_results.append({
+                "kind": "candidate",
+                "outcome": cleanup.outcome.value,
+                "reason_code": cleanup.reason_code.value if cleanup.reason_code else None,
+                "detail": cleanup.provider_detail,
+            })
             if cleanup.outcome != ExternalOutcome.SUCCESS:
                 logger.warning(
                     f"Worktree cleanup for completed run {active_run.run_id} did not succeed: "
                     f"{cleanup.reason_code} — {cleanup.provider_detail}"
                 )
         except Exception as exc:  # cleanup is best-effort; never block completion on it
+            cleanup_results.append({"kind": "candidate", "outcome": "UNKNOWN", "reason_code": type(exc).__name__, "detail": str(exc)})
             logger.warning(f"Worktree cleanup for completed run {active_run.run_id} failed: {exc}")
 
         try:
@@ -5791,10 +5799,17 @@ class NativeOrchestrationCoordinator:
             doc_parent = self.worktree_manager.resolve_worktree_parent_dir(project_id)
             doc_worktree_path = (doc_parent / doc_branch).resolve()
             if doc_worktree_path.exists():
-                await self.worktree_manager.remove_clean_worktree_path(
+                doc_cleanup = await self.worktree_manager.remove_clean_worktree_path(
                     doc_worktree_path, active_run.run_id, project_id
                 )
+                cleanup_results.append({
+                    "kind": "doc-close",
+                    "outcome": doc_cleanup.outcome.value,
+                    "reason_code": doc_cleanup.reason_code.value if doc_cleanup.reason_code else None,
+                    "detail": doc_cleanup.provider_detail,
+                })
         except Exception as exc:
+            cleanup_results.append({"kind": "doc-close", "outcome": "UNKNOWN", "reason_code": type(exc).__name__, "detail": str(exc)})
             logger.warning(
                 f"Documentation worktree cleanup for completed run {active_run.run_id} failed: {exc}"
             )
@@ -5809,6 +5824,7 @@ class NativeOrchestrationCoordinator:
         # bypassing round-robin selection and its durable exclusion authority.
         active_run.stop_details["next_fifo_request"] = None
         active_run.stop_details["next_fifo_run_id"] = None
+        active_run.stop_details["worktree_cleanup"] = cleanup_results
         if hasattr(uow, "orchestration_runs"):
             uow.orchestration_runs.save(active_run)
             if hasattr(uow, "commit"):

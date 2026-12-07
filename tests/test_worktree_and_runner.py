@@ -121,6 +121,104 @@ async def test_worktree_manager_create_collision_and_cleanup(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_terminal_cleanup_forces_dirty_worktree_and_prunes_git_metadata(tmp_path):
+    from minime.domain.enums import OrchestrationStage, OrchestrationStopOutcome, WorktreeCreationState
+    from minime.domain.models import OrchestrationRun
+
+    repo = tmp_path / "terminal-cleanup-repo"
+    uow = InMemoryPersistenceUnitOfWork()
+    await setup_test_repo(repo, uow, "terminal-cleanup-project")
+    run = OrchestrationRun(
+        run_id="terminal-run",
+        project_id="terminal-cleanup-project",
+        change_name="req-631-terminal-cleanup",
+        base_sha="main",
+        current_stage=OrchestrationStage.IMPLEMENTING,
+    )
+    uow.orchestration_runs.save(run)
+    manager = WorktreeManager(repo, uow=uow)
+    info = await manager.create_worktree(
+        "terminal-run", run.change_name, "main",
+        project_id=run.project_id, run_id=run.run_id,
+    )
+    (info.path / "cache.tmp").write_text("dirty", encoding="utf-8")
+
+    preserved = await manager.remove_clean_worktree_path(info.path, run.run_id, run.project_id)
+    assert preserved.reason_code.value == "POLICY_DENIED"
+    assert info.path.exists()
+
+    run.stop_outcome = OrchestrationStopOutcome.COMPLETED
+    run.current_stage = OrchestrationStage.COMPLETED
+    run.is_active = False
+    uow.orchestration_runs.save(run)
+    cleaned = await manager.remove_clean_worktree_path(info.path, run.run_id, run.project_id)
+    assert cleaned.outcome.value == "SUCCESS"
+    assert not info.path.exists()
+    assert str(info.path.resolve()) not in (
+        await manager._git(["worktree", "list", "--porcelain"], cwd=repo)
+    )
+    owner = uow.orchestration_worktree_ownerships.get_by_canonical_path(str(info.path.resolve()))
+    assert owner is not None
+    assert owner.creation_state == WorktreeCreationState.DELETED
+    assert owner.source_base_sha == info.base_sha
+
+    repeated = await manager.remove_clean_worktree_path(info.path, run.run_id, run.project_id)
+    assert repeated.reason_code.value == "ALREADY_ABSENT"
+
+
+@pytest.mark.asyncio
+async def test_request_admission_prunes_terminal_owner_and_rejects_active_owner(tmp_path):
+    from minime.domain.enums import OrchestrationStage, OrchestrationStopOutcome
+    from minime.domain.models import OrchestrationRun
+
+    repo = tmp_path / "admission-repo"
+    uow = InMemoryPersistenceUnitOfWork()
+    await setup_test_repo(repo, uow, "admission-project")
+    manager = WorktreeManager(repo, uow=uow)
+    first = OrchestrationRun(
+        run_id="old-run", project_id="admission-project", change_name="req-631-adoption",
+        base_sha="main", current_stage=OrchestrationStage.IMPLEMENTING,
+    )
+    uow.orchestration_runs.save(first)
+    old = await manager.create_request_worktree(
+        project_id=first.project_id, issue_number=631, issue_title="Adoption",
+        run_id=first.run_id, change_name=first.change_name,
+    )
+    (old.path / "untracked.cache").write_text("terminal orphan", encoding="utf-8")
+    first.stop_outcome = OrchestrationStopOutcome.CANCELLED
+    first.is_active = False
+    uow.orchestration_runs.save(first)
+
+    second = OrchestrationRun(
+        run_id="new-run", project_id=first.project_id, change_name=first.change_name,
+        base_sha="main", current_stage=OrchestrationStage.IMPLEMENTING,
+    )
+    uow.orchestration_runs.save(second)
+    new = await manager.create_request_worktree(
+        project_id=second.project_id, issue_number=631, issue_title="Adoption",
+        run_id=second.run_id, change_name=second.change_name,
+    )
+    assert new.path.exists()
+    assert uow.orchestration_worktree_ownerships.get_by_canonical_path(str(old.path.resolve())).run_id == second.run_id
+
+    third = OrchestrationRun(
+        run_id="active-run", project_id=first.project_id, change_name="req-631-active",
+        base_sha="main", current_stage=OrchestrationStage.IMPLEMENTING,
+    )
+    uow.orchestration_runs.save(third)
+    active = await manager.create_request_worktree(
+        project_id=third.project_id, issue_number=631, issue_title="Active",
+        run_id=third.run_id, change_name=third.change_name,
+    )
+    with pytest.raises(RuntimeError, match="active Run"):
+        await manager.create_request_worktree(
+            project_id=third.project_id, issue_number=631, issue_title="Active",
+            run_id="replacement-run", change_name=third.change_name,
+        )
+    assert active.path.exists()
+
+
+@pytest.mark.asyncio
 async def test_new_worktree_links_only_ignored_root_and_frontend_dependencies(tmp_path):
     repo = tmp_path / "repo"
     frontend = repo / "frontend"
