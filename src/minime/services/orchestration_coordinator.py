@@ -4219,6 +4219,9 @@ class NativeOrchestrationCoordinator:
                     if hasattr(uow, "commit"):
                         uow.commit()
 
+                prior_review_context = self._format_proposal_review_history(
+                    details, prior_review=prior_review
+                )
                 try:
                     review_res = await self._run_claimed(
                         uow,
@@ -4232,6 +4235,7 @@ class NativeOrchestrationCoordinator:
                             process_start_observer=self._observe_stage_process(
                                 uow, active_run, review_invocation
                             ),
+                            prior_review_context=prior_review_context,
                         ),
                     )
                     review_status = (
@@ -8627,6 +8631,50 @@ class NativeOrchestrationCoordinator:
                 hashes[rel] = hashlib.sha256(sp.read_bytes()).hexdigest()
         return hashes
 
+    @staticmethod
+    def _format_proposal_review_history(
+        details: dict[str, Any],
+        prior_review: Any = None,
+    ) -> str:
+        """Summarize resolved human gates and prior review findings to prevent review ping-pong."""
+        sections: list[str] = []
+        resolved_gates = details.get("resolved_human_gates")
+        if isinstance(resolved_gates, list) and resolved_gates:
+            gate_lines: list[str] = []
+            for entry in resolved_gates[-5:]:
+                if not isinstance(entry, dict):
+                    continue
+                response = str(entry.get("response") or "").strip()
+                if not response:
+                    continue
+                stage = str(entry.get("stage") or "").strip()
+                gate = str(entry.get("gate") or "").strip()
+                label = "/".join(part for part in (stage, gate) if part) or "gate"
+                if len(response) > 500:
+                    response = response[:497] + "..."
+                gate_lines.append(f"- [{label}] {response}")
+            if gate_lines:
+                sections.append("Resolved human gate decisions:\n" + "\n".join(gate_lines))
+
+        if isinstance(prior_review, dict):
+            prior_findings = prior_review.get("findings")
+            if isinstance(prior_findings, list) and prior_findings:
+                finding_lines: list[str] = []
+                for finding in prior_findings:
+                    if not isinstance(finding, dict):
+                        continue
+                    sev = str(finding.get("severity") or "").strip()
+                    loc = str(finding.get("location") or "").strip()
+                    req = str(finding.get("violated_requirement") or "").strip()
+                    exp = str(finding.get("expected_correction") or "").strip()
+                    finding_lines.append(f"- [{sev}] {loc}: {req} (Expected: {exp})")
+                if finding_lines:
+                    sections.append(
+                        "Previous review round findings (verify whether addressed; do not oscillate):\n"
+                        + "\n".join(finding_lines)
+                    )
+        return "\n\n".join(sections)
+
     async def _run_proposal_review(
         self,
         worktree_path: Path,
@@ -8635,6 +8683,7 @@ class NativeOrchestrationCoordinator:
         project_id: str | None = None,
         uow: Any = None,
         process_start_observer: Any = None,
+        prior_review_context: str | None = None,
     ) -> ReviewResult:
         """Execute independent read-only proposal review for high complexity changes."""
         change_dir = worktree_path / "openspec" / "changes" / change_name
@@ -8672,6 +8721,14 @@ class NativeOrchestrationCoordinator:
             "Deployment happens post-merge via CI/CD outside mini me; NEVER emit findings "
             "requiring live verification against public production URLs before merge.\n"
         )
+        if prior_review_context:
+            prompt += (
+                "\nConvergence Context (prior operator decisions and previous review round findings — "
+                "do NOT reverse or contradict instructions already authorized by the operator or requested "
+                "in a prior review round unless they introduce a concrete security vulnerability or violate "
+                "an explicit repository/Issue constraint):\n"
+                f"{prior_review_context}\n"
+            )
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
         )
