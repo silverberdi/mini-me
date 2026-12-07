@@ -22,6 +22,7 @@ from minime.domain.models import (
 
 PROJECT_ID = "e2e-human-gate-project"
 RUN_ID = "e2e-human-gate-run"
+RECOVERY_RUN_ID = "e2e-summary-layout-recovery-run"
 
 
 def _engine():
@@ -45,6 +46,9 @@ def cleanup(engine) -> None:
         )
         connection.execute(
             text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": RUN_ID}
+        )
+        connection.execute(
+            text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": RECOVERY_RUN_ID}
         )
         connection.execute(
             text("DELETE FROM project_managed_repository_bindings WHERE project_id = :project_id"),
@@ -122,11 +126,37 @@ def create(engine) -> None:
         uow.commit()
 
 
+def create_recovery(engine) -> None:
+    create(engine)
+    with sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)() as session:
+        uow = PostgresPersistenceUnitOfWork(session)
+        uow.orchestration_runs.save(OrchestrationRun(
+            run_id=RECOVERY_RUN_ID,
+            project_id=PROJECT_ID,
+            change_name="summary-layout-recovery-e2e",
+            base_sha="b" * 40,
+            current_stage=OrchestrationStage.PROPOSING,
+            resumable_stage=OrchestrationStage.PROPOSING,
+            is_active=True,
+            stop_details={
+                "recovery_hold": {
+                    "stage": "propose",
+                    "attempt_id": "summary-layout-propose-attempt",
+                    "reason": "El proveedor terminó el intento de propuesta con un error recuperable.",
+                    "action": "Revisar el estado y autorizar la recuperación de esta etapa.",
+                }
+            },
+        ))
+        uow.commit()
+
+
 def main(action: str) -> None:
     engine = _engine()
     try:
         if action == "create":
             create(engine)
+        elif action == "create-recovery":
+            create_recovery(engine)
         elif action == "cleanup":
             cleanup(engine)
         else:
