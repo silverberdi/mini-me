@@ -1405,3 +1405,125 @@ async def test_proposal_correction_passes_allow_human_resume_and_failed_gate_has
     assert len(result.human_payload["options"]) >= 1
     assert result.human_payload["options_source"] == "system_generated"
     assert run.stop_details.get("proposal_review_escalated") is True
+
+
+@pytest.mark.asyncio
+async def test_exploring_gate_resume_skips_completed_preparing_execution_invocation(
+    in_memory_uow, tmp_path: Path
+):
+    from minime.domain.enums import ExternalOutcome, ExternalReasonCode, RetrySafety
+    from minime.domain.models import ExternalActionResult
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    worktrees_dir = tmp_path / "worktrees"
+    worktree_dir = worktrees_dir / "request-262-explore-resume"
+    worktree_dir.mkdir(parents=True, exist_ok=True)
+    setup_managed_repository_fixture(
+        in_memory_uow,
+        "project-human-gate",
+        repo_dir,
+        worktrees_dir,
+    )
+    gherkin_body = (
+        "# language: es\n"
+        "Característica: Resume Explore gate\n"
+        "  Escenario: Ok\n"
+        "    Dado X\n"
+        "    Cuando Y\n"
+        "    Entonces Z\n"
+    )
+    run = OrchestrationRun(
+        run_id="run-explore-resume",
+        project_id="project-human-gate",
+        change_name="req-262-resume-explore-gate",
+        base_sha="base-sha",
+        current_stage=OrchestrationStage.EXPLORING,
+        resumable_stage=OrchestrationStage.EXPLORING,
+        human_gate=HumanGate.NEEDS_HUMAN,
+        stop_outcome=OrchestrationStopOutcome.NEEDS_HUMAN,
+        stop_details={
+            "issue_number": 262,
+            "issue_title": "Resume Explore gate",
+            "request_normalization": {"normalized": True},
+            "validated_normalization_response": {
+                "original_body": gherkin_body,
+                "normalized_body": gherkin_body,
+            },
+            "explore_checkpoint": {
+                "status": "HUMAN_REQUIRED",
+                "question": "Which contract?",
+                "options": [],
+            },
+            "human_payload": {
+                "gate_id": "gate-explore-1",
+                "gate": "explore_clarification",
+                "stage": OrchestrationStage.EXPLORING.value,
+                "question": "Which contract?",
+                "options": [],
+            },
+        },
+    )
+    in_memory_uow.orchestration_runs.save(run)
+
+    github = MagicMock()
+    github.list_issues.return_value = ExternalActionResult(
+        outcome=ExternalOutcome.SUCCESS,
+        source_adapter="github",
+        reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+        retry_safety=RetrySafety.SAFE,
+        data=[
+            {
+                "number": 262,
+                "title": "Resume Explore gate",
+                "body": gherkin_body,
+                "labels": [],
+                "created_at": "2026-10-20T10:00:00Z",
+                "updated_at": "2026-10-20T10:00:00Z",
+            }
+        ],
+    )
+    github.get_issue.return_value = ExternalActionResult(
+        outcome=ExternalOutcome.SUCCESS,
+        source_adapter="github",
+        reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+        retry_safety=RetrySafety.SAFE,
+        data={
+            "number": 262,
+            "title": "Resume Explore gate",
+            "state": "open",
+            "body": gherkin_body,
+        },
+    )
+    wt_manager = MagicMock()
+    wt_manager.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(
+            path=worktree_dir,
+            branch_name="request-262-explore-resume",
+            base_sha="base-sha",
+        )
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: in_memory_uow,
+        github_adapter=github,
+        worktree_manager=wt_manager,
+        agent_runner=MagicMock(),
+    )
+    coordinator._normalize_request_with_invocation = AsyncMock(
+        side_effect=AssertionError("Must NOT re-invoke PREPARING_EXECUTION when already normalized")
+    )
+    coordinator._run_explore = AsyncMock(
+        return_value={"status": "COMPLETE", "summary": "Explore passed"}
+    )
+    coordinator._run_propose = AsyncMock(side_effect=RuntimeError("stop-at-propose"))
+
+    res = await coordinator.execute_project_request(
+        "project-human-gate",
+        operator_clarification="Document pre-existing discrepancy.",
+    )
+    assert res.current_stage != OrchestrationStage.PREPARING_EXECUTION, f"res={res}"
+
+    coordinator._normalize_request_with_invocation.assert_not_called()
+    stored = in_memory_uow.orchestration_runs.get_by_id(run.run_id)
+    assert res.current_stage == OrchestrationStage.EXPLORING
+    assert stored.current_stage == OrchestrationStage.EXPLORING
