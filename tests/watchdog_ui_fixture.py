@@ -126,6 +126,14 @@ def main(action: str, suffix: str) -> None:
             )
             for run in (active, completed_clean, completed_assisted):
                 uow.orchestration_runs.save(run)
+                if not run.is_active:
+                    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                        run_id=run.run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+                        to_stage=OrchestrationStage.IMPLEMENTING,
+                        event_type="STAGE_INVOCATION_COMPLETED",
+                        created_at=now - timedelta(minutes=3),
+                        evidence_references={"status": "COMPLETE"},
+                    ))
                 uow.orchestration_stage_events.save(OrchestrationStageEvent(
                     run_id=run.run_id, from_stage=OrchestrationStage.IMPLEMENTING,
                     to_stage=run.current_stage, event_type="RUN_COMPLETED" if not run.is_active else "STAGE_ACTIVITY",
