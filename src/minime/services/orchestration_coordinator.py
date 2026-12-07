@@ -10448,6 +10448,17 @@ class NativeOrchestrationCoordinator:
             )
         if not paths:
             return
+        try:
+            ignored_check = await self._git_run(worktree_path, ["check-ignore", "--", *paths])
+        except GitOperationError:
+            ignored_check = None
+        if ignored_check is not None and ignored_check.stdout.strip():
+            ignored_set = {
+                line.strip() for line in ignored_check.stdout.splitlines() if line.strip()
+            }
+            paths = [p for p in paths if p not in ignored_set]
+        if not paths:
+            return
         await self._git_run(worktree_path, ["add", "-A", "--", *paths])
         staged = await self._git_run(worktree_path, ["diff", "--cached", "--name-only", "-z"])
         if not staged.stdout.strip():

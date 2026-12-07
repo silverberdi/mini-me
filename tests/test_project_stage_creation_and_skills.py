@@ -6,9 +6,22 @@ from unittest.mock import MagicMock
 import pytest
 
 from minime.adapters.github import GitHubAdapter
-from minime.domain.enums import ExternalOutcome, ExternalReasonCode, ProjectStatus, ProjectType, RetrySafety
-from minime.domain.models import ExternalActionResult, ProjectAgentProfile, ProjectConfigurationInput
-from minime.services.canonical_capabilities import provision_canonical_capabilities, verify_workflow_readiness
+from minime.domain.enums import (
+    ExternalOutcome,
+    ExternalReasonCode,
+    ProjectStatus,
+    ProjectType,
+    RetrySafety,
+)
+from minime.domain.models import (
+    ExternalActionResult,
+    ProjectAgentProfile,
+    ProjectConfigurationInput,
+)
+from minime.services.canonical_capabilities import (
+    provision_canonical_capabilities,
+    verify_workflow_readiness,
+)
 from minime.services.project_service import ProjectService
 
 
@@ -142,3 +155,14 @@ def test_verify_workflow_readiness_fails_closed_on_empty_dir(tmp_path):
     is_ready, missing = verify_workflow_readiness(tmp_path, {})
     assert is_ready is False
     assert len(missing) > 0
+
+
+def test_provision_canonical_capabilities_skips_identical_files(tmp_path):
+    from minime.services.canonical_capabilities import provision_canonical_capabilities
+
+    provision_canonical_capabilities(tmp_path)
+    skill_file = tmp_path / ".agents" / "skills" / "minime-openspec-change-author" / "SKILL.md"
+    assert skill_file.is_file()
+    mtime_ns = skill_file.stat().st_mtime_ns
+    provision_canonical_capabilities(tmp_path)
+    assert skill_file.stat().st_mtime_ns == mtime_ns

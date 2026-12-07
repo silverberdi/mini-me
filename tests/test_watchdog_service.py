@@ -794,3 +794,54 @@ async def test_watchdog_add_semantic_diagnosis_resolves_provider_role_dynamicall
     assert captured == {"provider": "custom-provider", "role": "execution"}
     assert result["evidence"]["semantic_model_status"] == "COMPLETED"
     assert result["evidence"]["semantic_structured"]["classification"] == "human_decision_required"
+
+
+def test_observe_skips_pr_pending_when_ci_checks_in_progress_or_below_external_floor():
+    now = datetime.now(UTC)
+    run_ci = SimpleNamespace(
+        run_id="run-pr1-ci",
+        project_id="mini-me",
+        change_name="req-631-test",
+        current_stage="PR1_PENDING",
+        is_active=True,
+        human_gate=None,
+        updated_at=now - timedelta(minutes=4),
+        stop_details={
+            "required_project_ci_checks": {
+                "Backend validation": {"status": "in_progress", "conclusion": None}
+            }
+        },
+        candidate_sha="a" * 40,
+        candidate_generation=1,
+    )
+    assert WatchdogObservationService().observe(run_ci, [], threshold_minutes=3, now=now) is None
+
+    run_wait = SimpleNamespace(
+        run_id="run-pr1-wait",
+        project_id="mini-me",
+        change_name="req-631-test",
+        current_stage="PR1_PENDING",
+        is_active=True,
+        human_gate=None,
+        updated_at=now - timedelta(minutes=4),
+        stop_details={},
+        candidate_sha="a" * 40,
+        candidate_generation=1,
+    )
+    assert WatchdogObservationService().observe(run_wait, [], threshold_minutes=3, now=now) is None
+
+    run_stalled = SimpleNamespace(
+        run_id="run-pr1-stalled",
+        project_id="mini-me",
+        change_name="req-631-test",
+        current_stage="PR1_PENDING",
+        is_active=True,
+        human_gate=None,
+        updated_at=now - timedelta(minutes=11),
+        stop_details={},
+        candidate_sha="a" * 40,
+        candidate_generation=1,
+    )
+    obs = WatchdogObservationService().observe(run_stalled, [], threshold_minutes=3, now=now)
+    assert obs is not None
+    assert obs["root_cause"] == "no_recent_activity"
