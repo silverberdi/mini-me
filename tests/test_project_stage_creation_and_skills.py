@@ -166,3 +166,27 @@ def test_provision_canonical_capabilities_skips_identical_files(tmp_path):
     mtime_ns = skill_file.stat().st_mtime_ns
     provision_canonical_capabilities(tmp_path)
     assert skill_file.stat().st_mtime_ns == mtime_ns
+
+
+def test_provision_canonical_capabilities_does_not_overwrite_tracked_files(tmp_path):
+    import subprocess
+    from minime.services.canonical_capabilities import provision_canonical_capabilities
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True)
+    tracked_wf = tmp_path / ".agent" / "workflows" / "opsx-propose.md"
+    tracked_wf.parent.mkdir(parents=True, exist_ok=True)
+    tracked_wf.write_text("# custom project workflow\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".agent/workflows/opsx-propose.md"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "track workflow"], check=True)
+
+    provision_canonical_capabilities(tmp_path)
+    assert tracked_wf.read_text(encoding="utf-8") == "# custom project workflow\n"
+    diff = subprocess.run(
+        ["git", "-C", str(tmp_path), "diff", "--name-only"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert diff.stdout.strip() == ""

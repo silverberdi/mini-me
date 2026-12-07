@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -27,18 +28,46 @@ def resolve_canonical_source_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _copy_if_changed(src: Path, dst: Path) -> None:
+def _tracked_capability_paths(target: Path) -> set[Path]:
+    """Return resolved paths under .agent/.agents that are already tracked by Git."""
+    if not (target / ".git").exists():
+        return set()
+    proc = subprocess.run(
+        ["git", "-C", str(target), "ls-files", "-z", "--", ".agent", ".agents"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {
+        (target / rel).resolve()
+        for rel in proc.stdout.decode("utf-8", errors="ignore").split("\0")
+        if rel
+    }
+
+
+def _copy_if_changed(
+    src: Path, dst: Path, tracked_paths: set[Path] | None = None
+) -> None:
+    if tracked_paths and dst.resolve() in tracked_paths and dst.exists():
+        return
     if dst.is_file() and dst.read_bytes() == src.read_bytes():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
 
 
-def _sync_tree_if_changed(src_dir: Path, dst_dir: Path) -> None:
+def _sync_tree_if_changed(
+    src_dir: Path, dst_dir: Path, tracked_paths: set[Path] | None = None
+) -> None:
     for root, _dirs, files in os.walk(src_dir):
         rel_root = Path(root).relative_to(src_dir)
         for name in files:
-            _copy_if_changed(Path(root) / name, dst_dir / rel_root / name)
+            _copy_if_changed(
+                Path(root) / name,
+                dst_dir / rel_root / name,
+                tracked_paths=tracked_paths,
+            )
 
 
 def provision_canonical_capabilities(
@@ -48,6 +77,7 @@ def provision_canonical_capabilities(
     """Provision all canonical mini me skills and OpenSpec workflows into target directory."""
     source_root = resolve_canonical_source_root()
     target = target_root.resolve()
+    tracked_paths = _tracked_capability_paths(target)
 
     skills_copied: list[str] = []
     workflows_copied: list[str] = []
@@ -66,10 +96,10 @@ def provision_canonical_capabilities(
             ):
                 # Copy into .agents/skills
                 dest_agents = target_agents_skills / item.name
-                _sync_tree_if_changed(item, dest_agents)
+                _sync_tree_if_changed(item, dest_agents, tracked_paths=tracked_paths)
                 # Copy into .agent/skills as well for multi-harness compatibility
                 dest_agent = target_agent_skills / item.name
-                _sync_tree_if_changed(item, dest_agent)
+                _sync_tree_if_changed(item, dest_agent, tracked_paths=tracked_paths)
                 skills_copied.append(item.name)
 
     # 2. Provision .agent/workflows
@@ -83,7 +113,7 @@ def provision_canonical_capabilities(
                 item.name.startswith("opsx-") or item.name.startswith("minime-")
             ):
                 dest = target_agent_workflows / item.name
-                _copy_if_changed(item, dest)
+                _copy_if_changed(item, dest, tracked_paths=tracked_paths)
                 workflows_copied.append(item.name)
 
     logger.info(
