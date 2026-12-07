@@ -10409,14 +10409,7 @@ class NativeOrchestrationCoordinator:
             worktree_path, ["diff", "--cached", "--name-only", "-z"]
         )
         if staged_before.stdout.strip("\0"):
-            raise GitOperationError(
-                GitCommandResult(
-                    ("diff", "--cached", "--name-only"),
-                    1,
-                    staged_before.stdout,
-                    "Refusing to commit a candidate with paths staged before the coordinator boundary.",
-                )
-            )
+            await self._git_run(worktree_path, ["reset", "--quiet"])
         tracked = await self._git_run(worktree_path, ["diff", "--name-only", "-z"])
         untracked = await self._git_run(
             worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
@@ -10449,7 +10442,9 @@ class NativeOrchestrationCoordinator:
         if not paths:
             return
         try:
-            ignored_check = await self._git_run(worktree_path, ["check-ignore", "--", *paths])
+            ignored_check = await self._git_run(
+                worktree_path, ["check-ignore", "--no-index", "--", *paths]
+            )
         except GitOperationError:
             ignored_check = None
         if ignored_check is not None and ignored_check.stdout.strip():
