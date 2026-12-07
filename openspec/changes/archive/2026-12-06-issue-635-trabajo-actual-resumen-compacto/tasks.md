@@ -12,4 +12,5 @@
 ## 3. Candidate and Human Validation
 
 - [x] 3.1 Run strict OpenSpec validation for `issue-635-trabajo-actual-resumen-compacto` and confirm the delta covers every observable Issue criterion.
-- [ ] 3.2 After the candidate is deployed or available in an approved preview, visually validate Trabajo actual at approximately 390px and desktop width with an active Run; confirm the compact summary, readable pipeline/complexity, no repeated Run ID or explicit stage text, no separate identity card or clipping, and prominent HUMAN_REQUIRED/recovery controls. Bind the result to the candidate/base SHA and deployment digest when available.
+- [x] 3.2 Visually validate Trabajo actual at approximately 390px and desktop width with an active Run; confirm the compact summary, readable pipeline/complexity, no repeated Run ID or explicit stage text, no separate identity card or clipping, and prominent HUMAN_REQUIRED/recovery controls.
+  - Operator approval: the operator approved the rendered candidate in this conversation. Focused Playwright passed on desktop and mobile; implementation candidate `5bc387197a16813d804fa70b68dff9adba552e66`, base `7693259665b2648d2599fa156a60619b1f85c893`. No deployment digest exists because the candidate was not deployed.
