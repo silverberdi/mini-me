@@ -258,8 +258,8 @@ def test_f7_honest_verifiable_projections():
     assert metrics_completed["progress"]["value"] == 100.0
     assert metrics_completed["cost_usd"]["status"] == "available"
     assert metrics_completed["cost_usd"]["value"] == 1.45
-    assert metrics_completed["duration_seconds"]["status"] == "available"
-    assert metrics_completed["duration_seconds"]["value"] == 45.0
+    assert metrics_completed["duration_seconds"]["status"] == "unavailable"
+    assert metrics_completed["duration_seconds"]["value"] is None
 
 
 def test_f7_lifecycle_and_governance_service_flow():

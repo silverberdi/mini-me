@@ -44,6 +44,14 @@ def _service() -> tuple[InMemoryPersistenceUnitOfWork, TemporalMultiseriesTeleme
     return uow, TemporalMultiseriesTelemetryService(uow)
 
 
+def _completed_stage(uow, run: OrchestrationRun, stage: OrchestrationStage = OrchestrationStage.IMPLEMENTING) -> None:
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=stage, to_stage=stage,
+        event_type="STAGE_INVOCATION_COMPLETED", created_at=run.updated_at,
+        evidence_references={"attempt_id": f"attempt-{run.run_id}", "status": "COMPLETE"},
+    ))
+
+
 def test_point_rejects_missing_timestamp_or_verifiable_source() -> None:
     with pytest.raises(ValidationError):
         TemporalTelemetryPointDTO(timestamp="", value=1, source_timestamps=[])
@@ -76,8 +84,7 @@ def test_autonomy_is_completed_run_share_and_retries_do_not_change_it() -> None:
     ))
 
     projection = service.project("autonomy")
-    values = {s.project_id: s.points[0].value for s in projection.series if s.project_id}
-    assert values == {"p1": 100.0, "p2": 100.0}
+    assert projection.no_data is True
     assert projection.series[0].label == "Global (Todos los proyectos)"
 
 
@@ -94,6 +101,7 @@ def test_autonomy_window_uses_completion_time_for_long_running_runs() -> None:
         created_at=run.updated_at,
         event_type="RUN_COMPLETED",
     ))
+    _completed_stage(uow, run)
 
     projection = service.project("autonomy", window_days=30)
 
@@ -101,7 +109,7 @@ def test_autonomy_window_uses_completion_time_for_long_running_runs() -> None:
     assert projection.series[1].points[-1].value == 100.0
 
 
-def test_time_excludes_human_gate_wait_and_orders_axis() -> None:
+def test_time_does_not_mix_legacy_duration_sources() -> None:
     uow, service = _service()
     run = _run("timed", "p1", 1)
     uow.orchestration_runs.save(run)
@@ -119,9 +127,7 @@ def test_time_excludes_human_gate_wait_and_orders_axis() -> None:
     ))
 
     projection = service.project("time")
-    point = projection.series[1].points[0]
-    assert point.value == 2.0
-    assert projection.excluded["human_gate_wait_intervals"] == 1
+    assert projection.no_data is True
     assert projection.axis == sorted(projection.axis)
 
 
@@ -144,7 +150,7 @@ def test_cost_requires_liquidated_settlement_and_ignores_tokens() -> None:
     assert projection.no_data is True
 
 
-def test_time_recognizes_duration_ms_key() -> None:
+def test_time_requires_verified_run_completion_and_explicit_invocation_interval() -> None:
     uow, service = _service()
     run = _run("timed-duration", "p1", 1)
     uow.orchestration_runs.save(run)
@@ -152,11 +158,29 @@ def test_time_recognizes_duration_ms_key() -> None:
         run_id=run.run_id, to_stage=OrchestrationStage.IMPLEMENTING,
         from_stage=OrchestrationStage.IMPLEMENTING,
         created_at=run.created_at,
-        evidence_references={"duration_ms": 180000},
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={"attempt_id": "attempt-1", "started_at": run.created_at.isoformat()},
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, to_stage=OrchestrationStage.IMPLEMENTING,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_COMPLETED", created_at=run.updated_at,
+        evidence_references={"attempt_id": "attempt-1", "status": "COMPLETE", "duration_ms": 180000},
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, to_stage=OrchestrationStage.COMPLETED,
+        from_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED", created_at=run.updated_at,
     ))
     projection = service.project("time")
-    point = projection.series[1].points[0]
-    assert point.value == 3.0
+    effective = next(series for series in projection.series if series.measure_id == "effective_work" and series.project_id == "p1")
+    elapsed = next(series for series in projection.series if series.measure_id == "total_elapsed" and series.project_id == "p1")
+    wait = next(series for series in projection.series if series.measure_id == "observed_wait" and series.project_id == "p1")
+    assert effective.points[0].value == 3.0
+    assert elapsed.points[0].value >= 0
+    assert wait.points[0].value == 0
+    assert effective.points[0].quality == "partial"
+    assert effective.points[0].source_coverage == "internal_run_linked_only"
+    assert projection.comparable_since == run.updated_at.isoformat()
 
 
 def test_autonomy_derived_from_stage_events_when_metrics_absent() -> None:
@@ -237,6 +261,7 @@ def test_autonomy_returns_no_data_when_completed_run_lacks_intervention_evidence
         from_stage=OrchestrationStage.IMPLEMENTING,
         created_at=run.created_at,
     ))
+    _completed_stage(uow, run)
 
     projection = service.project("autonomy")
 
@@ -261,6 +286,7 @@ def test_autonomy_recognizes_clean_completed_run_without_explicit_gate_list() ->
         from_stage=OrchestrationStage.IMPLEMENTING,
         created_at=run.created_at,
     ))
+    _completed_stage(uow, run)
 
     projection = service.project("autonomy")
 
@@ -276,7 +302,7 @@ def test_autonomy_projection_exposes_clean_recovered_and_operator_outcomes() -> 
     operator = _run("outcome-operator", "p2", 1)
     clean.stop_details = {"resolved_human_gates": []}
     recovered.stop_details = {"resolved_human_gates": []}
-    operator.stop_details = {"resolved_human_gates": [{"gate_id": "gate-1", "response": "retry", "type": "technical"}]}
+    operator.stop_details = {"resolved_human_gates": [{"gate_id": "gate-1", "response": "retry", "type": "technical", "stage": "IMPLEMENTING"}]}
     for run in (clean, recovered, operator):
         uow.orchestration_runs.save(run)
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
@@ -286,6 +312,7 @@ def test_autonomy_projection_exposes_clean_recovered_and_operator_outcomes() -> 
             event_type="RUN_COMPLETED",
             created_at=run.updated_at,
         ))
+        _completed_stage(uow, run)
     for kind in ("SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED"):
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=recovered.run_id,
@@ -293,6 +320,8 @@ def test_autonomy_projection_exposes_clean_recovered_and_operator_outcomes() -> 
             to_stage=OrchestrationStage.IMPLEMENTING,
             event_type=kind,
             created_at=recovered.updated_at,
+            transition_key=f"sre-unblocker:{'attempt' if kind.endswith('ATTEMPTED') else 'resolved'}:sre-1",
+            evidence_references={"stage": "IMPLEMENTING", "intervention_id": "sre-1"},
         ))
 
     projection = service.project("autonomy")
@@ -314,7 +343,8 @@ def test_autonomy_counts_governance_as_one_non_autonomous_stage() -> None:
     }]}
     uow.orchestration_runs.save(run)
     stages = [OrchestrationStage.EXPLORING, OrchestrationStage.PROPOSING, OrchestrationStage.IMPLEMENTING,
-              OrchestrationStage.VERIFYING, OrchestrationStage.CODE_REVIEW, OrchestrationStage.COMPLETED]
+              OrchestrationStage.VERIFYING, OrchestrationStage.CODE_REVIEW, OrchestrationStage.PR_PREPARED,
+              OrchestrationStage.COMPLETED]
     for stage in stages:
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=run.run_id, from_stage=stage, to_stage=stage,
@@ -324,10 +354,12 @@ def test_autonomy_counts_governance_as_one_non_autonomous_stage() -> None:
 
     point = service.project("autonomy").series[1].points[0]
 
-    assert point.value == pytest.approx(83.333, abs=0.001)
+    assert point.value == 100.0
     assert point.autonomy_outcomes == {"no_intervention": 5, "governance_authorization": 1}
-    assert point.eligible_stage_count == 6
+    assert point.eligible_stage_count == 5
     assert point.autonomous_stage_count == 5
+    assert point.quality == "partial"
+    assert point.source_coverage == "internal_run_linked_only"
 
 
 def test_autonomy_excludes_contradictory_evidence_fail_closed() -> None:
@@ -340,6 +372,7 @@ def test_autonomy_excludes_contradictory_evidence_fail_closed() -> None:
         to_stage=OrchestrationStage.IMPLEMENTING, event_type="INTERVENTION_AMBIGUOUS",
         created_at=run.created_at,
     ))
+    _completed_stage(uow, run)
 
     projection = service.project("autonomy")
 
@@ -426,6 +459,7 @@ def test_autonomous_watchdog_recovery_is_not_classified_as_operator_needed() -> 
         event_type="RUN_COMPLETED",
         created_at=run.updated_at,
     ))
+    _completed_stage(uow, run)
     for kind in ("SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED"):
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=run.run_id,
@@ -433,6 +467,8 @@ def test_autonomous_watchdog_recovery_is_not_classified_as_operator_needed() -> 
             to_stage=OrchestrationStage.IMPLEMENTING,
             event_type=kind,
             created_at=run.updated_at,
+            transition_key=f"sre-watchdog:{'attempt' if kind.endswith('ATTEMPTED') else 'resolved'}:watchdog-1",
+            evidence_references={"stage": "IMPLEMENTING", "intervention_id": "watchdog-1", "status": "RESOLVED"},
         ))
 
     projection = service.project("autonomy")

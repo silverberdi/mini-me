@@ -27,6 +27,9 @@ class TemporalTelemetryPointDTO(BaseModel):
     value: float
     source_timestamps: list[str] = Field(min_length=1)
     quality: str = "verified"
+    source_coverage: str = "complete"
+    measure_id: str | None = None
+    category_values: dict[str, float] = Field(default_factory=dict)
     autonomy_outcomes: dict[str, int] = Field(default_factory=dict)
     eligible_run_count: int = 0
     eligible_stage_count: int = 0
@@ -44,6 +47,8 @@ class TemporalTelemetrySeriesDTO(BaseModel):
 
     series_id: str
     label: str
+    measure_id: str | None = None
+    units: str | None = None
     project_id: str | None = None
     color: str
     points: list[TemporalTelemetryPointDTO] = Field(default_factory=list)
@@ -61,6 +66,8 @@ class TemporalTelemetryProjectionDTO(BaseModel):
     no_data: bool = True
     units: str
     excluded: dict[str, int] = Field(default_factory=dict)
+    coverage_limitations: list[str] = Field(default_factory=list)
+    comparable_since: str | None = None
 
 
 class TemporalMultiseriesTelemetryService:
@@ -96,6 +103,8 @@ class TemporalMultiseriesTelemetryService:
             if project_id and str(project_id) not in known_project_ids:
                 project_ids.append(str(project_id))
                 known_project_ids.add(str(project_id))
+        if dimension == "time":
+            return self._project_time(projects, project_ids, runs, window_days, granularity, now, start)
         observations: dict[str, dict[str, list[tuple[datetime, float, list[str], int, int, int]]]] = defaultdict(lambda: defaultdict(list))
         outcome_observations: dict[str, dict[str, dict[str, int]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(int))
@@ -133,6 +142,8 @@ class TemporalMultiseriesTelemetryService:
                 percentage=dimension == "autonomy",
                 outcomes=outcome_observations.get(project_id, {}),
             )
+            if dimension == "autonomy":
+                points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only"}) for point in points]
             series.append(TemporalTelemetrySeriesDTO(
                 series_id=f"project:{project_id}",
                 label=self._project_label(projects, project_id),
@@ -162,7 +173,7 @@ class TemporalMultiseriesTelemetryService:
             series_id="global",
             label="Global (Todos los proyectos)",
             color=self.COLORS[0],
-            points=global_points,
+            points=([point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only"}) for point in global_points] if dimension == "autonomy" else global_points),
             no_data=not bool(global_points),
         ))
         return TemporalTelemetryProjectionDTO(
@@ -174,6 +185,14 @@ class TemporalMultiseriesTelemetryService:
             no_data=not bool(global_points),
             units={"autonomy": "%", "time": "min", "cost": "USD"}[dimension],
             excluded=dict(excluded),
+            coverage_limitations=(
+                ["Solo se contabilizan intervenciones registradas en fuentes internas vinculadas al Run; la ayuda externa no registrada no puede descartarse."]
+                if dimension == "autonomy" else []
+            ),
+            comparable_since=min(
+                (_iso(item[0]) for scoped in observations.values() for bucket_values in scoped.values() for item in bucket_values),
+                default=None,
+            ),
         )
 
     def _observation(
@@ -231,11 +250,6 @@ class TemporalMultiseriesTelemetryService:
                 outcomes,
                 {"eligible_stages": total, "autonomous_stages": autonomous},
             )
-        if dimension == "time":
-            duration, sources, excluded = self._machine_duration(run)
-            if duration is None:
-                return None
-            return timestamp, round(duration / 60000.0, 3), sources, excluded, None, {"eligible_stages": 0, "autonomous_stages": 0}
         amount = self._liquidated_cost(run)
         if amount is None:
             return None
@@ -247,14 +261,31 @@ class TemporalMultiseriesTelemetryService:
             return None
         stage_events: dict[str, list[Any]] = defaultdict(list)
         for event in events:
-            if str(_value(event, "event_type", "")) in {"SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED"}:
+            if str(_value(event, "event_type", "")) in {"SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED", "SRE_UNBLOCKER_ESCALATED", "RUN_COMPLETED", "HUMAN_GATE_WAIT_STARTED", "HUMAN_GATE_WAIT_RESOLVED"}:
                 continue
-            stage = str(_value(_value(event, "to_stage"), "value", _value(event, "to_stage", ""))).upper()
+            stage = str(_value(_value(event, "from_stage"), "value", _value(event, "from_stage")) or _value(_value(event, "to_stage"), "value", _value(event, "to_stage", ""))).upper()
+            if stage == "COMPLETED":
+                continue
             if stage:
                 stage_events[stage].append(event)
         if not stage_events:
             return None
-        if any(event_type in {"SRE_UNBLOCKER_ESCALATED", "INTERVENTION_AMBIGUOUS"} for event in events for event_type in [str(_value(event, "event_type", ""))]):
+        if any(str(_value(event, "event_type", "")) in {"SRE_UNBLOCKER_ESCALATED", "INTERVENTION_AMBIGUOUS"} for event in events):
+            return None
+        sre_attempts: dict[str, set[str]] = defaultdict(set)
+        sre_resolved: dict[str, set[str]] = defaultdict(set)
+        for event in events:
+            kind = str(_value(event, "event_type", ""))
+            refs = _value(event, "evidence_references", {}) or {}
+            stage = str(refs.get("stage") or _value(_value(event, "from_stage"), "value", _value(event, "from_stage", ""))).upper()
+            key_parts = str(_value(event, "transition_key", "") or "").split(":")
+            identity = str(refs.get("intervention_id") or refs.get("event_identity") or (key_parts[-2] if len(key_parts) > 2 and key_parts[-1] in {"attempted", "resolved", "escalated"} else key_parts[-1] if len(key_parts) > 1 else ""))
+            if stage and identity and kind == "SRE_UNBLOCKER_ATTEMPTED":
+                sre_attempts[stage].add(identity)
+            elif stage and identity and kind == "SRE_UNBLOCKER_RESOLVED" and str(refs.get("status", "RESOLVED")).upper() in {"RESOLVED", "SUCCESS", "COMPLETED"}:
+                sre_resolved[stage].add(identity)
+        recovered_stages = {stage for stage, ids in sre_resolved.items() if ids and ids.issubset(sre_attempts.get(stage, set()))}
+        if any(ids != sre_resolved.get(stage, set()) for stage, ids in sre_attempts.items()) or any(ids != sre_attempts.get(stage, set()) for stage, ids in sre_resolved.items()):
             return None
         governance_stages = {
             str(item.get("stage") or item.get("gate_stage") or "").upper()
@@ -277,6 +308,12 @@ class TemporalMultiseriesTelemetryService:
             for action in technical_actions
         }
         action_stages.discard("")
+        action_stages.update(
+            str(item.get("stage") or item.get("gate_stage") or "").upper()
+            for item in resolved_gates
+            if isinstance(item, dict) and not TemporalMultiseriesTelemetryService._is_governance_gate(item)
+        )
+        action_stages.discard("")
         if resolved_gates and any(
             isinstance(item, dict)
             and not TemporalMultiseriesTelemetryService._is_governance_gate(item)
@@ -294,12 +331,10 @@ class TemporalMultiseriesTelemetryService:
             else:
                 action_stages.add(next(iter(stage_events)))
         autonomous = 0
+        eligible = 0
         outcomes: dict[str, int] = defaultdict(int)
-        recovered = {str(_value(event, "event_type", "")) for event in events}
-        has_recovery = {"SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED"}.issubset(recovered)
         for stage, stage_items in stage_events.items():
-            latest = stage_items[-1]
-            types = {str(_value(event, "event_type", "")) for event in stage_items}
+            latest = max(stage_items, key=lambda item: _timestamp(_value(item, "created_at")) or datetime.min.replace(tzinfo=UTC))
             latest_type = str(_value(latest, "event_type", ""))
             latest_status = str((_value(latest, "evidence_references", {}) or {}).get("status", "")).upper()
             if latest_status == "AMBIGUOUS" or latest_type == "INTERVENTION_AMBIGUOUS":
@@ -307,18 +342,21 @@ class TemporalMultiseriesTelemetryService:
             if stage in governance_stages:
                 outcomes["governance_authorization"] += 1
                 continue
+            eligible += 1
             if stage in action_stages or latest_type == "STAGE_INVOCATION_HUMAN_REQUIRED":
                 outcomes["operator_needed"] += 1
                 continue
             if latest_type in {"STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_ABANDONED"} or latest_status == "FAILED":
                 outcomes["technical_block"] += 1
                 continue
+            if latest_type != "STAGE_INVOCATION_COMPLETED" or latest_status not in {"COMPLETE", "COMPLETED", "SUCCESS"}:
+                return None
             autonomous += 1
-            if has_recovery and ("SRE_UNBLOCKER_RESOLVED" in recovered):
+            if stage in recovered_stages:
                 outcomes["autonomous_recovery"] += 1
             else:
                 outcomes["no_intervention"] += 1
-        return autonomous, len(stage_events), outcomes
+        return (autonomous, eligible, outcomes) if eligible else None
 
     @staticmethod
     def _gate_is_conclusive(gate: dict[str, Any]) -> bool:
@@ -336,41 +374,126 @@ class TemporalMultiseriesTelemetryService:
         value = " ".join(str(_value(action, key, "")) for key in ("precondition_gate", "resulting_gate", "summary")) .lower()
         return any(term in value for term in ("governance", "scope", "authorization", "authorisation", "proposal"))
 
-    def _metrics(self, run: Any) -> Any | None:
-        repo = getattr(self.uow, "provider_efficiency", None)
-        getter = getattr(repo, "get_by_run_id", None)
-        return getter(_value(run, "run_id")) if callable(getter) else None
-
-    def _machine_duration(self, run: Any) -> tuple[int | None, list[str], int]:
+    def run_time_measurements(self, run: Any) -> dict[str, Any]:
+        """Return canonical Run time measures only when their persisted evidence is complete."""
         events_repo = getattr(self.uow, "orchestration_stage_events", None)
         events = list(events_repo.list_by_run(_value(run, "run_id"))) if events_repo and hasattr(events_repo, "list_by_run") else []
-        duration = 0
-        sources: list[str] = []
-        excluded = 0
+        completed = [event for event in events if _value(event, "event_type") == "RUN_COMPLETED"]
+        start_time = _timestamp(_value(run, "created_at"))
+        terminal_time = _timestamp(_value(completed[0], "created_at")) if len(completed) == 1 else None
+        if _value(run, "is_active", True) or not start_time or not terminal_time or terminal_time < start_time:
+            return {}
+        result: dict[str, Any] = {
+            "total_elapsed_ms": int((terminal_time-start_time).total_seconds()*1000),
+            "completed_at": terminal_time,
+            "start_at": start_time,
+            "effective_work_ms": None,
+            "observed_wait_ms": None,
+            "human_gate_wait_ms": 0,
+            "effective_work_sources": [],
+            "observed_wait_sources": [],
+            "coverage_quality": "partial_internal_sources",
+        }
+        invocations: dict[str, Any] = {}
+        terminals: dict[str, Any] = {}
         for event in events:
             refs = _value(event, "evidence_references", {}) or {}
-            ms = refs.get("duration_ms") if refs.get("duration_ms") is not None else refs.get("active_machine_duration_ms", refs.get("stage_duration_ms"))
-            stage = str(_value(_value(event, "from_stage"), "value", _value(event, "from_stage", ""))).upper()
-            if ms is None:
+            attempt = str(refs.get("attempt_id") or "")
+            if not attempt:
                 continue
-            if "HUMAN" in stage or "GATE" in stage or refs.get("interval_type") == "human_gate_wait":
-                excluded += 1
+            if _value(event, "event_type") == "STAGE_INVOCATION_STARTED":
+                invocations[attempt] = event
+            elif _value(event, "event_type") in {"STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_HUMAN_REQUIRED", "STAGE_INVOCATION_ABANDONED"}:
+                terminals[attempt] = event
+        work_ms = 0
+        work_complete = bool(invocations)
+        work_sources: list[str] = []
+        for attempt in invocations:
+            invocation = invocations[attempt]
+            terminal = terminals.get(attempt)
+            refs = _value(terminal, "evidence_references", {}) or {} if terminal else {}
+            if not terminal or _value(terminal, "event_type") != "STAGE_INVOCATION_COMPLETED" or refs.get("status") != "COMPLETE" or not isinstance(refs.get("duration_ms"), (int, float)):
+                work_complete = False
+                break
+            work_ms += max(0, int(refs["duration_ms"]))
+            invocation_time = _timestamp(_value(invocation, "created_at"))
+            terminal_time_for_attempt = _timestamp(_value(terminal, "created_at"))
+            work_sources.extend(_iso(item) for item in (invocation_time, terminal_time_for_attempt) if item)
+        if work_complete:
+            result["effective_work_ms"] = work_ms
+            result["effective_work_sources"] = work_sources
+        gate_starts: dict[str, Any] = {}
+        gate_ends: dict[str, Any] = {}
+        for event in events:
+            refs = _value(event, "evidence_references", {}) or {}
+            gate_id = str(refs.get("gate_id") or "")
+            if not gate_id:
                 continue
-            duration += max(0, int(ms))
-            created = _timestamp(_value(event, "created_at"))
-            if created:
-                sources.append(_iso(created))
-        if duration:
-            if not sources:
-                created = _timestamp(_value(run, "created_at"))
-                if created:
-                    sources.append(_iso(created))
-            return duration, sorted(set(sources)), excluded
-        attempts_repo = getattr(self.uow, "job_attempts", None)
-        job_id = _value(run, "active_job_id")
-        attempts = list(attempts_repo.list_by_job(job_id)) if attempts_repo and job_id and hasattr(attempts_repo, "list_by_job") else []
-        duration = sum(int(_value(a, "duration_ms", 0) or 0) for a in attempts)
-        return (duration, [_iso(_timestamp(_value(run, "created_at")) or datetime.now(UTC))], excluded) if duration else (None, [], excluded)
+            if _value(event, "event_type") == "HUMAN_GATE_WAIT_STARTED":
+                gate_starts[gate_id] = event
+            elif _value(event, "event_type") == "HUMAN_GATE_WAIT_RESOLVED":
+                gate_ends[gate_id] = event
+        wait_ms = 0
+        wait_complete = True
+        for gate_id, event in gate_starts.items():
+            end = gate_ends.get(gate_id)
+            start_at = _timestamp(_value(event, "created_at"))
+            end_at = _timestamp(_value(end, "created_at")) if end else None
+            if not start_at or not end_at or end_at < start_at:
+                wait_complete = False
+                break
+            wait_ms += int((end_at-start_at).total_seconds()*1000)
+            result["observed_wait_sources"].extend([_iso(start_at), _iso(end_at)])
+        if wait_complete:
+            result["observed_wait_ms"] = wait_ms
+            result["human_gate_wait_ms"] = wait_ms
+        return result
+
+    def _project_time(self, projects: list[Any], project_ids: list[str], runs: list[Any], window_days: int, granularity: str, now: datetime, start: Any) -> TemporalTelemetryProjectionDTO:
+        measures = (
+            ("effective_work", "Trabajo efectivo", "min"),
+            ("total_elapsed", "Tiempo total transcurrido", "min"),
+            ("observed_wait", "Espera observada", "min"),
+        )
+        values: dict[tuple[str, str, str], list[tuple[datetime, float, list[str], int, int, int]]] = defaultdict(list)
+        excluded: dict[str, int] = defaultdict(int)
+        for run in runs:
+            project_id = str(_value(run, "project_id") or "")
+            measurement = self.run_time_measurements(run)
+            if not measurement:
+                excluded["duracion_total_sin_cierre_verificado"] += 1
+                continue
+            terminal_time = measurement["completed_at"]
+            if terminal_time.date() < start:
+                excluded["duracion_total_incompleta"] += 1
+                continue
+            bucket = self._bucket(terminal_time, granularity)
+            source = [_iso(measurement["start_at"]), _iso(terminal_time)]
+            values[(project_id, "total_elapsed", bucket)].append((terminal_time, measurement["total_elapsed_ms"]/60000, source, 0, 0, 1))
+            if measurement["effective_work_ms"] is not None:
+                values[(project_id, "effective_work", bucket)].append((terminal_time, measurement["effective_work_ms"]/60000, measurement["effective_work_sources"], 0, 0, 1))
+            else:
+                excluded["trabajo_efectivo_sin_cobertura_completa"] += 1
+            if measurement["observed_wait_ms"] is not None:
+                values[(project_id, "observed_wait", bucket)].append((terminal_time, measurement["observed_wait_ms"]/60000, measurement["observed_wait_sources"] or [_iso(terminal_time)], 0, 0, 1))
+            else:
+                excluded["espera_observada_sin_intervalos_completos"] += 1
+
+        axis = self._axis(start, now.date(), granularity)
+        series: list[TemporalTelemetrySeriesDTO] = []
+        for measure_index, (measure_id, label, unit) in enumerate(measures):
+            measure_scopes: list[TemporalTelemetrySeriesDTO] = []
+            for index, project_id in enumerate(project_ids):
+                data = {bucket: points for (pid, mid, bucket), points in values.items() if pid == project_id and mid == measure_id}
+                points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only", "measure_id": measure_id, "category_values": ({"human_gate_wait": point.value} if measure_id == "observed_wait" else {})}) for point in self._points(data, axis)]
+                measure_scopes.append(TemporalTelemetrySeriesDTO(series_id=f"project:{project_id}:{measure_id}", label=f"{self._project_label(projects, project_id)} · {label}", project_id=project_id, color=self.COLORS[(index*len(measures)+measure_index+1)%len(self.COLORS)], measure_id=measure_id, units=unit, points=points, no_data=not bool(points)))
+            global_values = {bucket: [item for (pid, mid, b), items in values.items() if mid == measure_id and b == bucket for item in items] for bucket in axis}
+            global_values = {bucket: items for bucket, items in global_values.items() if items}
+            global_points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only", "measure_id": measure_id, "category_values": ({"human_gate_wait": point.value} if measure_id == "observed_wait" else {})}) for point in self._points(global_values, axis)]
+            measure_scopes.insert(0, TemporalTelemetrySeriesDTO(series_id=f"global:{measure_id}", label=f"Global · {label}", color=self.COLORS[measure_index%len(self.COLORS)], measure_id=measure_id, units=unit, points=global_points, no_data=not bool(global_points)))
+            series.extend(measure_scopes)
+        return TemporalTelemetryProjectionDTO(dimension="time", window_days=window_days, granularity=granularity, axis=axis, series=series, no_data=not any(item.points for item in series), units="min", excluded=dict(excluded), coverage_limitations=["Solo se contabilizan intervalos observados en fuentes internas vinculadas al Run; las esperas o ayudas externas no registradas no pueden descartarse."], comparable_since=min((_iso(item[0]) for items in values.values() for item in items), default=None))
+
 
     def _liquidated_cost(self, run: Any) -> Decimal | None:
         repo = getattr(self.uow, "budget_ledger", None)

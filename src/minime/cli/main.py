@@ -629,14 +629,39 @@ def request_complete_cmd(
             raise typer.Exit(code=1)
         run = active[0]
         details = dict(run.stop_details or {})
+        prior_stage = run.current_stage
+        gate_id = f"physical-validation:{run.run_id}"
+        resolved_gates = list(details.get("resolved_human_gates") or [])
+        if not any(isinstance(gate, dict) and gate.get("gate_id") == gate_id for gate in resolved_gates):
+            resolved_gates.append({
+                "gate_id": gate_id,
+                "gate": "physical_validation",
+                "type": "governance",
+                "stage": prior_stage.value if hasattr(prior_stage, "value") else str(prior_stage),
+                "response": reason,
+                "resolved_at": utc_now().isoformat(),
+            })
+        details["resolved_human_gates"] = resolved_gates
         details["physical_validation_accepted"] = True
         run.current_stage = OrchestrationStage.COMPLETED
         run.resumable_stage = OrchestrationStage.COMPLETED
         run.stop_outcome = OrchestrationStopOutcome.COMPLETED
+        run.updated_at = utc_now()
         run.human_gate = None
         run.is_active = False
         run.stop_details = details
         uow.orchestration_runs.save(run)
+        from minime.domain.models import OrchestrationStageEvent
+        if not uow.orchestration_stage_events.get_by_transition_key(f"run-completed:{run.run_id}"):
+            uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                run_id=run.run_id,
+                from_stage=prior_stage,
+                to_stage=OrchestrationStage.COMPLETED,
+                event_type="RUN_COMPLETED",
+                transition_key=f"run-completed:{run.run_id}",
+                actor="operator",
+                evidence_references={"completed_at": run.updated_at.isoformat(), "reason": reason, "gate_id": gate_id, "governance_authorization": True},
+            ))
         uow.commit()
         if json_output:
             typer.echo(json.dumps({

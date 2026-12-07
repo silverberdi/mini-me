@@ -460,6 +460,14 @@ class NativeOrchestrationCoordinator:
         run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
         run.stop_reason = question
 
+        # Keep an immutable start for this Run-linked observed wait interval.
+        self._save_stage_invocation_event(
+            uow, run, "HUMAN_GATE_WAIT_STARTED",
+            {"gate_id": active_payload["gate_id"], "gate": gate, "stage": run.current_stage.value},
+            commit=False, transition_key=f"human-gate-wait:{run.run_id}:{active_payload['gate_id']}:started",
+            actor="operator_gate",
+        )
+
         runs = getattr(uow, "orchestration_runs", None)
         updater = getattr(runs, "update_stop_outcome", None)
         if callable(updater):
@@ -756,6 +764,18 @@ class NativeOrchestrationCoordinator:
             resolved_list = list(details.get("resolved_human_gates") or [])
             resolved_list.append(resolved_entry)
             details["resolved_human_gates"] = resolved_list
+            repository = getattr(uow, "orchestration_stage_events", None)
+            gate_id = str(payload.get("gate_id") or "")
+            if repository is not None and gate_id and callable(getattr(repository, "save", None)):
+                repository.save(OrchestrationStageEvent(
+                    run_id=run.run_id,
+                    from_stage=run.current_stage,
+                    to_stage=run.current_stage,
+                    event_type="HUMAN_GATE_WAIT_RESOLVED",
+                    transition_key=f"human-gate-wait:{run.run_id}:{gate_id}:resolved",
+                    actor="operator_gate",
+                    evidence_references={"gate_id": gate_id, "gate": payload.get("gate"), "stage": run.current_stage.value},
+                ))
 
         # Mark explore/propose checkpoints resolved so they cannot resurface as zombies
         if isinstance(details.get("explore_checkpoint"), dict):
@@ -6164,6 +6184,11 @@ class NativeOrchestrationCoordinator:
         run.updated_at = utc_now()
         if hasattr(uow, "orchestration_runs"):
             uow.orchestration_runs.save(run)
+            if stage == OrchestrationStage.COMPLETED:
+                self._save_stage_invocation_event(
+                    uow, run, "RUN_COMPLETED", {"completed_at": run.updated_at.isoformat()},
+                    commit=False, transition_key=f"run-completed:{run.run_id}", actor="system",
+                )
             if hasattr(uow, "commit"):
                 uow.commit()
         if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):

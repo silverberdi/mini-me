@@ -129,6 +129,9 @@ export interface TemporalTelemetryPoint {
   value: number;
   source_timestamps: string[];
   quality: string;
+  source_coverage?: string;
+  measure_id?: string | null;
+  category_values?: Record<string, number>;
   autonomy_outcomes?: Record<string, number>;
   eligible_run_count?: number;
   eligible_stage_count?: number;
@@ -138,6 +141,8 @@ export interface TemporalTelemetryPoint {
 export interface TemporalTelemetrySeries {
   series_id: string;
   label: string;
+  measure_id?: string | null;
+  units?: string | null;
   project_id?: string | null;
   color: string;
   points: TemporalTelemetryPoint[];
@@ -153,6 +158,8 @@ export interface TemporalTelemetryProjection {
   no_data: boolean;
   units: string;
   excluded: Record<string, number>;
+  coverage_limitations?: string[];
+  comparable_since?: string | null;
 }
 
 export interface UserSession {
