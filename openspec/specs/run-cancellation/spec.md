@@ -5,7 +5,7 @@ Allow operators to cancel an eligible active Run through Mini Me's supported int
 ## Requirements
 
 ### Requirement: Operator can cancel an eligible active Run
-Mini Me SHALL expose authenticated API and CLI operations to cancel a specific active Run when no stage job is active. A successful cancellation SHALL set the Run outcome to `CANCELLED`, clear its human gate, set it inactive, retain its existing stop details, and record the operator, reason, and time. The transition SHALL release the project's active Run slot and use the existing worktree ownership and cleanup rules.
+Mini Me SHALL expose authenticated API and CLI operations to cancel a specific active Run when no stage job is active. A successful cancellation SHALL set the Run outcome to `CANCELLED`, clear its human gate, set it inactive, retain its existing stop details, and record the operator, reason, and time. The transition SHALL release the project's active Run slot and use the existing worktree ownership and cleanup rules. If the cancelled Run owns a dirty worktree and no other active Run references it, cancellation SHALL complete terminal force cleanup and Git pruning; if ownership or authorization cannot be verified, the Run SHALL still become CANCELLED while cleanup remains explicitly pending and the ownership record is retained for safe recovery.
 
 #### Scenario: Cancel an active Run with no job
 - **GIVEN** the Run is active and has no active stage job
@@ -14,6 +14,12 @@ Mini Me SHALL expose authenticated API and CLI operations to cancel a specific a
 - **AND** its prior stop details remain available with cancellation actor, reason, and time recorded
 - **AND** the project can admit its next eligible Issue
 - **AND** worktree cleanup follows the repository's durable ownership checks
+
+#### Scenario: Cancel removes a dirty owned worktree
+- **GIVEN** the Run is CANCELLED, owns a dirty worktree, and no other active Run references its path
+- **WHEN** cancellation cleanup runs
+- **THEN** the system SHALL run `git worktree remove --force` and `git worktree prune`
+- **AND** the path SHALL be absent from disk and its ownership SHALL be cleared or marked deleted.
 
 #### Scenario: Reject cancellation for the wrong project or Run
 - **GIVEN** the Run does not belong to the requested project
