@@ -90,3 +90,39 @@ async def test_run_proposal_review_appends_convergence_context_when_present(
     assert len(captured_prompts) == 1
     assert "Convergence Context" in captured_prompts[0]
     assert "Use BroadcastChannel for refresh lock" in captured_prompts[0]
+
+
+def test_clear_current_human_gate_records_response_for_proposal_review_convergence() -> None:
+    from minime.domain.models import HumanGate, OrchestrationStage, OrchestrationStopOutcome
+
+    saved: list[object] = []
+
+    class DummyRun:
+        run_id = "run-1"
+        current_stage = OrchestrationStage.PROPOSAL_REVIEW
+        human_gate = HumanGate.NEEDS_HUMAN
+        stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
+        stop_reason = "escalated"
+        stop_details = {
+            "human_payload": {
+                "gate_id": "gate-1",
+                "gate": "proposal_review_escalation",
+                "question": "Fix findings?",
+            }
+        }
+
+    uow = SimpleNamespace(
+        orchestration_runs=SimpleNamespace(save=lambda r: saved.append(r)),
+        commit=lambda: None,
+    )
+    run = DummyRun()
+    NativeOrchestrationCoordinator._clear_current_human_gate(
+        uow,
+        run,
+        response_text="Apply all review corrections",
+    )
+    resolved = run.stop_details["resolved_human_gates"]
+    assert len(resolved) == 1
+    assert resolved[0]["response"] == "Apply all review corrections"
+    history = NativeOrchestrationCoordinator._format_proposal_review_history(run.stop_details)
+    assert "Apply all review corrections" in history

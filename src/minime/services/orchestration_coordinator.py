@@ -4080,7 +4080,9 @@ class NativeOrchestrationCoordinator:
                         "findings": findings,
                     }
                     active_run.stop_details = details
-                    self._clear_current_human_gate(uow, active_run)
+                    self._clear_current_human_gate(
+                        uow, active_run, response_text=operator_clarification
+                    )
                     self._update_stage(uow, active_run, OrchestrationStage.PROPOSING)
                     return OrchestrationCoordinationResult(
                         status="RUNNING",
