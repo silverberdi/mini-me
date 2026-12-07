@@ -30,13 +30,17 @@ test('renders the real temporal projection and preserves active work', async ({ 
   const selectedProject = projects.find(project => project.project_id === 'e2e-project') || projects[0];
   await page.addInitScript((id: string) => localStorage.setItem('minime_selected_project_id', id), selectedProject.project_id);
 
-  const overviewResponse = page.waitForResponse(response => response.url().includes('/api/v1/dashboard/overview'));
+  const response = await page.request.get(`/api/v1/dashboard/overview?project_id=${encodeURIComponent(selectedProject.project_id)}&window_days=30`);
+  expect(response.status()).toBe(200);
+  const payload = await response.json() as { temporal_telemetry: Record<string, { axis: string[]; coverage_limitations?: string[]; series: Array<{ series_id: string; measure_id?: string; project_id?: string | null; points?: Array<{ value: number; source_coverage?: string; autonomy_outcomes?: Record<string, number> }> }> }> };
+  expect(payload.temporal_telemetry.time.series.length).toBeGreaterThan(0);
+  await page.route('**/api/v1/dashboard/overview**', async route => {
+    await route.fulfill({ status: response.status(), contentType: 'application/json', body: JSON.stringify(payload) });
+  });
   await page.goto('/dashboard');
   await waitForAppMounted(page);
-  const response = await overviewResponse;
-  expect(response.status()).toBe(200);
-  const payload = await response.json() as { temporal_telemetry: Record<string, { axis: string[]; series: Array<{ series_id: string; points?: Array<{ autonomy_outcomes?: Record<string, number> }> }> }> };
   expect(Object.keys(payload.temporal_telemetry)).toEqual(expect.arrayContaining(['autonomy', 'time', 'cost']));
+  expect(payload.temporal_telemetry.autonomy.coverage_limitations?.[0]).toContain('ayuda externa no registrada');
   expect(payload.temporal_telemetry.autonomy.series[0].series_id).toBe('global');
   expect(payload.temporal_telemetry.autonomy.axis.length).toBeGreaterThan(0);
   expect(payload.temporal_telemetry.autonomy.series.flatMap(series => series.points || []).every(point => point.autonomy_outcomes !== undefined)).toBe(true);
@@ -47,6 +51,27 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await expect(page.getByTestId('temporal-telemetry-chart')).toBeVisible();
   await expect(page.getByTestId('autonomy-outcome-summary')).toBeVisible();
   await page.getByRole('button', { name: '2. Tiempos de Entrega' }).click();
+  const timeSeries = payload.temporal_telemetry.time.series.filter(series => series.project_id === selectedProject.project_id);
+  expect(payload.temporal_telemetry.time.coverage_limitations?.[0]).toContain('ayudas externas no registradas');
+  expect(new Set(timeSeries.map(series => series.measure_id))).toEqual(new Set(['effective_work', 'total_elapsed', 'observed_wait']));
+  expect(timeSeries.every(series => series.points?.every(point => point.source_coverage === 'internal_run_linked_only'))).toBe(true);
+  await expect(page.getByTestId('temporal-measure-definitions')).toContainText('trabajo efectivo');
+  await expect(page.getByTestId('telemetry-coverage-limitation')).toContainText('ayudas externas no registradas');
+  const effectiveWorkToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Trabajo efectivo/ });
+  const elapsedToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Tiempo total transcurrido/ });
+  await expect(effectiveWorkToggle).toBeVisible({ timeout: 20000 });
+  await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
+  await effectiveWorkToggle.click();
+  await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'false');
+  await effectiveWorkToggle.click();
+  await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
+
+  await effectiveWorkToggle.locator('..').hover();
+  await expect(elapsedToggle.locator('..')).toHaveClass(/opacity-40/);
+  await page.mouse.move(0, 0);
+  await expect(elapsedToggle.locator('..')).not.toHaveClass(/opacity-40/);
+  await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
+
   await page.getByRole('button', { name: '3. Costo liquidado (USD)' }).click();
   await expect(page.getByRole('button', { name: /Restaurar/ })).toBeVisible();
   const global = page.getByRole('button', { name: /Mostrar u ocultar Global/ });
@@ -62,7 +87,7 @@ test('renders the real temporal projection and preserves active work', async ({ 
   }
 });
 
-test('renders explicit no-data for a real project without eligible stage evidence', async ({ context, page }) => {
+test('renders the no-data UI state for a projection with no eligible stage evidence', async ({ context, page }) => {
   runFixture('seed');
   try {
     await setupAuthSession(context, process.env['MINIME_E2E_AUTH_TOKEN'] || E2E_SESSION_TOKEN);
@@ -72,6 +97,7 @@ test('renders explicit no-data for a real project without eligible stage evidenc
     const emptyProject = projects.find(project => project.project_id.startsWith('telemetry-empty-'));
     expect(emptyProject).toBeDefined();
     await page.addInitScript((id: string) => localStorage.setItem('minime_selected_project_id', id), emptyProject!.project_id);
+    // The shared test database contains unrelated project observations; isolate this UI state at the API boundary.
     await page.route('**/api/v1/dashboard/overview', async route => {
       const response = await route.fetch();
       const payload = await response.json();

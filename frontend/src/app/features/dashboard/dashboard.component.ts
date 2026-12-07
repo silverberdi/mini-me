@@ -147,9 +147,9 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
           <div>
             <h2 class="text-base font-bold text-white flex items-center gap-2">
               <span>Gráfica de Líneas de Efectividad</span>
-              <span class="text-xs font-mono font-normal text-slate-400">(Tres Dimensiones Independientes)</span>
+              <span class="text-xs font-mono font-normal text-slate-400">(Tres dimensiones independientes)</span>
             </h2>
-            <p class="text-xs text-slate-400 mt-0.5">Tendencias verificables de los últimos {{ selectedWindowDays }} días; las esperas humanas quedan excluidas del tiempo activo.</p>
+            <p class="text-xs text-slate-400 mt-0.5">Tendencias verificables de los últimos {{ selectedWindowDays }} días; el trabajo efectivo excluye las esperas observadas.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
             <div class="flex items-center gap-1 bg-slate-900/80 p-1 rounded-xl border border-slate-800" role="group" aria-label="Rango temporal">
@@ -194,6 +194,14 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
             </span>
             <span class="text-slate-400 font-mono">Unidad: {{ currentProjection?.units || currentDimensionUnit }}</span>
           </div>
+          <p *ngFor="let limitation of currentProjection?.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-3 py-2 text-xs text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+            Cobertura limitada: {{ limitation }}
+          </p>
+          <p *ngIf="selectedDimension() === 'time' && !currentProjection?.coverage_limitations?.length" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-3 py-2 text-xs text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+            Cobertura limitada: Solo se contabilizan intervalos observados en fuentes internas vinculadas al Run; las esperas o ayudas externas no registradas no pueden descartarse.
+          </p>
+          <p *ngIf="currentProjection?.comparable_since" class="text-xs text-slate-400" data-testid="telemetry-comparable-baseline">Serie comparable desde {{ currentProjection?.comparable_since | date:'mediumDate' }}.</p>
+          <p *ngIf="selectedDimension() === 'time'" class="text-xs text-slate-400" data-testid="temporal-measure-definitions">Medidas independientes: trabajo efectivo, tiempo total transcurrido y espera observada. Los tiempos sin evidencia completa aparecen como sin datos.</p>
 
           <div class="relative w-full h-52">
             <div *ngIf="!currentProjection || currentProjection.no_data" class="h-full flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
@@ -244,16 +252,16 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
                   (mouseenter)="hoveredSeriesId = series.series_id"
                   (mouseleave)="hoveredSeriesId = null"
                 >
-                  <title>{{ series.label }}: {{ point.value }} {{ currentDimensionUnit }} ({{ point.timestamp }}){{ selectedDimension() === 'autonomy' ? ' · ' + autonomyOutcomeSummary(point.autonomy_outcomes || {}) : '' }}</title>
+                  <title>{{ series.label }}: {{ point.value }} {{ currentDimensionUnit }} ({{ point.timestamp }}){{ selectedDimension() === 'autonomy' ? ' · ' + autonomyOutcomeSummary(point.autonomy_outcomes || {}) : selectedDimension() === 'time' ? ' · ' + temporalPointEvidence(point) : '' }}</title>
                 </circle>
               </ng-container>
             </svg>
           </div>
 
           <div class="flex flex-wrap gap-2" aria-label="Leyenda de series temporales">
-            <div *ngFor="let series of currentProjection?.series || []" class="flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 text-xs" [class.opacity-40]="!isSeriesVisible(series.series_id) || (hoveredSeriesId && hoveredSeriesId !== series.series_id)" (mouseenter)="hoveredSeriesId = series.series_id" (mouseleave)="hoveredSeriesId = null">
+              <div *ngFor="let series of currentProjection?.series || []" class="flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 text-xs" [class.opacity-40]="!isSeriesVisible(series.series_id) || (hoveredSeriesId && hoveredSeriesId !== series.series_id)" (mouseenter)="hoveredSeriesId = series.series_id" (mouseleave)="hoveredSeriesId = null">
               <button type="button" class="inline-flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-sky-300" [attr.aria-pressed]="isSeriesVisible(series.series_id)" [attr.aria-label]="'Mostrar u ocultar ' + series.label" (click)="toggleSeries(series.series_id)">
-                <span class="w-2.5 h-2.5 rounded-full" [style.background-color]="series.color"></span>{{ series.label }}
+                <span class="w-2.5 h-2.5 rounded-full" [style.background-color]="series.color"></span>{{ series.label }} <span class="text-slate-500">· {{ telemetrySeriesEvidence(series) }}</span>
               </button>
               <button type="button" class="text-[10px] text-sky-300 hover:text-white" [attr.aria-label]="'Aislar ' + series.label" (click)="soloSeries(series.series_id)">Aislar</button>
             </div>
@@ -510,8 +518,8 @@ export class DashboardComponent {
 
   get currentDimensionTitle(): string {
     switch (this.selectedDimension()) {
-      case 'autonomy': return 'Tasa de autonomía (% de Runs sin intervención del operador)';
-      case 'time': return 'Duración Total del Run (minutos transcurridos)';
+      case 'autonomy': return 'Autonomía (etapas autónomas según evidencia registrada)';
+      case 'time': return 'Tiempos del Run (trabajo efectivo, tiempo total y espera observada)';
       case 'cost': return 'Costo liquidado por proveedor / modelo';
     }
   }
@@ -586,7 +594,7 @@ export class DashboardComponent {
   get yMaxLabel(): string {
     switch (this.selectedDimension()) {
       case 'autonomy': return '100%';
-      case 'time': return '24h';
+      case 'time': return this.temporalTimeAxisLabel(1);
       case 'cost': return '$100';
     }
   }
@@ -594,7 +602,7 @@ export class DashboardComponent {
   get yMidLabel(): string {
     switch (this.selectedDimension()) {
       case 'autonomy': return '50%';
-      case 'time': return '12h';
+      case 'time': return this.temporalTimeAxisLabel(0.5);
       case 'cost': return '$50';
     }
   }
@@ -602,13 +610,33 @@ export class DashboardComponent {
   get yMinLabel(): string {
     switch (this.selectedDimension()) {
       case 'autonomy': return '0%';
-      case 'time': return '0h';
+      case 'time': return '0 min';
       case 'cost': return '$0';
     }
   }
 
   autonomyOutcomeSummary(outcomes: Record<string, number>): string {
-    return `Sin intervención: ${outcomes['no_intervention'] || 0}; recuperación autónoma: ${outcomes['autonomous_recovery'] || 0}; gobernanza: ${outcomes['governance_authorization'] || 0}; bloqueo técnico: ${outcomes['technical_block'] || 0}; requirió operador: ${outcomes['operator_needed'] || 0}`;
+    return `Sin rescate interno registrado: ${outcomes['no_intervention'] || 0}; recuperación autónoma: ${outcomes['autonomous_recovery'] || 0}; autorización de gobernanza: ${outcomes['governance_authorization'] || 0}; bloqueo técnico: ${outcomes['technical_block'] || 0}; requirió operador: ${outcomes['operator_needed'] || 0}`;
+  }
+
+  telemetrySeriesEvidence(series: TemporalTelemetrySeries): string {
+    if (series.no_data || !series.points.length) return 'Sin datos elegibles';
+    const runs = series.points.reduce((total, point) => total + (point.eligible_run_count || 0), 0);
+    const quality = series.points.some(point => point.quality === 'partial') ? 'cobertura parcial' : 'cobertura completa';
+    return `${quality} · ${runs} ejecuciones · ${series.units || this.currentDimensionUnit}`;
+  }
+
+  temporalPointEvidence(point: TemporalTelemetrySeries['points'][number]): string {
+    const runs = point.eligible_run_count || 0;
+    const quality = point.quality === 'partial' ? 'cobertura parcial' : 'cobertura completa';
+    const gateWait = point.category_values?.['human_gate_wait'];
+    const gate = gateWait === undefined ? '' : ` · espera observada por gate humano: ${new Intl.NumberFormat('es').format(gateWait)} min`;
+    return `${runs} ejecuciones · ${quality}${gate}`;
+  }
+
+  private temporalTimeAxisLabel(ratio: number): string {
+    const maximum = Math.max(...(this.currentProjection?.series.flatMap(series => series.points.map(point => point.value)) ?? [0]), 0);
+    return `${new Intl.NumberFormat('es').format(Math.round(maximum * ratio))} min`;
   }
 
   autonomySeriesSummary(series: TemporalTelemetrySeries): string {

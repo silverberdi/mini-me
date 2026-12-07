@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine, text
@@ -47,6 +47,7 @@ def main(action: str, suffix: str) -> None:
                 current_stage=OrchestrationStage.COMPLETED,
                 stop_outcome=OrchestrationStopOutcome.COMPLETED,
                 is_active=False,
+                created_at=now-timedelta(minutes=4),
                 updated_at=now,
                 stop_details={"resolved_human_gates": [{
                     "gate_id": "telemetry-scope",
@@ -68,6 +69,30 @@ def main(action: str, suffix: str) -> None:
                     created_at=now,
                     evidence_references={"status": "COMPLETE"},
                 ))
+            uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+                to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_STARTED",
+                created_at=now-timedelta(minutes=3), evidence_references={"attempt_id":"telemetry-attempt"},
+            ))
+            uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+                to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_COMPLETED",
+                created_at=now-timedelta(minutes=2), evidence_references={"attempt_id":"telemetry-attempt","status":"COMPLETE","duration_ms":90000},
+            ))
+            uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                run_id=run_id, from_stage=OrchestrationStage.PROPOSING,
+                to_stage=OrchestrationStage.PROPOSING, event_type="HUMAN_GATE_WAIT_STARTED",
+                created_at=now-timedelta(minutes=3), evidence_references={"gate_id":"telemetry-gate","gate":"proposal_authorization"},
+            ))
+            uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                run_id=run_id, from_stage=OrchestrationStage.PROPOSING,
+                to_stage=OrchestrationStage.PROPOSING, event_type="HUMAN_GATE_WAIT_RESOLVED",
+                created_at=now-timedelta(minutes=1), evidence_references={"gate_id":"telemetry-gate","gate":"proposal_authorization"},
+            ))
+            uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                run_id=run_id, from_stage=OrchestrationStage.COMPLETED,
+                to_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED", created_at=now,
+            ))
             uow.commit()
     finally:
         engine.dispose()

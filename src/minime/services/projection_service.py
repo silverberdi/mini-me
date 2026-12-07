@@ -10,6 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from minime.services.temporal_multiseries_telemetry_service import (
+    TemporalMultiseriesTelemetryService,
+)
+
 
 @dataclass(frozen=True)
 class MetricProjection:
@@ -77,8 +81,9 @@ class ProjectionService:
             }
 
         details = getattr(run, "stop_details", {}) or {}
-        duration = details.get("duration_ms")
-        duration_sec = duration / 1000.0 if duration is not None else None
+        measurements = TemporalMultiseriesTelemetryService(self.uow).run_time_measurements(run)
+        duration_ms = measurements.get("total_elapsed_ms")
+        duration_sec = duration_ms / 1000.0 if duration_ms is not None else None
 
         return {
             "issue_number": issue_number,
@@ -99,6 +104,6 @@ class ProjectionService:
                 "duration_seconds",
                 duration_sec,
                 "s",
-                source="orchestration_run.duration_ms",
+                source="temporal_multiseries_telemetry.total_elapsed_ms",
             ).__dict__,
         }

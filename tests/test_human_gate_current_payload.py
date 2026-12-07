@@ -465,6 +465,10 @@ def test_record_current_human_gate_replaces_stale_payload(in_memory_uow):
     assert stored.stop_details["human_payload"] == payload
     assert payload["gate"] == "propose_clarification"
     assert payload["question"] == "Confirm scope?"
+    wait_events = in_memory_uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert [(event.event_type, event.evidence_references.get("gate_id")) for event in wait_events] == [
+        ("HUMAN_GATE_WAIT_STARTED", payload["gate_id"])
+    ]
 
 
 @pytest.mark.asyncio
@@ -725,6 +729,7 @@ def test_confirmed_resolution_clears_only_active_payload(in_memory_uow):
         details={
             "human_payload": {
                 "gate": "physical_validation",
+            "gate_id": "physical-gate-1",
                 "stage": "IMPLEMENTING",
                 "question": "Validate on device",
                 "options": [],
@@ -743,6 +748,25 @@ def test_confirmed_resolution_clears_only_active_payload(in_memory_uow):
     assert stored.stop_details["apply_snapshot"] == {"completed": ["1.1"]}
     assert stored.human_gate is None
     assert stored.stop_outcome is None
+    wait_events = in_memory_uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert [event.event_type for event in wait_events] == ["HUMAN_GATE_WAIT_RESOLVED"]
+    assert wait_events[0].evidence_references["gate_id"] == "physical-gate-1"
+
+
+def test_completed_stage_appends_one_terminal_measurement_event(in_memory_uow):
+    run = _run(OrchestrationStage.PR2_MERGED)
+    in_memory_uow.orchestration_runs.save(run)
+    coordinator = _coordinator(in_memory_uow)
+
+    coordinator._update_stage(in_memory_uow, run, OrchestrationStage.COMPLETED)
+    coordinator._update_stage(in_memory_uow, run, OrchestrationStage.COMPLETED)
+
+    completion_events = [
+        event for event in in_memory_uow.orchestration_stage_events.list_by_run(run.run_id)
+        if event.event_type == "RUN_COMPLETED"
+    ]
+    assert len(completion_events) == 1
+    assert completion_events[0].transition_key == f"run-completed:{run.run_id}"
 
 
 def _get_runs_client(uow):
