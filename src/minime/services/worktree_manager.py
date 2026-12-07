@@ -1694,7 +1694,9 @@ class WorktreeManager:
             or ownership.change_name != change_name
             or str(Path(ownership.canonical_worktree_path).resolve()) != str(path)
         ):
-            raise RuntimeError("Refusing Git lock recovery without matching durable worktree ownership.")
+            raise RuntimeError(
+                "Refusing Git lock recovery without matching durable worktree ownership."
+            )
 
         self._authorize_mutating_operation(
             project_id,
@@ -1773,7 +1775,9 @@ class WorktreeManager:
             or ownership.change_name != change_name
             or str(Path(ownership.canonical_worktree_path).resolve()) != str(path)
         ):
-            raise RuntimeError("Verify output recovery requires matching durable worktree ownership.")
+            raise RuntimeError(
+                "Verify output recovery requires matching durable worktree ownership."
+            )
         self._authorize_mutating_operation(
             project_id,
             path,
@@ -1798,9 +1802,7 @@ class WorktreeManager:
         if staged:
             raise RuntimeError("Verify output recovery refuses staged changes.")
         tracked = await self._git(["diff", "--name-only", "-z", "HEAD"], cwd=path)
-        untracked = await self._git(
-            ["ls-files", "--others", "--exclude-standard", "-z"], cwd=path
-        )
+        untracked = await self._git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=path)
         tracked_paths = {entry for entry in tracked.split("\0") if entry}
         untracked_paths = {entry for entry in untracked.split("\0") if entry}
         all_paths = sorted(tracked_paths | untracked_paths)
@@ -1812,7 +1814,11 @@ class WorktreeManager:
         restore_tracked: list[str] = []
         for relative in all_paths:
             pure = PurePosixPath(relative)
-            if pure.is_absolute() or ".." in pure.parts or not self._is_verify_generated_output(relative):
+            if (
+                pure.is_absolute()
+                or ".." in pure.parts
+                or not self._is_verify_generated_output(relative)
+            ):
                 raise RuntimeError(
                     f"Verify left an unattributed path '{relative}'; preserving the worktree."
                 )
@@ -1836,7 +1842,12 @@ class WorktreeManager:
                 captured_path.write_bytes(content)
                 os.chmod(captured_path, stat.S_IMODE(candidate_path.stat().st_mode))
             output_manifest.append(
-                {"path": relative, "sha256": digest, "size_bytes": size, "tracked": relative in tracked_paths}
+                {
+                    "path": relative,
+                    "sha256": digest,
+                    "size_bytes": size,
+                    "tracked": relative in tracked_paths,
+                }
             )
 
         if restore_tracked:
@@ -1860,14 +1871,16 @@ class WorktreeManager:
             if candidate_path.is_file() and not candidate_path.is_symlink():
                 candidate_path.unlink()
 
-        remaining = await self._git(
-            ["status", "--porcelain=v1", "--untracked-files=all"], cwd=path
-        )
+        remaining = await self._git(["status", "--porcelain=v1", "--untracked-files=all"], cwd=path)
         if remaining.strip():
             raise RuntimeError("Verify outputs were preserved, but the worktree is still dirty.")
         if (await self.current_sha(path)).strip() != candidate_sha:
             raise RuntimeError("Verify output recovery changed the immutable candidate SHA.")
-        return {"candidate_sha": candidate_sha, "attempt_id": attempt_id, "outputs": output_manifest}
+        return {
+            "candidate_sha": candidate_sha,
+            "attempt_id": attempt_id,
+            "outputs": output_manifest,
+        }
 
     async def rebaseline_apply_worktree(
         self,
@@ -1896,7 +1909,9 @@ class WorktreeManager:
             or ownership.change_name != change_name
             or str(Path(ownership.canonical_worktree_path).resolve()) != str(path)
         ):
-            raise RuntimeError("Refusing Apply worktree rebaseline without matching durable worktree ownership.")
+            raise RuntimeError(
+                "Refusing Apply worktree rebaseline without matching durable worktree ownership."
+            )
 
         effective_job_id = job_id or ownership.job_id
         self._authorize_mutating_operation(
@@ -1918,7 +1933,9 @@ class WorktreeManager:
         )
         actual_sha = (await self.current_sha(path)).strip()
         if actual_sha != candidate_sha:
-            raise RuntimeError("Refusing Apply worktree rebaseline because the candidate SHA changed.")
+            raise RuntimeError(
+                "Refusing Apply worktree rebaseline because the candidate SHA changed."
+            )
 
         # Revert all modified tracked files to candidate_sha
         await self._git(
@@ -2997,11 +3014,19 @@ class WorktreeManager:
         if not events_repo:
             return False
         events = events_repo.list_events(project_id=project_id, change_id=change_name, limit=1000)
-        has_waiting_capacity = any(
-            event.event_type in {EventType.JOB_WAITING_CAPACITY, EventType.ORCHESTRATION_STOPPED}
-            and (event.operation_id == job.job_id or (event.payload or {}).get("job_id") == job.job_id)
-            for event in events
-        ) or job.waiting_provider is not None or job.capacity_block_reason is not None
+        has_waiting_capacity = (
+            any(
+                event.event_type
+                in {EventType.JOB_WAITING_CAPACITY, EventType.ORCHESTRATION_STOPPED}
+                and (
+                    event.operation_id == job.job_id
+                    or (event.payload or {}).get("job_id") == job.job_id
+                )
+                for event in events
+            )
+            or job.waiting_provider is not None
+            or job.capacity_block_reason is not None
+        )
 
         has_recovery_snapshot = any(
             event.event_type == EventType.WORKTREE_RECOVERY_SNAPSHOT
@@ -3455,10 +3480,15 @@ class WorktreeManager:
         recreation_source_base = None
         recovery_snapshot_sha = None
         recovery_event_candidate = False
-        if not allow_reopen and historical_ownership and historical_ownership.creation_state in {
-            WorktreeCreationState.DELETED,
-            WorktreeCreationState.CREATED,
-        }:
+        if (
+            not allow_reopen
+            and historical_ownership
+            and historical_ownership.creation_state
+            in {
+                WorktreeCreationState.DELETED,
+                WorktreeCreationState.CREATED,
+            }
+        ):
             if historical_ownership.creation_state == WorktreeCreationState.CREATED:
                 events_repo = getattr(self.uow, "events", None)
                 prior_events = (
@@ -3635,7 +3665,9 @@ class WorktreeManager:
         exclude_file.parent.mkdir(parents=True, exist_ok=True)
         existing_text = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
         existing_lines = set(existing_text.splitlines())
-        missing = [pattern for pattern in self.GENERATED_CACHE_EXCLUDES if pattern not in existing_lines]
+        missing = [
+            pattern for pattern in self.GENERATED_CACHE_EXCLUDES if pattern not in existing_lines
+        ]
         if not missing:
             return
         prefix = existing_text
@@ -3649,8 +3681,12 @@ class WorktreeManager:
         """Expose already-installed repo dependencies in a new worktree without fetching."""
         canonical_root = self.project_root.resolve()
         for package_rel in (Path("."), Path("frontend")):
-            package_source = canonical_root if package_rel == Path(".") else canonical_root / package_rel
-            package_target = worktree_path if package_rel == Path(".") else worktree_path / package_rel
+            package_source = (
+                canonical_root if package_rel == Path(".") else canonical_root / package_rel
+            )
+            package_target = (
+                worktree_path if package_rel == Path(".") else worktree_path / package_rel
+            )
             if not (package_target / "package.json").is_file():
                 continue
             source = package_source / "node_modules"
@@ -3659,7 +3695,9 @@ class WorktreeManager:
                 continue
             resolved_source = source.resolve()
             if canonical_root not in resolved_source.parents:
-                raise RuntimeError("Installed node_modules resolves outside the registered repository.")
+                raise RuntimeError(
+                    "Installed node_modules resolves outside the registered repository."
+                )
             if not (target.exists() or target.is_symlink()):
                 os.symlink(resolved_source, target, target_is_directory=True)
 
@@ -3680,14 +3718,20 @@ class WorktreeManager:
                     exclude_file = git_ref / "info" / "exclude"
 
                 exclude_file.parent.mkdir(parents=True, exist_ok=True)
-                existing_text = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+                existing_text = (
+                    exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+                )
                 existing_lines = set(existing_text.splitlines())
-                patterns_to_add = [p for p in (relative_target, f"{relative_target}/") if p not in existing_lines]
+                patterns_to_add = [
+                    p for p in (relative_target, f"{relative_target}/") if p not in existing_lines
+                ]
                 if patterns_to_add:
                     prefix = existing_text
                     if prefix and not prefix.endswith("\n"):
                         prefix += "\n"
-                    exclude_file.write_text(prefix + "\n".join(patterns_to_add) + "\n", encoding="utf-8")
+                    exclude_file.write_text(
+                        prefix + "\n".join(patterns_to_add) + "\n", encoding="utf-8"
+                    )
             except Exception as exc:
                 logger.debug(f"Could not record exclude for {relative_target}: {exc}")
 
@@ -4283,7 +4327,10 @@ class WorktreeManager:
             and (
                 not owner_run.is_active
                 or getattr(owner_run.stop_outcome, "value", owner_run.stop_outcome)
-                in {OrchestrationStopOutcome.COMPLETED.value, OrchestrationStopOutcome.CANCELLED.value}
+                in {
+                    OrchestrationStopOutcome.COMPLETED.value,
+                    OrchestrationStopOutcome.CANCELLED.value,
+                }
                 or getattr(owner_run.current_stage, "value", owner_run.current_stage)
                 == OrchestrationStage.COMPLETED.value
             )
@@ -4393,7 +4440,9 @@ class WorktreeManager:
         if ownership is None:
             return
         if ownership.project_id != project_id:
-            raise RuntimeError("Existing worktree owner belongs to another project; preserving path.")
+            raise RuntimeError(
+                "Existing worktree owner belongs to another project; preserving path."
+            )
         if run_id and ownership.run_id == run_id:
             return
         run_repo = getattr(self.uow, "orchestration_runs", None)
@@ -4403,15 +4452,14 @@ class WorktreeManager:
         outcome = getattr(owner_run.stop_outcome, "value", owner_run.stop_outcome)
         terminal = (
             not owner_run.is_active
-            or outcome in {OrchestrationStopOutcome.COMPLETED.value, OrchestrationStopOutcome.CANCELLED.value}
+            or outcome
+            in {OrchestrationStopOutcome.COMPLETED.value, OrchestrationStopOutcome.CANCELLED.value}
             or getattr(owner_run.current_stage, "value", owner_run.current_stage)
             == OrchestrationStage.COMPLETED.value
         )
         if not terminal:
             raise RuntimeError("Existing worktree is owned by an active Run; preserving path.")
-        result = await self.remove_clean_worktree_path(
-            path, ownership.job_id, project_id
-        )
+        result = await self.remove_clean_worktree_path(path, ownership.job_id, project_id)
         if result.outcome != ExternalOutcome.SUCCESS:
             raise RuntimeError(result.provider_detail or "Terminal worktree pruning failed.")
 
@@ -4644,7 +4692,7 @@ class WorktreeManager:
         normalized = unicodedata.normalize("NFKD", title)
         ascii_title = normalized.encode("ascii", "ignore").decode("ascii")
         cleaned = re.sub(r"[^\w\s-]", "", ascii_title).strip().lower()
-        slug = re.sub(r"[-\s]+", "-", cleaned).strip("-")
+        slug = re.sub(r"[-_\s]+", "-", cleaned).strip("-")
         return slug[:max_length].rstrip("-") or "change"
 
     @classmethod
@@ -4695,7 +4743,9 @@ class WorktreeManager:
             raise RuntimeError("Existing request path is not a registered Git worktree.")
         actual_branch = (await self._git(["branch", "--show-current"], cwd=canonical_path)).strip()
         if actual_branch != branch:
-            raise RuntimeError(f"Existing request branch '{actual_branch}' does not match '{branch}'.")
+            raise RuntimeError(
+                f"Existing request branch '{actual_branch}' does not match '{branch}'."
+            )
         ownership = ownership_repo.get_by_canonical_path(str(canonical_path))
         # An existing Run is bound to its original durable base, not to a
         # newly fetched origin/main that may have advanced since admission.
@@ -4703,11 +4753,17 @@ class WorktreeManager:
         head_sha = (await self._git(["rev-parse", "HEAD"], cwd=canonical_path)).strip()
         if head_sha != frozen_base_sha:
             runs_repo = getattr(self.uow, "orchestration_runs", None)
-            run = runs_repo.get_by_id(run_id) if runs_repo and hasattr(runs_repo, "get_by_id") else None
+            run = (
+                runs_repo.get_by_id(run_id)
+                if runs_repo and hasattr(runs_repo, "get_by_id")
+                else None
+            )
             candidate_sha = (
                 getattr(run, "candidate_sha", None)
                 or getattr(run, "current_candidate_sha", None)
-                or ((getattr(run, "stop_details", {}) or {}).get("code_review") or {}).get("candidate_sha")
+                or ((getattr(run, "stop_details", {}) or {}).get("code_review") or {}).get(
+                    "candidate_sha"
+                )
                 if run
                 else None
             )
@@ -4760,10 +4816,13 @@ class WorktreeManager:
         """Ensure canonical agent skills/workflows are present and excluded from local Git status."""
         await self._ensure_generated_cache_excludes(worktree_path)
         from minime.services.canonical_capabilities import provision_canonical_capabilities
+
         try:
             provision_canonical_capabilities(worktree_path)
         except Exception as exc:
-            logger.warning(f"Could not provision canonical capabilities in worktree {worktree_path}: {exc}")
+            logger.warning(
+                f"Could not provision canonical capabilities in worktree {worktree_path}: {exc}"
+            )
 
     async def create_request_worktree(
         self,
@@ -4782,7 +4841,9 @@ class WorktreeManager:
         worktree_path = (parent_dir / branch_name).resolve()
 
         if self.workspace_guard:
-            self._authorize_mutating_operation(project_id, worktree_path, WorkspaceOperation.WORKTREE_CREATE)
+            self._authorize_mutating_operation(
+                project_id, worktree_path, WorkspaceOperation.WORKTREE_CREATE
+            )
 
         try:
             await self._git(["fetch", remote, base_branch], project_id=project_id)
@@ -4791,21 +4852,24 @@ class WorktreeManager:
 
         base_sha_str = ""
         try:
-            base_sha_str = (await self._git(["rev-parse", f"{remote}/{base_branch}"], project_id=project_id)).strip()
+            base_sha_str = (
+                await self._git(["rev-parse", f"{remote}/{base_branch}"], project_id=project_id)
+            ).strip()
         except Exception:
             pass
         if not base_sha_str:
-            base_sha_str = (await self._git(["rev-parse", base_branch], project_id=project_id)).strip()
+            base_sha_str = (
+                await self._git(["rev-parse", base_branch], project_id=project_id)
+            ).strip()
 
         if worktree_path.exists() and reuse_existing:
-            await self._prune_terminal_worktree_before_admission(
-                worktree_path, project_id, run_id
-            )
+            await self._prune_terminal_worktree_before_admission(worktree_path, project_id, run_id)
         if worktree_path.exists() and reuse_existing:
             await self._reconcile_existing_request_worktree(
                 project_id=project_id,
                 run_id=run_id,
-                change_name=change_name or f"req-{issue_number}-{self.slugify_request_title(issue_title)}",
+                change_name=change_name
+                or f"req-{issue_number}-{self.slugify_request_title(issue_title)}",
                 path=worktree_path,
                 branch=branch_name,
                 source_base_sha=base_sha_str,
@@ -4830,7 +4894,8 @@ class WorktreeManager:
                 path=worktree_path,
                 branch=branch_name,
                 run_id=run_id,
-                change_name=change_name or f"req-{issue_number}-{self.slugify_request_title(issue_title)}",
+                change_name=change_name
+                or f"req-{issue_number}-{self.slugify_request_title(issue_title)}",
                 source_base_sha=base_sha_str,
             )
             commit = getattr(self.uow, "commit", None)
@@ -4848,23 +4913,33 @@ class WorktreeManager:
 
         branch_exists = False
         try:
-            check_out = await self._git(["rev-parse", "--verify", branch_name], project_id=project_id)
+            check_out = await self._git(
+                ["rev-parse", "--verify", branch_name], project_id=project_id
+            )
             if check_out and check_out.strip():
                 branch_exists = True
         except Exception:
             branch_exists = False
 
         if branch_exists:
-            await self._git(["worktree", "add", str(worktree_path), branch_name], project_id=project_id)
+            await self._git(
+                ["worktree", "add", str(worktree_path), branch_name], project_id=project_id
+            )
         else:
-            await self._git(["worktree", "add", "-b", branch_name, str(worktree_path), base_sha_str], project_id=project_id)
+            await self._git(
+                ["worktree", "add", "-b", branch_name, str(worktree_path), base_sha_str],
+                project_id=project_id,
+            )
 
         if ownership is not None:
             # Fail closed on an incomplete Git worktree, missing ownership
             # marker, unexpected branch/HEAD, or repository identity mismatch.
             self._write_ownership_marker(worktree_path, ownership)
             await self._verify_creation_postconditions(
-                worktree_path, ownership, expected_branch=branch_name, expected_base_sha=base_sha_str
+                worktree_path,
+                ownership,
+                expected_branch=branch_name,
+                expected_base_sha=base_sha_str,
             )
             self._finalize_created_ownership(ownership)
             self.uow.commit()
@@ -4892,7 +4967,9 @@ class WorktreeManager:
     ) -> WorktreeInfo:
         """Create fresh documentation worktree rooted at the latest merged main commit."""
         if not run_id:
-            raise ValueError("A durable Run identity is required for documentation worktree ownership.")
+            raise ValueError(
+                "A durable Run identity is required for documentation worktree ownership."
+            )
         run_repo = getattr(self.uow, "orchestration_runs", None)
         run = run_repo.get_by_id(run_id) if run_repo else None
         if (
@@ -4901,7 +4978,9 @@ class WorktreeManager:
             or run.current_stage != OrchestrationStage.DOC_CLOSING
             or (change_name and run.change_name != change_name)
         ):
-            raise RuntimeError("Documentation worktree Run, Change, or DOC_CLOSING stage is not durably confirmed.")
+            raise RuntimeError(
+                "Documentation worktree Run, Change, or DOC_CLOSING stage is not durably confirmed."
+            )
         change_name = run.change_name
         branch_name = self.format_documentation_branch_name(issue_number, issue_title)
         parent_dir = self.resolve_worktree_parent_dir(project_id)
@@ -4910,7 +4989,9 @@ class WorktreeManager:
             raise ValueError(f"Documentation worktree path escapes managed root: {worktree_path}")
 
         if self.workspace_guard:
-            self._authorize_mutating_operation(project_id, worktree_path, WorkspaceOperation.WORKTREE_CREATE)
+            self._authorize_mutating_operation(
+                project_id, worktree_path, WorkspaceOperation.WORKTREE_CREATE
+            )
 
         try:
             await self._git(["fetch", remote, base_branch], project_id=project_id)
@@ -4919,11 +5000,15 @@ class WorktreeManager:
 
         base_sha_str = ""
         try:
-            base_sha_str = (await self._git(["rev-parse", f"{remote}/{base_branch}"], project_id=project_id)).strip()
+            base_sha_str = (
+                await self._git(["rev-parse", f"{remote}/{base_branch}"], project_id=project_id)
+            ).strip()
         except Exception:
             pass
         if not base_sha_str:
-            base_sha_str = (await self._git(["rev-parse", base_branch], project_id=project_id)).strip()
+            base_sha_str = (
+                await self._git(["rev-parse", base_branch], project_id=project_id)
+            ).strip()
 
         binding_repo = getattr(self.uow, "project_managed_repository_bindings", None)
         binding = binding_repo.get_by_project_id(project_id) if binding_repo else None
@@ -4931,14 +5016,14 @@ class WorktreeManager:
             raise RuntimeError("Documentation worktree source repository identity is not verified.")
         ownership_repo = getattr(self.uow, "orchestration_worktree_ownerships", None)
         if ownership_repo is None:
-            raise RuntimeError("Durable documentation worktree ownership repository is unavailable.")
+            raise RuntimeError(
+                "Durable documentation worktree ownership repository is unavailable."
+            )
         canonical_path = str(worktree_path)
         ownership = ownership_repo.get_by_canonical_path(canonical_path)
 
         if worktree_path.exists() and reuse_existing:
-            await self._prune_terminal_worktree_before_admission(
-                worktree_path, project_id, run_id
-            )
+            await self._prune_terminal_worktree_before_admission(worktree_path, project_id, run_id)
         if worktree_path.exists() and reuse_existing:
             if ownership is None:
                 ownership = await self._adopt_legacy_documentation_worktree(
@@ -4950,8 +5035,13 @@ class WorktreeManager:
                     repository_identity=binding.canonical_repository_identity,
                 )
             self._validate_documentation_worktree_owner(
-                ownership, project_id, run_id, change_name, worktree_path,
-                branch_name, binding.canonical_repository_identity,
+                ownership,
+                project_id,
+                run_id,
+                change_name,
+                worktree_path,
+                branch_name,
+                binding.canonical_repository_identity,
             )
             if ownership.creation_state != WorktreeCreationState.CREATED:
                 raise RuntimeError("Existing documentation worktree ownership is not CREATED.")
@@ -4965,13 +5055,19 @@ class WorktreeManager:
                 base_sha=ownership.source_base_sha,
             )
         if worktree_path.exists() or worktree_path.is_symlink():
-            raise RuntimeError("Documentation worktree path already exists and cannot be safely reused.")
+            raise RuntimeError(
+                "Documentation worktree path already exists and cannot be safely reused."
+            )
         if ownership and ownership.creation_state != WorktreeCreationState.DELETED:
-            raise RuntimeError("Documentation worktree ownership exists without its physical worktree.")
+            raise RuntimeError(
+                "Documentation worktree ownership exists without its physical worktree."
+            )
 
         branch_exists = False
         try:
-            check_out = await self._git(["rev-parse", "--verify", branch_name], project_id=project_id)
+            check_out = await self._git(
+                ["rev-parse", "--verify", branch_name], project_id=project_id
+            )
             if check_out and check_out.strip():
                 branch_exists = True
         except Exception:
@@ -4979,7 +5075,9 @@ class WorktreeManager:
 
         worktree_base_sha = base_sha_str
         if branch_exists:
-            worktree_base_sha = (await self._git(["rev-parse", branch_name], project_id=project_id)).strip()
+            worktree_base_sha = (
+                await self._git(["rev-parse", branch_name], project_id=project_id)
+            ).strip()
             if not worktree_base_sha:
                 raise RuntimeError("Existing documentation branch has no verifiable HEAD.")
 
@@ -4997,13 +5095,20 @@ class WorktreeManager:
         self.uow.commit()
 
         if branch_exists:
-            await self._git(["worktree", "add", str(worktree_path), branch_name], project_id=project_id)
+            await self._git(
+                ["worktree", "add", str(worktree_path), branch_name], project_id=project_id
+            )
         else:
-            await self._git(["worktree", "add", "-b", branch_name, str(worktree_path), base_sha_str], project_id=project_id)
+            await self._git(
+                ["worktree", "add", "-b", branch_name, str(worktree_path), base_sha_str],
+                project_id=project_id,
+            )
 
         self._write_ownership_marker(worktree_path, ownership)
         await self._verify_creation_postconditions(
-            worktree_path, ownership, expected_branch=branch_name,
+            worktree_path,
+            ownership,
+            expected_branch=branch_name,
             expected_head_sha=worktree_base_sha,
         )
         self._finalize_created_ownership(ownership)
@@ -5038,7 +5143,9 @@ class WorktreeManager:
             bool(ownership.source_base_sha),
         )
         if not all(expected):
-            raise RuntimeError("Documentation worktree durable ownership does not match the requested Run identity.")
+            raise RuntimeError(
+                "Documentation worktree durable ownership does not match the requested Run identity."
+            )
 
     async def _adopt_legacy_documentation_worktree(
         self,
@@ -5052,16 +5159,21 @@ class WorktreeManager:
     ) -> OrchestrationWorktreeOwnership:
         events_repo = getattr(self.uow, "orchestration_stage_events", None)
         if events_repo is None or not callable(getattr(events_repo, "list_by_run", None)):
-            raise RuntimeError("Legacy documentation worktree has no observable stage-invocation evidence.")
+            raise RuntimeError(
+                "Legacy documentation worktree has no observable stage-invocation evidence."
+            )
         current_head = (await self._git(["rev-parse", "HEAD"], cwd=worktree_path)).strip()
         actual_branch = (await self._git(["branch", "--show-current"], cwd=worktree_path)).strip()
         worktrees = await self._git(["worktree", "list", "--porcelain"], cwd=self.project_root)
         listed_paths = {
             str(Path(line[9:].strip()).resolve())
-            for line in worktrees.splitlines() if line.startswith("worktree ")
+            for line in worktrees.splitlines()
+            if line.startswith("worktree ")
         }
         if actual_branch != branch_name or str(worktree_path.resolve()) not in listed_paths:
-            raise RuntimeError("Legacy documentation path is not the expected Git worktree and branch.")
+            raise RuntimeError(
+                "Legacy documentation path is not the expected Git worktree and branch."
+            )
 
         starts: dict[str, dict[str, Any]] = {}
         terminal: set[str] = set()
@@ -5072,21 +5184,31 @@ class WorktreeManager:
             recorded_stage = getattr(event.from_stage, "value", event.from_stage)
             if event.event_type == "STAGE_INVOCATION_STARTED" and (
                 recorded_stage == OrchestrationStage.DOC_CLOSING.value
-                and claim_key.startswith((
-                    f"stage-invocation:{run_id}:SYNC:",
-                    f"stage-invocation:{run_id}:ARCHIVE:",
-                ))
+                and claim_key.startswith(
+                    (
+                        f"stage-invocation:{run_id}:SYNC:",
+                        f"stage-invocation:{run_id}:ARCHIVE:",
+                    )
+                )
             ):
                 starts[attempt_id] = evidence
             elif event.event_type in {
-                "STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_HUMAN_REQUIRED",
-                "STAGE_INVOCATION_FAILED", "STAGE_INVOCATION_ABANDONED",
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_HUMAN_REQUIRED",
+                "STAGE_INVOCATION_FAILED",
+                "STAGE_INVOCATION_ABANDONED",
             }:
                 terminal.add(attempt_id)
 
-        generation = int(run_generation if (run_generation := getattr(
-            self.uow.orchestration_runs.get_by_id(run_id), "current_generation", 0
-        )) else 0)
+        generation = int(
+            run_generation
+            if (
+                run_generation := getattr(
+                    self.uow.orchestration_runs.get_by_id(run_id), "current_generation", 0
+                )
+            )
+            else 0
+        )
         matching = []
         for attempt_id, evidence in starts.items():
             candidate = evidence.get("candidate") or {}
@@ -5100,7 +5222,9 @@ class WorktreeManager:
             ):
                 matching.append(candidate)
         if len(matching) != 1:
-            raise RuntimeError("Legacy documentation worktree identity is absent or ambiguous; preserving it.")
+            raise RuntimeError(
+                "Legacy documentation worktree identity is absent or ambiguous; preserving it."
+            )
 
         marker_path = worktree_path / ".minime_worktree_ownership.json"
         source_base_sha = current_head
@@ -5115,12 +5239,15 @@ class WorktreeManager:
                 or marker.get("job_id") != run_id
                 or marker.get("run_id") != run_id
                 or marker.get("change_name") != change_name
-                or str(Path(marker.get("canonical_worktree_path", "")).resolve()) != str(worktree_path.resolve())
+                or str(Path(marker.get("canonical_worktree_path", "")).resolve())
+                != str(worktree_path.resolve())
                 or marker.get("branch") != branch_name
                 or marker.get("source_repository_identity") != repository_identity
                 or not marker.get("source_base_sha")
             ):
-                raise RuntimeError("Legacy documentation ownership marker conflicts with persisted invocation evidence.")
+                raise RuntimeError(
+                    "Legacy documentation ownership marker conflicts with persisted invocation evidence."
+                )
             source_base_sha = str(marker["source_base_sha"])
             try:
                 await self._git(
@@ -5128,7 +5255,9 @@ class WorktreeManager:
                     cwd=worktree_path,
                 )
             except Exception as exc:
-                raise RuntimeError("Legacy documentation base commit is not an ancestor of its recorded HEAD.") from exc
+                raise RuntimeError(
+                    "Legacy documentation base commit is not an ancestor of its recorded HEAD."
+                ) from exc
 
         ownership = self._persist_pending_ownership(
             job_id=run_id,
@@ -5144,7 +5273,9 @@ class WorktreeManager:
         self.uow.commit()
         self._write_ownership_marker(worktree_path, ownership)
         await self._verify_creation_postconditions(
-            worktree_path, ownership, expected_branch=branch_name,
+            worktree_path,
+            ownership,
+            expected_branch=branch_name,
             expected_head_sha=current_head,
         )
         self._finalize_created_ownership(ownership)
@@ -5167,7 +5298,9 @@ class WorktreeManager:
         canonical = target.resolve()
         parent = self.resolve_worktree_parent_dir(project_id).resolve()
         if parent not in canonical.parents:
-            raise RuntimeError("Refusing DOC_CLOSING recovery outside the registered worktree parent.")
+            raise RuntimeError(
+                "Refusing DOC_CLOSING recovery outside the registered worktree parent."
+            )
         owner_repo = getattr(self.uow, "orchestration_worktree_ownerships", None)
         owner = owner_repo.get_by_canonical_path(str(canonical)) if owner_repo else None
         binding_repo = getattr(self.uow, "project_managed_repository_bindings", None)
@@ -5175,7 +5308,12 @@ class WorktreeManager:
         if not owner or not binding:
             raise RuntimeError("DOC_CLOSING recovery ownership or project binding is unavailable.")
         self._validate_documentation_worktree_owner(
-            owner, project_id, run_id, change_name, canonical, branch,
+            owner,
+            project_id,
+            run_id,
+            change_name,
+            canonical,
+            branch,
             binding.canonical_repository_identity,
         )
         if owner.creation_state != WorktreeCreationState.CREATED:
@@ -5185,22 +5323,38 @@ class WorktreeManager:
         worktrees = await self._git(["worktree", "list", "--porcelain"], cwd=self.project_root)
         listed_paths = {
             str(Path(line[9:].strip()).resolve())
-            for line in worktrees.splitlines() if line.startswith("worktree ")
+            for line in worktrees.splitlines()
+            if line.startswith("worktree ")
         }
-        if head != expected_head_sha or actual_branch != branch or str(canonical) not in listed_paths:
-            raise RuntimeError("DOC_CLOSING recovery worktree HEAD, branch, or Git registration changed.")
+        if (
+            head != expected_head_sha
+            or actual_branch != branch
+            or str(canonical) not in listed_paths
+        ):
+            raise RuntimeError(
+                "DOC_CLOSING recovery worktree HEAD, branch, or Git registration changed."
+            )
         self._authorize_mutating_operation(
-            project_id, canonical, WorkspaceOperation.EDIT,
-            require_created_ownership=True, job_id=owner.job_id,
+            project_id,
+            canonical,
+            WorkspaceOperation.EDIT,
+            require_created_ownership=True,
+            job_id=owner.job_id,
         )
         await self._git(
-            ["reset", "--hard", "HEAD"], cwd=canonical, job_id=owner.job_id,
-            project_id=project_id, operation_type="doc_closing_recovery_reset",
+            ["reset", "--hard", "HEAD"],
+            cwd=canonical,
+            job_id=owner.job_id,
+            project_id=project_id,
+            operation_type="doc_closing_recovery_reset",
             managed_worktree_path=canonical,
         )
         await self._git(
-            ["clean", "-fd"], cwd=canonical, job_id=owner.job_id,
-            project_id=project_id, operation_type="doc_closing_recovery_clean",
+            ["clean", "-fd"],
+            cwd=canonical,
+            job_id=owner.job_id,
+            project_id=project_id,
+            operation_type="doc_closing_recovery_clean",
             managed_worktree_path=canonical,
         )
         final_status = await self._git(

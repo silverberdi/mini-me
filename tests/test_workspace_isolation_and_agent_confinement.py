@@ -122,7 +122,9 @@ def test_agent_runner_capacity_preflight_gating():
         runner.check_capacity_preflight(project_id="proj-1", provider_id="codex", role="thinker")
 
     capacity_service.can_admit_change.return_value = True
-    runner.check_capacity_preflight(project_id="proj-1", provider_id="openrouter", role="implementer")
+    runner.check_capacity_preflight(
+        project_id="proj-1", provider_id="openrouter", role="implementer"
+    )
 
 
 @pytest.mark.parametrize("provider", ["codex", "antigravity", "openrouter"])
@@ -132,3 +134,18 @@ def test_configured_provider_preflight_is_not_tied_to_a_budget_service(provider:
     runner = CliAgentRunner(capacity_service=capacity_service)
     runner.check_capacity_preflight(project_id="mini-me", provider_id=provider, role="implementer")
     capacity_service.can_admit_change.assert_called_once_with("mini-me")
+
+
+def test_slugify_request_title_replaces_underscores_with_hyphens():
+    from minime.services.worktree_manager import WorktreeManager
+
+    slug = WorktreeManager.slugify_request_title(
+        "Evitar falsos bloqueos no_recent_activity en ADMITTED"
+    )
+    assert "_" not in slug
+    assert slug == "evitar-falsos-bloqueos-no-recent-activit"
+    change_name = WorktreeManager.resolve_request_change_name(
+        629, "Evitar falsos bloqueos no_recent_activity", None
+    )
+    assert "_" not in change_name
+    assert change_name == "req-629-evitar-falsos-bloqueos-no-recent-activit"

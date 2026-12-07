@@ -20,9 +20,25 @@ def resolve_canonical_source_root() -> Path:
         Path.cwd().resolve(),
     ]
     for candidate in candidates:
-        if (candidate / ".agents" / "skills").is_dir() and (candidate / ".agent" / "workflows").is_dir():
+        if (candidate / ".agents" / "skills").is_dir() and (
+            candidate / ".agent" / "workflows"
+        ).is_dir():
             return candidate
     return Path(__file__).resolve().parents[3]
+
+
+def _copy_if_changed(src: Path, dst: Path) -> None:
+    if dst.is_file() and dst.read_bytes() == src.read_bytes():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+def _sync_tree_if_changed(src_dir: Path, dst_dir: Path) -> None:
+    for root, _dirs, files in os.walk(src_dir):
+        rel_root = Path(root).relative_to(src_dir)
+        for name in files:
+            _copy_if_changed(Path(root) / name, dst_dir / rel_root / name)
 
 
 def provision_canonical_capabilities(
@@ -45,13 +61,15 @@ def provision_canonical_capabilities(
         target_agent_skills.mkdir(parents=True, exist_ok=True)
 
         for item in source_agents_skills.iterdir():
-            if item.is_dir() and (item.name.startswith("minime-") or item.name.startswith("openspec-")):
+            if item.is_dir() and (
+                item.name.startswith("minime-") or item.name.startswith("openspec-")
+            ):
                 # Copy into .agents/skills
                 dest_agents = target_agents_skills / item.name
-                shutil.copytree(item, dest_agents, dirs_exist_ok=True)
+                _sync_tree_if_changed(item, dest_agents)
                 # Copy into .agent/skills as well for multi-harness compatibility
                 dest_agent = target_agent_skills / item.name
-                shutil.copytree(item, dest_agent, dirs_exist_ok=True)
+                _sync_tree_if_changed(item, dest_agent)
                 skills_copied.append(item.name)
 
     # 2. Provision .agent/workflows
@@ -61,9 +79,11 @@ def provision_canonical_capabilities(
         target_agent_workflows.mkdir(parents=True, exist_ok=True)
 
         for item in source_agent_workflows.iterdir():
-            if item.is_file() and (item.name.startswith("opsx-") or item.name.startswith("minime-")):
+            if item.is_file() and (
+                item.name.startswith("opsx-") or item.name.startswith("minime-")
+            ):
                 dest = target_agent_workflows / item.name
-                shutil.copy2(item, dest)
+                _copy_if_changed(item, dest)
                 workflows_copied.append(item.name)
 
     logger.info(

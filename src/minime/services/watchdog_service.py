@@ -90,7 +90,10 @@ class WatchdogObservationService:
         current_stage_events = [
             event
             for event in events
-            if getattr(getattr(event, "from_stage", None), "value", getattr(event, "from_stage", None)) == stage
+            if getattr(
+                getattr(event, "from_stage", None), "value", getattr(event, "from_stage", None)
+            )
+            == stage
             and _as_utc(event.created_at) is not None
         ]
         latest_stage_event = (
@@ -98,7 +101,10 @@ class WatchdogObservationService:
             if current_stage_events
             else None
         )
-        if latest_stage_event is not None and getattr(latest_stage_event, "event_type", None) == "STAGE_INVOCATION_FAILED":
+        if (
+            latest_stage_event is not None
+            and getattr(latest_stage_event, "event_type", None) == "STAGE_INVOCATION_FAILED"
+        ):
             # A failed stage invocation followed only by repeated PAUSED scheduler
             # heartbeats on run.updated_at must age toward the inactivity threshold.
             activity_timestamps = [
@@ -123,7 +129,21 @@ class WatchdogObservationService:
         last_activity = max(activity_timestamps, default=started_at or _as_utc(run.updated_at))
         elapsed = (now - last_activity).total_seconds() if last_activity else None
         proven_absent = bool(pending and process_state == "GONE")
-        stale = forced or (elapsed is not None and elapsed >= max(1, threshold_minutes) * 60)
+        effective_threshold_minutes = (
+            max(threshold_minutes, 10)
+            if not forced and stage in {"PR1_PENDING", "PR2_PENDING"}
+            else threshold_minutes
+        )
+        stale = forced or (
+            elapsed is not None and elapsed >= max(1, effective_threshold_minutes) * 60
+        )
+        if not forced and stage in {"PR1_PENDING", "PR2_PENDING"}:
+            ci_checks = (getattr(run, "stop_details", None) or {}).get("required_project_ci_checks")
+            if isinstance(ci_checks, dict) and any(
+                isinstance(obs, dict) and obs.get("status") != "completed"
+                for obs in ci_checks.values()
+            ):
+                return None
         # A pending invocation is still in its initial transition until the
         # recorded child identity is proven gone.  Do not turn an ALIVE or
         # unavailable/unknown identity into a false no_recent_activity stall.
@@ -135,7 +155,10 @@ class WatchdogObservationService:
                 run,
                 stage,
                 "El estado actual conserva un gate humano; el diagnóstico no puede autorizar un reintento.",
-                {"human_gate": human_payload, "last_activity_at": last_activity.isoformat() if last_activity else None},
+                {
+                    "human_gate": human_payload,
+                    "last_activity_at": last_activity.isoformat() if last_activity else None,
+                },
                 now,
             )
         recovery_hold = (getattr(run, "stop_details", None) or {}).get("recovery_hold")
@@ -184,7 +207,9 @@ class WatchdogObservationService:
         if failed_events:
             latest_failure = max(
                 failed_events,
-                key=lambda event: _as_utc(getattr(event, "created_at", None)) or datetime.min.replace(tzinfo=UTC),
+                key=lambda event: (
+                    _as_utc(getattr(event, "created_at", None)) or datetime.min.replace(tzinfo=UTC)
+                ),
             )
             failure_ref = getattr(latest_failure, "evidence_references", None) or {}
             if isinstance(failure_ref, dict):
@@ -285,25 +310,41 @@ class WatchdogObservationService:
         return False, None
 
     @staticmethod
-    def mechanical_recovery_eligibility(run: Any, observation: dict[str, Any]) -> tuple[bool, str | None]:
+    def mechanical_recovery_eligibility(
+        run: Any, observation: dict[str, Any]
+    ) -> tuple[bool, str | None]:
         """Return a conservative decision; this method never changes durable state."""
         details = getattr(run, "stop_details", None) or {}
         stage = str(observation.get("stage") or "")
         if observation.get("status") != "OBSERVED":
             return False, "La inspección no confirmó un bloqueo mecánico recuperable."
-        if observation.get("root_cause") and observation.get("root_cause") not in {"orphaned_stage_process", "no_recent_activity", "recovery_hold"}:
+        if observation.get("root_cause") and observation.get("root_cause") not in {
+            "orphaned_stage_process",
+            "no_recent_activity",
+            "recovery_hold",
+        }:
             return False, "La causa observada no pertenece a un playbook de recuperación mecánica."
         if details.get("retry_exhausted") is True or details.get("recovery_exhausted") is True:
             return False, "El límite de reintentos de este Run ya fue agotado."
         if details.get("review_rejected") is True or details.get("unresolved_conflict") is True:
-            return False, "El Run conserva un rechazo sustantivo o un conflicto sin resolver; requiere decisión humana."
+            return (
+                False,
+                "El Run conserva un rechazo sustantivo o un conflicto sin resolver; requiere decisión humana.",
+            )
         blocked, block_reason = WatchdogObservationService.is_semantic_recovery_blocked(observation)
         if blocked:
             return False, block_reason
         if stage in {"CODE_REVIEW", "PROPOSAL_REVIEW"}:
             review = details.get("code_review") or details.get("proposal_review") or {}
-            if review.get("verdict") in {"REJECTED", "CHANGES_REQUESTED", "SUBSTANTIVE_REJECTION"} or review.get("conflict"):
-                return False, "La revisión independiente rechazó sustantivamente el candidato; requiere corrección humana."
+            if review.get("verdict") in {
+                "REJECTED",
+                "CHANGES_REQUESTED",
+                "SUBSTANTIVE_REJECTION",
+            } or review.get("conflict"):
+                return (
+                    False,
+                    "La revisión independiente rechazó sustantivamente el candidato; requiere corrección humana.",
+                )
         return True, None
 
     def create_mechanical_recovery_action(
@@ -328,22 +369,39 @@ class WatchdogObservationService:
             return None, "Operator action repository is unavailable."
 
         event_id = observation.get("event_identity") or ""
-        prior_action = action_repo.get_by_request_id(event_id) if event_id and callable(getattr(action_repo, "get_by_request_id", None)) else None
+        prior_action = (
+            action_repo.get_by_request_id(event_id)
+            if event_id and callable(getattr(action_repo, "get_by_request_id", None))
+            else None
+        )
         if prior_action is not None:
             return prior_action, None
 
         # Check attempt bounds
-        run_actions = action_repo.list_by_run(run.run_id, limit=100) if callable(getattr(action_repo, "list_by_run", None)) else []
-        target_stage = (str(observation.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore"))
+        run_actions = (
+            action_repo.list_by_run(run.run_id, limit=100)
+            if callable(getattr(action_repo, "list_by_run", None))
+            else []
+        )
+        target_stage = (
+            str(observation.get("stage") or "")
+            .strip()
+            .lower()
+            .replace("proposing", "propose")
+            .replace("exploring", "explore")
+        )
         same_identity_retries = [
-            a for a in run_actions
+            a
+            for a in run_actions
             if getattr(a, "action_type", None) == OperatorActionType.RETRY
             and (getattr(a, "parameters_json", None) or {}).get("diagnosis_identity") == event_id
         ]
         stage_retries = [
-            a for a in run_actions
+            a
+            for a in run_actions
             if getattr(a, "action_type", None) == OperatorActionType.RETRY
-            and str((getattr(a, "parameters_json", None) or {}).get("stage") or "").strip().lower() == target_stage
+            and str((getattr(a, "parameters_json", None) or {}).get("stage") or "").strip().lower()
+            == target_stage
         ]
 
         if len(same_identity_retries) >= 3 or len(stage_retries) >= 3:
@@ -351,7 +409,9 @@ class WatchdogObservationService:
             details["recovery_exhausted"] = True
             details["retry_exhausted"] = True
             run.stop_details = details
-            if hasattr(uow, "orchestration_runs") and callable(getattr(uow.orchestration_runs, "save", None)):
+            if hasattr(uow, "orchestration_runs") and callable(
+                getattr(uow.orchestration_runs, "save", None)
+            ):
                 uow.orchestration_runs.save(run)
             observation["status"] = "HUMAN_REQUIRED"
             observation["action"] = None
@@ -363,7 +423,10 @@ class WatchdogObservationService:
                 uow.watchdog.save_diagnosis(observation)
             if hasattr(uow, "commit") and callable(getattr(uow, "commit", None)):
                 uow.commit()
-            return None, "El límite de reintentos mecánicos (3) fue alcanzado para esta etapa; requiere intervención humana."
+            return (
+                None,
+                "El límite de reintentos mecánicos (3) fue alcanzado para esta etapa; requiere intervención humana.",
+            )
 
         summary_text = (
             "On-demand Watchdog accepted one mechanical retry."
@@ -405,6 +468,7 @@ class WatchdogObservationService:
         if getattr(uow, "session", None) is not None and hasattr(uow.session, "execute"):
             try:
                 from minime.db.notifications import notify_scheduler_wakeup
+
                 notify_scheduler_wakeup(
                     uow.session,
                     project_id=run.project_id,
@@ -424,18 +488,24 @@ class WatchdogObservationService:
         if not getattr(run, "is_active", False) or payload.get("gate") != "proposal_feasibility":
             return None
         stage = getattr(getattr(run, "current_stage", None), "value", run.current_stage)
-        evidence = redact_secrets({
-            "gate_id": payload.get("gate_id"),
-            "question": payload.get("question"),
-            "options": payload.get("options"),
-            "blockers": payload.get("blockers"),
-            "task_feasibility": payload.get("task_feasibility"),
-            "scenario_coverage": payload.get("scenario_coverage"),
-            "candidate_sha": payload.get("candidate_sha"),
-        })
+        evidence = redact_secrets(
+            {
+                "gate_id": payload.get("gate_id"),
+                "question": payload.get("question"),
+                "options": payload.get("options"),
+                "blockers": payload.get("blockers"),
+                "task_feasibility": payload.get("task_feasibility"),
+                "scenario_coverage": payload.get("scenario_coverage"),
+                "candidate_sha": payload.get("candidate_sha"),
+            }
+        )
         result = self._observation(
-            run, str(stage), "proposal_feasibility_human_gate", "HUMAN_REQUIRED",
-            datetime.now(UTC), evidence,
+            run,
+            str(stage),
+            "proposal_feasibility_human_gate",
+            "HUMAN_REQUIRED",
+            datetime.now(UTC),
+            evidence,
             "El gate de factibilidad requiere revisión técnica; la pregunta y opciones originales siguen bajo autoridad del operador.",
         )
         result["trigger"] = "proposal_feasibility_human_gate"
@@ -453,21 +523,25 @@ class WatchdogObservationService:
         if callable(get_by_key) and get_by_key(transition_key) is not None:
             return False
         stage = getattr(run, "current_stage", None)
-        repository.save(OrchestrationStageEvent(
-            run_id=run.run_id,
-            from_stage=stage,
-            to_stage=stage,
-            event_type=event_type,
-            transition_key=transition_key,
-            actor="sre_unblocker",
-            evidence_references=redact_secrets({
-                "project_id": run.project_id,
-                "run_id": run.run_id,
-                "stage": getattr(stage, "value", stage),
-                "candidate_sha": getattr(run, "current_candidate_sha", None),
-                **evidence,
-            }),
-        ))
+        repository.save(
+            OrchestrationStageEvent(
+                run_id=run.run_id,
+                from_stage=stage,
+                to_stage=stage,
+                event_type=event_type,
+                transition_key=transition_key,
+                actor="sre_unblocker",
+                evidence_references=redact_secrets(
+                    {
+                        "project_id": run.project_id,
+                        "run_id": run.run_id,
+                        "stage": getattr(stage, "value", stage),
+                        "candidate_sha": getattr(run, "current_candidate_sha", None),
+                        **evidence,
+                    }
+                ),
+            )
+        )
         return True
 
     @staticmethod
@@ -483,10 +557,9 @@ class WatchdogObservationService:
         for item in prior:
             if item.get("run_id") == diagnosis.get("run_id"):
                 continue
-            if (
-                item.get("root_cause") != diagnosis.get("root_cause")
-                or item.get("affected_component") != diagnosis.get("affected_component")
-            ):
+            if item.get("root_cause") != diagnosis.get("root_cause") or item.get(
+                "affected_component"
+            ) != diagnosis.get("affected_component"):
                 continue
             evidence = item.get("evidence") or {}
             prior_key = evidence.get("sre_intervention_transition_key")
@@ -564,11 +637,13 @@ class WatchdogObservationService:
             from minime.services.agent_runner import CliAgentRunner
 
             provider_id, harness_id, model_id = selection
-            observation["evidence"].update({
-                "semantic_model_provider_id": str(provider_id),
-                "semantic_model_harness_id": str(harness_id),
-                "semantic_model_id": str(model_id),
-            })
+            observation["evidence"].update(
+                {
+                    "semantic_model_provider_id": str(provider_id),
+                    "semantic_model_harness_id": str(harness_id),
+                    "semantic_model_id": str(model_id),
+                }
+            )
             app_config = load_config()
             _, provider_cfg = resolve_provider_config(str(harness_id), config=app_config)
             chosen_role = resolve_provider_role(
@@ -646,18 +721,20 @@ class WatchdogObservationService:
                     observation["improvement_suggestion"] = answer
             else:
                 observation["evidence"]["semantic_model_status"] = "UNAVAILABLE"
-                observation["evidence"].update({
-                    "semantic_model_exit_code": result.exit_code,
-                    "semantic_model_timed_out": bool(result.timed_out),
-                    "semantic_model_final_response_status": result.final_response_status,
-                    "semantic_model_provider_used": result.provider_used,
-                    "semantic_model_profile_used": result.profile_used,
-                    "semantic_model_model_used": result.model_used,
-                    "semantic_model_final_response_source": result.final_response_source,
-                    "semantic_model_stdout_line_count": len(result.stdout or []),
-                    "semantic_model_stderr_line_count": len(result.stderr or []),
-                    "semantic_model_output_truncated": bool(result.output_truncated),
-                })
+                observation["evidence"].update(
+                    {
+                        "semantic_model_exit_code": result.exit_code,
+                        "semantic_model_timed_out": bool(result.timed_out),
+                        "semantic_model_final_response_status": result.final_response_status,
+                        "semantic_model_provider_used": result.provider_used,
+                        "semantic_model_profile_used": result.profile_used,
+                        "semantic_model_model_used": result.model_used,
+                        "semantic_model_final_response_source": result.final_response_source,
+                        "semantic_model_stdout_line_count": len(result.stdout or []),
+                        "semantic_model_stderr_line_count": len(result.stderr or []),
+                        "semantic_model_output_truncated": bool(result.output_truncated),
+                    }
+                )
         except Exception as exc:
             observation["evidence"]["semantic_model_status"] = "UNAVAILABLE"
             observation["evidence"]["semantic_model_error"] = redact_secrets(type(exc).__name__)
