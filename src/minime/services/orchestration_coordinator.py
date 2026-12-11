@@ -1879,6 +1879,7 @@ class NativeOrchestrationCoordinator:
             return None
         recovery_count = 0
         recovered_from_attempt_id: str | None = None
+        recovery_reason: str | None = None
         latest_terminal_attempt_id = next(
             (attempt_id for attempt_id in reversed(list(starts)) if attempt_id in terminal),
             None,
@@ -1939,11 +1940,22 @@ class NativeOrchestrationCoordinator:
                     and not process_was_observed
                     and previous_attempt_id is not None
                 )
-                if not safe_preflight_retry:
+                safe_propose_retry = (
+                    stage == "PROPOSE"
+                    and last_status == "FAILED"
+                    and previous_result.get("native_status") == "INCOMPLETE"
+                    and previous_start.get("candidate") == candidate
+                    and int(previous_start.get("recovery_count", 0)) == 0
+                    and previous_attempt_id is not None
+                )
+                if not (safe_preflight_retry or safe_propose_retry):
                     release_recovery_claim()
                     return None
                 recovery_count = 1
                 recovered_from_attempt_id = previous_attempt_id
+                recovery_reason = (
+                    "incomplete_propose_retry" if safe_propose_retry else "known_preflight_failure"
+                )
         incomplete = [item for key, item in starts.items() if key not in terminal]
         abandoned_attempt: dict[str, Any] | None = None
         reclaim_dead_process_claim = False
@@ -2098,7 +2110,7 @@ class NativeOrchestrationCoordinator:
                     "recovery_reason": (
                         "expired_process_proven_absent"
                         if abandoned_attempt
-                        else "known_preflight_failure"
+                        else recovery_reason
                         if invocation.recovered_from_attempt_id
                         else None
                     ),
@@ -3805,10 +3817,19 @@ class NativeOrchestrationCoordinator:
                         stored_propose_gate.get("human_payload")
                     ),
                 )
+            auto_propose_retry = (
+                retryable_propose_attempt
+                and isinstance(stored_propose_attempt, dict)
+                and stored_propose_attempt.get("status") == "FAILED"
+                and int((active_run.stop_details or {}).get("propose_auto_retries", 0)) == 0
+                and not verified_propose_human_gate
+                and active_run.current_stage == OrchestrationStage.PROPOSING
+            )
             if (
                 propose_recovery_needed
                 and not propose_recovery_authorization_id
                 and not pending_revision
+                and not auto_propose_retry
             ):
                 details = dict(active_run.stop_details or {})
                 details["recovery_hold"] = {
@@ -3824,6 +3845,11 @@ class NativeOrchestrationCoordinator:
                     current_stage=OrchestrationStage.PROPOSING,
                     message="Propose recovery authorization is required before dispatch.",
                 )
+            if auto_propose_retry:
+                details = dict(active_run.stop_details or {})
+                details["propose_auto_retries"] = 1
+                details.pop("recovery_hold", None)
+                self._persist_run_stop_details(active_run, details)
             existing_proposal = (
                 active_run.current_stage == OrchestrationStage.VALIDATING and complete_proposal
             ) or reused_orphan_proposal

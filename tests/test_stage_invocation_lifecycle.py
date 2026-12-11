@@ -669,3 +669,37 @@ def test_dashboard_timeline_does_not_project_invocation_events_as_transitions():
     )
     timeline = OperationsDashboardService(fake_uow)._project_timeline(run=run)
     assert [item.event_id for item in timeline] == [transition.event_id]
+
+
+@pytest.mark.asyncio
+async def test_propose_incomplete_allows_one_bounded_retry_then_fails_closed(tmp_path):
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        project_id="project-stage-test",
+        change_name="stage-lifecycle",
+        base_sha="main",
+        current_stage=OrchestrationStage.PROPOSING,
+    )
+    uow.orchestration_runs.save(run)
+    candidate = tmp_path / "propose-candidate"
+    _git_candidate(candidate)
+    coordinator = _coordinator(uow)
+
+    first = await coordinator._begin_stage_invocation(uow, run, candidate, "PROPOSE")
+    assert first is not None
+    await coordinator._finish_stage_invocation(
+        uow, run, first, "FAILED", {"native_status": "INCOMPLETE", "recovery_count": 0},
+    )
+
+    retry = await coordinator._begin_stage_invocation(uow, run, candidate, "PROPOSE")
+    assert retry is not None
+    assert retry.recovery_count == 1
+    assert retry.recovered_from_attempt_id == first.attempt_id
+
+    await coordinator._finish_stage_invocation(
+        uow, run, retry, "FAILED", {"native_status": "INCOMPLETE", "recovery_count": 1},
+    )
+    assert await coordinator._begin_stage_invocation(uow, run, candidate, "PROPOSE") is None
+    events = uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert events[2].evidence_references["recovery_reason"] == "incomplete_propose_retry"
+
