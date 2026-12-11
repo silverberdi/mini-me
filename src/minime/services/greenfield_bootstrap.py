@@ -122,6 +122,10 @@ class GreenfieldBootstrapCoordinator:
             Path(trusted_managed_root).resolve() if trusted_managed_root else None
         )
 
+    def close(self) -> None:
+        """Release project GitHub adapter leases held during this operation."""
+        self.connections.close()
+
     def bootstrap(
         self,
         configuration: ProjectConfigurationInput,

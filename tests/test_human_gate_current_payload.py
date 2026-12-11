@@ -1271,11 +1271,19 @@ async def test_code_review_escalation_operator_clarification_resumes_to_implemen
             project_id=run.project_id,
             display_name="Code review test",
             repository="org/test-repo",
+            provider_connections={
+                responsibility: {
+                    "provider_id": "github",
+                    "auth_mode": "environment_app",
+                    "repository_url": "org/test-repo",
+                }
+                for responsibility in ("tickets", "git_pr")
+            },
         )
     )
     in_memory_uow.orchestration_runs.save(run)
     coordinator = _coordinator(in_memory_uow)
-    coordinator.github_adapter.get_issue = AsyncMock(
+    coordinator.github_adapter.get_issue = MagicMock(
         return_value={
             "number": 1,
             "title": "Test Issue",
