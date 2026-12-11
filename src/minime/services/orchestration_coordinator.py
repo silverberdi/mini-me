@@ -7992,6 +7992,18 @@ class NativeOrchestrationCoordinator:
                     else f"Generate canonical change planning artifacts under openspec/changes/{change_name}/: proposal.md, specs/, design.md, and tasks.md."
                 )
             )
+        related_spec_paths = self._related_openspec_spec_paths(
+            worktree_path,
+            change_name,
+            f"{issue_title}\n{issue_body}",
+        )
+        prompt += (
+            "\nRelated existing OpenSpec specs (read-only path inventory; at most 20):\n"
+            + ("\n".join(f"- {path}" for path in related_spec_paths)
+               if related_spec_paths else "- No related spec paths identified.")
+            + "\nUse these paths to inspect relevant existing requirements through the native workflow; "
+            "this list contains paths only and does not replace OpenSpec authoring.\n"
+        )
         if tooling_inventory is not None:
             prompt += (
                 "\nObserved repository test tooling (bounded, read-only inventory; do not run scripts here):\n"
@@ -8081,6 +8093,66 @@ class NativeOrchestrationCoordinator:
                 )[:1000],
             }
         return {"status": "READY_TO_VALIDATE", "workflow": wf, "execution": res}
+
+    @staticmethod
+    def _related_openspec_spec_paths(
+        worktree_path: Path,
+        change_name: str,
+        request_context: str,
+        *,
+        limit: int = 20,
+    ) -> list[str]:
+        """Return up to ``limit`` main spec paths with deterministic lexical relevance."""
+        generic_terms = {
+            "about", "after", "also", "always", "based", "before", "change", "changes",
+            "could", "each", "from", "have", "into", "more", "must", "only", "other",
+            "shall", "should", "that", "their", "there", "these", "this", "those", "through",
+            "under", "using", "when", "where", "which", "will", "with", "would", "para",
+            "como", "desde", "donde", "esta", "este", "esto", "hacer", "hasta", "issue",
+            "luego", "mismo", "mini", "puede", "segun", "sobre", "todos", "tiene", "todo",
+            "unas", "unos", "cada", "cuando", "entre", "del", "las", "los", "por", "con",
+            "sin", "que", "sus", "una",
+        }
+
+        def terms(value: str) -> set[str]:
+            return {
+                token.casefold()
+                for token in re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_-]{4,}", value)
+                if token.casefold() not in generic_terms
+            }
+
+        change_dir = worktree_path / "openspec" / "changes" / change_name
+        context_parts = [request_context, change_name]
+        for candidate in (
+            change_dir / "proposal.md",
+            change_dir / "design.md",
+            change_dir / "tasks.md",
+        ):
+            if candidate.is_file() and not candidate.is_symlink():
+                context_parts.append(candidate.read_text(encoding="utf-8", errors="ignore"))
+        delta_specs = change_dir / "specs"
+        if delta_specs.is_dir() and not delta_specs.is_symlink():
+            for candidate in sorted(delta_specs.rglob("*.md")):
+                if candidate.is_file() and not candidate.is_symlink():
+                    context_parts.append(candidate.read_text(encoding="utf-8", errors="ignore"))
+        query_terms = terms("\n".join(context_parts))
+        if not query_terms:
+            return []
+
+        specs_root = worktree_path / "openspec" / "specs"
+        if not specs_root.is_dir() or specs_root.is_symlink():
+            return []
+        ranked: list[tuple[int, str]] = []
+        for spec_path in sorted(specs_root.rglob("spec.md")):
+            if not spec_path.is_file() or spec_path.is_symlink():
+                continue
+            relative_path = spec_path.relative_to(worktree_path).as_posix()
+            content = spec_path.read_text(encoding="utf-8", errors="ignore")
+            overlap = query_terms & terms(f"{relative_path}\n{content}")
+            if overlap:
+                ranked.append((-len(overlap), relative_path))
+        ranked.sort()
+        return [path for _, path in ranked[: max(0, min(limit, 20))]]
 
     async def _run_apply_gate_update(
         self,
@@ -8655,8 +8727,28 @@ class NativeOrchestrationCoordinator:
     ) -> OrchestrationCoordinationResult:
         """Correct proposal findings once, then require a second independent review."""
         findings = result.get("findings") or []
+        substantive_findings = [
+            finding
+            for finding in findings
+            if isinstance(finding, dict)
+            and str(finding.get("severity") or "").strip().upper() in {"BLOCKER", "MAJOR"}
+        ]
+        if not substantive_findings:
+            details = dict(run.stop_details or {})
+            details.pop("pending_proposal_revision", None)
+            details.pop("proposal_review_escalated", None)
+            run.stop_details = details
+            self._clear_current_human_gate(uow, run)
+            self._update_stage(uow, run, OrchestrationStage.READY_TO_APPLY)
+            return OrchestrationCoordinationResult(
+                status="RUNNING",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.READY_TO_APPLY,
+                message="Proposal review converged; no BLOCKER or MAJOR findings remain.",
+            )
+
         round_num, max_rounds = self._review_round(uow, project_id, run, "proposal_review")
-        if not findings or round_num + 1 >= max_rounds:
+        if round_num + 1 >= max_rounds:
             if findings:
                 reason = (
                     "Maximum independent proposal-review attempts reached. La revisión independiente sigue bloqueando la propuesta y se agotaron los "
