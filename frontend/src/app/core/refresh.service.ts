@@ -140,7 +140,8 @@ export class RefreshService implements OnDestroy {
       if (!current() || !coreResults.projects || !coreResults.runs) return;
       const { projects: projRes, runs: runsRes } = coreResults;
       const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-      if (browserOffline || (projRes.offline && runsRes.offline)) {
+      const coreOffline = Boolean(projRes.offline && runsRes.offline);
+      if (browserOffline || coreOffline) {
         this.isConnected.set(false);
         this.stale.set(this.lastUpdated() !== null);
       } else if (projRes.ok || runsRes.ok) {
