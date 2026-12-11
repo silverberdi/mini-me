@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,6 +11,35 @@ from minime.services.agent_runner import CliAgentRunner
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
 from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+
+def test_issue_closure_confirmation_uses_ticket_adapter_and_repository():
+    git_adapter = MagicMock()
+    ticket_adapter = MagicMock()
+    ticket_adapter.get_issue = AsyncMock(
+        return_value=ExternalActionResult(
+            outcome=ExternalOutcome.SUCCESS,
+            source_adapter="ticket-github",
+            data={"state": "closed"},
+        )
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(),
+        github_adapter=git_adapter,
+        ticket_adapter=ticket_adapter,
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+    )
+
+    confirmed = asyncio.run(
+        coordinator._confirm_issue_closed("ticket-owner/tickets", 657)
+    )
+
+    assert confirmed
+    ticket_adapter.get_issue.assert_awaited_once_with(
+        repository="ticket-owner/tickets", issue_number=657
+    )
+    git_adapter.get_issue.assert_not_called()
 
 
 def test_pr_preparer_service_strict_exclusion_of_auto_closing_keywords():

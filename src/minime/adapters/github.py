@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -89,6 +90,8 @@ class GitHubAppAuth:
         self._cached: _CachedInstallationToken | None = None
         self._cached_by_installation: dict[str, _CachedInstallationToken] = {}
         self._installation_by_repo: dict[str, str] = {}
+        self._token_lock = threading.RLock()
+        self._closed = False
         self._token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if not self._token:
             try:
@@ -182,6 +185,12 @@ class GitHubAppAuth:
         return resolved
 
     def get_installation_token(self, repository: str | None = None) -> str:
+        with self._token_lock:
+            if self._closed:
+                raise GitHubAuthorizationError("GitHub App session is closed.")
+            return self._get_installation_token(repository)
+
+    def _get_installation_token(self, repository: str | None = None) -> str:
         now = datetime.fromtimestamp(self._now(), tz=UTC)
         has_app_key = bool(self.app_id and (self.private_key_material or self.private_key_path))
         if self._token and not (has_app_key and (self.installation_id or repository)):
@@ -237,6 +246,13 @@ class GitHubAppAuth:
         self._cached = entry
         return token
 
+    def close(self) -> None:
+        with self._token_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.client.close()
+
 
 def _safe_error(value: str, secrets: list[str] | None = None) -> str:
     return redact_secrets(value, secrets)
@@ -283,6 +299,10 @@ class GitHubAdapter(GitHubAdapterInterface):
         self.auth = auth or GitHubAppAuth(token=token)
         self._default_repository = self._extract_repository(repository)
 
+    def close(self) -> None:
+        """Close the HTTP client owned by this adapter's auth session."""
+        self.auth.close()
+
     @classmethod
     def for_project_connection(
         cls, project_id: str, connection: dict[str, Any], credential_store=None
@@ -310,7 +330,8 @@ class GitHubAdapter(GitHubAdapterInterface):
             installation_id=credentials["installation_id"],
             private_key_material=credentials["private_key"],
         )
-        return cls(auth=auth)
+        repo_url = connection.get("repository_url")
+        return cls(auth=auth, repository=repo_url if isinstance(repo_url, str) else None)
 
     @staticmethod
     def _extract_repository(value: str | None) -> str | None:

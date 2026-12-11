@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from minime.adapters.github import GitHubAdapter
 from minime.adapters.openspec import OpenSpecAdapter
@@ -65,6 +65,7 @@ from minime.services.apply_checkpoint_recovery import (
     recovery_gate_payload,
 )
 from minime.services.budget_service import ObservedCost, ObservedCostSettlementService
+from minime.services.gate_auto_apply_policy import GateAutoApplyPolicy
 from minime.services.human_gate_projection import project_human_gate
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
 from minime.services.remote_request_intake import RemoteRequestIntakeService
@@ -313,7 +314,7 @@ class NativeOrchestrationCoordinator:
     def __init__(
         self,
         uow_factory: Any,
-        github_adapter: GitHubAdapter,
+        github_adapter: GitHubAdapter | None,
         worktree_manager: WorktreeManager,
         agent_runner: CliAgentRunner,
         openspec_adapter: OpenSpecAdapter | None = None,
@@ -321,9 +322,11 @@ class NativeOrchestrationCoordinator:
         semantic_pr_agent: bool = False,
         max_correction_attempts: int = 3,
         watchdog_mechanical_remediation: bool = False,
+        ticket_adapter: GitHubAdapter | None = None,
     ) -> None:
         self.uow_factory = uow_factory
         self.github_adapter = github_adapter
+        self.ticket_adapter = ticket_adapter or github_adapter
         self.worktree_manager = worktree_manager
         self.agent_runner = agent_runner
         self.openspec_adapter = openspec_adapter or OpenSpecAdapter()
@@ -2561,19 +2564,19 @@ class NativeOrchestrationCoordinator:
                 "Normalization attempt already recorded; reconciliation or new authorization is required.",
             )
 
-        service = RequestNormalizationService(self.github_adapter)
+        service = RequestNormalizationService(self.ticket_adapter)
         try:
             # Older deterministic coordinator doubles do not implement the
             # ticket adapter contract. They cannot claim normalization; keep
             # their lifecycle tests focused on the stage under test.
-            observed = self.github_adapter.get_issue(repository, issue_number)
+            observed = self.ticket_adapter.get_issue(repository, issue_number)
             if not isinstance(observed, ExternalActionResult):
                 return {"normalized_body": issue_body, "legacy_adapter": True}, None
             source_context: dict[str, Any] = {
                 "issue": observed.data if isinstance(observed.data, dict) else {"body": issue_body},
                 "comments": [],
             }
-            list_comments = getattr(self.github_adapter, "list_issue_comments", None)
+            list_comments = getattr(self.ticket_adapter, "list_issue_comments", None)
             if callable(list_comments):
                 comments_result = list_comments(repository, issue_number)
                 if (
@@ -2986,7 +2989,148 @@ class NativeOrchestrationCoordinator:
         uow.commit()
         return True
 
+    def _prepare_auto_gate_response(
+        self, result: OrchestrationCoordinationResult
+    ) -> tuple[str, str] | None:
+        """Persist one policy-approved auto response before it can resume a stage."""
+        option = GateAutoApplyPolicy.option_to_apply(result.human_payload)
+        if result.status != "HUMAN_REQUIRED" or option is None or not result.run_id:
+            return None
+        uow = self.uow_factory()
+        run_repo = getattr(uow, "orchestration_runs", None)
+        action_repo = getattr(uow, "operator_actions", None)
+        if run_repo is None or action_repo is None:
+            return None
+        run = run_repo.get_for_update(result.run_id)
+        payload = get_active_human_payload(run) if run is not None else None
+        if (
+            run is None
+            or not run.is_active
+            or not isinstance(payload, dict)
+            or payload.get("gate_id") != result.human_payload.get("gate_id")
+            or payload.get("gate") != "explore_clarification"
+            or payload.get("stage") != run.current_stage.value
+            or GateAutoApplyPolicy.option_to_apply(payload) != option
+            or human_gate_fingerprint(run.run_id, run.current_stage, payload)
+            != human_gate_fingerprint(run.run_id, run.current_stage, result.human_payload)
+        ):
+            return None
+
+        details = dict(run.stop_details or {})
+        history = list(details.get("auto_applied_gates") or [])
+        same_gate_attempts = sum(
+            1
+            for item in history
+            if isinstance(item, dict)
+            and item.get("gate") == payload.get("gate")
+            and item.get("stage") == run.current_stage.value
+        )
+        if same_gate_attempts >= self.max_correction_attempts:
+            return None
+
+        gate_fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
+        response_fingerprint = hashlib.sha256(option.encode("utf-8")).hexdigest()
+        attempt_number = same_gate_attempts + 1
+        action_id = hashlib.sha256(
+            f"auto-gate:{run.run_id}:{payload['gate_id']}:{attempt_number}:{response_fingerprint}".encode()
+        ).hexdigest()
+        if action_repo.get_by_request_id(action_id) is not None:
+            return None
+
+        history.append({
+            "gate_id": payload["gate_id"],
+            "gate": payload["gate"],
+            "stage": run.current_stage.value,
+            "option": option,
+            "policy_version": GateAutoApplyPolicy.POLICY_VERSION,
+            "attempt": attempt_number,
+            "operator_action_id": action_id,
+            "applied_at": utc_now().isoformat(),
+        })
+        details["auto_applied_gates"] = history
+        run.stop_details = details
+        run_repo.save(run)
+        action_repo.save(OperatorActionRecord(
+            action_request_id=action_id,
+            project_id=run.project_id,
+            change_name=run.change_name,
+            run_id=run.run_id,
+            action_type=OperatorActionType.RESOLVE_GATE,
+            actor_identity="system:gate_auto_apply_policy",
+            source_interface="orchestrator",
+            precondition_stage=run.current_stage.value,
+            precondition_gate=str(payload["gate"]),
+            status=OperatorActionStatus.ACCEPTED,
+            summary="Applied the single deterministic gate option under explicit policy.",
+            parameters_json={
+                "gate_fingerprint": gate_fingerprint,
+                "response_fingerprint": response_fingerprint,
+                "accepted_response": option,
+                "auto_applied": True,
+                "policy_version": GateAutoApplyPolicy.POLICY_VERSION,
+            },
+        ))
+        uow.commit()
+        return action_id, option
+
     async def execute_project_request(
+        self,
+        project_id: str,
+        *,
+        operator_ack: bool = False,
+        operator_clarification: str | None = None,
+        explore_recovery_authorization_id: str | None = None,
+        propose_recovery_authorization_id: str | None = None,
+        proposal_review_recovery_authorization_id: str | None = None,
+        code_review_recovery_authorization_id: str | None = None,
+        operator_action_id: str | None = None,
+        thinker_provider: str = "antigravity",
+        implementer_provider: str = "codex",
+        reviewer_provider: str = "antigravity",
+        mcp_connection_id: str | None = None,
+        target_run_id: str | None = None,
+    ) -> OrchestrationCoordinationResult:
+        """Run a stage and safely auto-resume only explicitly eligible gates."""
+        result = await self._execute_project_request_once(
+            project_id,
+            operator_ack=operator_ack,
+            operator_clarification=operator_clarification,
+            explore_recovery_authorization_id=explore_recovery_authorization_id,
+            propose_recovery_authorization_id=propose_recovery_authorization_id,
+            proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
+            code_review_recovery_authorization_id=code_review_recovery_authorization_id,
+            operator_action_id=operator_action_id,
+            thinker_provider=thinker_provider,
+            implementer_provider=implementer_provider,
+            reviewer_provider=reviewer_provider,
+            mcp_connection_id=mcp_connection_id,
+            target_run_id=target_run_id,
+        )
+        for _attempt in range(self.max_correction_attempts):
+            if result.status != "HUMAN_REQUIRED":
+                break
+            auto_action = self._prepare_auto_gate_response(result)
+            if auto_action is None:
+                break
+            action_id, response = auto_action
+            result = await self._execute_project_request_once(
+                project_id,
+                operator_ack=False,
+                operator_clarification=response,
+                explore_recovery_authorization_id=explore_recovery_authorization_id,
+                propose_recovery_authorization_id=propose_recovery_authorization_id,
+                proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
+                code_review_recovery_authorization_id=code_review_recovery_authorization_id,
+                operator_action_id=action_id,
+                thinker_provider=thinker_provider,
+                implementer_provider=implementer_provider,
+                reviewer_provider=reviewer_provider,
+                mcp_connection_id=mcp_connection_id,
+                target_run_id=result.run_id,
+            )
+        return result
+
+    async def _execute_project_request_once(
         self,
         project_id: str,
         *,
@@ -3005,22 +3149,42 @@ class NativeOrchestrationCoordinator:
     ) -> OrchestrationCoordinationResult:
         """Execute or resume the active/next request for a project."""
         uow: PersistenceUnitOfWork = self.uow_factory()
-        intake_service = RemoteRequestIntakeService(github_adapter=self.github_adapter, uow=uow)
+        if self.ticket_adapter is None and target_run_id is None:
+            return OrchestrationCoordinationResult(
+                status="PAUSED",
+                run_id=None,
+                current_stage=OrchestrationStage.ADMITTED,
+                message="A configured GitHub ticket adapter is required before request intake.",
+            )
+        intake_service = (
+            RemoteRequestIntakeService(github_adapter=self.ticket_adapter, uow=uow)
+            if self.ticket_adapter is not None
+            else None
+        )
 
         # Resolve repository from the persisted project/binding. Never use a
         # placeholder: publishing against an unverified repository is unsafe.
         repository = None
+        ticket_repository = None
+        project = None
         if hasattr(uow, "projects"):
             getter = getattr(uow.projects, "get_by_id", None) or getattr(uow.projects, "get", None)
             if getter:
-                proj = getter(project_id)
-                if proj and getattr(proj, "repository", None):
-                    repository = proj.repository
+                project = getter(project_id)
+                if project and getattr(project, "repository", None):
+                    repository = project.repository
+                    ticket_connection = (getattr(project, "provider_connections", {}) or {}).get("tickets", {})
+                    ticket_repository = (
+                        ticket_connection.get("repository_url")
+                        if isinstance(ticket_connection, dict)
+                        else None
+                    ) or repository
         binding = None
         if hasattr(uow, "project_managed_repository_bindings"):
             binding = uow.project_managed_repository_bindings.get_by_project_id(project_id)
         if (
             not repository
+            or not ticket_repository
             or binding is None
             or not getattr(binding, "managed_repository_root", None)
         ):
@@ -3054,9 +3218,23 @@ class NativeOrchestrationCoordinator:
                     "run": target_run,
                 }
             else:
-                selected = intake_service.select_next_request(project_id, repository)
+                if intake_service is None:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=target_run_id,
+                        current_stage=OrchestrationStage.ADMITTED,
+                        message="The target Run is unavailable and ticket intake requires its configured adapter.",
+                    )
+                selected = intake_service.select_next_request(project_id, ticket_repository)
         else:
-            selected = intake_service.select_next_request(project_id, repository)
+            if intake_service is None:
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=None,
+                    current_stage=OrchestrationStage.ADMITTED,
+                    message="A configured GitHub ticket adapter is required before request intake.",
+                )
+            selected = intake_service.select_next_request(project_id, ticket_repository)
         if not selected:
             return OrchestrationCoordinationResult(
                 status="IDLE",
@@ -3105,7 +3283,14 @@ class NativeOrchestrationCoordinator:
                 # Older admitted Runs retained the Issue identity but not its
                 # source body. Re-read the authoritative remote Request, never
                 # dispatch an empty prompt or silently switch Change identity.
-                observed = self.github_adapter.get_issue(repository, issue_number)
+                if self.ticket_adapter is None:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=selected.get("run_id"),
+                        current_stage=selected["run"].current_stage,
+                        message="The legacy admitted Run requires its configured ticket adapter to verify the Request.",
+                    )
+                observed = self.ticket_adapter.get_issue(ticket_repository, issue_number)
                 remote_issue = (
                     observed.data
                     if (
@@ -3202,6 +3387,8 @@ class NativeOrchestrationCoordinator:
             active_run.human_gate == HumanGate.NEEDS_HUMAN
             or active_run.stop_outcome == OrchestrationStopOutcome.NEEDS_HUMAN
         )
+        gate_resumption_claimed = False
+        resolved_gate_payload: dict[str, Any] | None = None
         if (
             gate_pending
             and isinstance(pending_gate, dict)
@@ -3317,6 +3504,79 @@ class NativeOrchestrationCoordinator:
                 message="A human gate is pending but its durable payload is unavailable; no stage was dispatched.",
             )
 
+        if gate_pending and accepted_response:
+            actions = getattr(uow, "operator_actions", None)
+            action = actions.get_by_request_id(operator_action_id) if actions and operator_action_id else None
+            expected_fingerprint = human_gate_fingerprint(
+                active_run.run_id, active_run.current_stage, pending_gate or {}
+            )
+            expected_response_fingerprint = hashlib.sha256(
+                accepted_response.encode("utf-8")
+            ).hexdigest()
+            if (
+                action is None
+                or action.status != OperatorActionStatus.ACCEPTED
+                or action.action_type != OperatorActionType.RESOLVE_GATE
+                or action.project_id != project_id
+                or action.run_id != active_run.run_id
+                or action.precondition_stage != active_run.current_stage.value
+                or action.parameters_json.get("gate_fingerprint") != expected_fingerprint
+                or action.parameters_json.get("response_fingerprint") != expected_response_fingerprint
+                or action.parameters_json.get("accepted_response") != accepted_response
+            ):
+                return OrchestrationCoordinationResult(
+                    status="HUMAN_REQUIRED",
+                    run_id=active_run.run_id,
+                    current_stage=active_run.current_stage,
+                    message=str((pending_gate or {}).get("question") or "The current gate response is not durably authorized."),
+                    human_payload=self._safe_human_payload(pending_gate),
+                )
+
+            claim_key = f"gate-resumption:{active_run.run_id}:{operator_action_id}"
+            events = getattr(uow, "orchestration_stage_events", None)
+            existing_claim = events.get_by_transition_key(claim_key) if events else None
+            if existing_claim is not None:
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=active_run.run_id,
+                    current_stage=active_run.current_stage,
+                    message="This accepted gate response already claimed Run resumption; no duplicate dispatch was started.",
+                )
+
+            resolved_gate_id = pending_gate.get("gate_id") if isinstance(pending_gate, dict) else None
+            resolved_gate_payload = pending_gate
+            self._clear_current_human_gate(
+                uow, active_run, response_text=accepted_response, commit=False
+            )
+            active_run.stop_details = {
+                **(active_run.stop_details or {}),
+                "last_gate_resumption_claim": {
+                    "operator_action_id": operator_action_id,
+                    "gate_id": resolved_gate_id,
+                    "stage": active_run.current_stage.value,
+                    "claimed_at": utc_now().isoformat(),
+                },
+            }
+            if events is not None:
+                events.save(OrchestrationStageEvent(
+                    run_id=active_run.run_id,
+                    from_stage=active_run.current_stage,
+                    to_stage=active_run.current_stage,
+                    event_type="RUN_GATE_RESUMPTION_CLAIMED",
+                    transition_key=claim_key,
+                    actor="operator_gate",
+                    evidence_references={
+                        "operator_action_id": operator_action_id,
+                        "gate_id": resolved_gate_id,
+                        "stage": active_run.current_stage.value,
+                    },
+                ))
+            uow.orchestration_runs.save(active_run)
+            uow.commit()
+            gate_resumption_claimed = True
+            gate_pending = False
+            pending_gate = None
+
         # Legacy Runs created before Explore checkpoints were durable must not
         # silently spend a new agent turn.  The normal Explore branch below can
         # only dispatch after it has observed a verified checkpoint or an
@@ -3405,9 +3665,17 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_runs.save(active_run)
             if hasattr(uow, "commit"):
                 uow.commit()
-        if entry_stage == OrchestrationStage.IMPLEMENTING and gate_pending:
-            recovery_diagnosis = self._diagnose_apply_checkpoint_recovery(uow, active_run)
-            current_gate = get_active_human_payload(active_run) or {}
+        if entry_stage == OrchestrationStage.IMPLEMENTING and (
+            gate_pending or gate_resumption_claimed
+        ):
+            recovery_diagnosis = self._diagnose_apply_checkpoint_recovery(
+                uow,
+                active_run,
+                human_payload=(resolved_gate_payload if gate_resumption_claimed else None),
+            )
+            current_gate = get_active_human_payload(active_run) or (
+                resolved_gate_payload if gate_resumption_claimed else {}
+            ) or {}
             if recovery_diagnosis is not None:
                 recovery_gate = recovery_gate_payload(active_run, recovery_diagnosis)
                 if current_gate.get("gate") != RECOVERY_GATE:
@@ -3511,7 +3779,7 @@ class NativeOrchestrationCoordinator:
                     uow,
                     active_run,
                     project_id=project_id,
-                    repository=repository,
+                    repository=ticket_repository,
                     worktree_path=worktree_path,
                     issue_number=issue_number,
                     issue_title=issue_title,
@@ -4405,9 +4673,15 @@ class NativeOrchestrationCoordinator:
         ):
             self._update_stage(uow, active_run, OrchestrationStage.IMPLEMENTING)
             current_gate = get_active_human_payload(active_run)
+            if current_gate is None and gate_resumption_claimed:
+                # The durable resume claim clears the current projection before
+                # stage work starts. Keep the resolved payload only in this
+                # invocation so stage-specific authorization/disposition logic
+                # can still identify what the accepted response addressed.
+                current_gate = resolved_gate_payload
             accepted_apply_gate_response = accepted_checkpoint_recovery_response or (
                 entry_stage == OrchestrationStage.IMPLEMENTING
-                and gate_pending
+                and (gate_pending or gate_resumption_claimed)
                 and accepted_response
                 and operator_action_id
                 and isinstance(current_gate, dict)
@@ -4417,7 +4691,7 @@ class NativeOrchestrationCoordinator:
             )
             accepted_update_gate_response = (
                 entry_stage == OrchestrationStage.IMPLEMENTING
-                and gate_pending
+                and (gate_pending or gate_resumption_claimed)
                 and accepted_response
                 and operator_action_id
                 and isinstance(current_gate, dict)
@@ -5806,8 +6080,8 @@ class NativeOrchestrationCoordinator:
 
         # Step 13: Remote Issue Closure and Lock Release
         close_call = (
-            self.github_adapter.close_issue(
-                repository=repository,
+            self.ticket_adapter.close_issue(
+                repository=ticket_repository,
                 issue_number=issue_number,
                 comment=(
                     f"Ciclo completado por mini me.\n\n"
@@ -5816,8 +6090,8 @@ class NativeOrchestrationCoordinator:
                     f"- Change OpenSpec: `{change_name}` archivado."
                 ),
             )
-            if hasattr(self.github_adapter, "_repo")
-            else self.github_adapter.close_issue(
+            if hasattr(self.ticket_adapter, "_repo")
+            else self.ticket_adapter.close_issue(
                 issue_number=issue_number,
                 comment=(
                     f"Ciclo completado por mini me.\n\n"
@@ -5829,7 +6103,7 @@ class NativeOrchestrationCoordinator:
         )
         close_res = await close_call if inspect.isawaitable(close_call) else close_call
         if not self._external_success(close_res) or not await self._confirm_issue_closed(
-            repository, issue_number
+            ticket_repository, issue_number
         ):
             return OrchestrationCoordinationResult(
                 status="PAUSED",
@@ -6194,7 +6468,7 @@ class NativeOrchestrationCoordinator:
         return None
 
     async def _confirm_issue_closed(self, repository: str, issue_number: int) -> bool:
-        getter = getattr(self.github_adapter, "get_issue", None)
+        getter = getattr(self.ticket_adapter, "get_issue", None)
         if not getter:
             return False
         result = getter(repository=repository, issue_number=issue_number)
@@ -7345,13 +7619,20 @@ class NativeOrchestrationCoordinator:
             "question with its original options and faithful Spanish translations in the "
             "same order. If OpenSpec provides no options, keep options empty and provide a "
             "context-grounded recommended_answer without usurping human authorization. "
+            "For a gate with exactly one option, report deterministic=true and both "
+            "requires_human_authorization=false and requires_free_text=false only when the "
+            "single answer is objectively determined by the Request and canonical project "
+            "context, and no policy, security, cost, scope, physical, approval, or operator "
+            "decision is needed. If any condition is uncertain, set the relevant field true "
+            "or omit it. recommended_answer must exactly match the sole option. "
             "If the Request contains internal contradictions, blocking ambiguity, "
             "or asks for actions prohibited by AGENTS.md (modifying other repositories, "
             "deploying or modifying production, testing against live public URLs before merge, "
             "or paid actions), do NOT proceed to Propose; report HUMAN_REQUIRED stating the "
             "exact conflict or prohibited instruction and append a valid JSON block:\n"
             '```json\n{"question":"...","question_es":"...","options":["..."],"options_es":["..."],'
-            '"recommended_answer":"...","recommended_answer_es":"..."}\n```\n'
+            '"recommended_answer":"...","recommended_answer_es":"...",'
+            '"deterministic":false,"requires_human_authorization":true,"requires_free_text":true}\n```\n'
             "Otherwise summarize the Explore findings. "
             "Do not emit a special success token; completion is determined from the successful "
             "invocation and its final response. Mentions of historical gates are not current questions.\n"
@@ -7419,6 +7700,9 @@ class NativeOrchestrationCoordinator:
             options_es: list[str] = Field(default_factory=list)
             recommended_answer: str | None = None
             recommended_answer_es: str | None = None
+            deterministic: StrictBool | None = None
+            requires_human_authorization: StrictBool | None = None
+            requires_free_text: StrictBool | None = None
 
         fenced_matches = re.findall(
             r"```json\s*(\{.*?\})\s*```", output, flags=re.DOTALL | re.IGNORECASE
@@ -7444,6 +7728,12 @@ class NativeOrchestrationCoordinator:
                     payload["recommended_answer"] = parsed.recommended_answer.strip()[:1000]
                 if parsed.recommended_answer_es and parsed.recommended_answer_es.strip():
                     payload["recommended_answer_es"] = parsed.recommended_answer_es.strip()[:1000]
+                if parsed.deterministic is not None:
+                    payload["deterministic"] = parsed.deterministic
+                if parsed.requires_human_authorization is not None:
+                    payload["requires_human_authorization"] = parsed.requires_human_authorization
+                if parsed.requires_free_text is not None:
+                    payload["requires_free_text"] = parsed.requires_free_text
                 return payload
             except Exception:
                 continue
@@ -8106,7 +8396,11 @@ class NativeOrchestrationCoordinator:
         )
 
     def _diagnose_apply_checkpoint_recovery(
-        self, uow: Any, run: OrchestrationRun
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        human_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         actions = getattr(uow, "operator_actions", None)
         events = getattr(uow, "orchestration_stage_events", None)
@@ -8116,6 +8410,7 @@ class NativeOrchestrationCoordinator:
             run,
             actions.list_by_run(run.run_id),
             events.list_by_run(run.run_id),
+            human_payload=human_payload,
         )
 
     async def _authorize_apply_checkpoint_recovery(

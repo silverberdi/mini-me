@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import shutil
 import subprocess
@@ -22,8 +21,13 @@ from sqlalchemy.orm import sessionmaker
 
 from minime.api.app import app, get_current_operator, get_uow
 from minime.cli import main as cli_main
-from minime.db.repository import PostgresPersistenceUnitOfWork
-from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome, ProjectStatus
+from minime.db.repository import PostgresPersistenceUnitOfWork, PostgresProjectRepository
+from minime.domain.enums import (
+    ExternalOutcome,
+    HumanGate,
+    OrchestrationStage,
+    OrchestrationStopOutcome,
+)
 from minime.domain.models import (
     AuthorizedOperator,
     ExternalActionResult,
@@ -43,6 +47,17 @@ pytestmark = pytest.mark.skipif(
     not DATABASE_URL,
     reason="MINIME_TEST_DATABASE_URL must point to a disposable migrated PostgreSQL database",
 )
+
+
+def _project_connections(repository: str) -> dict[str, dict[str, str]]:
+    return {
+        responsibility: {
+            "provider_id": "github",
+            "auth_mode": "environment_app",
+            "repository_url": repository,
+        }
+        for responsibility in ("tickets", "git_pr")
+    }
 
 
 def test_persisted_current_gate_reaches_operator_response_api(monkeypatch, tmp_path):
@@ -233,7 +248,6 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
     setup_uow = None
     inspection_uow = None
     calls = []
-    paused_projects = []
     try:
         with engine.connect() as connection:
             database_name = connection.execute(text("select current_database()")).scalar_one()
@@ -244,6 +258,7 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
             project_id=project_id,
             display_name="DOC_CLOSING API Scheduler handoff",
             repository="org/doc-closing-handoff-test",
+            provider_connections=_project_connections("org/doc-closing-handoff-test"),
         ))
         setup_uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
             project_id=project_id,
@@ -251,18 +266,6 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
             managed_repository_root=str(tmp_path / "managed-repo"),
             worktree_parent_dir=str(tmp_path / "worktrees"),
         ))
-        # The configured disposable database is also used by the browser E2E
-        # fixture, which leaves its bound project available to the scheduler.
-        # Pause every unrelated project for this scheduler handoff and restore
-        # its exact durable status in the finally block.  This keeps the test
-        # isolated without changing the scheduler's production-wide scan.
-        for project in setup_uow.projects.list_all():
-            if project.project_id == project_id or project.status == ProjectStatus.PAUSED:
-                continue
-            paused_projects.append((project, project.status))
-            project.status = ProjectStatus.PAUSED
-            setup_uow.projects.save(project)
-        setup_uow.commit()
         gate_payload = {
             "gate_id": "doc-closing-test-gate",
             "gate": "doc_closing_sync",
@@ -357,7 +360,24 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
                 )
 
         monkeypatch.setattr(cli_main.db_manager, "session", scheduler_session)
-        monkeypatch.setattr("minime.adapters.github.GitHubAdapter", lambda: object())
+        # Scope only this test's scheduler scan. The shared server test DB can
+        # contain other active fixtures; never pause or rewrite their projects.
+        monkeypatch.setattr(
+            PostgresProjectRepository,
+            "list_all",
+            lambda repository: [repository.get_by_id(project_id)],
+        )
+
+        class FakeGitHubAdapter:
+            @staticmethod
+            def get_issue(*_args, **_kwargs):
+                return ExternalActionResult(
+                    outcome=ExternalOutcome.SUCCESS,
+                    source_adapter="test",
+                    data={"state": "open"},
+                )
+
+        monkeypatch.setattr("minime.adapters.github.GitHubAdapter", FakeGitHubAdapter)
         monkeypatch.setattr("minime.services.worktree_manager.WorktreeManager", lambda **_: object())
         monkeypatch.setattr("minime.services.capacity_lifecycle_service.CapacityLifecycleService", lambda _: object())
         monkeypatch.setattr("minime.services.agent_runner.CliAgentRunner.for_project_profiles", FakeRunner.for_project_profiles)
@@ -379,9 +399,6 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
         if inspection_uow is not None:
             inspection_uow.session.close()
         if setup_uow is not None:
-            for project, original_status in paused_projects:
-                project.status = original_status
-                setup_uow.projects.save(project)
             setup_uow.session.execute(
                 text("delete from operator_action_records where run_id = :run_id"), {"run_id": run_id}
             )
@@ -528,6 +545,7 @@ def test_cli_gate_response_uses_durable_postgres_action_and_replays_idempotently
             project_id=project_id,
             display_name="CLI gate response PostgreSQL integration",
             repository="org/cli-gate-response-test",
+            provider_connections=_project_connections("org/cli-gate-response-test"),
         )
         binding = ProjectManagedRepositoryBinding(
             project_id=project_id,
@@ -676,6 +694,7 @@ async def test_validating_reassesses_changed_context_without_proposal_feasibilit
             project_id=project_id,
             display_name="Proposal feasibility gate E2E",
             repository="org/proposal-feasibility-test",
+            provider_connections=_project_connections("org/proposal-feasibility-test"),
         )
         binding = ProjectManagedRepositoryBinding(
             project_id=project_id,
@@ -946,6 +965,7 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
         project_id=project_id,
         display_name="Apply cycle E2E",
         repository="org/issue-375-apply-cycle-test",
+        provider_connections=_project_connections("org/issue-375-apply-cycle-test"),
         execution_policy={},
     ))
     uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
@@ -1026,6 +1046,10 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
         ]
         assert result.status == "HUMAN_REQUIRED"
         assert result.run_id == run_id
+        next_gate = (persisted.stop_details or {}).get("human_payload")
+        assert persisted.human_gate == HumanGate.NEEDS_HUMAN
+        assert next_gate and next_gate.get("gate") == "apply_escalation"
+        assert next_gate.get("gate_id") != "gate-apply-375"
         assert persisted.stop_details["apply_total_attempts"] == 1
         assert persisted.stop_details["apply_cycle_started_by_action_id"] == action_id
         assert persisted.stop_details["apply_snapshot"]["sha"] == candidate_sha

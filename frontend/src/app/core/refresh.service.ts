@@ -1,6 +1,7 @@
 import { Injectable, signal, computed, OnDestroy } from "@angular/core";
 import { ApiService } from "./api.service";
-import { DashboardCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
+import { ApiResponse, DashboardCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
+import { InFlightGetRegistry } from "./in-flight-get-registry";
 
 const SELECTED_PROJECT_STORAGE_KEY = 'minime_selected_project_id';
 
@@ -13,6 +14,15 @@ export class RefreshService implements OnDestroy {
   private started = false;
   private lastDashboardFetchTime = 0;
   private readonly DASHBOARD_CACHE_TTL_MS = 300_000; // 5 minutes amortized cache
+  private readonly inFlightGets = new InFlightGetRegistry();
+
+  private getDeduplicated<T>(path: string, signal?: AbortSignal): Promise<ApiResponse<T>> {
+    return this.inFlightGets.get(
+      path,
+      requestSignal => this.api.get<T>(path, { signal: requestSignal }),
+      signal,
+    );
+  }
 
   private static getStoredProjectId(): string | null {
     if (typeof localStorage !== 'undefined') {
@@ -40,6 +50,7 @@ export class RefreshService implements OnDestroy {
   readonly closedRequests = signal<RequestItem[]>([]);
   readonly projectProgressMap = signal<Record<string, { open: number; closed: number; total: number; percent: number }>>({});
   readonly projectRequestsById = signal<Record<string, RequestItem[]>>({});
+  readonly requestObservationState = signal<Record<string, 'unknown' | 'loading' | 'available' | 'error'>>({});
   readonly quotas = signal<QuotaObservation[]>([]);
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
@@ -121,25 +132,15 @@ export class RefreshService implements OnDestroy {
     const now = Date.now();
     const shouldFetchDashboard = force || (now - this.lastDashboardFetchTime >= this.DASHBOARD_CACHE_TTL_MS);
 
-    try {
-      const [projRes, runsRes, allRunsRes, reqsRes, dashboardRes, quotaRes] = await Promise.all([
-        this.api.get<Project[]>("/api/v1/projects", { signal }),
-        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`, { signal }),
-        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`, { signal }) : Promise.resolve(null),
-        activeId ? this.api.get<RequestItem[]>(`/api/v1/projects/${encodeURIComponent(activeId)}/requests`, { signal }) : Promise.resolve(null),
-        shouldFetchDashboard
-          ? this.api.get<{ cost: DashboardCost; temporal_telemetry?: Record<string, TemporalTelemetryProjection> }>(`/api/v1/dashboard/overview${dashboardQuery}`, { signal })
-          : Promise.resolve(null),
-        this.api.get<{ providers: QuotaObservation[] }>("/api/v1/providers/quotas", { signal }),
-      ]);
-
-      if (currentGen !== this.generation || projRes.aborted || runsRes.aborted) {
-        return;
-      }
-
+    const current = () => currentGen === this.generation;
+    const coreResults: { projects?: ApiResponse<Project[]>; runs?: ApiResponse<OrchestrationRun[]> } = {};
+    const requests: Promise<unknown>[] = [];
+    const track = <T>(promise: Promise<T>) => requests.push(promise.catch(() => undefined));
+    const updateConnectivity = () => {
+      if (!current() || !coreResults.projects || !coreResults.runs) return;
+      const { projects: projRes, runs: runsRes } = coreResults;
       const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
       const coreOffline = Boolean(projRes.offline && runsRes.offline);
-
       if (browserOffline || coreOffline) {
         this.isConnected.set(false);
         this.stale.set(this.lastUpdated() !== null);
@@ -147,82 +148,106 @@ export class RefreshService implements OnDestroy {
         this.isConnected.set(true);
         this.stale.set(false);
       }
-
-      if (projRes.ok && Array.isArray(projRes.data)) {
-        const nextList = projRes.data;
-        const current = this.projects();
-        const changed =
-          current.length !== nextList.length ||
-          current.some((p, i) => {
-            const next = nextList[i];
-            return !next || p.project_id !== next.project_id || p.status !== next.status;
-          });
-        if (changed) {
-          this.projects.set(nextList);
-        }
-      }
-
-      if (runsRes.ok && Array.isArray(runsRes.data)) {
-        this.runs.set(runsRes.data);
-        if (!allRunsRes) {
-          this.allRuns.set(runsRes.data);
-        }
-      }
-      if (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data)) {
-        this.allRuns.set(allRunsRes.data);
-      }
-
-      if (dashboardRes && dashboardRes.ok && dashboardRes.data?.cost) {
-        this.cost.set(dashboardRes.data.cost);
-        if (dashboardRes.data.temporal_telemetry) {
-          this.temporalTelemetry.set(dashboardRes.data.temporal_telemetry);
-        }
-        this.lastDashboardFetchTime = now;
-      }
-
-      if (reqsRes && reqsRes.ok && reqsRes.data) {
-        this.applyRequestsPayload(reqsRes.data);
-        if (activeId) {
-          this.recordProjectRequests(activeId, reqsRes.data);
-        }
-      }
-
-      if (shouldFetchDashboard && projRes.ok && Array.isArray(projRes.data)) {
-        const activeOthers = projRes.data.filter(
-          p => (p.status || 'ACTIVE') === 'ACTIVE' && p.project_id !== activeId
-        );
-        if (activeOthers.length > 0) {
-          void Promise.all(
-            activeOthers.map(async (p) => {
-              try {
-                const res = await this.api.get<RequestItem[]>(
-                  `/api/v1/projects/${encodeURIComponent(p.project_id)}/requests`,
-                  { signal }
-                );
-                if (res.ok && res.data && currentGen === this.generation) {
-                  this.recordProjectRequests(p.project_id, res.data);
-                }
-              } catch {
-                // Best-effort per-project progress fetch
-              }
-            })
-          );
-        }
-      }
-
-      if (quotaRes.ok && quotaRes.data?.providers) {
-        this.quotas.set(quotaRes.data.providers);
-      }
-
       if (!projRes.offline || !runsRes.offline) {
         this.lastUpdated.set(new Date());
         this.syncState.set('idle');
       }
-    } catch {
-      this.syncState.set('error');
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        this.isConnected.set(false);
+    };
+
+    const projectsPath = "/api/v1/projects";
+    track(this.getDeduplicated<Project[]>(projectsPath, signal).then((res) => {
+      if (!current() || res.aborted) return;
+      coreResults.projects = res;
+      if (res.ok && Array.isArray(res.data)) {
+        const nextList = res.data;
+        const previous = this.projects();
+        const changed = previous.length !== nextList.length || previous.some((p, i) => {
+          const next = nextList[i];
+          return !next || p.project_id !== next.project_id || p.status !== next.status;
+        });
+        if (changed) this.projects.set(nextList);
+        if (shouldFetchDashboard) {
+          for (const project of nextList.filter(p => (p.status || 'ACTIVE') === 'ACTIVE' && p.project_id !== activeId)) {
+            const path = `/api/v1/projects/${encodeURIComponent(project.project_id)}/requests`;
+            this.setRequestObservation(project.project_id, 'loading');
+            track(this.getDeduplicated<RequestItem[]>(path, signal).then((requestRes) => {
+              if (!current() || requestRes.aborted) return;
+              if (requestRes.ok && requestRes.data !== null) {
+                this.setRequestObservation(project.project_id, 'available');
+                this.recordProjectRequests(project.project_id, requestRes.data);
+              } else {
+                this.setRequestObservation(project.project_id, 'error');
+              }
+            }));
+          }
+        }
+        // On first load there may be no persisted project selection yet, so the
+        // initial request could not scope itself. Fetch the now-resolved active
+        // project's Requests as soon as the project catalog provides it.
+        const resolvedActiveId = this.activeProject()?.project_id;
+        if (!activeId && resolvedActiveId) {
+          const path = `/api/v1/projects/${encodeURIComponent(resolvedActiveId)}/requests`;
+          this.setRequestObservation(resolvedActiveId, 'loading');
+          track(this.getDeduplicated<RequestItem[]>(path, signal).then((requestRes) => {
+            if (!current() || requestRes.aborted) return;
+            if (requestRes.ok && requestRes.data !== null) {
+              this.setRequestObservation(resolvedActiveId, 'available');
+              this.applyRequestsPayload(requestRes.data);
+              this.recordProjectRequests(resolvedActiveId, requestRes.data);
+            } else this.setRequestObservation(resolvedActiveId, 'error');
+          }));
+        }
       }
+      updateConnectivity();
+    }));
+
+    track(this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`, signal).then((res) => {
+      if (!current() || res.aborted) return;
+      coreResults.runs = res;
+      if (res.ok && Array.isArray(res.data)) {
+        this.runs.set(res.data);
+        if (!activeId) this.allRuns.set(res.data);
+      }
+      updateConnectivity();
+    }));
+
+    if (activeId) {
+      track(this.getDeduplicated<OrchestrationRun[]>("/api/v1/orchestration/runs", signal).then((res) => {
+        if (current() && !res.aborted && res.ok && Array.isArray(res.data)) this.allRuns.set(res.data);
+      }));
+      const requestPath = `/api/v1/projects/${encodeURIComponent(activeId)}/requests`;
+      this.setRequestObservation(activeId, 'loading');
+      track(this.getDeduplicated<RequestItem[]>(requestPath, signal).then((res) => {
+        if (!current() || res.aborted) return;
+        if (res.ok && res.data !== null) {
+          this.setRequestObservation(activeId, 'available');
+          this.applyRequestsPayload(res.data);
+          this.recordProjectRequests(activeId, res.data);
+        } else this.setRequestObservation(activeId, 'error');
+      }));
+    }
+
+    if (shouldFetchDashboard) {
+      track(this.getDeduplicated<{ cost: DashboardCost; temporal_telemetry?: Record<string, TemporalTelemetryProjection> }>(
+        `/api/v1/dashboard/overview${dashboardQuery}`, signal
+      ).then((res) => {
+        if (current() && !res.aborted && res.ok && res.data?.cost) {
+          this.cost.set(res.data.cost);
+          if (res.data.temporal_telemetry) this.temporalTelemetry.set(res.data.temporal_telemetry);
+          this.lastDashboardFetchTime = Date.now();
+        }
+      }));
+    }
+
+    track(this.getDeduplicated<{ providers: QuotaObservation[] }>("/api/v1/providers/quotas", signal).then((res) => {
+      if (current() && !res.aborted && res.ok && res.data?.providers) this.quotas.set(res.data.providers);
+    }));
+
+    try {
+      await Promise.all(requests);
+    } catch {
+      if (current()) this.syncState.set('error');
+      if (typeof navigator !== 'undefined' && !navigator.onLine && current()) this.isConnected.set(false);
     } finally {
       if (currentGen === this.generation) {
         this.isRefreshing.set(false);
@@ -240,8 +265,8 @@ export class RefreshService implements OnDestroy {
 
     try {
       const [runsRes, allRunsRes] = await Promise.all([
-        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
-        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
+        this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
+        query ? this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
       ]);
       if (!runsRes.ok || !Array.isArray(runsRes.data)) {
         this.stale.set(true);
@@ -263,15 +288,15 @@ export class RefreshService implements OnDestroy {
 
       await Promise.all(
         Array.from(targetProjectIds).map(async (pid) => {
-          const reqsRes = await this.api.get<RequestItem[]>(
-            `/api/v1/projects/${encodeURIComponent(pid)}/requests`
-          );
+          this.setRequestObservation(pid, 'loading');
+          const reqsRes = await this.getDeduplicated<RequestItem[]>(`/api/v1/projects/${encodeURIComponent(pid)}/requests`);
           if (reqsRes.ok && reqsRes.data) {
+            this.setRequestObservation(pid, 'available');
             this.recordProjectRequests(pid, reqsRes.data);
             if (pid === activeId) {
               this.applyRequestsPayload(reqsRes.data);
             }
-          }
+          } else this.setRequestObservation(pid, 'error');
         })
       );
     } catch {
@@ -327,6 +352,10 @@ export class RefreshService implements OnDestroy {
         this.closedRequests.set(payload.closed_requests);
       }
     }
+  }
+
+  private setRequestObservation(projectId: string, state: 'unknown' | 'loading' | 'available' | 'error'): void {
+    this.requestObservationState.update(previous => ({ ...previous, [projectId]: state }));
   }
 
   private recordProjectRequests(projectId: string, payload: any): void {

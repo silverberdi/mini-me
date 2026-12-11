@@ -2779,7 +2779,19 @@ def setup_managed_repository_fixture(
         # production requires before a request may be admitted.
         if hasattr(uow, "projects") and uow.projects.get_by_id(project_id) is None:
             repository = canonical_repository_identity.removeprefix("github.com/")
-            uow.projects.save(Project(project_id=project_id, display_name=project_id, repository=repository))
+            uow.projects.save(Project(
+                project_id=project_id,
+                display_name=project_id,
+                repository=repository,
+                provider_connections={
+                    responsibility: {
+                        "provider_id": "github",
+                        "auth_mode": "environment_app",
+                        "repository_url": repository,
+                    }
+                    for responsibility in ("tickets", "git_pr")
+                },
+            ))
 
     # Publish a real local ref so the fail-closed readiness remote-observation checks
     # can be exercised offline, and refresh any intake ownerships auto-created earlier.

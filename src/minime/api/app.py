@@ -8,7 +8,7 @@ import ipaddress
 import json
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,8 +28,8 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import or_, select
 from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import or_, select
 
 from minime.adapters.provider_adapter import (
     PROVIDER_DIAGNOSTIC_TIMEOUT_SECONDS,
@@ -37,15 +37,15 @@ from minime.adapters.provider_adapter import (
     get_provider_adapter,
 )
 from minime.config import load_config
-from minime.db.notifications import notify_scheduler_wakeup
 from minime.db.models import MCPConnectionModel
+from minime.db.notifications import notify_scheduler_wakeup
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.db.session import db_manager
 from minime.domain.enums import (
     AuthEventType,
     EventType,
+    ExternalOutcome,
     HumanGate,
-    OperatorActionStatus,
     OperatorActionType,
     OperatorAuthDecision,
     OrchestrationStage,
@@ -67,17 +67,16 @@ from minime.domain.models import (
     get_active_human_payload,
 )
 from minime.logging import redact_secrets
-from minime.mcp.security import CredentialCipher
-from minime.mcp.service import MCPConnectionService
 from minime.mcp.auth import OAuthStateStore
 from minime.mcp.protocol import MCPProtocolError
+from minime.mcp.security import CredentialCipher
+from minime.mcp.service import MCPConnectionService
 from minime.services.apply_checkpoint_recovery import (
     PRESERVE_RESPONSE as APPLY_RECOVERY_PRESERVE_RESPONSE,
 )
 from minime.services.apply_checkpoint_recovery import (
     REBASELINE_RESPONSE as APPLY_RECOVERY_REBASELINE_RESPONSE,
 )
-from minime.services.human_gate_projection import project_human_gate
 from minime.services.apply_checkpoint_recovery import (
     diagnose_lost_apply_checkpoint,
     recovery_gate_payload,
@@ -93,10 +92,12 @@ from minime.services.capacity_lifecycle_service import CapacityLifecycleService
 from minime.services.context_discovery_service import ContextDiscoveryService
 from minime.services.dashboard_service import DashboardOverviewResponse, OperationsDashboardService
 from minime.services.event_broker import event_broker, mcp_event_publisher
+from minime.services.github_adapter_registry import GitHubAdapterRegistry
 from minime.services.greenfield_bootstrap import (
     GreenfieldBootstrapCoordinator,
     GreenfieldBootstrapError,
 )
+from minime.services.human_gate_projection import project_human_gate
 from minime.services.postgres_run_event_listener import PostgresRunEventListener
 from minime.services.project_catalog_service import ProjectCatalogService
 from minime.services.project_connection_service import ProjectConnectionService
@@ -124,6 +125,11 @@ _run_worker_semaphore = asyncio.Semaphore(_RUN_WORKER_LIMIT)
 _run_tasks: set[asyncio.Task[None]] = set()
 _accepted_operations: dict[tuple[str, str], str] = {}
 _mcp_oauth_states = OAuthStateStore()
+github_adapter_registry = GitHubAdapterRegistry()
+
+
+def _project_service(uow: Any) -> ProjectService:
+    return ProjectService(uow, adapter_registry=github_adapter_registry)
 
 
 def _run_notification_fingerprint(result: Any, run: Any) -> str:
@@ -171,6 +177,7 @@ def _should_publish_run_notification(uow: Any, result: Any) -> bool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    github_adapter_registry.start()
     # Startup: reconcile active jobs and clean abandoned locks
     sess = None
     try:
@@ -275,6 +282,7 @@ async def lifespan(app: FastAPI):
     finally:
         if listener is not None:
             await listener.stop()
+        await asyncio.to_thread(github_adapter_registry.close_all)
 
 
 app = FastAPI(
@@ -321,26 +329,38 @@ def _run_greenfield_bootstrap_in_session(
 ) -> dict[str, Any]:
     """Run blocking bootstrap work with a session owned by the worker thread."""
     session = db_manager.sessionmaker()
+    coordinator = None
     try:
         uow = PostgresPersistenceUnitOfWork(session)
-        return GreenfieldBootstrapCoordinator(
+        coordinator = GreenfieldBootstrapCoordinator(
             uow,
+            project_service=ProjectService(uow, adapter_registry=github_adapter_registry),
+            connection_service=ProjectConnectionService(registry=github_adapter_registry),
             trusted_managed_root=load_config().paths.repos_root,
-        ).bootstrap(configuration, archive, operator_email=operator_email)
+        )
+        return coordinator.bootstrap(configuration, archive, operator_email=operator_email)
     finally:
+        if coordinator is not None:
+            coordinator.close()
         session.close()
 
 
 def _run_incremental_context_in_session(project_id: str, archive: bytes) -> dict[str, Any]:
     """Run blocking context publication with a session owned by the worker thread."""
     session = db_manager.sessionmaker()
+    coordinator = None
     try:
         uow = PostgresPersistenceUnitOfWork(session)
-        return GreenfieldBootstrapCoordinator(
+        coordinator = GreenfieldBootstrapCoordinator(
             uow,
+            project_service=ProjectService(uow, adapter_registry=github_adapter_registry),
+            connection_service=ProjectConnectionService(registry=github_adapter_registry),
             trusted_managed_root=load_config().paths.repos_root,
-        ).add_context(project_id, archive)
+        )
+        return coordinator.add_context(project_id, archive)
     finally:
+        if coordinator is not None:
+            coordinator.close()
         session.close()
 
 
@@ -1026,7 +1046,7 @@ async def project_agent_catalog(
 ) -> dict[str, Any]:
     """Expose locally configured, read-only discovered agent capabilities."""
     project_root = (
-        ProjectService(uow).verified_managed_workspace_root(project_id) if project_id else None
+        _project_service(uow).verified_managed_workspace_root(project_id) if project_id else None
     )
     if project_id and project_root is None:
         raise HTTPException(
@@ -1072,7 +1092,7 @@ async def project_agent_catalog(
 def list_project_configurations(
     _operator: AuthenticatedOperatorDep, uow: UowDep
 ) -> list[dict[str, Any]]:
-    service = ProjectService(uow)
+    service = _project_service(uow)
     return [service.public_project_runtime_payload(project) for project in service.list_projects()]
 
 
@@ -1086,7 +1106,7 @@ async def create_project_configuration(
     try:
         _validate_live_canonical_profiles(configuration.agent_profiles, uow)
         await ProjectCatalogService().validate_project_profiles(configuration.agent_profiles)
-        service = ProjectService(uow)
+        service = _project_service(uow)
         should_validate_live = os.environ.get("MINIME_AUTH_ENABLED", "true").lower() != "false"
         project = service.create_configured_project(configuration, validate_grants=should_validate_live)
         if should_validate_live and configuration.project_type != ProjectType.GREENFIELD:
@@ -1165,7 +1185,7 @@ async def update_project_configuration(
     uow: UowDep,
 ) -> dict[str, Any]:
     try:
-        service = ProjectService(uow)
+        service = _project_service(uow)
         if service.get_project(project_id) is None:
             raise ValueError(f"Project '{project_id}' not found")
         if patch.agent_profiles is not None:
@@ -1179,7 +1199,9 @@ async def update_project_configuration(
             await ProjectCatalogService().validate_project_profiles(
                 patch.agent_profiles, project_root=workspace_root
             )
-        return service.public_project_payload(service.update_configuration(project_id, patch))
+        updated = service.update_configuration(project_id, patch)
+        github_adapter_registry.reconcile_project(updated)
+        return service.public_project_payload(updated)
     except ValueError as exc:
         message = str(exc)
         code = (
@@ -1196,7 +1218,7 @@ def get_project_onboarding_state(
     _operator: AuthenticatedOperatorDep,
     uow: UowDep,
 ) -> dict[str, Any]:
-    project = ProjectService(uow).get_project(project_id)
+    project = _project_service(uow).get_project(project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return ProjectService.public_onboarding_state(project)
@@ -1210,7 +1232,7 @@ def observe_project_bootstrap_merge(
 ) -> dict[str, Any]:
     """Read the exact recorded bootstrap PR and persist PREPARED only after merge proof."""
     try:
-        return ProjectService(uow).observe_bootstrap_merge(project_id)
+        return _project_service(uow).observe_bootstrap_merge(project_id)
     except ValueError as exc:
         message = str(exc)
         code = (
@@ -1249,7 +1271,7 @@ def observe_project_context_merge(
 ) -> dict[str, Any]:
     """Advance effective context only after exact incremental PR merge proof."""
     try:
-        return ProjectService(uow).observe_context_merge(project_id)
+        return _project_service(uow).observe_context_merge(project_id)
     except ValueError as exc:
         message = str(exc)
         code = (
@@ -1267,7 +1289,7 @@ def pause_project(
     defer_if_active: bool = Query(True, description="Defer pause if an active run is in progress"),
 ) -> dict[str, Any]:
     try:
-        service = ProjectService(uow)
+        service = _project_service(uow)
         has_active_run = False
         if hasattr(uow, "orchestration_runs"):
             runs = (
@@ -1306,7 +1328,7 @@ def resume_project(
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
     try:
-        service = ProjectService(uow)
+        service = _project_service(uow)
         result = service.resume_project(project_id)
         background_tasks.add_task(
             event_broker.publish,
@@ -1325,7 +1347,7 @@ def pause_system(
     background_tasks: BackgroundTasks,
     defer_if_active: bool = Query(True, description="Defer pause if an active run is in progress"),
 ) -> dict[str, Any]:
-    service = ProjectService(uow)
+    service = _project_service(uow)
     result = service.pause_global(defer_if_active=defer_if_active)
     background_tasks.add_task(
         event_broker.publish,
@@ -1341,7 +1363,7 @@ def resume_system(
     uow: UowDep,
     background_tasks: BackgroundTasks,
 ) -> dict[str, Any]:
-    service = ProjectService(uow)
+    service = _project_service(uow)
     result = service.resume_global()
     background_tasks.add_task(
         event_broker.publish,
@@ -1467,7 +1489,7 @@ def set_project_executor(
     project_id: str, _operator: AuthenticatedOperatorDep, uow: UowDep
 ) -> dict[str, Any]:
     try:
-        service = ProjectService(uow)
+        service = _project_service(uow)
         return service.set_executor_project(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -1481,7 +1503,7 @@ def set_project_participation(
     enabled: bool = Query(...),
 ) -> dict[str, Any]:
     try:
-        return ProjectService(uow).set_project_participation(project_id, enabled=enabled)
+        return _project_service(uow).set_project_participation(project_id, enabled=enabled)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -1492,7 +1514,7 @@ def set_rotation_mode(
     uow: UowDep,
     enabled: bool = Query(...),
 ) -> dict[str, Any]:
-    return ProjectService(uow).set_rotation_enabled(enabled)
+    return _project_service(uow).set_rotation_enabled(enabled)
 
 
 @app.post("/api/v1/projects/{project_id}/activate", tags=["projects"])
@@ -1500,7 +1522,7 @@ def activate_project(
     project_id: str, _operator: AuthenticatedOperatorDep, uow: UowDep
 ) -> dict[str, Any]:
     try:
-        service = ProjectService(uow)
+        service = _project_service(uow)
         service.set_lifecycle(project_id, active=True)
         service.resume_project(project_id)
         return service.public_project_payload(service.get_project(project_id))
@@ -1524,7 +1546,7 @@ def verify_project_connections(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return {
         "project_id": project_id,
-        "connections": ProjectConnectionService().verify(project),
+        "connections": ProjectConnectionService(registry=github_adapter_registry).verify(project),
     }
 
 
@@ -1614,6 +1636,7 @@ async def _execute_request_in_fresh_session(
         await event_broker.publish("run.accepted", {"project_id": project_id})
         session = db_manager.sessionmaker()
         worker_uow = PostgresPersistenceUnitOfWork(session)
+        adapter_leases = ExitStack()
         try:
             project = worker_uow.projects.get_by_id(project_id)
             if project is None:
@@ -1621,7 +1644,6 @@ async def _execute_request_in_fresh_session(
             binding = worker_uow.project_managed_repository_bindings.get_by_project_id(project_id)
             if binding is None or not binding.managed_repository_root:
                 return
-            from minime.adapters.github import GitHubAdapter
             from minime.services.agent_runner import CliAgentRunner
             from minime.services.capacity_lifecycle_service import CapacityLifecycleService
             from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
@@ -1631,14 +1653,21 @@ async def _execute_request_in_fresh_session(
                 project.agent_profiles,
                 capacity_service=CapacityLifecycleService(worker_uow),
             )
+            git_pr_adapter = adapter_leases.enter_context(
+                github_adapter_registry.acquire(project, "git_pr")
+            )
+            ticket_adapter = adapter_leases.enter_context(
+                github_adapter_registry.acquire(project, "tickets")
+            )
             result = await NativeOrchestrationCoordinator(
                 uow_factory=lambda: worker_uow,
-                github_adapter=GitHubAdapter(),
+                github_adapter=git_pr_adapter,
                 worktree_manager=WorktreeManager(
                     project_root=Path(binding.managed_repository_root), uow=worker_uow
                 ),
                 agent_runner=runner,
                 semantic_pr_agent=True,
+                ticket_adapter=ticket_adapter,
             ).execute_project_request(
                 project_id,
                 operator_ack=body.operator_ack,
@@ -1729,6 +1758,7 @@ async def _execute_request_in_fresh_session(
             except Exception as push_err:
                 logger.debug("Failed sending run.failed push: %s", push_err)
         finally:
+            adapter_leases.close()
             session.close()
             if intent_key is not None:
                 _accepted_operations.pop((project_id, intent_key), None)
@@ -1748,30 +1778,47 @@ def list_project_requests(
     uow: UowDep,
 ) -> dict[str, Any]:
     """List eligible remote requests for a project in FIFO order."""
-    from minime.adapters.github import GitHubAdapter
-    from minime.services.remote_request_intake import RemoteRequestIntakeService
+    from minime.services.remote_request_intake import (
+        RemoteRequestIntakeService,
+        RemoteRequestIntakeUnavailable,
+    )
 
     project = uow.projects.get_by_id(project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
 
-    github_adapter = GitHubAdapter()
-    intake = RemoteRequestIntakeService(github_adapter=github_adapter, uow=uow)
-    all_reqs = intake.get_all_requests(project.repository)
-    eligible = [r for r in all_reqs if r.get("status") == "ELIGIBLE"]
+    ticket_connection = (project.provider_connections or {}).get("tickets", {})
+    ticket_repository = ticket_connection.get("repository_url") if isinstance(ticket_connection, dict) else None
+    if not ticket_repository:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ticket connection is unavailable")
+    with github_adapter_registry.acquire(project, "tickets") as github_adapter:
+        intake = RemoteRequestIntakeService(github_adapter=github_adapter, uow=uow)
+        try:
+            all_reqs = intake.get_all_requests(ticket_repository, fail_on_error=True)
+        except RemoteRequestIntakeUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not observe the remote request backlog",
+            ) from exc
+        eligible = [r for r in all_reqs if r.get("status") == "ELIGIBLE"]
 
-    # Fetch closed issues to calculate project progress in PWA dashboard
-    closed_res = github_adapter.list_issues(project.repository, state="closed", limit=100)
-    closed_items = []
-    if closed_res.data:
-        for item in closed_res.data:
-            c = dict(item)
-            c["status"] = "COMPLETED"
-            closed_items.append(c)
+        # Fetch closed issues to calculate project progress in PWA dashboard
+        closed_res = github_adapter.list_issues(ticket_repository, state="closed", limit=100)
+        if closed_res.outcome != ExternalOutcome.SUCCESS:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not observe closed remote requests",
+            )
+        closed_items = []
+        if closed_res.data:
+            for item in closed_res.data:
+                c = dict(item)
+                c["status"] = "COMPLETED"
+                closed_items.append(c)
 
     return {
         "project_id": project_id,
-        "repository": project.repository,
+        "repository": ticket_repository,
         "eligible_requests": eligible,
         "all_requests": all_reqs,
         "closed_requests": closed_items,
@@ -2409,7 +2456,6 @@ def authorize_explore_recovery(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Explore attempt does not match Run"
         )
-    from minime.adapters.github import GitHubAdapter
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.worktree_manager import WorktreeManager
@@ -2422,7 +2468,7 @@ def authorize_explore_recovery(
         )
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
-        github_adapter=GitHubAdapter(),
+        github_adapter=None,
         worktree_manager=WorktreeManager(Path(binding.managed_repository_root), uow=uow),
         agent_runner=CliAgentRunner(),
     )
@@ -2485,7 +2531,6 @@ def authorize_propose_recovery(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Run is not in Proposing stage"
         )
-    from minime.adapters.github import GitHubAdapter
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.worktree_manager import WorktreeManager
@@ -2498,7 +2543,7 @@ def authorize_propose_recovery(
         )
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
-        github_adapter=GitHubAdapter(),
+        github_adapter=None,
         worktree_manager=WorktreeManager(Path(binding.managed_repository_root), uow=uow),
         agent_runner=CliAgentRunner(),
     )
@@ -2558,7 +2603,6 @@ def authorize_proposal_review_recovery(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Run is not in Proposal Review stage"
         )
-    from minime.adapters.github import GitHubAdapter
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.worktree_manager import WorktreeManager
@@ -2571,7 +2615,7 @@ def authorize_proposal_review_recovery(
         )
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
-        github_adapter=GitHubAdapter(),
+        github_adapter=None,
         worktree_manager=WorktreeManager(Path(binding.managed_repository_root), uow=uow),
         agent_runner=CliAgentRunner(),
     )
@@ -2630,7 +2674,6 @@ def authorize_code_review_recovery(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Run is not in Code Review stage"
         )
-    from minime.adapters.github import GitHubAdapter
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.worktree_manager import WorktreeManager
@@ -2643,7 +2686,7 @@ def authorize_code_review_recovery(
         )
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
-        github_adapter=GitHubAdapter(),
+        github_adapter=None,
         worktree_manager=WorktreeManager(Path(binding.managed_repository_root), uow=uow),
         agent_runner=CliAgentRunner(),
     )
@@ -2778,7 +2821,7 @@ def list_projects(
     _operator: AuthenticatedOperatorDep,
     uow: UowDep,
 ) -> list[dict[str, Any]]:
-    service = ProjectService(uow)
+    service = _project_service(uow)
     return [service.public_project_runtime_payload(project) for project in service.list_projects()]
 
 
@@ -2790,14 +2833,14 @@ def get_project(
     _operator: AuthenticatedOperatorDep,
     uow: UowDep,
 ) -> dict[str, Any]:
-    service = ProjectService(uow)
+    service = _project_service(uow)
     project = service.get_project(project_id)
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Project '{project_id}' not found",
         )
-    return ProjectService(uow).public_project_runtime_payload(project)
+    return _project_service(uow).public_project_runtime_payload(project)
 
 
 @app.get("/api/v1/projects/{project_id}", tags=["projects"])
@@ -2806,10 +2849,10 @@ def get_project_configuration(
     _operator: AuthenticatedOperatorDep,
     uow: UowDep,
 ) -> dict[str, Any]:
-    project = ProjectService(uow).get_project(project_id)
+    project = _project_service(uow).get_project(project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    return ProjectService(uow).public_project_runtime_payload(project)
+    return _project_service(uow).public_project_runtime_payload(project)
 
 
 
@@ -3548,8 +3591,6 @@ def complete_mcp_oauth(project_id: str, state: str, code: str, request: Request,
 @app.post("/api/v1/projects/{project_id}/mcp-connections/{connection_id}/validate", tags=["mcp"])
 def validate_mcp_connection(project_id: str, connection_id: str, _operator: AuthenticatedOperatorDep, uow: UowDep) -> dict[str, Any]:
     service = _mcp_service(uow)
-    from sqlalchemy import select
-    from minime.db.models import MCPConnectionModel
     row = service.get_accessible(project_id, connection_id)
     if row is None:
         raise HTTPException(status_code=404, detail="MCP connection not found")
@@ -3576,8 +3617,6 @@ def health_mcp_connection(project_id: str, connection_id: str, _operator: Authen
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="MCP connection not found") from exc
     except Exception:
-        from sqlalchemy import select
-        from minime.db.models import MCPConnectionModel
         row = service.get_accessible(project_id, connection_id)
         return MCPConnectionService.public(row) if row else {"status": "ERROR", "diagnostic": {"code": "MCP_REFRESH_FAILED", "summary": "MCP health check failed"}}
 

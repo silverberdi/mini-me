@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 from minime.domain.enums import EventType, ProjectOnboardingStatus, ProjectStatus, ProjectType
@@ -40,9 +41,39 @@ class ProjectService:
         self,
         uow: PersistenceUnitOfWork,
         credential_store: ProjectCredentialStore | None = None,
+        adapter_registry: Any | None = None,
     ):
         self.uow = uow
         self.credential_store = credential_store or ProjectCredentialStore()
+        self.adapter_registry = adapter_registry
+
+    @contextmanager
+    def _project_adapter(
+        self,
+        project: Project,
+        responsibility: str,
+        connection_override: dict[str, Any] | None = None,
+    ) -> Iterator[Any]:
+        """Lease API-owned adapters; close one-off service adapters otherwise."""
+        target = project
+        if connection_override is not None:
+            connections = dict(project.provider_connections or {})
+            connections[responsibility] = connection_override
+            target = project.model_copy(update={"provider_connections": connections})
+        if self.adapter_registry is not None:
+            with self.adapter_registry.acquire(target, responsibility) as adapter:
+                yield adapter
+            return
+
+        from minime.services.project_connection_service import ProjectConnectionService
+
+        adapter = ProjectConnectionService(self.credential_store).adapter_for(target, responsibility)
+        try:
+            yield adapter
+        finally:
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                close()
 
     def create_configured_project(
         self,
@@ -133,14 +164,12 @@ class ProjectService:
             )
 
             if validate_grants:
-                from minime.services.project_connection_service import ProjectConnectionService
-                conn_svc = ProjectConnectionService(self.credential_store)
-                git_adapter = conn_svc.adapter_for(provisional_project, "git_pr")
-                grant_validator = getattr(git_adapter, "validate_repository_grants", None)
-                if callable(grant_validator):
-                    res = grant_validator(repository)
-                else:
-                    res = git_adapter.verify_repository(repository)
+                with self._project_adapter(provisional_project, "git_pr") as git_adapter:
+                    grant_validator = getattr(git_adapter, "validate_repository_grants", None)
+                    if callable(grant_validator):
+                        res = grant_validator(repository)
+                    else:
+                        res = git_adapter.verify_repository(repository)
                 if res.outcome.value != "SUCCESS":
                     raise ValueError(res.error_message or "GitHub App lacks required repository grants.")
 
@@ -188,8 +217,6 @@ class ProjectService:
     def observe_bootstrap_merge(self, project_id: str) -> dict[str, Any]:
         """Advance Greenfield readiness only from an exact provider-observed PR merge."""
         from minime.domain.enums import ExternalOutcome
-        from minime.services.project_connection_service import ProjectConnectionService
-
         project = self.uow.projects.get_by_id(project_id)
         if project is None:
             raise ValueError(f"Project '{project_id}' not found")
@@ -227,16 +254,13 @@ class ProjectService:
         if pr_number <= 0:
             return self._block_bootstrap_observation(project, "BOOTSTRAP_PR_IDENTITY_INCOMPLETE")
         try:
-            adapter = ProjectConnectionService(self.credential_store).adapter_for(
-                project, "git_pr"
-            )
+            with self._project_adapter(project, "git_pr") as adapter:
+                result = adapter.get_pull_request_details(
+                    project.provider_connections["git_pr"]["repository_url"],
+                    pr_number,
+                )
         except (ValueError, RuntimeError):
             return self._block_bootstrap_observation(project, "BOOTSTRAP_PR_CONNECTION_UNAVAILABLE")
-        try:
-            result = adapter.get_pull_request_details(
-                project.provider_connections["git_pr"]["repository_url"],
-                pr_number,
-            )
         except Exception:
             return self._block_bootstrap_observation(project, "BOOTSTRAP_PR_UNOBSERVABLE")
         if result.outcome != ExternalOutcome.SUCCESS or not isinstance(result.data, dict):
@@ -292,8 +316,6 @@ class ProjectService:
     def observe_context_merge(self, project_id: str) -> dict[str, Any]:
         """Advance approved context only after exact incremental PR merge proof."""
         from minime.domain.enums import ExternalOutcome
-        from minime.services.project_connection_service import ProjectConnectionService
-
         project = self.uow.projects.get_by_id(project_id)
         if project is None:
             raise ValueError(f"Project '{project_id}' not found")
@@ -326,10 +348,10 @@ class ProjectService:
         if pr_number <= 0:
             return self._block_context_observation(project, "CONTEXT_PR_IDENTITY_INCOMPLETE")
         try:
-            adapter = ProjectConnectionService(self.credential_store).adapter_for(project, "git_pr")
-            result = adapter.get_pull_request_details(
-                project.provider_connections["git_pr"]["repository_url"], pr_number
-            )
+            with self._project_adapter(project, "git_pr") as adapter:
+                result = adapter.get_pull_request_details(
+                    project.provider_connections["git_pr"]["repository_url"], pr_number
+                )
         except Exception:
             return self._block_context_observation(project, "CONTEXT_PR_UNOBSERVABLE")
         if result.outcome != ExternalOutcome.SUCCESS or not isinstance(result.data, dict):
@@ -428,7 +450,6 @@ class ProjectService:
             patch.base_branch is not None and patch.base_branch.strip() != project.base_branch
         )
         if changed_base_branch and binding is not None:
-            from minime.adapters.github import GitHubAdapter
             from minime.domain.enums import ExternalOutcome
             from minime.services.workspace_guard import (
                 ManagedWorkspaceGuard,
@@ -455,9 +476,6 @@ class ProjectService:
             )
             if not isinstance(git_connection, dict):
                 raise ValueError("Cannot change base branch without a configured Git/PR connection")
-            adapter = GitHubAdapter.for_project_connection(
-                project_id, git_connection, self.credential_store
-            )
             identity_ok, identity_reason = guard.verify_git_repository_identity(
                 binding.managed_repository_root,
                 binding.canonical_repository_identity,
@@ -465,9 +483,10 @@ class ProjectService:
             )
             if not identity_ok:
                 raise ValueError(f"Cannot change base branch: repository identity failed: {identity_reason}")
-            branch_result = adapter.get_remote_branch_head(
-                binding.managed_repository_root, patch.base_branch.strip(), remote="origin"
-            )
+            with self._project_adapter(project, "git_pr", git_connection) as adapter:
+                branch_result = adapter.get_remote_branch_head(
+                    binding.managed_repository_root, patch.base_branch.strip(), remote="origin"
+                )
             if branch_result.outcome != ExternalOutcome.SUCCESS or not branch_result.data:
                 raise ValueError(
                     "Cannot change base branch because the configured remote branch is absent or unobservable"

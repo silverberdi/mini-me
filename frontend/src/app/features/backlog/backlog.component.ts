@@ -46,6 +46,17 @@ import { RequestItem } from '../../core/models';
         </div>
       </div>
 
+      <div *ngIf="refresh.requestObservationState()[refresh.activeProject().project_id] === 'loading'"
+           role="status" data-testid="backlog-observation-loading"
+           class="rounded-xl border border-sky-500/20 bg-sky-500/5 px-4 py-3 text-xs text-sky-200">
+        Consultando la observación remota de GitHub; los resultados anteriores se conservan hasta que responda.
+      </div>
+      <div *ngIf="refresh.requestObservationState()[refresh.activeProject().project_id] === 'error'"
+           role="alert" data-testid="backlog-observation-error"
+           class="rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-200">
+        No se pudo observar GitHub. Los datos visibles pueden estar desactualizados y una lista vacía no confirma un backlog vacío.
+      </div>
+
       <!-- Create Request Modal / Form -->
       <div *ngIf="showCreateModal()" class="p-6 rounded-2xl bg-slate-900 border border-sky-500/40 shadow-2xl space-y-4">
         <div class="flex items-center justify-between border-b border-slate-800 pb-3">
@@ -197,7 +208,7 @@ import { RequestItem } from '../../core/models';
             </div>
           </div>
 
-          <div *ngIf="backlogRequests().length === 0" class="text-center py-16 text-slate-500 text-sm space-y-1">
+          <div *ngIf="backlogRequests().length === 0 && refresh.requestObservationState()[refresh.activeProject().project_id] === 'available'" class="text-center py-16 text-slate-500 text-sm space-y-1">
             <div class="text-2xl mb-1">📭</div>
             <div class="font-medium text-slate-400">No hay solicitudes pendientes en este proyecto</div>
             <p class="text-xs">Usa el botón "+ Nueva Solicitud" para registrar una nueva tarea en el repositorio.</p>

@@ -38,6 +38,8 @@ def diagnose_lost_apply_checkpoint(
     run: Any,
     actions: list[Any],
     events: list[Any],
+    *,
+    human_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return a recoverable or blocked diagnosis only for the evidenced legacy sequence."""
     details = getattr(run, "stop_details", None) or {}
@@ -46,7 +48,7 @@ def diagnose_lost_apply_checkpoint(
         return None
     if persisted.get("status") == "BLOCKED":
         return dict(persisted)
-    payload = details.get("human_payload") or {}
+    payload = human_payload or details.get("human_payload") or {}
     checkpoint = details.get("apply_gate_update") or {}
     if (
         not getattr(run, "is_active", False)

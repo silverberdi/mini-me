@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Any
 
 from minime.adapters.github import GitHubAdapter
@@ -13,8 +14,10 @@ from minime.services.project_credential_store import ProjectCredentialStore
 class ProjectConnectionService:
     """Verify each project connection with its own auth instance and repository."""
 
-    def __init__(self, credential_store: ProjectCredentialStore | None = None) -> None:
+    def __init__(self, credential_store: ProjectCredentialStore | None = None, registry=None) -> None:
         self.credential_store = credential_store or ProjectCredentialStore()
+        self.registry = registry
+        self._operation_leases = ExitStack()
 
     def adapter_for(self, project: Project, responsibility: str) -> GitHubAdapter:
         """Resolve a fresh GitHub adapter for exactly one configured responsibility."""
@@ -42,10 +45,16 @@ class ProjectConnectionService:
                 }
                 continue
             try:
-                adapter = self.adapter_for(project, responsibility)
-                result = adapter.verify_connection_permissions(
-                    connection.get("repository_url", ""), responsibility
-                )
+                if self.registry is None:
+                    adapter = self.adapter_for(project, responsibility)
+                    result = adapter.verify_connection_permissions(
+                        connection.get("repository_url", ""), responsibility
+                    )
+                else:
+                    with self.registry.acquire(project, responsibility) as adapter:
+                        result = adapter.verify_connection_permissions(
+                            connection.get("repository_url", ""), responsibility
+                        )
             except (ValueError, RuntimeError):
                 results[responsibility] = {
                     "verified": False,
@@ -70,8 +79,13 @@ class ProjectConnectionService:
         Bootstrap/incremental publishers must use this gate before branch or
         pull-request mutations. Unknown permission evidence is treated as denial.
         """
-        adapter = self.adapter_for(project, "git_pr")
         repository = project.provider_connections["git_pr"]["repository_url"]
+        if self.registry is None:
+            adapter = self.adapter_for(project, "git_pr")
+        else:
+            adapter = self._operation_leases.enter_context(
+                self.registry.acquire(project, "git_pr")
+            )
         result = adapter.verify_connection_permissions(repository, "git_pr")
         if result.outcome != ExternalOutcome.SUCCESS:
             raise PermissionError(
@@ -79,6 +93,10 @@ class ProjectConnectionService:
                 + result.reason_code.value.lower()
             )
         return adapter
+
+    def close(self) -> None:
+        """Release project adapter leases held for this service operation."""
+        self._operation_leases.close()
 
     def create_remote_branch(
         self, project: Project, branch: str, base_sha: str
