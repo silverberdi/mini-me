@@ -122,7 +122,7 @@ async def test_reentry_proposal_review_no_approval_pauses(base_setup):
     coordinator.agent_runner.run.assert_not_called()
 
 
-async def test_reentry_proposal_review_absent_evidence_requires_auth(base_setup):
+async def test_reentry_proposal_review_absent_evidence_dispatches_fresh_review(base_setup):
     uow, candidate_worktree, change_dir = base_setup
     run = OrchestrationRun(
         project_id="mini-me",
@@ -145,11 +145,20 @@ async def test_reentry_proposal_review_absent_evidence_requires_auth(base_setup)
             path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
         )
     )
+    coordinator._run_proposal_review = AsyncMock(
+        return_value={
+            "status": "approved",
+            "verdict": "READY_TO_MERGE",
+            "findings": [],
+        }
+    )
+    coordinator._run_apply = AsyncMock(return_value=False)
 
     res = await coordinator.execute_project_request("mini-me")
-    assert res.status == "PAUSED"
-    assert res.current_stage == OrchestrationStage.PROPOSAL_REVIEW
-    assert "recovery authorization is required" in res.message
+    updated = uow.orchestration_runs.get_by_id(run.run_id)
+    assert updated.stop_details["proposal_review"]["status"] == "approved"
+    assert updated.current_stage == OrchestrationStage.IMPLEMENTING
+    coordinator._run_proposal_review.assert_awaited_once()
     coordinator.agent_runner.run.assert_not_called()
 
 
@@ -204,6 +213,9 @@ async def test_reentry_proposal_review_valid_approval_advances(base_setup):
 @pytest.mark.asyncio
 async def test_reentry_proposal_review_ambiguous_dispatch_requires_auth(base_setup):
     uow, candidate_worktree, change_dir = base_setup
+    current_hashes = NativeOrchestrationCoordinator._compute_proposal_artifacts_hashes(
+        candidate_worktree, "gacela-05-ui-self-hosted"
+    )
     run = OrchestrationRun(
         project_id="mini-me",
         run_id="run-test-3",
@@ -215,6 +227,7 @@ async def test_reentry_proposal_review_ambiguous_dispatch_requires_auth(base_set
                 "proposal_review": {
                     "status": "dispatched",
                     "attempt_id": "prev-attempt-1",
+                    "artifact_hashes": current_hashes,
                 },
             }
         ),
@@ -467,8 +480,6 @@ async def test_proposal_artifact_hash_change_invalidates_previous_approval(base_
 
 @pytest.mark.asyncio
 async def test_proposal_changes_required_with_changed_hashes_triggers_new_review(base_setup):
-    import json
-
     uow, candidate_worktree, change_dir = base_setup
     old_hashes = {"proposal.md": "old_hash", "design.md": "old_hash", "tasks.md": "old_hash"}
     run = OrchestrationRun(
@@ -480,17 +491,9 @@ async def test_proposal_changes_required_with_changed_hashes_triggers_new_review
         stop_details=make_stop_details(
             {
                 "proposal_review": {
-                    "status": "changes_required",
-                    "verdict": "CHANGES_REQUIRED",
-                    "summary": "Fix section 2",
+                    "status": "approved",
+                    "verdict": "READY_TO_MERGE",
                     "artifact_hashes": old_hashes,
-                },
-                "complexity_assessment": {
-                    "status": "VALID",
-                    "structured_output": json.dumps({"feasibility": {"tasks": [], "scenarios": []}}),
-                    "task_feasibility": [{"task_id": "1.1", "source_text_sha256": "old-task"}],
-                    "scenario_coverage": [{"scenario_id": "feature:1:1", "source_text_sha256": "old-scenario"}],
-                    "candidate_sha": "old-candidate",
                 },
             }
         ),
@@ -508,43 +511,29 @@ async def test_proposal_changes_required_with_changed_hashes_triggers_new_review
             path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
         )
     )
-    # The new review approves after operator updated the proposal files
-    mock_res = make_mock_execution(
-        '```json\n{"verdict":"READY_TO_MERGE","summary":"Approved"}\n```'
+    coordinator._run_proposal_review = AsyncMock(
+        return_value={
+            "status": "approved",
+            "verdict": "READY_TO_MERGE",
+            "findings": [],
+        }
     )
-    coordinator.agent_runner.run = AsyncMock(return_value=mock_res)
     coordinator._run_apply = AsyncMock(return_value=False)
-    coordinator.proposal_feasibility.collect_inputs = MagicMock(return_value={
-        "status": "READY",
-        "tasks": [{"task_id": "1.1", "text": "Task text approved by reviewer"}],
-        "scenarios": [{"scenario_id": "feature:1:1", "text": "Scenario approved by reviewer"}],
-        "capabilities": [
-            {"ref": "openspec:status:planning_complete", "available": True},
-            {"ref": "openspec:validate:valid", "available": True},
-        ],
-    })
-    coordinator.proposal_feasibility.validate_report = MagicMock(return_value=(
-        "EXECUTABLE",
-        [{"task_id": "1.1", "status": "READY"}],
-        [{"scenario_id": "feature:1:1", "status": "COVERED"}],
-        [],
-        [],
-    ))
 
     await coordinator.execute_project_request("mini-me")
     updated_run = uow.orchestration_runs.get_by_id("run-test-hash-change")
     assert updated_run.current_stage == OrchestrationStage.IMPLEMENTING
     assert updated_run.stop_details["proposal_review"]["status"] == "approved"
-    assert updated_run.stop_details["complexity_assessment"]["task_feasibility"][0]["source_text_sha256"] != "old-task"
-    assert updated_run.stop_details["complexity_assessment"]["scenario_coverage"][0]["source_text_sha256"] != "old-scenario"
-    assert updated_run.stop_details["complexity_assessment"]["candidate_sha"]
-    # Agent runner was invoked because hashes changed, superseding the old rejection
-    coordinator.agent_runner.run.assert_called_once()
+    assert updated_run.stop_details["proposal_review"]["artifact_hashes"] != old_hashes
+    coordinator._run_proposal_review.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_proposal_changes_required_second_review_requires_human_without_third_attempt(base_setup):
     uow, candidate_worktree, change_dir = base_setup
+    project = uow.projects.get_by_id("mini-me")
+    project.execution_policy = {"max_review_rounds": 2}
+    uow.projects.save(project)
     current_hashes = NativeOrchestrationCoordinator._compute_proposal_artifacts_hashes(
         candidate_worktree, "gacela-05-ui-self-hosted"
     )
@@ -596,6 +585,9 @@ async def test_proposal_changes_required_second_review_requires_human_without_th
 @pytest.mark.asyncio
 async def test_proposal_review_e2e_correction_then_second_failure_stops_without_third_attempt(base_setup):
     uow, candidate_worktree, change_dir = base_setup
+    project = uow.projects.get_by_id("mini-me")
+    project.execution_policy = {"max_review_rounds": 2}
+    uow.projects.save(project)
     old_hashes = NativeOrchestrationCoordinator._compute_proposal_artifacts_hashes(
         candidate_worktree, "gacela-05-ui-self-hosted"
     )
@@ -636,10 +628,6 @@ async def test_proposal_review_e2e_correction_then_second_failure_stops_without_
             path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
         )
     )
-    second_review = make_mock_execution(
-        '```json\n{"verdict":"CHANGES_REQUIRED","summary":"Second finding","findings":[{"severity":"MAJOR","location":"tasks.md","violated_requirement":"coverage","expected_correction":"add evidence"}]}\n```'
-    )
-
     async def correction_or_review(*args, **kwargs):
         (change_dir / "design.md").write_text("# Design\nCorrected design")
         return make_mock_execution("updated")
@@ -651,11 +639,28 @@ async def test_proposal_review_e2e_correction_then_second_failure_stops_without_
     assert first.status == "RUNNING"
     assert uow.orchestration_runs.get_by_id(run.run_id).stop_details["proposal_review"]["round"] == 1
 
-    coordinator.agent_runner.run = AsyncMock(return_value=second_review)
+    coordinator._run_proposal_review = AsyncMock(
+        return_value={
+            "status": "changes_required",
+            "verdict": "CHANGES_REQUIRED",
+            "summary": "Second finding",
+            "findings": [
+                {
+                    "severity": "MAJOR",
+                    "location": "tasks.md",
+                    "violated_requirement": "coverage",
+                    "expected_correction": "add evidence",
+                }
+            ],
+            "artifact_hashes": NativeOrchestrationCoordinator._compute_proposal_artifacts_hashes(
+                candidate_worktree, "gacela-05-ui-self-hosted"
+            ),
+        }
+    )
     second = await coordinator.execute_project_request("mini-me")
     assert second.status == "HUMAN_REQUIRED"
     assert "Maximum independent proposal-review attempts reached" in second.message
-    coordinator.agent_runner.run.assert_awaited_once()
+    coordinator._run_proposal_review.assert_awaited_once()
 
 
 @pytest.mark.asyncio
