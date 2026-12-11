@@ -81,7 +81,7 @@ class GitHubAdapterRegistry:
         repository = normalize_repository_identity(connection["repository_url"])
         auth_mode = connection.get("auth_mode")
         if auth_mode == "environment_app":
-            return ("environment_app", repository)
+            return ("environment_app", project.project_id, repository)
         if auth_mode == "project_app":
             reference = connection.get("secret_reference")
             if not isinstance(reference, str) or not reference:
@@ -140,7 +140,7 @@ class GitHubAdapterRegistry:
         to_close: list[_AdapterEntry] = []
         for key, entry in list(self._entries.items()):
             if (
-                key[0] == "project_app"
+                key[0] in {"project_app", "environment_app"}
                 and key[1] == project.project_id
                 and key not in active_keys
             ):

@@ -187,6 +187,39 @@ def test_rotation_retires_new_lookups_but_drains_existing_lease_before_close():
     assert new_adapter.close_count == 1
 
 
+def test_environment_repository_rotation_drains_the_retired_session():
+    created: list[FakeAdapter] = []
+    registry = registry_with_created(created)
+
+    def environment_project(repository: str):
+        return SimpleNamespace(
+            project_id="project-one",
+            provider_connections={
+                responsibility: {
+                    "provider_id": "github",
+                    "auth_mode": "environment_app",
+                    "repository_url": repository,
+                }
+                for responsibility in ("tickets", "git_pr")
+            },
+        )
+
+    old_project = environment_project("owner/old")
+    old_lease = registry.acquire(old_project, "tickets")
+    old_adapter = old_lease.adapter
+    rotated_project = environment_project("owner/new")
+
+    registry.reconcile_project(rotated_project)
+    assert old_adapter.close_count == 0
+    with registry.acquire(rotated_project, "tickets") as current:
+        assert current is not old_adapter
+        old_lease.release()
+        assert old_adapter.close_count == 1
+
+    registry.close_all()
+    assert all(adapter.close_count == 1 for adapter in created)
+
+
 def test_repository_rotation_retires_only_the_unreferenced_repository_session():
     created: list[FakeAdapter] = []
     registry = registry_with_created(created)
