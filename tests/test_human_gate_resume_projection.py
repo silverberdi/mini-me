@@ -130,8 +130,8 @@ def test_accepted_response_clears_gate_at_durable_resume_claim(tmp_path):
         )
         coordinator = NativeOrchestrationCoordinator(
             uow_factory=lambda: uow,
-            github_adapter=MagicMock(),
-            ticket_adapter=MagicMock(),
+            github_adapter=None,
+            ticket_adapter=None,
             worktree_manager=worktree_manager,
             agent_runner=MagicMock(),
         )

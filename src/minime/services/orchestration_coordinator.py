@@ -3149,14 +3149,18 @@ class NativeOrchestrationCoordinator:
     ) -> OrchestrationCoordinationResult:
         """Execute or resume the active/next request for a project."""
         uow: PersistenceUnitOfWork = self.uow_factory()
-        if self.ticket_adapter is None:
+        if self.ticket_adapter is None and target_run_id is None:
             return OrchestrationCoordinationResult(
                 status="PAUSED",
                 run_id=None,
                 current_stage=OrchestrationStage.ADMITTED,
                 message="A configured GitHub ticket adapter is required before request intake.",
             )
-        intake_service = RemoteRequestIntakeService(github_adapter=self.ticket_adapter, uow=uow)
+        intake_service = (
+            RemoteRequestIntakeService(github_adapter=self.ticket_adapter, uow=uow)
+            if self.ticket_adapter is not None
+            else None
+        )
 
         # Resolve repository from the persisted project/binding. Never use a
         # placeholder: publishing against an unverified repository is unsafe.
@@ -3210,8 +3214,22 @@ class NativeOrchestrationCoordinator:
                     "run": target_run,
                 }
             else:
+                if intake_service is None:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=target_run_id,
+                        current_stage=OrchestrationStage.ADMITTED,
+                        message="The target Run is unavailable and ticket intake requires its configured adapter.",
+                    )
                 selected = intake_service.select_next_request(project_id, ticket_repository)
         else:
+            if intake_service is None:
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=None,
+                    current_stage=OrchestrationStage.ADMITTED,
+                    message="A configured GitHub ticket adapter is required before request intake.",
+                )
             selected = intake_service.select_next_request(project_id, ticket_repository)
         if not selected:
             return OrchestrationCoordinationResult(
@@ -3261,6 +3279,13 @@ class NativeOrchestrationCoordinator:
                 # Older admitted Runs retained the Issue identity but not its
                 # source body. Re-read the authoritative remote Request, never
                 # dispatch an empty prompt or silently switch Change identity.
+                if self.ticket_adapter is None:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=selected.get("run_id"),
+                        current_stage=selected["run"].current_stage,
+                        message="The legacy admitted Run requires its configured ticket adapter to verify the Request.",
+                    )
                 observed = self.ticket_adapter.get_issue(ticket_repository, issue_number)
                 remote_issue = (
                     observed.data

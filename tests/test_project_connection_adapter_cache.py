@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from minime.adapters.github import GitHubAppAuth
+from minime.adapters.github import GitHubAdapter, GitHubAppAuth
 from minime.domain.enums import ExternalOutcome
 from minime.domain.models import ExternalActionResult
 from minime.services.github_adapter_registry import GitHubAdapterRegistry
@@ -30,17 +30,24 @@ class FakeAdapter:
         )
 
 
-def project(project_id: str, tickets_ref: str, git_ref: str | None = None):
+def project(
+    project_id: str,
+    tickets_ref: str,
+    git_ref: str | None = None,
+    *,
+    tickets_repo: str = "owner/tickets",
+    git_repo: str = "owner/repo",
+):
     return SimpleNamespace(
         project_id=project_id,
         provider_connections={
             "tickets": {
                 "provider_id": "github", "auth_mode": "project_app",
-                "secret_reference": tickets_ref, "repository_url": "owner/tickets",
+                "secret_reference": tickets_ref, "repository_url": tickets_repo,
             },
             "git_pr": {
                 "provider_id": "github", "auth_mode": "project_app",
-                "secret_reference": git_ref or tickets_ref, "repository_url": "owner/repo",
+                "secret_reference": git_ref or tickets_ref, "repository_url": git_repo,
             },
         },
     )
@@ -55,18 +62,20 @@ def registry_with_created(created: list[FakeAdapter]) -> GitHubAdapterRegistry:
     return GitHubAdapterRegistry(adapter_factory=factory)
 
 
-def test_reuses_same_project_connection_and_keeps_projects_isolated():
+def test_reuses_same_repository_session_and_keeps_projects_isolated():
     created: list[FakeAdapter] = []
     registry = registry_with_created(created)
     one = project("project-one", "credential-one")
     two = project("project-two", "credential-two")
 
     with registry.acquire(one, "tickets") as first:
-        with registry.acquire(one, "git_pr") as same_project:
-            with registry.acquire(two, "tickets") as other_project:
-                assert same_project is first
-                assert other_project is not first
-    assert len(created) == 2
+        with registry.acquire(one, "tickets") as repeated:
+            with registry.acquire(one, "git_pr") as other_repository:
+                with registry.acquire(two, "tickets") as other_project:
+                    assert repeated is first
+                    assert other_repository is not first
+                    assert other_project is not first
+    assert len(created) == 3
     registry.close_all()
     assert all(adapter.close_count == 1 for adapter in created)
 
@@ -80,11 +89,24 @@ def test_environment_session_never_shares_project_app_session():
         provider_connections={
             "tickets": {
                 "provider_id": "github", "auth_mode": "environment_app",
-                "repository_url": "owner/repo",
+                "repository_url": "owner/repo-one",
             },
             "git_pr": {
                 "provider_id": "github", "auth_mode": "environment_app",
-                "repository_url": "owner/repo",
+                "repository_url": "owner/repo-one",
+            },
+        },
+    )
+    other_environment_project = SimpleNamespace(
+        project_id="project-two",
+        provider_connections={
+            "tickets": {
+                "provider_id": "github", "auth_mode": "environment_app",
+                "repository_url": "owner/repo-two",
+            },
+            "git_pr": {
+                "provider_id": "github", "auth_mode": "environment_app",
+                "repository_url": "owner/repo-two",
             },
         },
     )
@@ -94,10 +116,40 @@ def test_environment_session_never_shares_project_app_session():
             assert project_adapter is not environment_adapter
             with registry.acquire(environment_app, "git_pr") as same_environment:
                 assert same_environment is environment_adapter
+            with registry.acquire(other_environment_project, "tickets") as other_environment:
+                assert other_environment is not environment_adapter
 
-    assert len(created) == 2
+    assert len(created) == 3
     registry.close_all()
     assert all(adapter.close_count == 1 for adapter in created)
+
+
+def test_project_app_adapter_is_bound_to_the_connection_repository(monkeypatch):
+    class FakeAuth:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "minime.adapters.github.GitHubAppAuth",
+        lambda **_kwargs: FakeAuth(),
+    )
+    store = SimpleNamespace(
+        load_github_app=lambda _project_id, _reference: {
+            "app_id": "app", "installation_id": "installation", "private_key": "private"
+        }
+    )
+    adapter = GitHubAdapter.for_project_connection(
+        "project-one",
+        {
+            "auth_mode": "project_app",
+            "secret_reference": "credential-reference",
+            "repository_url": "https://github.com/Owner/Repo",
+        },
+        store,
+    )
+
+    assert adapter._default_repository == "owner/repo"
+    adapter.close()
 
 
 def test_project_connection_operation_holds_and_releases_its_registry_lease():
@@ -133,6 +185,33 @@ def test_rotation_retires_new_lookups_but_drains_existing_lease_before_close():
 
     registry.close_all()
     assert new_adapter.close_count == 1
+
+
+def test_repository_rotation_retires_only_the_unreferenced_repository_session():
+    created: list[FakeAdapter] = []
+    registry = registry_with_created(created)
+    configured = project(
+        "project-one", "shared-credential", tickets_repo="owner/old", git_repo="owner/git"
+    )
+    old_ticket = registry.acquire(configured, "tickets")
+    old_ticket_adapter = old_ticket.adapter
+    git_session = registry.acquire(configured, "git_pr")
+
+    rotated = project(
+        "project-one", "shared-credential", tickets_repo="owner/new", git_repo="owner/git"
+    )
+    registry.reconcile_project(rotated)
+    assert old_ticket_adapter.close_count == 0
+    with registry.acquire(rotated, "tickets") as new_ticket:
+        assert new_ticket is not old_ticket_adapter
+        old_ticket.release()
+        assert old_ticket_adapter.close_count == 1
+        assert git_session.adapter.close_count == 0
+
+    git_session.release()
+    registry.close_all()
+    assert len(created) == 3
+    assert all(adapter.close_count == 1 for adapter in created)
 
 
 def test_concurrent_acquisitions_create_one_adapter_for_identity():

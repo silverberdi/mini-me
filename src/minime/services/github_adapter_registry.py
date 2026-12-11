@@ -10,6 +10,7 @@ from typing import Callable
 from minime.adapters.github import GitHubAdapter
 from minime.domain.models import Project
 from minime.services.project_credential_store import ProjectCredentialStore
+from minime.services.project_service import normalize_repository_identity
 
 
 @dataclass
@@ -77,15 +78,16 @@ class GitHubAdapterRegistry:
 
     @staticmethod
     def _key(project: Project, connection: dict) -> tuple[str, ...]:
+        repository = normalize_repository_identity(connection["repository_url"])
         auth_mode = connection.get("auth_mode")
         if auth_mode == "environment_app":
-            return ("environment_app",)
+            return ("environment_app", repository)
         if auth_mode == "project_app":
             reference = connection.get("secret_reference")
             if not isinstance(reference, str) or not reference:
                 raise ValueError("Project GitHub App credential reference is unavailable")
             fingerprint = hashlib.sha256(reference.encode("utf-8")).hexdigest()
-            return ("project_app", project.project_id, fingerprint)
+            return ("project_app", project.project_id, fingerprint, repository)
         raise ValueError("Project GitHub connection has an unsupported auth mode")
 
     def acquire(self, project: Project, responsibility: str) -> GitHubAdapterLease:
@@ -119,21 +121,28 @@ class GitHubAdapterRegistry:
         self._close_entries(stale)
 
     def _retire_unreferenced_locked(self, project: Project) -> list[_AdapterEntry]:
-        active_references = {
-            hashlib.sha256(value["secret_reference"].encode("utf-8")).hexdigest()
+        active_keys = {
+            self._key(project, value)
             for value in project.provider_connections.values()
             if isinstance(value, dict)
-            and value.get("auth_mode") == "project_app"
-            and isinstance(value.get("secret_reference"), str)
-            and value.get("secret_reference")
+            and value.get("provider_id") == "github"
+            and value.get("auth_mode") in {"project_app", "environment_app"}
+            and isinstance(value.get("repository_url"), str)
+            and bool(value.get("repository_url", "").strip())
+            and (
+                value.get("auth_mode") == "environment_app"
+                or (
+                    isinstance(value.get("secret_reference"), str)
+                    and bool(value.get("secret_reference"))
+                )
+            )
         }
         to_close: list[_AdapterEntry] = []
         for key, entry in list(self._entries.items()):
             if (
-                len(key) == 3
-                and key[0] == "project_app"
+                key[0] == "project_app"
                 and key[1] == project.project_id
-                and key[2] not in active_references
+                and key not in active_keys
             ):
                 self._entries.pop(key)
                 entry.retired = True

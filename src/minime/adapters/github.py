@@ -330,7 +330,8 @@ class GitHubAdapter(GitHubAdapterInterface):
             installation_id=credentials["installation_id"],
             private_key_material=credentials["private_key"],
         )
-        return cls(auth=auth)
+        repo_url = connection.get("repository_url")
+        return cls(auth=auth, repository=repo_url if isinstance(repo_url, str) else None)
 
     @staticmethod
     def _extract_repository(value: str | None) -> str | None:
