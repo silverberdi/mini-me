@@ -1,11 +1,15 @@
 """Unit tests for RemoteRequestIntakeService (F3 tasks 1.1 - 1.5)."""
 
+from contextlib import nullcontext
 from unittest.mock import MagicMock
+
+import pytest
 
 from minime.domain.enums import ExternalOutcome, ExternalReasonCode, RetrySafety
 from minime.domain.models import ExternalActionResult
 from minime.services.remote_request_intake import (
     RemoteRequestIntakeService,
+    RemoteRequestIntakeUnavailable,
     parse_explicit_dependencies,
 )
 
@@ -81,6 +85,50 @@ def test_fifo_ordering_and_deterministic_tie_breaker():
     eligible = service.get_eligible_requests("owner/repo")
     numbers = [item["number"] for item in eligible]
     assert numbers == [1, 2, 3, 4, 5]
+
+
+def test_request_observation_can_fail_closed_when_github_read_fails():
+    adapter = MockGitHubAdapter([])
+    adapter.list_issues = lambda *args, **kwargs: ExternalActionResult(
+        outcome=ExternalOutcome.FAILURE,
+        source_adapter="mock_github",
+        reason_code=ExternalReasonCode.UNOBSERVABLE,
+        retry_safety=RetrySafety.SAFE,
+        error_message="temporary provider failure",
+    )
+    service = RemoteRequestIntakeService(github_adapter=adapter)
+
+    with pytest.raises(RemoteRequestIntakeUnavailable):
+        service.get_all_requests("owner/repo", fail_on_error=True)
+
+
+def test_backlog_endpoint_returns_unavailable_when_github_read_fails(monkeypatch):
+    from fastapi import HTTPException
+
+    from minime.api import app as api_module
+
+    adapter = MockGitHubAdapter([])
+    adapter.list_issues = lambda *args, **kwargs: ExternalActionResult(
+        outcome=ExternalOutcome.FAILURE,
+        source_adapter="mock_github",
+        reason_code=ExternalReasonCode.UNOBSERVABLE,
+        retry_safety=RetrySafety.SAFE,
+        error_message="temporary provider failure",
+    )
+    monkeypatch.setattr(
+        api_module.github_adapter_registry,
+        "acquire",
+        lambda *_args, **_kwargs: nullcontext(adapter),
+    )
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = MagicMock(
+        provider_connections={"tickets": {"repository_url": "owner/repo"}}
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        api_module.list_project_requests("project-1", None, uow)
+
+    assert exc_info.value.status_code == 503
 
 
 def test_filter_excludes_disabled_issues():
@@ -194,6 +242,7 @@ def test_select_next_request_picks_first_fifo_when_idle():
 
 def test_reconcile_closed_issue_completes_stale_active_run():
     from unittest.mock import MagicMock
+
     from minime.domain.enums import OrchestrationStage, OrchestrationStopOutcome
 
     mock_run = MagicMock()
@@ -225,6 +274,7 @@ def test_reconcile_closed_issue_completes_stale_active_run():
 
 def test_reconcile_closed_issue_leaves_open_issue_intact():
     from unittest.mock import MagicMock
+
     from minime.domain.enums import OrchestrationStage
 
     mock_run = MagicMock()

@@ -44,6 +44,7 @@ from minime.db.session import db_manager
 from minime.domain.enums import (
     AuthEventType,
     EventType,
+    ExternalOutcome,
     HumanGate,
     OperatorActionType,
     OperatorAuthDecision,
@@ -1777,7 +1778,10 @@ def list_project_requests(
     uow: UowDep,
 ) -> dict[str, Any]:
     """List eligible remote requests for a project in FIFO order."""
-    from minime.services.remote_request_intake import RemoteRequestIntakeService
+    from minime.services.remote_request_intake import (
+        RemoteRequestIntakeService,
+        RemoteRequestIntakeUnavailable,
+    )
 
     project = uow.projects.get_by_id(project_id)
     if project is None:
@@ -1789,11 +1793,22 @@ def list_project_requests(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ticket connection is unavailable")
     with github_adapter_registry.acquire(project, "tickets") as github_adapter:
         intake = RemoteRequestIntakeService(github_adapter=github_adapter, uow=uow)
-        all_reqs = intake.get_all_requests(ticket_repository)
+        try:
+            all_reqs = intake.get_all_requests(ticket_repository, fail_on_error=True)
+        except RemoteRequestIntakeUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not observe the remote request backlog",
+            ) from exc
         eligible = [r for r in all_reqs if r.get("status") == "ELIGIBLE"]
 
         # Fetch closed issues to calculate project progress in PWA dashboard
         closed_res = github_adapter.list_issues(ticket_repository, state="closed", limit=100)
+        if closed_res.outcome != ExternalOutcome.SUCCESS:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not observe closed remote requests",
+            )
         closed_items = []
         if closed_res.data:
             for item in closed_res.data:

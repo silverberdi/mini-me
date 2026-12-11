@@ -12,6 +12,10 @@ from minime.logging import get_logger
 
 logger = get_logger("services.remote_request_intake")
 
+
+class RemoteRequestIntakeUnavailable(RuntimeError):
+    """Raised when the remote request list could not be observed."""
+
 # Strict regex matching formal dependency directives only; excludes casual references.
 _DEPENDENCY_DIRECTIVES_RE = re.compile(
     r"(?i)\b(?:depends\s+on|blocked\s+by)\s*[:#\s]*#?(\d+)\b"
@@ -64,7 +68,9 @@ class RemoteRequestIntakeService:
         self.github_adapter = github_adapter
         self.uow = uow
 
-    def fetch_all_open_issues(self, repository: str) -> list[dict[str, Any]]:
+    def fetch_all_open_issues(
+        self, repository: str, *, fail_on_error: bool = False
+    ) -> list[dict[str, Any]]:
         """Fetch all open issues from the remote repository using exhaustive pagination."""
         result = self.github_adapter.list_issues(repository, state="open", limit=None)
         if result.outcome != ExternalOutcome.SUCCESS:
@@ -72,6 +78,10 @@ class RemoteRequestIntakeService:
                 f"Failed to fetch open issues for repository '{repository}': "
                 f"{result.error_message or result.reason_code}"
             )
+            if fail_on_error:
+                raise RemoteRequestIntakeUnavailable(
+                    f"Could not observe open issues for repository '{repository}'"
+                )
             return []
         items = result.data or []
         # Filter out pull requests and any closed items returned by stale GitHub list caches
@@ -82,9 +92,13 @@ class RemoteRequestIntakeService:
             and str(item.get("state") or "open").strip().lower() == "open"
         ]
 
-    def get_all_requests(self, repository: str) -> list[dict[str, Any]]:
+    def get_all_requests(
+        self, repository: str, *, fail_on_error: bool = False
+    ) -> list[dict[str, Any]]:
         """Return all open requests with their status classification (eligible vs disabled vs blocked)."""
-        all_open_issues = self.fetch_all_open_issues(repository)
+        all_open_issues = self.fetch_all_open_issues(
+            repository, fail_on_error=fail_on_error
+        )
         open_issue_numbers = {
             item.get("number")
             for item in all_open_issues
