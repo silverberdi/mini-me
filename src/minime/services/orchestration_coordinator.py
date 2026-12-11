@@ -6078,7 +6078,7 @@ class NativeOrchestrationCoordinator:
                     f"- Change OpenSpec: `{change_name}` archivado."
                 ),
             )
-            if hasattr(self.github_adapter, "_repo")
+            if hasattr(self.ticket_adapter, "_repo")
             else self.ticket_adapter.close_issue(
                 issue_number=issue_number,
                 comment=(
@@ -6091,7 +6091,7 @@ class NativeOrchestrationCoordinator:
         )
         close_res = await close_call if inspect.isawaitable(close_call) else close_call
         if not self._external_success(close_res) or not await self._confirm_issue_closed(
-            repository, issue_number
+            ticket_repository, issue_number
         ):
             return OrchestrationCoordinationResult(
                 status="PAUSED",
@@ -6456,7 +6456,7 @@ class NativeOrchestrationCoordinator:
         return None
 
     async def _confirm_issue_closed(self, repository: str, issue_number: int) -> bool:
-        getter = getattr(self.github_adapter, "get_issue", None)
+        getter = getattr(self.ticket_adapter, "get_issue", None)
         if not getter:
             return False
         result = getter(repository=repository, issue_number=issue_number)
