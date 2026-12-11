@@ -332,7 +332,7 @@ interface RunWatchdogData {
                   class="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-700/80 bg-slate-900 p-6 text-slate-100 shadow-2xl">
             <h1 id="cancel-run-dialog-title" class="text-base font-bold text-slate-100">¿Cancelar este Run?</h1>
             <p class="mt-2 text-xs leading-relaxed text-slate-300">
-              Se detendrá el Run <span class="font-mono text-sky-300">{{ targetRun()?.run_id }}</span> y se liberará el proyecto. El Issue no se marcará como completado.
+              Se detendrá el Run <span *ngIf="cancelDialogRunId() as dialogRunId" class="font-mono text-sky-300">{{ dialogRunId }}</span> y se liberará el proyecto. El Issue no se marcará como completado.
             </p>
             <form method="dialog" class="mt-5 flex items-center justify-end gap-2">
               <button type="submit" value="cancel" autofocus
@@ -672,6 +672,7 @@ export class TrabajoActualComponent {
   }
 
   @ViewChild('cancelConfirmDialog') cancelConfirmDialog?: ElementRef<HTMLDialogElement>;
+  cancelDialogRunId = signal<string | null>(null);
 
   cancelHumanRun(): void {
     const run = this.targetRun();
@@ -679,6 +680,7 @@ export class TrabajoActualComponent {
     if (!run || !this.canCancelHumanRun() || !reason || this.isCancelling()) return;
     const dialog = this.cancelConfirmDialog?.nativeElement;
     if (!dialog) return;
+    this.cancelDialogRunId.set(run.run_id);
     dialog.returnValue = '';
     dialog.showModal();
   }
@@ -688,6 +690,7 @@ export class TrabajoActualComponent {
     if (!dialog) return;
     const confirmed = dialog.returnValue === 'confirm';
     dialog.returnValue = '';
+    this.cancelDialogRunId.set(null);
     if (confirmed) {
       void this.executeCancelHumanRun();
     }
