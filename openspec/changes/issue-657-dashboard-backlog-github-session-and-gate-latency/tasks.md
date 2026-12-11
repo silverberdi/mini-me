@@ -1,7 +1,7 @@
 ## 1. Independent Dashboard and Backlog refresh
 
 - [x] 1.1 Update each local Dashboard signal as its project, Run, overview, or quota response arrives, preserving generation fencing, cancellation, stale/offline state, and complete-refresh indication when other sources are still pending.
-- [x] 1.2 Deduplicate equivalent in-flight Requests and Run queries by resource and project scope across full refresh, navigation, and SSE-triggered refresh; preserve distinct global and project-scoped Run projections.
+- [x] 1.2 Deduplicate equivalent in-flight Requests and Run queries by resource and project scope across full refresh, navigation, and SSE-triggered refresh; keep shared requests alive while any subscriber still needs them, cancel after the last subscriber leaves, and preserve distinct global and project-scoped Run projections.
 - [x] 1.3 Add focused browser coverage for delayed/failed remote Requests, independent local rendering, and navigation deduplication; run `npm --prefix frontend run test:e2e -- dashboard-backlog-independent-refresh.spec.ts` against the served application and capture the source responses and observed request counts.
 
 ## 2. Shared GitHub API adapter session

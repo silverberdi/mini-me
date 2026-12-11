@@ -1,6 +1,7 @@
 import { Injectable, signal, computed, OnDestroy } from "@angular/core";
 import { ApiService } from "./api.service";
 import { ApiResponse, DashboardCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
+import { InFlightGetRegistry } from "./in-flight-get-registry";
 
 const SELECTED_PROJECT_STORAGE_KEY = 'minime_selected_project_id';
 
@@ -13,22 +14,14 @@ export class RefreshService implements OnDestroy {
   private started = false;
   private lastDashboardFetchTime = 0;
   private readonly DASHBOARD_CACHE_TTL_MS = 300_000; // 5 minutes amortized cache
-  private readonly inFlightGets = new Map<string, { promise: Promise<ApiResponse<unknown>>; signal?: AbortSignal }>();
+  private readonly inFlightGets = new InFlightGetRegistry();
 
   private getDeduplicated<T>(path: string, signal?: AbortSignal): Promise<ApiResponse<T>> {
-    const existing = this.inFlightGets.get(path);
-    if (existing && !existing.signal?.aborted) {
-      return existing.promise as Promise<ApiResponse<T>>;
-    }
-
-    const promise = this.api.get<T>(path, signal ? { signal } : {});
-    const entry: { promise: Promise<ApiResponse<unknown>>; signal?: AbortSignal } = { promise, signal };
-    this.inFlightGets.set(path, entry);
-    void promise.then(
-      () => { if (this.inFlightGets.get(path) === entry) this.inFlightGets.delete(path); },
-      () => { if (this.inFlightGets.get(path) === entry) this.inFlightGets.delete(path); },
+    return this.inFlightGets.get(
+      path,
+      requestSignal => this.api.get<T>(path, { signal: requestSignal }),
+      signal,
     );
-    return promise;
   }
 
   private static getStoredProjectId(): string | null {

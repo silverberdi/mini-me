@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Independent Dashboard and Backlog refresh
-The PWA SHALL update Dashboard data from projects, Runs, dashboard overview, and provider quotas as each corresponding response becomes available, without waiting for remote GitHub Request queries. A remote Request failure or delay SHALL NOT prevent successful local data from appearing or being refreshed. The PWA SHALL avoid duplicate in-flight Requests and Run queries for the same project/resource scope during navigation and event-driven refreshes, while keeping the remote ticket source authoritative for Backlog contents and preserving the existing stale/offline and complete-refresh indicators.
+The PWA SHALL update Dashboard data from projects, Runs, dashboard overview, and provider quotas as each corresponding response becomes available, without waiting for remote GitHub Request queries. A remote Request failure or delay SHALL NOT prevent successful local data from appearing or being refreshed. The PWA SHALL avoid duplicate in-flight Requests and Run queries for the same project/resource scope during navigation and event-driven refreshes, while keeping the remote ticket source authoritative for Backlog contents and preserving the existing stale/offline and complete-refresh indicators. Cancelling one caller of a shared GET SHALL NOT cancel the observation while another active caller still depends on it; the underlying request SHALL be cancelled when its last subscriber leaves.
 
 #### Scenario: Local Dashboard data appears while GitHub is delayed
 - **GIVEN** the local projects, Run, overview, and quota endpoints respond while the selected project's GitHub Request query remains pending
@@ -26,6 +26,12 @@ The PWA SHALL update Dashboard data from projects, Runs, dashboard overview, and
 - **WHEN** an equivalent Run query is already in flight
 - **THEN** the PWA reuses that observation instead of issuing a duplicate query
 - **AND** it preserves distinct project-scoped and global Run projections where both are required
+
+#### Scenario: Cancelling one refresh preserves a shared GET for another caller
+- **GIVEN** an event-driven refresh and a full refresh share one in-flight Request query for the same project
+- **WHEN** the full refresh is cancelled or superseded
+- **THEN** the Request query remains available to the event-driven refresh
+- **AND** the underlying network request is cancelled only if no active caller remains
 
 ### Requirement: Shared gate presentation follows accepted resumption
 After the API accepts a response to a current human gate and the authoritative Run projection confirms that the same Run has resumed, the PWA SHALL remove the resolved gate from shared attention surfaces, including Dashboard and Trabajo actual, without waiting for the resumed stage to finish. A rejected response or a still-pending current gate SHALL remain visible with its current question and options; the PWA SHALL NOT hide a newer gate because an earlier response was accepted.
