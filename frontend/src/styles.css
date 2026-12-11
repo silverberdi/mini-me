@@ -21,3 +21,13 @@ body {
 .status-badge[data-state="AVAILABLE"] { @apply border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-400 dark:bg-emerald-500/10 dark:text-emerald-300; }
 .status-badge[data-state="EXHAUSTED"] { @apply border-rose-600 bg-rose-50 text-rose-800 dark:border-rose-400 dark:bg-rose-500/10 dark:text-rose-300; }
 .status-badge[data-state="UNKNOWN"] { @apply border-amber-600 bg-amber-50 text-amber-900 dark:border-amber-400 dark:bg-amber-500/10 dark:text-amber-300; }
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(2 6 23 / 0.72);
+  backdrop-filter: blur(4px);
+}

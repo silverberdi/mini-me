@@ -21,12 +21,18 @@ test('Run cancellation control is limited to an active human gate with no active
 
 test('Run cancellation asks for a reason and explicit confirmation before posting', () => {
   assert.match(component, /name="cancellationReason"/);
-  const method = component.match(/async cancelHumanRun\(\): Promise<void> \{([\s\S]*?)\n  \}/);
-  assert.ok(method);
-  assert.match(method[1], /window\.confirm/);
-  assert.match(method[1], /if \(!confirmed\) return/);
-  assert.match(method[1], /runs\/\$\{encodeURIComponent\(run\.run_id\)\}\/cancel/);
-  assert.match(method[1], /idempotency_key/);
+  assert.match(component, /<dialog #cancelConfirmDialog/);
+  assert.doesNotMatch(component, /window\.confirm/);
+  const trigger = component.match(/cancelHumanRun\(\): void \{([\s\S]*?)\n  \}/);
+  assert.ok(trigger);
+  assert.match(trigger[1], /dialog\.showModal\(\)/);
+  const closeHandler = component.match(/onCancelDialogClose\(\): void \{([\s\S]*?)\n  \}/);
+  assert.ok(closeHandler);
+  assert.match(closeHandler[1], /dialog\.returnValue === 'confirm'/);
+  const execute = component.match(/private async executeCancelHumanRun\(\): Promise<void> \{([\s\S]*?)\n  \}/);
+  assert.ok(execute);
+  assert.match(execute[1], /runs\/\$\{encodeURIComponent\(run\.run_id\)\}\/cancel/);
+  assert.match(execute[1], /idempotency_key/);
 });
 
 test('Run cancellation displays server result and rejection without optimistic state', () => {
