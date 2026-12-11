@@ -339,6 +339,7 @@ async def test_explicit_rebaseline_dispatches_only_one_apply_on_same_candidate(
     uow.operator_actions.save(OperatorActionRecord(
         action_request_id=auth_action_id, project_id="mini-me", change_name=change_name,
         run_id=run.run_id, action_type=OperatorActionType.RESOLVE_GATE,
+        precondition_stage=OrchestrationStage.IMPLEMENTING.value,
         precondition_gate=RECOVERY_GATE, status=OperatorActionStatus.ACCEPTED,
         parameters_json=auth_params,
     ))

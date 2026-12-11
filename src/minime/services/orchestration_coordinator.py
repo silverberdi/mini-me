@@ -3174,7 +3174,11 @@ class NativeOrchestrationCoordinator:
                 if project and getattr(project, "repository", None):
                     repository = project.repository
                     ticket_connection = (getattr(project, "provider_connections", {}) or {}).get("tickets", {})
-                    ticket_repository = ticket_connection.get("repository_url") if isinstance(ticket_connection, dict) else None
+                    ticket_repository = (
+                        ticket_connection.get("repository_url")
+                        if isinstance(ticket_connection, dict)
+                        else None
+                    ) or repository
         binding = None
         if hasattr(uow, "project_managed_repository_bindings"):
             binding = uow.project_managed_repository_bindings.get_by_project_id(project_id)
@@ -3661,9 +3665,17 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_runs.save(active_run)
             if hasattr(uow, "commit"):
                 uow.commit()
-        if entry_stage == OrchestrationStage.IMPLEMENTING and gate_pending:
-            recovery_diagnosis = self._diagnose_apply_checkpoint_recovery(uow, active_run)
-            current_gate = get_active_human_payload(active_run) or {}
+        if entry_stage == OrchestrationStage.IMPLEMENTING and (
+            gate_pending or gate_resumption_claimed
+        ):
+            recovery_diagnosis = self._diagnose_apply_checkpoint_recovery(
+                uow,
+                active_run,
+                human_payload=(resolved_gate_payload if gate_resumption_claimed else None),
+            )
+            current_gate = get_active_human_payload(active_run) or (
+                resolved_gate_payload if gate_resumption_claimed else {}
+            ) or {}
             if recovery_diagnosis is not None:
                 recovery_gate = recovery_gate_payload(active_run, recovery_diagnosis)
                 if current_gate.get("gate") != RECOVERY_GATE:
@@ -8384,7 +8396,11 @@ class NativeOrchestrationCoordinator:
         )
 
     def _diagnose_apply_checkpoint_recovery(
-        self, uow: Any, run: OrchestrationRun
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        human_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         actions = getattr(uow, "operator_actions", None)
         events = getattr(uow, "orchestration_stage_events", None)
@@ -8394,6 +8410,7 @@ class NativeOrchestrationCoordinator:
             run,
             actions.list_by_run(run.run_id),
             events.list_by_run(run.run_id),
+            human_payload=human_payload,
         )
 
     async def _authorize_apply_checkpoint_recovery(
