@@ -7,13 +7,19 @@ Define a trustworthy temporal telemetry contract that lets operators compare por
 ## Requirements
 
 ### Requirement: Temporal multi-series telemetry projection
-The system SHALL expose a Dashboard telemetry projection over a bounded historical window, defaulting to the latest 30 calendar days, with a common daily or weekly time bucket and the selected operational dimension of autonomy, active machine delivery time, or liquidated cost. The projection SHALL include one prominent `Global (Todos los proyectos)` series and one series for every registered project represented by verifiable observations, with stable project identity and an explicit no-data state when no observation exists for a bucket.
+The system SHALL expose a Dashboard telemetry projection over a bounded historical window, defaulting to the latest 30 calendar days, with a common daily or weekly time bucket and the selected operational dimension of autonomy, delivery time, or liquidated cost. The projection SHALL include one prominent `Global (Todos los proyectos)` scope and one scope for every registered project represented by verifiable observations, with stable project identity and an explicit no-data state when no observation exists for a bucket. The delivery-time dimension SHALL expose separately identified effective-work, total-elapsed, and observed-wait series for each represented scope; the human-gate wait SHALL remain identifiable within wait evidence. Each point SHALL expose its unit, source coverage, eligible-run count, and data quality so differently sourced or incomplete observations are not silently combined.
 
 #### Scenario: Global and project trends share a time axis
 - **WHEN** the selected window contains verifiable observations for two registered projects across multiple days
 - **THEN** the Dashboard returns a common ordered bucket axis
-- **AND** returns a Global series aggregated across those projects plus one independently attributable series per project
+- **AND** returns a Global scope aggregated across those projects plus one independently attributable scope per project
 - **AND** does not place observations on unrelated run-order positions or an invented bucket
+
+#### Scenario: Time dimension distinguishes its measures
+- **WHEN** the selected window contains comparable completed Run observations for effective work, total elapsed time, and observed waits
+- **THEN** the projection exposes separate identified time series for those measures for the Global and represented project scopes
+- **AND** reports the human-gate wait as an identifiable wait category
+- **AND** does not merge the three measures into one value
 
 #### Scenario: Empty or incomplete historical data
 - **WHEN** the selected window has no verifiable observations for a dimension or a bucket has no observation for a represented project
@@ -21,57 +27,74 @@ The system SHALL expose a Dashboard telemetry projection over a bounded historic
 - **AND** does not substitute zero, a fabricated percentage, an estimated cost, or a repeated last value
 
 ### Requirement: Continuous autonomy and active machine time
-The system SHALL calculate the autonomy dimension as a bounded temporal aggregate percentage of eligible completed runs using the proportion of traversed stages completed autonomously, while retaining the existing completed-run evidence boundary. A stage SHALL count as autonomous only when authoritative persisted evidence shows that it completed without operator action, a human-gate response, or a technical blocker; successful deterministic Watchdog remediation SHALL count as autonomous for that stage. A legitimate governance or scope-authorization gate SHALL be classified separately from a technical block or failure and SHALL NOT be represented as an operator-needed technical failure. The denominator SHALL include only completed runs with complete, unambiguous evidence of traversed stages and their outcomes. Incomplete, failed, cancelled, or evidence-ambiguous runs SHALL NOT be silently classified as autonomous or operator-assisted. Buckets with no eligible observations SHALL return explicit no-data, not zero or a fabricated percentage. Technical retries, loops, and rescue evidence MAY be reported separately but SHALL NOT be blended into this stage proportion as a synthetic per-run binary score. The delivery-time dimension SHALL report active machine processing duration from recorded execution intervals and SHALL exclude human-gate waiting intervals.
+The system SHALL calculate autonomy for completed Runs from the proportion of traversed stages with complete, unambiguous outcome evidence. A traversed stage SHALL count as autonomous when authoritative persisted evidence shows that it completed without rescue by a human or another agent, or a technical blocker; successful deterministic Watchdog remediation without operator action SHALL count as autonomous for that stage. A required governance, scope, or authorization gate SHALL be reported separately and SHALL NOT reduce the autonomy numerator or denominator. A technical block resolved through operator action or another agent's rescue SHALL be reported as a rescue and its affected stage SHALL NOT count as autonomous. Incomplete, failed, cancelled, or evidence-ambiguous Runs SHALL NOT be silently classified as autonomous or rescued. Buckets with no eligible observations SHALL return explicit no-data, not zero or a fabricated percentage. Technical retries, loops, and rescue evidence MAY be reported separately but SHALL NOT be blended into the stage proportion as a synthetic per-Run binary score. The delivery-time dimension SHALL distinguish effective-work duration, total elapsed duration, and observed waiting duration from explicit persisted temporal evidence; human-gate wait SHALL be separately identifiable. It SHALL NOT treat unclassified residual time or stage durations of unknown coverage as measured effective work or wait.
 
 #### Scenario: Aggregate autonomy uses completed-run stage evidence
-- **WHEN** a time bucket contains completed runs with complete evidence of the stages each run traversed and whether each stage completed autonomously
-- **THEN** each run's autonomy value is the percentage of its traversed stages completed autonomously
-- **AND** the bucket autonomy percentage is the bounded aggregate of those eligible stage proportions
-- **AND** a run successfully recovered by an eligible Watchdog playbook counts recovered stages as autonomous if no operator action was required
+- **WHEN** a time bucket contains completed Runs with complete evidence of the stages each Run traversed and whether each eligible stage completed autonomously
+- **THEN** each Run's autonomy value is the percentage of its eligible traversed stages completed autonomously
+- **AND** the bucket autonomy percentage is the bounded aggregate of those eligible Run stage proportions
+- **AND** a Run successfully recovered by an eligible Watchdog playbook counts recovered stages as autonomous if no operator action was required
 
 #### Scenario: Human gate response counts as operator intervention
-- **WHEN** a completed run required an operator to answer a human gate for a traversed stage
-- **THEN** that stage is not counted in the autonomous numerator
-- **AND** the run contributes to the eligible denominator when its stage evidence is complete
+- **WHEN** a completed Run required an operator to answer a human gate for a traversed stage
+- **THEN** the response is recorded as an operator action and classified from the gate evidence as governance authorization or technical rescue
+- **AND** a required governance authorization is reported outside the autonomy numerator and denominator
+- **AND** a technical rescue makes its affected stage non-autonomous
 - **AND** a governance wait is not mislabeled as a technical failure or retry
 
+#### Scenario: Technical rescue is distinct from required authorization
+- **WHEN** a completed Run has evidence that an operator or another agent had to resolve a technical block in a traversed stage
+- **THEN** the affected stage is reported as a rescue outcome and is not counted in the autonomous numerator
+- **AND** the Run contributes to the eligible denominator only when its stage and rescue evidence is complete and unambiguous
+
 #### Scenario: Missing outcome evidence is not fabricated
-- **WHEN** a run is incomplete, failed, cancelled, or lacks unambiguous evidence for its traversed stages
+- **WHEN** a Run is incomplete, failed, cancelled, or lacks unambiguous evidence for its traversed stages
 - **THEN** it is excluded from the autonomy numerator and denominator
-- **AND** a bucket with no eligible completed runs is represented as no-data
+- **AND** a bucket with no eligible completed Runs is represented as no-data
 
 #### Scenario: Retries and active machine time remain distinct
-- **WHEN** a completed run contains retries or same-work loops and has recorded machine-processing and human-wait intervals
-- **THEN** retries and loops remain separately identifiable evidence rather than a fabricated per-run autonomy percentage
-- **AND** active machine time sums only machine-processing intervals and excludes human-gate waits
+- **WHEN** a completed Run contains retries or same-work loops and has recorded active-work and wait intervals
+- **THEN** retries and loops remain separately identifiable evidence rather than a fabricated per-Run autonomy percentage
+- **AND** effective work sums only explicit active-work intervals while waits are reported separately
+
+#### Scenario: Successful autonomous recovery remains autonomous
+- **WHEN** a completed Run has evidence of a successful deterministic Watchdog remediation without operator or other-agent rescue
+- **THEN** the affected stage remains autonomous
+- **AND** the recovery is separately identifiable from clean execution
 
 #### Scenario: Retries lower autonomy without binary collapse
-- **WHEN** two time buckets have comparable completed-run counts and operator-intervention rates, but one has more technical retries or same-work loops
+- **WHEN** two time buckets have comparable completed-run counts and operator-rescue rates, but one has more technical retries or same-work loops
 - **THEN** the autonomy percentage remains the observed aggregate of eligible traversed-stage proportions
-- **AND** retry and loop evidence remains separately visible and is not converted into a fabricated per-run 0% or 100% value
+- **AND** retry and loop evidence remains separately visible and is not converted into a fabricated per-Run 0% or 100% value
 
 #### Scenario: Active machine time excludes human waits
-- **WHEN** a run has recorded machine-processing intervals and one or more human-gate waiting intervals
-- **THEN** its delivery-time observation sums only machine-processing intervals
-- **AND** the human-gate waiting intervals are excluded and remain identifiable as excluded waits
+- **WHEN** a Run has recorded active-work intervals and one or more explicit human-gate waiting intervals
+- **THEN** its effective-work observation sums only active-work intervals
+- **AND** its total elapsed observation uses the verified Run start and completion timestamps
+- **AND** the human-gate waiting intervals contribute to observed waits and remain separately identifiable
+
+#### Scenario: Unknown residual is not reported as measured wait
+- **WHEN** total elapsed time exceeds the sum of known active-work and explicit wait intervals
+- **THEN** the unmatched residual is reported as unclassified or incomplete coverage
+- **AND** it is not presented as measured waiting time
 
 #### Scenario: Governance gate is distinct from technical blocking
-- **WHEN** a completed run traversed six stages, one stage records a proposal governance authorization, and the other five stages completed autonomously
-- **THEN** the run autonomy value is at least 80 percent and is not 0 percent
-- **AND** the projection labels the governance authorization separately from a technical block or failure
+- **WHEN** a completed Run traversed six stages, one stage records a required proposal governance authorization, and the other five eligible stages completed autonomously
+- **THEN** the Run autonomy value is 100 percent for its five eligible stages
+- **AND** the projection reports the governance authorization separately from a technical block, failure, or rescue
 
 ### Requirement: Autonomy intervention outcome visibility
-The autonomy projection SHALL distinguish eligible completed Runs and their traversed-stage outcomes across clean autonomous execution, autonomous SRE recovery, governance authorization, technical blocking or failure, and operator action. It SHALL derive these categories only from complete, immutable intervention, stage, gate, and operator-action evidence linked to the Run; successful autonomous recovery SHALL remain autonomous in the aggregate. Incomplete or contradictory evidence SHALL be excluded from classification and surfaced as unverified/no-data rather than guessed.
+The autonomy projection SHALL distinguish eligible completed Runs and their traversed-stage outcomes across clean autonomous execution, autonomous SRE recovery, required governance authorization, technical blocking or failure, and rescue by an operator or another agent. It SHALL derive these categories only from complete, immutable intervention, stage, gate, and operator-action evidence linked to the Run; successful autonomous recovery SHALL remain autonomous in the aggregate. A required governance gate SHALL NOT be classified as rescue. Where out-of-band interventions cannot be linked by an authorized evidence source, the projection SHALL disclose that coverage limitation and SHALL NOT infer that no rescue occurred. Incomplete or contradictory evidence SHALL be excluded from classification and surfaced as unverified/no-data rather than guessed.
 
 #### Scenario: Clean run and autonomous recovery are distinguished
 - **WHEN** completed Runs have evidence respectively showing no intervention and a successful autonomous SRE intervention with no operator action
 - **THEN** the projection exposes separate counts for clean completion and autonomous recovery
-- **AND** both remain in the autonomous share under the existing autonomy definition
+- **AND** both remain in the autonomous share under the autonomy definition
 
 #### Scenario: Operator-needed run is identified
-- **WHEN** a completed Run has evidence of operator action or a human-gate response for a non-governance technical block
-- **THEN** the projection identifies the affected stage as requiring operator action
-- **AND** includes its non-autonomous stage outcome in the eligible completed-run projection
+- **WHEN** a completed Run has evidence of operator action or another-agent rescue for a non-governance technical block
+- **THEN** the projection identifies the affected stage as requiring rescue
+- **AND** includes its non-autonomous stage outcome in the eligible completed-Run projection
 
 #### Scenario: Intervention evidence is missing or contradictory
 - **WHEN** a Run has an intervention record without a conclusive result, or its intervention and operator-action evidence conflict
@@ -79,17 +102,17 @@ The autonomy projection SHALL distinguish eligible completed Runs and their trav
 - **AND** reports it as unverified rather than inferring success or autonomy
 
 #### Scenario: Governance authorization is visible independently
-- **WHEN** a Run has a resolved proposal or scope-authorization gate and complete evidence for all later autonomous stages
+- **WHEN** a Run has a resolved proposal or scope-authorization gate and complete evidence for all other eligible autonomous stages
 - **THEN** the projection reports the governance authorization as its own outcome
-- **AND** does not classify that authorization as a technical block or as an all-or-nothing operator-needed Run
+- **AND** does not classify that authorization as a technical block, rescue, or an all-or-nothing operator-needed Run
 
 ### Requirement: Proportional autonomy projection preserves bounded evidence
-The system SHALL expose enough per-point autonomy evidence to explain the numerator, denominator, and distinct governance/technical outcomes used for each temporal bucket, SHALL bound the resulting percentage to 0 through 100, and SHALL preserve explicit no-data for buckets without eligible stage evidence.
+The system SHALL expose enough per-point autonomy evidence to explain the numerator, eligible denominator, and distinct governance, autonomous-recovery, technical-block, and rescue outcomes used for each temporal bucket, SHALL bound the resulting percentage to 0 through 100, and SHALL preserve explicit no-data for buckets without eligible stage evidence.
 
 #### Scenario: Point explains proportional autonomy
-- **WHEN** a project bucket contains two eligible completed Runs with stage proportions of 5/6 and 4/4
+- **WHEN** a project bucket contains two eligible completed Runs with stage proportions of 5/5 and 4/4
 - **THEN** the point value is the documented aggregate of those proportions
-- **AND** its evidence reports the eligible stage/run counts and governance outcome count
+- **AND** its evidence reports the eligible stage and Run counts and separately counted governance, recovery, technical-block, and rescue outcomes
 - **AND** the value is between 0 and 100 inclusive
 
 #### Scenario: No eligible stage evidence remains no-data
@@ -98,12 +121,12 @@ The system SHALL expose enough per-point autonomy evidence to explain the numera
 - **AND** the projection does not substitute 0 percent
 
 ### Requirement: Interactive series visibility and isolation
-The Dashboard SHALL provide an interactive legend for every visible Global or project series in each of the three dimensions. The operator SHALL be able to toggle any individual series, activate `Aislar`/Solo for exactly one selected series, restore the complete selection, and hover a legend chip or line so non-focused series are visibly attenuated without being removed from context.
+The Dashboard SHALL provide an interactive legend for every visible Global or project scope and each independently identified time measure in the temporal dimensions. The operator SHALL be able to toggle any individual series, activate `Aislar`/Solo for exactly one selected series, restore the complete selection, and hover a legend chip or line so non-focused series are visibly attenuated without being removed from context.
 
 #### Scenario: Toggle and Solo preserve series identity
-- **WHEN** the operator toggles a project series and then activates `Aislar` for the Global series
-- **THEN** the toggled project series becomes hidden
-- **AND** only the Global series remains emphasized in Solo mode
+- **WHEN** the operator toggles a project time measure and then activates `Aislar` for the Global effective-work series
+- **THEN** the toggled project time measure becomes hidden
+- **AND** only the Global effective-work series remains emphasized in Solo mode
 - **AND** the legend preserves the identity and available visibility control for every series
 
 #### Scenario: Hover attenuates without mutating selection
@@ -112,14 +135,34 @@ The Dashboard SHALL provide an interactive legend for every visible Global or pr
 - **AND** the underlying toggle/Solo selection is unchanged when the hover ends
 
 ### Requirement: Dimension compatibility and current-work preservation
-The Dashboard SHALL apply the same temporal axis, multi-series identity, legend controls, Solo mode, hover attenuation, and no-data semantics when the operator switches among `Calidad / Autonomía`, `Tiempos de Entrega`, and `Costo liquidado`. The change SHALL NOT alter the authoritative data, navigation, or presentation contract of the focalized Trabajo Actual summary.
+The Dashboard SHALL apply the same temporal axis, Global/project scope identity, legend controls, Solo mode, hover attenuation, and no-data semantics when the operator switches among `Calidad / Autonomía`, `Tiempos de Entrega`, and `Costo liquidado`. The time dimension SHALL expose the separately identified effective-work, total-elapsed, and observed-wait measures with comparable units and evidence quality. The change SHALL NOT alter the authoritative data, navigation, or presentation contract of the focalized Trabajo Actual summary.
 
 #### Scenario: All three dimensions retain interaction behavior
-- **WHEN** the operator switches through autonomy, active delivery time, and liquidated cost
-- **THEN** each dimension renders the Global and project series on the common temporal axis
+- **WHEN** the operator switches through autonomy, delivery time, and liquidated cost
+- **THEN** each dimension renders the Global and project scopes on the common temporal axis
 - **AND** each dimension exposes toggle, Solo, hover attenuation, and explicit no-data behavior
+- **AND** the time dimension exposes its three measures as independently toggleable series
 
 #### Scenario: Trabajo Actual remains focalized
 - **WHEN** the operator opens or refreshes the Dashboard while the temporal telemetry projection is loaded
 - **THEN** the existing active-work summary continues to show only its authoritative Run/Request/stage information and navigation
 - **AND** telemetry loading or interaction does not invent progress, replace its source, or change Trabajo Actual behavior
+
+### Requirement: Reliable telemetry baseline and historical comparability
+The system SHALL start a comparable autonomy/time series only from Runs whose persisted evidence satisfies the applicable measurement contract and SHALL identify that baseline through its verifiable source coverage and observation time. Existing historical event, gate, action, and duration records SHALL remain immutable. Historical Runs MAY be reclassified only when their persisted evidence conclusively supports the same autonomy and time definitions; all other historical observations SHALL remain available as history but be marked unverified, incomplete, or incomparable and excluded from the trusted aggregate.
+
+#### Scenario: First contract-complete Run establishes the comparable baseline
+- **WHEN** a completed Run is the first to contain complete, unambiguous evidence required for the autonomy and time measures
+- **THEN** it is eligible for the trusted series from its observed completion time
+- **AND** the projection exposes the source coverage and the beginning of the comparable series
+
+#### Scenario: Historical data is preserved without unsupported backfill
+- **WHEN** historical Runs have only ambiguous or incomplete intervention or duration evidence
+- **THEN** their persisted records remain unchanged
+- **AND** they are marked unverified or incomparable and excluded from trusted aggregates
+- **AND** historical Runs with conclusive compatible evidence may be classified under the same definitions
+
+#### Scenario: Measurement definitions change
+- **WHEN** an observation uses a different measurement definition or incompatible source coverage from the selected series
+- **THEN** it is not silently combined with the existing aggregate
+- **AND** the projection identifies the incompatible or unavailable measurement coverage
