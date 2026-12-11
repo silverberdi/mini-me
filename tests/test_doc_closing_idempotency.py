@@ -673,3 +673,44 @@ def test_github_adapter_create_pr_reuses_existing_when_merged():
         assert result.outcome == ExternalOutcome.SUCCESS
         assert result.reason_code.value == "REUSED_EXISTING"
         assert result.data["number"] == 42
+
+
+def test_doc_closing_main_specs_already_synced_accepts_pre_synced_specs(tmp_path: Path):
+    change_name = "req-51-pre-synced"
+    delta_spec = tmp_path / "openspec" / "changes" / change_name / "specs" / "cap" / "spec.md"
+    main_spec = tmp_path / "openspec" / "specs" / "cap" / "spec.md"
+    delta_spec.parent.mkdir(parents=True, exist_ok=True)
+    main_spec.parent.mkdir(parents=True, exist_ok=True)
+    delta_spec.write_text(
+        "# Spec Delta\n\n## ADDED Requirements\n\n### Requirement: Persist checkpoint\n\n"
+        "## REMOVED Requirements\n\n### Requirement: Legacy endpoint\n",
+        encoding="utf-8",
+    )
+    main_spec.write_text(
+        "# Cap Specification\n\n## Requirements\n\n### Requirement: Persist checkpoint\n",
+        encoding="utf-8",
+    )
+    expected = {Path("openspec/specs/cap/spec.md")}
+
+    assert NativeOrchestrationCoordinator._doc_closing_main_specs_already_synced(
+        tmp_path, change_name, expected
+    ) is True
+
+
+def test_doc_closing_main_specs_already_synced_rejects_unsynced_specs(tmp_path: Path):
+    change_name = "req-51-unsynced"
+    delta_spec = tmp_path / "openspec" / "changes" / change_name / "specs" / "cap" / "spec.md"
+    main_spec = tmp_path / "openspec" / "specs" / "cap" / "spec.md"
+    delta_spec.parent.mkdir(parents=True, exist_ok=True)
+    main_spec.parent.mkdir(parents=True, exist_ok=True)
+    delta_spec.write_text(
+        "# Spec Delta\n\n## ADDED Requirements\n\n### Requirement: Missing requirement\n",
+        encoding="utf-8",
+    )
+    main_spec.write_text("# Cap Specification\n\n## Requirements\n", encoding="utf-8")
+    expected = {Path("openspec/specs/cap/spec.md")}
+
+    assert NativeOrchestrationCoordinator._doc_closing_main_specs_already_synced(
+        tmp_path, change_name, expected
+    ) is False
+
