@@ -1,4 +1,4 @@
-import { Component, computed, effect, signal, inject } from '@angular/core';
+import { Component, ElementRef, ViewChild, computed, effect, signal, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule, ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
@@ -325,6 +325,26 @@ interface RunWatchdogData {
               {{ isCancelling() ? 'Cancelando…' : 'Cancelar Run' }}
             </button>
           </section>
+
+          <dialog #cancelConfirmDialog
+                  aria-labelledby="cancel-run-dialog-title"
+                  (close)="onCancelDialogClose()"
+                  class="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-slate-700/80 bg-slate-900 p-6 text-slate-100 shadow-2xl">
+            <h1 id="cancel-run-dialog-title" class="text-base font-bold text-slate-100">¿Cancelar este Run?</h1>
+            <p class="mt-2 text-xs leading-relaxed text-slate-300">
+              Se detendrá el Run <span class="font-mono text-sky-300">{{ targetRun()?.run_id }}</span> y se liberará el proyecto. El Issue no se marcará como completado.
+            </p>
+            <form method="dialog" class="mt-5 flex items-center justify-end gap-2">
+              <button type="submit" value="cancel" autofocus
+                      class="px-4 py-2 rounded-xl border border-slate-700 text-slate-200 hover:bg-slate-800 text-xs font-semibold">
+                Mantener Run
+              </button>
+              <button type="submit" value="confirm" data-testid="confirm-cancel-run"
+                      class="px-4 py-2 rounded-xl border border-rose-500/50 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30 text-xs font-semibold">
+                Confirmar cancelación
+              </button>
+            </form>
+          </dialog>
         </div>
 
         <!-- Normal State Gate Banner (when not human required) -->
@@ -651,14 +671,32 @@ export class TrabajoActualComponent {
     return !!run && !!run.is_active && this.isHumanRequired() && !run.active_job_id;
   }
 
-  async cancelHumanRun(): Promise<void> {
+  @ViewChild('cancelConfirmDialog') cancelConfirmDialog?: ElementRef<HTMLDialogElement>;
+
+  cancelHumanRun(): void {
     const run = this.targetRun();
     const reason = this.cancellationReason().trim();
     if (!run || !this.canCancelHumanRun() || !reason || this.isCancelling()) return;
-    const confirmed = window.confirm(
-      `¿Cancelar el Run ${run.run_id}? Se liberará el proyecto; el Run no se completará.`
-    );
-    if (!confirmed) return;
+    const dialog = this.cancelConfirmDialog?.nativeElement;
+    if (!dialog) return;
+    dialog.returnValue = '';
+    dialog.showModal();
+  }
+
+  onCancelDialogClose(): void {
+    const dialog = this.cancelConfirmDialog?.nativeElement;
+    if (!dialog) return;
+    const confirmed = dialog.returnValue === 'confirm';
+    dialog.returnValue = '';
+    if (confirmed) {
+      void this.executeCancelHumanRun();
+    }
+  }
+
+  private async executeCancelHumanRun(): Promise<void> {
+    const run = this.targetRun();
+    const reason = this.cancellationReason().trim();
+    if (!run || !this.canCancelHumanRun() || !reason || this.isCancelling()) return;
 
     this.isCancelling.set(true);
     this.cancellationSuccess.set(false);
