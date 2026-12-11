@@ -10195,9 +10195,15 @@ class NativeOrchestrationCoordinator:
 
             async def sync_effect_observed() -> bool:
                 sync_paths_after = await self._doc_closing_changed_spec_paths(doc_path)
-                return not expected_main_specs or (
+                if not expected_main_specs:
+                    return True
+                if (
                     all((doc_path / path).is_file() for path in expected_main_specs)
                     and expected_main_specs.issubset(sync_paths_before | sync_paths_after)
+                ):
+                    return True
+                return self._doc_closing_main_specs_already_synced(
+                    doc_path, change_name, expected_main_specs
                 )
 
             sync_result = await dispatch(
@@ -10253,6 +10259,39 @@ class NativeOrchestrationCoordinator:
             Path("openspec") / "specs" / spec.relative_to(delta_specs)
             for spec in delta_specs.rglob("spec.md")
         }
+
+    @staticmethod
+    def _doc_closing_main_specs_already_synced(
+        doc_path: Path,
+        change_name: str,
+        expected_main_specs: set[Path],
+    ) -> bool:
+        """Return True when every expected main spec already reflects its delta requirements."""
+        if not expected_main_specs:
+            return True
+        if not all((doc_path / path).is_file() for path in expected_main_specs):
+            return False
+        delta_root = doc_path / "openspec" / "changes" / change_name / "specs"
+        main_root = Path("openspec") / "specs"
+        for main_rel_path in expected_main_specs:
+            delta_path = delta_root / main_rel_path.relative_to(main_root)
+            if not delta_path.is_file():
+                return False
+            main_text = (doc_path / main_rel_path).read_text(encoding="utf-8")
+            delta_text = delta_path.read_text(encoding="utf-8")
+            section = "ACTIVE"
+            for raw_line in delta_text.splitlines():
+                stripped = raw_line.strip()
+                if stripped.startswith("## REMOVED "):
+                    section = "REMOVED"
+                elif stripped.startswith("## "):
+                    section = "ACTIVE"
+                elif stripped.startswith("### Requirement:"):
+                    if section == "REMOVED" and stripped in main_text:
+                        return False
+                    if section != "REMOVED" and stripped not in main_text:
+                        return False
+        return True
 
     async def _doc_closing_changed_spec_paths(self, doc_path: Path) -> set[Path]:
         """Return tracked or untracked main specs changed in this documentation worktree."""
