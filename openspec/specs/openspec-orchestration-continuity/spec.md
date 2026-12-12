@@ -170,7 +170,7 @@ Upon process restart or recovery after unexpected failure, the system SHALL insp
 - **AND** avoids creating a duplicate PR on GitHub.
 
 ### Requirement: Durable Stage Invocation Lifecycle
-The system SHALL durably record each coordinator stage invocation with a unique attempt identity, run identity, stage, candidate identity, start time, finish time, duration, and the native workflow's observed result. Candidate identity SHALL use the strongest observed identity available at dispatch (including the run's worktree/branch identity before a candidate SHA exists) and SHALL be bound to the candidate SHA when available. The coordinator SHALL claim the invocation before dispatch and SHALL NOT treat a human gate as an active invocation. It SHALL preserve a native workflow handoff as received and SHALL NOT synthesize workflow artifacts, outcomes, questions, or options.
+The system SHALL durably record each coordinator stage invocation with a unique attempt identity, run identity, stage, candidate identity, start time, finish time, duration, and the native workflow's observed result. Candidate identity SHALL use the strongest observed identity available at dispatch (including the run's worktree/branch identity before a candidate SHA exists) and SHALL be bound to the candidate SHA when available. Before dispatch, the invocation-start evidence SHALL also record the selected execution role and the actual provider and model identity when those values are available to the coordinator; unavailable identity SHALL remain explicitly absent rather than inferred from the stage or project defaults. The coordinator SHALL claim the invocation before dispatch and SHALL NOT treat a human gate as an active invocation. It SHALL preserve a native workflow handoff as received and SHALL NOT synthesize workflow artifacts, outcomes, questions, or options.
 
 #### Scenario: Invocation outcome is observable
 - **WHEN** a stage invocation finishes successfully, fails, or returns `HUMAN_REQUIRED`
@@ -194,6 +194,13 @@ The system SHALL durably record each coordinator stage invocation with a unique 
 - **THEN** the accepted response is durably identified for that gate and only one subsequent stage invocation is dispatched
 - **AND** the workflow continues on the same run, worktree, stage, and candidate
 - **AND** the accepted response is supplied as context to the same native workflow invocation, without changing that workflow's semantics
+
+#### Scenario: Start evidence includes available execution identity
+- **GIVEN** the coordinator has resolved the execution role, provider, and model for a stage invocation
+- **WHEN** it durably records the invocation start before dispatch
+- **THEN** that start event records the resolved role, provider, and model with the existing attempt, run, stage, and candidate identities
+- **AND** it does not record credentials, private keys, or prompt contents
+- **AND** any identity that the coordinator cannot observe remains unavailable rather than being inferred
 
 ### Requirement: Bounded Recovery of Abandoned Stage Invocation
 The system SHALL detect an invocation whose worker lease expired and record it as abandoned/interrupted with its attempt identity and last observed candidate identity. A lease timeout alone SHALL NOT establish that the worker or workflow process terminated. The system MAY re-invoke the same native workflow at most once for the same run, stage, worktree, and candidate only when durable evidence proves that either (a) a previously started coordinator process is gone and its spawned workflow process group is absent, or (b) the invocation failed before a workflow process started and the candidate fingerprint is unchanged. In both cases the prior claim SHALL be fenced. It SHALL NOT inspect OpenSpec artifacts to infer workflow progress or choose a substitute next action. If process identity or candidate evidence is missing, unsupported, changed, live, or ambiguous, or the bounded retry is also interrupted, the system SHALL stop for operator intervention without inferring success.
