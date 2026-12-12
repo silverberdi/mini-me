@@ -309,10 +309,17 @@ def _provider_failure_reason(
     diagnostics = (
         failure_diagnostics
         if structured_failure_event
-        else plain_diagnostics[-1:]
+        else plain_diagnostics
     )
     explicit_quota = any(strong_quota_pattern.search(line) for line in diagnostics)
     explicit_denial = any(denial_pattern.search(line) for line in diagnostics)
+    if not structured_failure_event and explicit_denial:
+        # Plain stderr may mix causal tool denials with provider telemetry.
+        # Ignore quota markers on separate lines unless the denial diagnostic
+        # itself attributes the failure to quota/rate limiting.
+        denial_lines = [line for line in diagnostics if denial_pattern.search(line)]
+        if not any(strong_quota_pattern.search(line) for line in denial_lines):
+            return "PROVIDER_PERMISSION_OR_TOOL_DENIAL"
     if explicit_quota and explicit_denial:
         return "PROVIDER_PROCESS_FAILURE"
     if explicit_quota:
@@ -447,6 +454,7 @@ async def _default_preflight(
     confinement: AgentProcessConfinement,
     worktree: Path,
     read_only_worktree: bool,
+    extra_env: dict[str, str] | None = None,
 ) -> PreflightResult:
     """Prove the installed CLI and configured model/args respond before any worktree dispatch."""
     try:
@@ -456,6 +464,7 @@ async def _default_preflight(
             input_bytes=None,
             timeout_seconds=10.0,
             read_only_worktree=read_only_worktree,
+            extra_env=extra_env or {},
         )
     except (AgentConfinementError, OSError, asyncio.TimeoutError):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
@@ -636,12 +645,15 @@ class OpenCodeAdapter:
         preflight = self._preflight
         try:
             if preflight is None:
+                # The first read-only version probe selects the supported schema;
+                # this second probe loads the selected policy and validates startup.
                 result = await _default_preflight(
                     executable,
                     tuple(args),
                     confinement=confinement,
                     worktree=worktree,
                     read_only_worktree=role == "independent_review",
+                    extra_env=extra_env,
                 )
             else:
                 result = await preflight(executable, tuple(args))

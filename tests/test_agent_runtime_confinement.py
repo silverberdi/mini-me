@@ -50,12 +50,31 @@ def _confinement(tmp_path: Path) -> tuple[AgentProcessConfinement, Path, Path]:
 
 def test_darwin_profile_keeps_candidate_read_only_for_reviewer(tmp_path: Path):
     worktree = tmp_path / "candidate"
+    worktree.mkdir()
+    private_state = tmp_path / "private-state"
+    private_state.mkdir()
+    secure_cache = tmp_path / "secure-cache"
+    secure_cache.mkdir()
     profile = AgentProcessConfinement._build_darwin_sandbox_profile(
-        str(worktree), "/opt/minime/runtime", read_only_worktree=True
+        str(worktree),
+        "/opt/minime/runtime",
+        private_state_root=str(private_state),
+        secure_cache_path=str(secure_cache),
+        read_only_worktree=True,
     )
 
     assert "(deny file-write*)" in profile
     assert f'(allow file-write* (subpath "{worktree}"))' not in profile
+    allowed_write_roots = {
+        line.split('(subpath "', 1)[1].split('"', 1)[0]
+        for line in profile.splitlines()
+        if "(allow file-write* (subpath " in line
+    }
+    candidate = worktree.resolve()
+    assert all(
+        not (candidate.is_relative_to(Path(root)) or Path(root).is_relative_to(candidate))
+        for root in allowed_write_roots
+    )
 
 
 def test_runtime_root_uses_explicit_environment_and_missing_fallback_fails_closed(

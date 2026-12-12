@@ -288,6 +288,41 @@ async def test_review_version_probe_uses_read_only_process_confinement(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_independent_review_preflight_uses_verified_policy_environment(tmp_path, monkeypatch):
+    sha = _git_worktree(tmp_path)
+    class VersionedConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            self.calls.append((command, kwargs))
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
+            return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
+
+    VersionedConfinement.calls.clear()
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(enabled=True, roles=["independent_review"]),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=VersionedConfinement,
+    )
+
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "p", "independent_review", "apply", tmp_path, sha,
+            candidate_author="implementer", reviewer_identity="reviewer",
+        )
+    )
+
+    assert outcome.accepted
+    assert len(VersionedConfinement.calls) == 3
+    preflight_kwargs = VersionedConfinement.calls[1][1]
+    assert preflight_kwargs["read_only_worktree"] is True
+    assert json.loads(preflight_kwargs["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == (
+        _expected_review_permission_policy()
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "result",
     [
@@ -583,6 +618,13 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
         (
             b"",
             b"HTTP 429 provider metric\nPermission denied for external_directory",
+            1,
+            False,
+            "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (
+            b"",
+            b"Permission denied for external_directory\nHTTP 429 provider metric",
             1,
             False,
             "PROVIDER_PERMISSION_OR_TOOL_DENIAL",

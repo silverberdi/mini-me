@@ -64,6 +64,12 @@ def test_code_review_recovery_authorization_is_run_bound(in_memory_uow, tmp_path
             "run_id": "run-review",
             "status": "ACCEPTED",
         }
+        if review_status == "provider_error":
+            stored = in_memory_uow.orchestration_runs.get_by_id("run-review")
+            review = stored.stop_details["code_review"]
+            assert review["status"] == "provider_error"
+            assert review["candidate_sha"] == stored.candidate_sha
+            assert review["attempt_id"] == "attempt-review"
 
         duplicate = client.post(
             "/api/v1/projects/proj-review/runs/run-review/code-review-recovery-authorizations",

@@ -9118,10 +9118,12 @@ class NativeOrchestrationCoordinator:
         if not reason:
             return "Reviewer agent execution failed"
         stderr = getattr(res, "stderr", None) or []
-        tail = redact_secrets(" | ".join(str(line) for line in stderr[-4:])).strip()
+        tail = " | ".join(str(line) for line in stderr[-4:]).strip()
         if tail:
-            return redact_secrets(f"{reason} :: {tail[:500]}")
-        return redact_secrets(str(reason))
+            message = f"{reason} :: {tail}"
+        else:
+            message = str(reason)
+        return redact_secrets(message)[:500]
 
     @staticmethod
     def _compute_proposal_artifacts_hashes(worktree_path: Path, change_name: str) -> dict[str, str]:
