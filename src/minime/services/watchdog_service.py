@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,11 +13,72 @@ from typing import Any
 
 from minime.logging import redact_secrets
 import logging
-from minime.domain.enums import OperatorActionStatus, OperatorActionType
+from minime.domain.enums import (
+    HumanGate,
+    OperatorActionStatus,
+    OperatorActionType,
+    OrchestrationStopOutcome,
+)
 from minime.domain.models import OperatorActionRecord, OrchestrationStageEvent
 
 logger = logging.getLogger(__name__)
 from minime.services.agent_confinement import process_identity_state
+from minime.services.human_gate_projection import project_human_gate
+
+PARTIAL_IMPLEMENTING_RECOVERY_GATE = "orphaned_implementing_partial_recovery"
+RESUME_PARTIAL_IMPLEMENTATION = "AUTORIZO_REANUDAR_CONSERVANDO_CAMBIOS_PARCIALES"
+HOLD_PARTIAL_IMPLEMENTATION = "CONSERVAR_WORKTREE_Y_MANTENER_RUN_DETENIDO"
+
+
+def worktree_snapshot_identity(worktree_path: str | Path) -> dict[str, Any] | None:
+    """Return a read-only identity for the current managed worktree contents."""
+    path = Path(worktree_path)
+    try:
+        canonical = path.resolve(strict=True)
+        commands = {
+            "head": ["git", "rev-parse", "HEAD"],
+            "branch": ["git", "branch", "--show-current"],
+            "diff": ["git", "diff", "--binary", "HEAD"],
+            "status": ["git", "status", "--porcelain", "--untracked-files=all"],
+            "untracked": ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        }
+        values: dict[str, str] = {}
+        for key, command in commands.items():
+            result = subprocess.run(
+                command,
+                cwd=canonical,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if result.returncode != 0:
+                return None
+            values[key] = result.stdout
+        untracked_hashes: list[tuple[str, str]] = []
+        for relative in sorted(item for item in values["untracked"].split("\0") if item):
+            candidate = canonical / relative
+            if candidate.is_symlink():
+                content = os.readlink(candidate).encode()
+            elif candidate.is_file():
+                content = candidate.read_bytes()
+            else:
+                content = b""
+            untracked_hashes.append((relative, hashlib.sha256(content).hexdigest()))
+        fingerprint = hashlib.sha256(
+            values["diff"].encode()
+            + values["status"].encode()
+            + json.dumps(untracked_hashes, sort_keys=True).encode()
+        ).hexdigest()
+        return {
+            "worktree": str(canonical),
+            "candidate_sha": values["head"].strip(),
+            "branch": values["branch"].strip(),
+            "fingerprint": fingerprint,
+            "dirty": bool(values["status"].strip()),
+        }
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _as_utc(value: Any) -> datetime | None:
@@ -510,6 +573,198 @@ class WatchdogObservationService:
         )
         result["trigger"] = "proposal_feasibility_human_gate"
         return result
+
+    def prepare_partial_implementation_gate(
+        self,
+        uow: Any,
+        run: Any,
+        observation: dict[str, Any],
+        *,
+        worktree_path: str | Path | None,
+    ) -> dict[str, Any] | None:
+        """Open a deterministic gate before semantic diagnosis can hide partial Apply work."""
+        stage = str(observation.get("stage") or "").upper()
+        evidence = observation.get("evidence") or {}
+        if (
+            stage != "IMPLEMENTING"
+            or observation.get("root_cause") != "orphaned_stage_process"
+            or evidence.get("process_absence_proven") is not True
+            or not evidence.get("attempt_id")
+            or getattr(run, "human_gate", None)
+        ):
+            return None
+
+        attempt_id = str(evidence["attempt_id"])
+        events_repo = getattr(uow, "orchestration_stage_events", None)
+        if events_repo is None or not callable(getattr(events_repo, "list_by_run", None)):
+            return None
+        run_events = events_repo.list_by_run(run.run_id)
+        starts = [
+            event for event in run_events
+            if event.event_type == "STAGE_INVOCATION_STARTED"
+            and (event.evidence_references or {}).get("attempt_id") == attempt_id
+        ]
+        start = starts[-1] if len(starts) == 1 else None
+        start_evidence = (getattr(start, "evidence_references", None) or {}) if start else {}
+        candidate = start_evidence.get("candidate") or {}
+        process_events = [
+            event for event in run_events
+            if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+            and (event.evidence_references or {}).get("attempt_id") == attempt_id
+        ]
+        process_identity = (
+            (process_events[-1].evidence_references or {}).get("process_identity")
+            if process_events
+            else None
+        )
+        snapshot = worktree_snapshot_identity(worktree_path) if worktree_path else None
+        dirty = bool(snapshot and snapshot.get("dirty"))
+
+        canonical_path = None
+        if worktree_path:
+            try:
+                canonical_path = str(Path(worktree_path).resolve(strict=True))
+            except OSError:
+                pass
+        candidate_matches = bool(
+            start is not None
+            and candidate.get("run_id") == run.run_id
+            and candidate.get("stage") == "APPLY"
+            and candidate.get("generation") == int(getattr(run, "current_generation", 0) or 0)
+            and candidate.get("worktree") == canonical_path
+            and candidate.get("candidate_sha")
+            and snapshot is not None
+            and snapshot.get("worktree") == canonical_path
+            and snapshot.get("candidate_sha") == candidate.get("candidate_sha")
+            and snapshot.get("branch") == candidate.get("branch")
+            and (
+                not getattr(run, "current_candidate_sha", None)
+                or run.current_candidate_sha == candidate.get("candidate_sha")
+            )
+        )
+        try:
+            process_gone = (
+                isinstance(process_identity, dict)
+                and process_identity_state(process_identity) == "GONE"
+            )
+        except (OSError, TypeError, ValueError):
+            process_gone = False
+        if snapshot is not None and not dirty and candidate_matches and process_gone:
+            return None
+        retry_limit = int(start_evidence.get("recovery_count", 0) or 0) < 3
+        can_resume = bool(dirty and candidate_matches and process_gone and retry_limit)
+        identity = {
+            "attempt_id": attempt_id,
+            "candidate": candidate if candidate_matches else None,
+            "worktree_snapshot": snapshot,
+            "process_absence_proven": process_gone,
+            "recovery_count": int(start_evidence.get("recovery_count", 0) or 0),
+        }
+        reason = (
+            "Se detectó trabajo parcial tras confirmar que terminó el proceso de implementación."
+            if can_resume
+            else "Se confirmó un proceso de implementación huérfano, pero no se pudo verificar el worktree y la identidad necesarios para reanudarlo."
+        )
+        options = []
+        if can_resume:
+            options.append({
+                "id": "resume_preserving_partial_worktree",
+                "label": "Autorizar reanudar este Run conservando los cambios parciales",
+                "response_text": RESUME_PARTIAL_IMPLEMENTATION,
+                "source": "system_generated",
+            })
+        options.append({
+            "id": "keep_stopped_preserve_worktree",
+            "label": "Mantener el Run detenido y conservar el worktree",
+            "response_text": HOLD_PARTIAL_IMPLEMENTATION,
+            "source": "system_generated",
+        })
+        gate_seed = json.dumps(
+            {
+                "run_id": run.run_id,
+                "attempt_id": attempt_id,
+                "event_identity": observation.get("event_identity"),
+                "worktree_snapshot": snapshot,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        gate_id = "orphaned-implementing-" + hashlib.sha256(gate_seed.encode()).hexdigest()[:20]
+        question = (
+            f"{reason} Run {run.run_id}, intento {attempt_id}. El sistema no descartará estos archivos. "
+            "Elige si autorizas reanudar con el mismo Run y worktree o si lo mantienes detenido."
+            if can_resume
+            else f"{reason} Run {run.run_id}, intento {attempt_id}. Se conserva el Run para intervención manual."
+        )
+        gate_payload = project_human_gate(
+            {
+                "gate_id": gate_id,
+                "gate": PARTIAL_IMPLEMENTING_RECOVERY_GATE,
+                "stage": "IMPLEMENTING",
+                "run_id": run.run_id,
+                "question": question,
+                "question_es": question,
+                "summary_es": reason,
+                "options": options,
+                "options_es": [item["label"] for item in options],
+                "recovery_identity": identity,
+            },
+            gate=PARTIAL_IMPLEMENTING_RECOVERY_GATE,
+            stage="IMPLEMENTING",
+            run_id=run.run_id,
+            candidate_sha=(snapshot or {}).get("candidate_sha"),
+            change_name=getattr(run, "change_name", None),
+        )
+        details = dict(getattr(run, "stop_details", None) or {})
+        details["partial_implementation_recovery"] = {
+            "status": "HUMAN_REQUIRED",
+            "gate_id": gate_id,
+            **identity,
+        }
+        details["human_payload"] = gate_payload
+        run.stop_details = details
+        run.human_gate = HumanGate.NEEDS_HUMAN
+        run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
+        run.stop_reason = reason
+        observation["status"] = "HUMAN_REQUIRED"
+        observation["action"] = None
+        observation["action_result"] = {"status": "HUMAN_REQUIRED", "gate_id": gate_id}
+        observation["human_reason"] = reason
+        observation["evidence"] = {
+            **evidence,
+            "partial_worktree": bool(dirty),
+            "recovery_identity": identity,
+            "human_gate_id": gate_id,
+        }
+        if callable(getattr(events_repo, "get_by_transition_key", None)):
+            event_identity = hashlib.sha256(
+                f"{run.run_id}:{attempt_id}:{(snapshot or {}).get('fingerprint', 'unknown')}".encode()
+            ).hexdigest()
+            transition_key = f"watchdog-partial-implementing-gate:{event_identity}"
+            if events_repo.get_by_transition_key(transition_key) is None:
+                events_repo.save(
+                    OrchestrationStageEvent(
+                        run_id=run.run_id,
+                        from_stage=run.current_stage,
+                        to_stage=run.current_stage,
+                        event_type="WATCHDOG_PARTIAL_IMPLEMENTING_GATE_REQUIRED",
+                        transition_key=transition_key,
+                        actor="watchdog",
+                        evidence_references=redact_secrets(
+                            {
+                                "attempt_id": attempt_id,
+                                "event_identity": observation.get("event_identity"),
+                                "gate_id": gate_id,
+                                "reason": reason,
+                                "recovery_identity": identity,
+                                "options": options,
+                            }
+                        ),
+                    )
+                )
+        if hasattr(uow, "orchestration_runs"):
+            uow.orchestration_runs.save(run)
+        return gate_payload
 
     @staticmethod
     def record_intervention_event(

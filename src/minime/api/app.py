@@ -888,6 +888,25 @@ async def request_run_watchdog_diagnosis(
             "La revisión o el conflicto actual requiere una decisión humana; Watchdog no puede sintetizar un RETRY.",
             {"review": redact_secrets(review), "candidate_sha": run.current_candidate_sha},
         )
+    owner_repo = getattr(uow, "orchestration_worktree_ownerships", None)
+    owner = owner_repo.get_by_job_id(run.active_job_id) if owner_repo and run.active_job_id else None
+    partial_gate = service.prepare_partial_implementation_gate(
+        uow,
+        run,
+        result,
+        worktree_path=owner.canonical_worktree_path if owner else None,
+    )
+    if partial_gate is not None:
+        result = uow.watchdog.save_diagnosis(result)
+        uow.commit()
+        return {
+            "status": "completed",
+            "result": "human_intervention_required",
+            "run_id": run_id,
+            "diagnosis": result,
+            "human_reason": result.get("human_reason"),
+            "mode": settings.get("mode"),
+        }
     event_identity = result.get("event_identity")
     existing = uow.watchdog.get_by_event_identity(event_identity) if event_identity and hasattr(uow.watchdog, "get_by_event_identity") else None
     if existing is None and hasattr(uow.watchdog, "get_by_run_stage_generation"):

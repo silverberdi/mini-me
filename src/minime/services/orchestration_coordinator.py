@@ -77,7 +77,13 @@ from minime.services.request_normalization import (
     validate_normalized_body,
 )
 from minime.services.review_verdict_parser import MalformedReviewOutputError, parse_review_verdict
-from minime.services.watchdog_service import WatchdogObservationService
+from minime.services.watchdog_service import (
+    HOLD_PARTIAL_IMPLEMENTATION,
+    PARTIAL_IMPLEMENTING_RECOVERY_GATE,
+    RESUME_PARTIAL_IMPLEMENTATION,
+    WatchdogObservationService,
+    worktree_snapshot_identity,
+)
 from minime.services.worktree_manager import WorktreeManager
 
 logger = get_logger("services.orchestration_coordinator")
@@ -1789,6 +1795,273 @@ class NativeOrchestrationCoordinator:
             )
             return None, None
 
+    async def _recover_authorized_partial_implementation(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        worktree_path: Path,
+        stage: str,
+        gate_payload: dict[str, Any],
+        *,
+        operator_action_id: str | None,
+        execution_identity: dict[str, str] | None,
+    ) -> tuple[bool, StageInvocation | None]:
+        """Resume an explicitly authorized dirty implementation without APPLY cleanup."""
+        if (
+            stage.upper() != "APPLY"
+            or run.current_stage != OrchestrationStage.IMPLEMENTING
+            or gate_payload.get("gate") != PARTIAL_IMPLEMENTING_RECOVERY_GATE
+            or not operator_action_id
+        ):
+            return True, None
+        recovery_identity = gate_payload.get("recovery_identity") or {}
+        prior_attempt_id = recovery_identity.get("attempt_id")
+        prior_candidate = recovery_identity.get("candidate") or {}
+        expected_snapshot = recovery_identity.get("worktree_snapshot") or {}
+        details = dict(run.stop_details or {})
+        resumption = details.get("last_gate_resumption_claim") or {}
+        actions = getattr(uow, "operator_actions", None)
+        action = actions.get_by_request_id(operator_action_id) if actions else None
+        if (
+            not prior_attempt_id
+            or not prior_candidate
+            or not expected_snapshot.get("dirty")
+            or resumption.get("operator_action_id") != operator_action_id
+            or resumption.get("gate_id") != gate_payload.get("gate_id")
+            or gate_payload.get("run_id") != run.run_id
+            or action is None
+            or action.status != OperatorActionStatus.ACCEPTED
+            or action.action_type != OperatorActionType.RESOLVE_GATE
+            or action.run_id != run.run_id
+            or (action.parameters_json or {}).get("accepted_response")
+            != RESUME_PARTIAL_IMPLEMENTATION
+        ):
+            return True, None
+
+        events_repo = getattr(uow, "orchestration_stage_events", None)
+        claims = getattr(uow, "claims", None)
+        if (
+            events_repo is None
+            or claims is None
+            or not callable(getattr(events_repo, "list_by_run", None))
+        ):
+            return True, None
+        events = events_repo.list_by_run(run.run_id)
+        starts = [
+            event for event in events
+            if event.event_type == "STAGE_INVOCATION_STARTED"
+            and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+        ]
+        terminal = any(
+            event.event_type in {
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_HUMAN_REQUIRED",
+                "STAGE_INVOCATION_FAILED",
+                "STAGE_INVOCATION_ABANDONED",
+            }
+            and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+            for event in events
+        )
+        if len(starts) != 1 or terminal:
+            return True, None
+        prior_start = starts[0].evidence_references or {}
+        persisted_candidate = prior_start.get("candidate") or {}
+        canonical_worktree = str(worktree_path.resolve())
+        identity_fields = ("run_id", "stage", "worktree", "branch", "generation", "candidate_sha")
+        if any(persisted_candidate.get(key) != prior_candidate.get(key) for key in identity_fields):
+            return True, None
+        if (
+            persisted_candidate.get("run_id") != run.run_id
+            or persisted_candidate.get("stage") != "APPLY"
+            or persisted_candidate.get("worktree") != canonical_worktree
+            or persisted_candidate.get("generation") != int(run.current_generation or 0)
+            or (
+                run.current_candidate_sha
+                and persisted_candidate.get("candidate_sha") != run.current_candidate_sha
+            )
+        ):
+            return True, None
+
+        current_snapshot = worktree_snapshot_identity(worktree_path)
+        if (
+            current_snapshot is None
+            or current_snapshot != expected_snapshot
+            or current_snapshot.get("worktree") != canonical_worktree
+            or current_snapshot.get("candidate_sha") != persisted_candidate.get("candidate_sha")
+            or current_snapshot.get("branch") != persisted_candidate.get("branch")
+            or current_snapshot.get("dirty") is not True
+        ):
+            return True, None
+        attempt_process_events = [
+            event for event in events
+            if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+            and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+        ]
+        workflow_process = (
+            (attempt_process_events[-1].evidence_references or {}).get("process_identity")
+            if attempt_process_events
+            else None
+        )
+        prior_coordinator = prior_start.get("coordinator_process")
+        prior_recovery_count = int(prior_start.get("recovery_count", 0) or 0)
+        if not self._stage_recovery_is_safe(
+            prior_coordinator,
+            workflow_process,
+            process_identity(),
+            candidate_matches=True,
+            recovery_count=prior_recovery_count,
+            max_recoveries=3,
+        ):
+            return True, None
+
+        owner_id = f"stage:APPLY:{uuid4()}"
+        prior_claim_key = str(prior_start.get("claim_key") or "")
+        if not prior_claim_key.startswith(f"stage-invocation:{run.run_id}:APPLY:"):
+            return True, None
+        previous_claim = claims.get_by_key(prior_claim_key)
+        reclaim_previous = bool(previous_claim and previous_claim.is_active)
+        old_claim = claims.acquire_or_reacquire(
+            claim_key=prior_claim_key,
+            owner_instance_id=owner_id,
+            lease_seconds=120,
+            force=reclaim_previous,
+        )
+        if old_claim is None:
+            return True, None
+        old_context = RecoveryClaimContext(
+            claim_key=old_claim.claim_key,
+            owner_instance_id=old_claim.owner_instance_id,
+            fence_token=old_claim.fence_token,
+            lease_expires_at=old_claim.lease_expires_at,
+        )
+        try:
+            candidate = await self._stage_candidate_identity(run, worktree_path, "APPLY")
+            current_snapshot = worktree_snapshot_identity(worktree_path)
+            if current_snapshot != expected_snapshot:
+                claims.release_claim(old_context)
+                uow.commit()
+                return True, None
+            claim_key = f"stage-invocation:{run.run_id}:APPLY:{candidate['fingerprint']}"
+            new_claim = (
+                old_claim
+                if claim_key == old_context.claim_key
+                else claims.acquire_or_reacquire(
+                    claim_key=claim_key,
+                    owner_instance_id=owner_id,
+                    lease_seconds=120,
+                )
+            )
+            if new_claim is None:
+                claims.release_claim(old_context)
+                uow.commit()
+                return True, None
+            claim_context = RecoveryClaimContext(
+                claim_key=new_claim.claim_key,
+                owner_instance_id=new_claim.owner_instance_id,
+                fence_token=new_claim.fence_token,
+                lease_expires_at=new_claim.lease_expires_at,
+            )
+            if new_claim != old_claim:
+                claims.release_claim(old_context)
+            if not claims.validate_cas(
+                claim_context.claim_key,
+                claim_context.owner_instance_id,
+                claim_context.fence_token,
+                for_update=True,
+            ):
+                claims.release_claim(claim_context)
+                uow.commit()
+                return True, None
+
+            recovery_count = prior_recovery_count + 1
+            invocation = StageInvocation(
+                attempt_id=str(uuid4()),
+                claim=claim_context,
+                claim_key=claim_key,
+                candidate=candidate,
+                recovery_count=recovery_count,
+                started_monotonic=asyncio.get_running_loop().time(),
+                recovered_from_attempt_id=str(prior_attempt_id),
+            )
+            self._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_ABANDONED",
+                {
+                    "attempt_id": prior_attempt_id,
+                    "claim_key": prior_claim_key,
+                    "fence_token": old_context.fence_token,
+                    "candidate": persisted_candidate,
+                    "status": "ABANDONED",
+                    "finished_at": utc_now().isoformat(),
+                    "reason": "Operator authorized same-Run resumption; partial worktree preserved.",
+                    "recovery_proof": "processes_gone",
+                    "worktree_reset": False,
+                    "partial_worktree_fingerprint": current_snapshot.get("fingerprint"),
+                    "operator_action_id": operator_action_id,
+                    "recovery_count": recovery_count,
+                },
+                commit=False,
+            )
+            self._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {
+                    "attempt_id": invocation.attempt_id,
+                    "claim_key": claim_key,
+                    "fence_token": claim_context.fence_token,
+                    "candidate": candidate,
+                    "started_at": utc_now().isoformat(),
+                    **(execution_identity or {}),
+                    "coordinator_process": process_identity(),
+                    "recovery_proof": "AWAITING_WORKFLOW_PROCESS_IDENTITY",
+                    "recovery_count": recovery_count,
+                    "operator_action_id": operator_action_id,
+                    "recovered_from_attempt_id": str(prior_attempt_id),
+                    "recovery_reason": "authorized_partial_implementation_resume",
+                },
+                commit=False,
+            )
+            self._save_stage_invocation_event(
+                uow,
+                run,
+                "WATCHDOG_PARTIAL_WORKTREE_PRESERVED",
+                {
+                    "attempt_id": invocation.attempt_id,
+                    "recovered_from_attempt_id": str(prior_attempt_id),
+                    "operator_action_id": operator_action_id,
+                    "candidate_sha": candidate.get("candidate_sha"),
+                    "worktree_fingerprint": current_snapshot.get("fingerprint"),
+                    "preserved": True,
+                },
+                commit=False,
+            )
+            run_details = dict(run.stop_details or {})
+            recovery = dict(run_details.get("partial_implementation_recovery") or {})
+            recovery.update(
+                {
+                    "status": "RESUMED",
+                    "operator_action_id": operator_action_id,
+                    "resumed_attempt_id": invocation.attempt_id,
+                    "recovery_count": recovery_count,
+                }
+            )
+            run_details["partial_implementation_recovery"] = recovery
+            run.stop_details = run_details
+            uow.orchestration_runs.save(run)
+            uow.commit()
+            return True, invocation
+        except Exception:
+            try:
+                claims.release_claim(old_context)
+                uow.commit()
+            except Exception:
+                if callable(getattr(uow, "rollback", None)):
+                    uow.rollback()
+            logger.exception("Authorized partial IMPLEMENTING recovery failed closed.")
+            return True, None
+
     async def _begin_stage_invocation(
         self,
         uow: Any,
@@ -1802,6 +2075,7 @@ class NativeOrchestrationCoordinator:
         allow_doc_sync_replay: bool = False,
         preclaimed_recovery: RecoveryClaimContext | None = None,
         execution_role: str | None = None,
+        partial_recovery_gate: dict[str, Any] | None = None,
     ) -> StageInvocation | None:
         execution_identity = self._stage_execution_identity(uow, run, execution_role)
         claims = getattr(uow, "claims", None)
@@ -1815,6 +2089,18 @@ class NativeOrchestrationCoordinator:
         )
         if recovery_handled:
             return recovered_invocation
+        if partial_recovery_gate is not None:
+            recovery_handled, recovered_invocation = await self._recover_authorized_partial_implementation(
+                uow,
+                run,
+                worktree_path,
+                stage,
+                partial_recovery_gate,
+                operator_action_id=operator_action_id,
+                execution_identity=execution_identity,
+            )
+            if recovery_handled:
+                return recovered_invocation
         recovery_handled, recovered_invocation = await self._recover_dirty_apply_invocation(
             uow, run, worktree_path, stage, allow_human_resume=allow_human_resume,
             execution_identity=execution_identity,
@@ -3454,6 +3740,36 @@ class NativeOrchestrationCoordinator:
         if (
             gate_pending
             and isinstance(pending_gate, dict)
+            and pending_gate.get("gate") == PARTIAL_IMPLEMENTING_RECOVERY_GATE
+            and isinstance(operator_clarification, str)
+            and operator_clarification.strip() == HOLD_PARTIAL_IMPLEMENTATION
+        ):
+            action_repo = getattr(uow, "operator_actions", None)
+            hold_action = (
+                action_repo.get_by_request_id(operator_action_id)
+                if action_repo is not None and operator_action_id
+                else None
+            )
+            if hold_action is not None and hold_action.status == OperatorActionStatus.ACCEPTED:
+                hold_action.status = OperatorActionStatus.COMPLETED
+                hold_action.summary = "Operator kept the orphaned implementation stopped and preserved its worktree."
+                hold_action.result_payload_json = {
+                    "run_id": active_run.run_id,
+                    "gate_id": pending_gate.get("gate_id"),
+                    "status": "PRESERVED_AND_STOPPED",
+                }
+                action_repo.save(hold_action)
+                uow.commit()
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
+                run_id=active_run.run_id,
+                current_stage=active_run.current_stage,
+                message=str(pending_gate.get("question") or "El Run sigue detenido; se conserva el worktree."),
+                human_payload=self._safe_human_payload(pending_gate),
+            )
+        if (
+            gate_pending
+            and isinstance(pending_gate, dict)
             and pending_gate.get("gate") == "watchdog_escalation"
             and isinstance(operator_clarification, str)
             and operator_clarification.strip() == "__WATCHDOG_HOLD_AND_PRESERVE__"
@@ -4984,6 +5300,14 @@ class NativeOrchestrationCoordinator:
                         operator_action_id if accepted_apply_gate_response else None
                     ),
                     execution_role="execution",
+                    partial_recovery_gate=(
+                        resolved_gate_payload
+                        if isinstance(resolved_gate_payload, dict)
+                        and resolved_gate_payload.get("gate")
+                        == PARTIAL_IMPLEMENTING_RECOVERY_GATE
+                        and accepted_response == RESUME_PARTIAL_IMPLEMENTATION
+                        else None
+                    ),
                 )
                 if invocation is None:
                     gate = self._escalate_observed_watchdog_stall(

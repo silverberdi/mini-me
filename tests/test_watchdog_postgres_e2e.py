@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from minime.api.app import WatchdogDiagnosisRequest, request_run_watchdog_diagno
 from minime.domain.enums import OperatorActionStatus, OperatorActionType, OrchestrationStage, WorktreeCreationState
 from minime.domain.models import (
     Job,
+    OperatorActionRecord,
     OrchestrationRun,
     OrchestrationStageEvent,
     OrchestrationWorktreeOwnership,
@@ -193,30 +195,69 @@ def test_watchdog_migration_and_postgres_persistence_are_idempotent():
         engine.dispose()
 
 
-def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch):
+def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch, tmp_path):
     """The on-demand path writes the real action before scheduler reconciliation."""
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     project_id = f"watchdog-ondemand-{uuid4().hex}"
     run_id = f"watchdog-ondemand-run-{uuid4().hex}"
+    job_id = f"watchdog-ondemand-job-{uuid4().hex}"
+    worktree = tmp_path / "clean-managed-worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "watchdog-test"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.email", "watchdog-test@example.com"], cwd=worktree, check=True)
+    (worktree / "source.py").write_text("value = 'clean'\n")
+    subprocess.run(["git", "add", "source.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "clean candidate"], cwd=worktree, check=True, capture_output=True)
+    candidate_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+    ).strip()
     session = session_factory()
     settings_before = None
     try:
         uow = PostgresPersistenceUnitOfWork(session)
         settings_before = uow.watchdog.get_settings()
         uow.projects.save(Project(project_id=project_id, display_name="Watchdog on-demand", repository="test/watchdog-ondemand"))
+        uow.jobs.save(Job(
+            job_id=job_id,
+            project_id=project_id,
+            change_name="watchdog-ondemand-change",
+            implementer_role="codex",
+        ))
         run = OrchestrationRun(
             run_id=run_id, project_id=project_id, change_name="watchdog-ondemand-change",
-            base_sha="base", current_candidate_sha="candidate", current_generation=4,
-            current_stage=OrchestrationStage.IMPLEMENTING, active_job_id=None, is_active=True,
+            base_sha=candidate_sha, current_candidate_sha=candidate_sha, current_generation=4,
+            current_stage=OrchestrationStage.IMPLEMENTING, active_job_id=job_id, is_active=True,
             updated_at=datetime.now(UTC) - timedelta(minutes=10),
         )
         uow.orchestration_runs.save(run)
+        uow.orchestration_worktree_ownerships.save(OrchestrationWorktreeOwnership(
+            project_id=project_id,
+            job_id=job_id,
+            run_id=run_id,
+            change_name=run.change_name,
+            canonical_worktree_path=str(worktree.resolve()),
+            source_repository_identity="github.com/test/watchdog-ondemand",
+            source_base_sha=candidate_sha,
+            branch="main",
+            creation_state=WorktreeCreationState.CREATED,
+        ))
         started_at = run.updated_at
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
             to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_STARTED",
-            created_at=started_at, evidence_references={"attempt_id": "ondemand-attempt", "candidate": {"stage": "IMPLEMENTING"}},
+            created_at=started_at, evidence_references={
+                "attempt_id": "ondemand-attempt",
+                "candidate": {
+                    "run_id": run_id,
+                    "stage": "APPLY",
+                    "worktree": str(worktree.resolve()),
+                    "branch": "main",
+                    "generation": 4,
+                    "candidate_sha": candidate_sha,
+                },
+            },
         ))
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
@@ -241,11 +282,13 @@ def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch):
         assert action.status == OperatorActionStatus.ACCEPTED
         assert action.actor_identity == "system:watchdog_ondemand"
         assert action.run_id == run_id
-        assert action.parameters_json["candidate_sha"] == "candidate"
+        assert action.parameters_json["candidate_sha"] == candidate_sha
     finally:
         session.rollback()
         session.execute(text("DELETE FROM operator_action_records WHERE project_id = :project_id"), {"project_id": project_id})
+        session.execute(text("DELETE FROM orchestration_worktree_ownerships WHERE run_id = :run_id"), {"run_id": run_id})
         session.execute(text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM jobs WHERE id = :job_id"), {"job_id": job_id})
         session.execute(text("DELETE FROM projects WHERE id = :project_id"), {"project_id": project_id})
         if settings_before is not None:
             session.execute(text("DELETE FROM watchdog_settings WHERE settings_id = 'global'"))
@@ -260,6 +303,215 @@ def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch):
                 "threshold": settings_before["inactivity_threshold_minutes"],
                 "mode": settings_before["mode"],
             })
+        session.commit()
+        session.close()
+        engine.dispose()
+
+
+def test_orphaned_implementing_partial_worktree_gate_is_durable(monkeypatch, tmp_path):
+    """PostgreSQL proves the actionable gate and same-Run resume preserve partial files."""
+    from minime.services.watchdog_service import (
+        PARTIAL_IMPLEMENTING_RECOVERY_GATE,
+        RESUME_PARTIAL_IMPLEMENTATION,
+    )
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = f"watchdog-partial-{uuid4().hex}"
+    run_id = f"watchdog-partial-run-{uuid4().hex}"
+    job_id = f"watchdog-partial-job-{uuid4().hex}"
+    worktree = tmp_path / "managed-worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "watchdog-test"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.email", "watchdog-test@example.com"], cwd=worktree, check=True)
+    source = worktree / "module.py"
+    source.write_text("value = 'base'\n")
+    subprocess.run(["git", "add", "module.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=worktree, check=True, capture_output=True)
+    candidate_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
+    source.write_text("value = 'partial'\n")
+    partial_content = source.read_text()
+
+    session = session_factory()
+    try:
+        database_name = session.execute(text("select current_database()")).scalar_one()
+        assert database_name.lower().endswith("_test"), "Refusing to execute outside a test database"
+        uow = PostgresPersistenceUnitOfWork(session)
+        uow.projects.save(Project(
+            project_id=project_id,
+            display_name="Watchdog partial implementation E2E",
+            repository="test/watchdog-partial",
+        ))
+        uow.jobs.save(Job(
+            job_id=job_id,
+            project_id=project_id,
+            change_name="issue-674",
+            implementer_role="codex",
+        ))
+        now = datetime.now(UTC) - timedelta(minutes=10)
+        run = OrchestrationRun(
+            run_id=run_id,
+            project_id=project_id,
+            change_name="issue-674",
+            base_sha=candidate_sha,
+            current_stage=OrchestrationStage.IMPLEMENTING,
+            current_generation=1,
+            active_job_id=job_id,
+            is_active=True,
+            updated_at=now,
+        )
+        uow.orchestration_runs.save(run)
+        uow.orchestration_worktree_ownerships.save(OrchestrationWorktreeOwnership(
+            project_id=project_id,
+            job_id=job_id,
+            run_id=run_id,
+            change_name="issue-674",
+            canonical_worktree_path=str(worktree.resolve()),
+            source_repository_identity="github.com/test/watchdog-partial",
+            source_base_sha=candidate_sha,
+            branch="main",
+            creation_state=WorktreeCreationState.CREATED,
+        ))
+        attempt_id = f"partial-attempt-{uuid4().hex}"
+        claim_key = f"stage-invocation:{run_id}:APPLY:entry-identity"
+        prior_claim = uow.claims.acquire_or_reacquire(
+            claim_key, "dead-partial-implementer", lease_seconds=120
+        )
+        assert prior_claim is not None
+        candidate = {
+            "run_id": run_id,
+            "stage": "APPLY",
+            "worktree": str(worktree.resolve()),
+            "branch": "main",
+            "generation": 1,
+            "candidate_sha": candidate_sha,
+            "candidate_fingerprint": "entry-fingerprint",
+            "fingerprint": "entry-identity",
+        }
+        uow.orchestration_stage_events.save(OrchestrationStageEvent(
+            run_id=run_id,
+            from_stage=OrchestrationStage.IMPLEMENTING,
+            to_stage=OrchestrationStage.IMPLEMENTING,
+            event_type="STAGE_INVOCATION_STARTED",
+            created_at=now,
+            evidence_references={
+                "attempt_id": attempt_id,
+                "claim_key": claim_key,
+                "fence_token": prior_claim.fence_token,
+                "candidate": candidate,
+                "coordinator_process": {"status": "AVAILABLE", "host": socket.gethostname(), "boot_id": "dead-boot", "pid": 100, "start_marker": "one"},
+                "recovery_count": 0,
+            },
+        ))
+        uow.orchestration_stage_events.save(OrchestrationStageEvent(
+            run_id=run_id,
+            from_stage=OrchestrationStage.IMPLEMENTING,
+            to_stage=OrchestrationStage.IMPLEMENTING,
+            event_type="STAGE_INVOCATION_PROCESS_STARTED",
+            created_at=now,
+            evidence_references={
+                "attempt_id": attempt_id,
+                "process_identity": {"status": "AVAILABLE", "host": socket.gethostname(), "boot_id": "dead-boot", "pid": 101, "pgid": 101, "start_marker": "two"},
+            },
+        ))
+        uow.watchdog.save_settings({
+            "provider_id": None,
+            "harness_id": None,
+            "canonical_model_id": None,
+            "inactivity_threshold_minutes": 15,
+            "mode": "diagnostic_only",
+        })
+        uow.commit()
+        monkeypatch.setattr("minime.services.watchdog_service.process_identity_state", lambda _identity: "GONE")
+
+        response = asyncio.run(request_run_watchdog_diagnosis(
+            project_id, run_id, WatchdogDiagnosisRequest(force=True), object(), uow
+        ))
+
+        persisted_run = uow.orchestration_runs.get_by_id(run_id)
+        gate = persisted_run.stop_details["human_payload"]
+        events = uow.orchestration_stage_events.list_by_run(run_id)
+        gate_event = next(event for event in events if event.event_type == "WATCHDOG_PARTIAL_IMPLEMENTING_GATE_REQUIRED")
+        assert response["result"] == "human_intervention_required"
+        assert response["diagnosis"]["status"] == "HUMAN_REQUIRED"
+        assert gate["gate"] == PARTIAL_IMPLEMENTING_RECOVERY_GATE
+        assert len(gate["options"]) == 2
+        assert gate_event.evidence_references["attempt_id"] == attempt_id
+        assert source.read_text() == partial_content
+        assert persisted_run.current_stage == OrchestrationStage.IMPLEMENTING
+
+        action_id = f"partial-resume-action-{uuid4().hex}"
+        uow.operator_actions.save(OperatorActionRecord(
+            action_request_id=action_id,
+            project_id=project_id,
+            change_name="issue-674",
+            run_id=run_id,
+            action_type=OperatorActionType.RESOLVE_GATE,
+            actor_identity="operator@example.test",
+            source_interface="postgres-e2e",
+            precondition_stage=OrchestrationStage.IMPLEMENTING.value,
+            status=OperatorActionStatus.ACCEPTED,
+            summary="Authorize preserving partial implementation",
+            parameters_json={"accepted_response": RESUME_PARTIAL_IMPLEMENTATION},
+            result_payload_json={"status": "ACCEPTED"},
+        ))
+        persisted_run.stop_details["last_gate_resumption_claim"] = {
+            "operator_action_id": action_id,
+            "gate_id": gate["gate_id"],
+            "stage": OrchestrationStage.IMPLEMENTING.value,
+        }
+        uow.orchestration_runs.save(persisted_run)
+        uow.commit()
+
+        coordinator = NativeOrchestrationCoordinator(
+            uow_factory=lambda: uow,
+            github_adapter=None,
+            worktree_manager=SimpleNamespace(),
+            agent_runner=SimpleNamespace(),
+            watchdog_mechanical_remediation=False,
+        )
+        handled, invocation = asyncio.run(coordinator._recover_authorized_partial_implementation(
+            uow,
+            persisted_run,
+            worktree,
+            "APPLY",
+            gate,
+            operator_action_id=action_id,
+            execution_identity={},
+        ))
+
+        resumed_run = uow.orchestration_runs.get_by_id(run_id)
+        resumed_events = uow.orchestration_stage_events.list_by_run(run_id)
+        abandoned = next(
+            event for event in resumed_events if event.event_type == "STAGE_INVOCATION_ABANDONED"
+        )
+        resumed = next(
+            event for event in resumed_events
+            if event.event_type == "STAGE_INVOCATION_STARTED"
+            and (event.evidence_references or {}).get("recovered_from_attempt_id") == attempt_id
+        )
+        assert handled is True
+        assert invocation is not None
+        assert invocation.recovered_from_attempt_id == attempt_id
+        assert invocation.recovery_count == 1
+        assert abandoned.evidence_references["worktree_reset"] is False
+        assert abandoned.evidence_references["operator_action_id"] == action_id
+        assert resumed.evidence_references["attempt_id"] == invocation.attempt_id
+        assert "WATCHDOG_PARTIAL_WORKTREE_PRESERVED" in [event.event_type for event in resumed_events]
+        assert resumed_run.stop_details["partial_implementation_recovery"]["status"] == "RESUMED"
+        assert resumed_run.current_stage == OrchestrationStage.IMPLEMENTING
+        assert source.read_text() == partial_content
+    finally:
+        session.rollback()
+        session.execute(text("DELETE FROM watchdog_diagnoses WHERE run_id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM orchestration_stage_events WHERE run_id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM orchestration_worktree_ownerships WHERE run_id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM recovery_claims WHERE claim_key LIKE :claim_prefix"), {"claim_prefix": f"stage-invocation:{run_id}:APPLY:%"})
+        session.execute(text("DELETE FROM operator_action_records WHERE project_id = :project_id"), {"project_id": project_id})
+        session.execute(text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM jobs WHERE id = :job_id"), {"job_id": job_id})
+        session.execute(text("DELETE FROM projects WHERE id = :project_id"), {"project_id": project_id})
         session.commit()
         session.close()
         engine.dispose()

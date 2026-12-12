@@ -933,6 +933,23 @@ def scheduler_run_cmd(
                             )
                             if gate_observation is not None:
                                 observation = gate_observation
+                            partial_gate_opened = False
+                            if observation is not None:
+                                worktree_for_partial_recovery = _resolve_watchdog_worktree_path(
+                                    uow, active_run
+                                )
+                                partial_gate_opened = (
+                                    watchdog_service.prepare_partial_implementation_gate(
+                                        uow,
+                                        active_run,
+                                        observation,
+                                        worktree_path=worktree_for_partial_recovery,
+                                    )
+                                    is not None
+                                )
+                                if partial_gate_opened:
+                                    watchdog_repo.save_diagnosis(observation)
+                                    uow.commit()
                             watchdog_observation = observation
                             if observation and observation.get("trigger") == "proposal_feasibility_human_gate":
                                 worktree_for_wd = _resolve_watchdog_worktree_path(uow, active_run)
@@ -1003,7 +1020,7 @@ def scheduler_run_cmd(
                                     active_run.stop_details = details
                                     uow.orchestration_runs.save(active_run)
                                     uow.commit()
-                            elif observation and not watchdog_service.has_persisted_event(
+                            elif observation and not partial_gate_opened and not watchdog_service.has_persisted_event(
                                 watchdog_repo, observation
                             ):
                                 worktree_for_wd = _resolve_watchdog_worktree_path(uow, active_run)
@@ -1049,6 +1066,8 @@ def scheduler_run_cmd(
                                 uow.commit()
 
                             if (
+                                not partial_gate_opened
+                                and
                                 observation
                                 and watchdog_settings
                                 and watchdog_settings.get("mode") == "mechanical_remediation"

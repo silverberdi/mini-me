@@ -20,12 +20,14 @@ from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_reposito
 
 from minime.domain.enums import OrchestrationStage, WorktreeCreationState
 from minime.domain.models import (
+    OperatorActionRecord,
     OrchestrationRun,
     OrchestrationStageEvent,
     OrchestrationWorktreeOwnership,
     Project,
     utc_now,
 )
+from minime.domain.enums import OperatorActionStatus, OperatorActionType
 from minime.services import orchestration_coordinator as coordinator_module
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.worktree_manager import WorktreeManager
@@ -243,6 +245,222 @@ async def test_watchdog_dirty_worktree_autonomous_recovery_in_memory(tmp_path: P
     # Verify diagnosis was marked RESOLVED
     assert len(diagnoses_saved) >= 1
     assert diagnoses_saved[-1]["status"] == "RESOLVED"
+
+
+@pytest.mark.parametrize("scenario", ["success", "changed_worktree", "exhausted_recovery"])
+@pytest.mark.asyncio
+async def test_authorized_partial_implementing_resume_preserves_worktree(
+    tmp_path: Path, monkeypatch, scenario: str
+):
+    from minime.services.watchdog_service import (
+        RESUME_PARTIAL_IMPLEMENTATION,
+        WatchdogObservationService,
+    )
+
+    change_name = "issue-674-partial-resume"
+    _repo, worktree, candidate_sha = _setup_git_environment(tmp_path, change_name)
+    uow = InMemoryPersistenceUnitOfWork()
+    run_id = str(uuid4())
+    project_id = str(uuid4())
+    run = OrchestrationRun(
+        run_id=run_id,
+        project_id=project_id,
+        change_name=change_name,
+        base_sha=candidate_sha,
+        current_stage=OrchestrationStage.IMPLEMENTING,
+        current_generation=1,
+    )
+    uow.orchestration_runs.save(run)
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=SimpleNamespace(),
+        agent_runner=SimpleNamespace(),
+        watchdog_mechanical_remediation=False,
+    )
+    entry_candidate = await coordinator._stage_candidate_identity(run, worktree, "APPLY")
+    claim_key = f"stage-invocation:{run_id}:APPLY:{entry_candidate['fingerprint']}"
+    prior_claim = uow.claims.acquire_or_reacquire(
+        claim_key, "dead-implementer", lease_seconds=120
+    )
+    assert prior_claim is not None
+    prior_attempt_id = str(uuid4())
+    dead_coordinator = {
+        "status": "AVAILABLE", "host": socket.gethostname(), "boot_id": "old-boot",
+        "pid": 90001, "start_marker": "coordinator-dead",
+    }
+    dead_workflow = {
+        "status": "AVAILABLE", "host": socket.gethostname(), "boot_id": "old-boot",
+        "pid": 90002, "pgid": 90002, "start_marker": "workflow-dead",
+    }
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": prior_attempt_id,
+            "claim_key": claim_key,
+            "fence_token": prior_claim.fence_token,
+            "candidate": entry_candidate,
+            "coordinator_process": dead_coordinator,
+            "recovery_count": 3 if scenario == "exhausted_recovery" else 0,
+        },
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_PROCESS_STARTED",
+        evidence_references={"attempt_id": prior_attempt_id, "process_identity": dead_workflow},
+    ))
+    (worktree / "tracked.py").write_text("print('partial implementation')\n")
+    (worktree / "partial-untracked.py").write_text("print('keep me')\n")
+    tracked_before = (worktree / "tracked.py").read_text()
+    untracked_before = (worktree / "partial-untracked.py").read_text()
+
+    monkeypatch.setattr(
+        coordinator_module,
+        "process_identity",
+        lambda: {
+            "status": "AVAILABLE", "host": socket.gethostname(), "boot_id": "current-boot",
+            "pid": os.getpid(), "pgid": os.getpgrp(), "start_marker": "current",
+        },
+    )
+    monkeypatch.setattr(coordinator_module, "process_identity_state", lambda _identity: "GONE")
+    monkeypatch.setattr(coordinator_module, "process_group_state", lambda _pgid: "GONE")
+
+    observation = {
+        "run_id": run_id,
+        "stage": "IMPLEMENTING",
+        "status": "OBSERVED",
+        "root_cause": "orphaned_stage_process",
+        "attempt_id": prior_attempt_id,
+        "event_identity": "issue-674-event",
+        "evidence": {"process_absence_proven": True, "attempt_id": prior_attempt_id},
+    }
+    gate = WatchdogObservationService().prepare_partial_implementation_gate(
+        uow, run, observation, worktree_path=worktree
+    )
+    assert gate is not None
+    action_id = str(uuid4())
+    action = OperatorActionRecord(
+        action_request_id=action_id,
+        project_id=project_id,
+        change_name=change_name,
+        run_id=run_id,
+        action_type=OperatorActionType.RESOLVE_GATE,
+        actor_identity="operator@example.com",
+        source_interface="test",
+        precondition_stage=OrchestrationStage.IMPLEMENTING.value,
+        status=OperatorActionStatus.ACCEPTED,
+        summary="Authorize preserving partial work",
+        parameters_json={"accepted_response": RESUME_PARTIAL_IMPLEMENTATION},
+        result_payload_json={"status": "ACCEPTED"},
+    )
+    uow.operator_actions.save(action)
+    run.stop_details["last_gate_resumption_claim"] = {
+        "operator_action_id": action_id,
+        "gate_id": gate["gate_id"],
+        "stage": OrchestrationStage.IMPLEMENTING.value,
+    }
+    uow.orchestration_runs.save(run)
+    uow.commit()
+
+    if scenario == "changed_worktree":
+        (worktree / "tracked.py").write_text(tracked_before + "# changed after gate\n")
+
+    if scenario == "success":
+        stale_gate = {**gate, "gate_id": f"stale-{gate['gate_id']}"}
+        stale_handled, stale_invocation = await coordinator._recover_authorized_partial_implementation(
+            uow,
+            run,
+            worktree,
+            "APPLY",
+            stale_gate,
+            operator_action_id=action_id,
+            execution_identity={},
+        )
+        assert stale_handled is True
+        assert stale_invocation is None
+
+    handled, invocation = await coordinator._recover_authorized_partial_implementation(
+        uow,
+        run,
+        worktree,
+        "APPLY",
+        gate,
+        operator_action_id=action_id,
+        execution_identity={},
+    )
+
+    assert handled is True
+    if scenario != "success":
+        assert invocation is None
+        assert (worktree / "partial-untracked.py").read_text() == untracked_before
+        events = uow.orchestration_stage_events.list_by_run(run_id)
+        assert not any(
+            event.event_type == "WATCHDOG_PARTIAL_WORKTREE_PRESERVED"
+            for event in events
+        )
+        if scenario == "changed_worktree":
+            assert (worktree / "tracked.py").read_text().endswith("# changed after gate\n")
+        return
+    assert invocation is not None
+    assert invocation.recovered_from_attempt_id == prior_attempt_id
+    assert invocation.recovery_count == 1
+    assert (worktree / "tracked.py").read_text() == tracked_before
+    assert (worktree / "partial-untracked.py").read_text() == untracked_before
+    events = uow.orchestration_stage_events.list_by_run(run_id)
+    abandoned = next(event for event in events if event.event_type == "STAGE_INVOCATION_ABANDONED")
+    assert abandoned.evidence_references["worktree_reset"] is False
+    assert abandoned.evidence_references["operator_action_id"] == action_id
+    assert "WATCHDOG_PARTIAL_WORKTREE_PRESERVED" in [event.event_type for event in events]
+
+    replay_handled, replay_invocation = await coordinator._recover_authorized_partial_implementation(
+        uow,
+        run,
+        worktree,
+        "APPLY",
+        gate,
+        operator_action_id=action_id,
+        execution_identity={},
+    )
+    assert replay_handled is True
+    assert replay_invocation is None
+
+
+@pytest.mark.asyncio
+async def test_partial_implementation_resume_rejects_stale_gate_run(tmp_path: Path):
+    run = OrchestrationRun(
+        run_id="current-run", project_id="project", change_name="issue-674",
+        base_sha="a" * 40, current_stage=OrchestrationStage.IMPLEMENTING,
+        current_generation=1,
+    )
+    uow = InMemoryPersistenceUnitOfWork()
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=SimpleNamespace(),
+        agent_runner=SimpleNamespace(),
+        watchdog_mechanical_remediation=False,
+    )
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    handled, invocation = await coordinator._recover_authorized_partial_implementation(
+        uow,
+        run,
+        worktree,
+        "APPLY",
+        {"gate": "orphaned_implementing_partial_recovery", "run_id": "stale-run"},
+        operator_action_id="stale-action",
+        execution_identity={},
+    )
+
+    assert handled is True
+    assert invocation is None
+    assert uow.orchestration_stage_events.list_by_run(run.run_id) == []
 
 
 @pytest.mark.skipif(
