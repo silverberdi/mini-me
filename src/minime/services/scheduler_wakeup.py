@@ -168,6 +168,10 @@ class SchedulerWakeupBridge:
         self._event.clear()
         return triggered
 
+    def wake(self) -> None:
+        """Interrupt a pending poll wait for shutdown or another local signal."""
+        self._event.set()
+
     def stop(self) -> None:
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._loop.stop)
