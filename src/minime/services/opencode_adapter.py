@@ -143,26 +143,6 @@ def _native_workflow(worktree: Path, operation: str) -> tuple[str, str] | None:
     return None
 
 
-_FORBIDDEN_EXTERNAL_ACTION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
-    re.compile(rf"\b{phrase}\b")
-    for phrase in (
-        r"deploy\s+production",
-        r"production\s+deploy",
-        r"restart\s+scheduler",
-        r"close\s+remote\s+request",
-        r"close\s+the\s+ticket",
-        r"close\s+ticket",
-        r"merge\s+pull\s+request",
-        r"merge\s+pr",
-    )
-)
-
-
-def _forbidden_external_action(prompt: str) -> bool:
-    normalized = prompt.lower()
-    return any(pattern.search(normalized) for pattern in _FORBIDDEN_EXTERNAL_ACTION_PATTERNS)
-
-
 def _review_permission_config(version_output: str) -> str | None:
     """Build a deny-by-default review policy for the verified OpenCode V1 schema."""
     match = re.fullmatch(
@@ -564,8 +544,6 @@ class OpenCodeAdapter:
             not request.reviewer_identity or request.reviewer_identity == request.candidate_author
         ):
             return self._refuse(request, "REVIEWER_NOT_INDEPENDENT")
-        if _forbidden_external_action(request.prompt):
-            return self._refuse(request, "EXTERNAL_ACTION_NOT_AUTHORIZED")
 
         try:
             worktree = request.worktree_path.resolve(strict=True)

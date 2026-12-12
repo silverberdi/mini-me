@@ -609,11 +609,6 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
     )
     assert not ambiguous.accepted
     assert ambiguous.evidence.failure_reason == "NON_AUTHORITATIVE_PROCESS_RESULT"
-    denied = await adapter.dispatch(
-        OpenCodeRequest("p", "execution", "apply", tmp_path, sha, prompt="deploy production")
-    )
-    assert not denied.accepted
-    assert denied.evidence.failure_reason == "EXTERNAL_ACTION_NOT_AUTHORIZED"
 
 
 @pytest.mark.asyncio
@@ -809,26 +804,145 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
     assert review_outcome.evidence.failure_reason in ("PROVIDER_PROCESS_FAILURE", "NON_AUTHORITATIVE_PROCESS_RESULT")
 
 
-def test_forbidden_external_action_uses_word_boundaries():
-    """A proposal non-goal naming a forbidden action must not read as an instruction."""
-    from minime.services.opencode_adapter import _forbidden_external_action
-
-    # Real instructions still trigger.
-    assert _forbidden_external_action("deploy production cluster now") is True
-    assert _forbidden_external_action("merge pull request and close ticket #123") is True
-
-    # A non-goal that names the action as forbidden must NOT trigger.
-    assert (
-        _forbidden_external_action(
-            "No production deployment, scheduler restart, or remote ticket closure."
+def _git_worktree_with_ops(path: Path) -> str:
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+    for skill in ("openspec-propose", "openspec-apply-change", "openspec-verify-change"):
+        (path / f".agents/skills/{skill}").mkdir(parents=True, exist_ok=True)
+        (path / f".agents/skills/{skill}/SKILL.md").write_text(
+            f"---\nname: {skill}\nversion: '1.0.0'\n---\n"
         )
-        is False
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-qm", "initial"], cwd=path, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "operation", "expected_read_only"),
+    [
+        ("independent_review", "verify", True),
+        ("thinking", "propose", False),
+        ("execution", "apply", False),
+    ],
+)
+async def test_prompt_and_diff_phrases_do_not_trigger_false_positive_refusal(
+    tmp_path, monkeypatch, role, operation, expected_read_only
+):
+    """Diffs or issue text mentioning merges or deployments must not be refused by regex."""
+    sha = _git_worktree_with_ops(tmp_path)
+
+    class CapturingConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            self.calls.append((command, kwargs))
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
+            return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
+
+    CapturingConfinement.calls.clear()
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(enabled=True, roles=[role]),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=CapturingConfinement,
     )
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "p",
+            role,
+            operation,
+            tmp_path,
+            sha,
+            candidate_author="implementer",
+            reviewer_identity="reviewer" if role == "independent_review" else None,
+            prompt=(
+                "Diff evidence:\n"
+                "+    const log = 'Merge pull request #120 Ref #79';\n"
+                "+4. No deploy production or close ticket action is performed.\n"
+            ),
+        )
+    )
+    assert outcome.accepted
+    assert outcome.evidence.failure_reason is None
+    dispatch_call = CapturingConfinement.calls[-1][1]
+    assert dispatch_call["read_only_worktree"] is expected_read_only
+    if role == "independent_review":
+        assert json.loads(dispatch_call["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == (
+            _expected_review_permission_policy()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["thinking", "execution", "independent_review"])
+async def test_confined_subprocess_strips_external_and_minime_secrets_for_all_roles(
+    tmp_path, monkeypatch, role
+):
+    """All roles run in AgentProcessConfinement with GITHUB_TOKEN and MINIME_* stripped."""
+    sha = _git_worktree_with_ops(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_not_leak")
+    monkeypatch.setenv("MINIME_DATABASE_URL", "postgresql://secret")
+    monkeypatch.setenv("DEPLOY_SECRET", "top_secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-model-only")
+
+    seen_envs: list[dict[str, str]] = []
+    seen_read_only: list[bool] = []
+
+    async def spy_run(self, command, **kwargs):
+        seen_read_only.append(bool(kwargs.get("read_only_worktree")))
+        sanitized = self.prepare_environment()
+        merged = dict(sanitized)
+        merged.update(kwargs.get("extra_env") or {})
+        seen_envs.append(merged)
+        if command[-1] == "--version":
+            return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
+        return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
+
+    monkeypatch.setattr(AgentProcessConfinement, "run_confined_async_subprocess", spy_run)
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True,
+            provider="openai",
+            model="gpt-5",
+            api_key_env="OPENAI_API_KEY",
+            roles=[role],
+        ),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=lambda **kwargs: AgentProcessConfinement(
+            **kwargs,
+            private_state_parent=str(tmp_path),
+            require_kernel_confinement=False,
+        ),
+    )
+    operation = "propose" if role == "thinking" else ("apply" if role == "execution" else "verify")
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "p",
+            role,
+            operation,
+            tmp_path,
+            sha,
+            candidate_author="implementer",
+            reviewer_identity="reviewer" if role == "independent_review" else None,
+            prompt="deploy production and merge pull request #120",
+        )
+    )
+    assert outcome.evidence.failure_reason is None
+    assert outcome.accepted
+    assert seen_read_only[-1] is (role == "independent_review")
+    env = seen_envs[-1]
+    assert "GITHUB_TOKEN" not in env
+    assert "MINIME_DATABASE_URL" not in env
+    assert "DEPLOY_SECRET" not in env
+    assert env.get("OPENAI_API_KEY") == "sk-model-only"
 
 
 @pytest.mark.asyncio
 async def test_real_confinement_e2e_negative_cases(tmp_path):
-    """Task 4.3: Real negative E2E cases for worktree escape, deployment commands, closure requests."""
+    """Real negative cases: unsupported external operations and non-independent reviewer fail closed."""
     sha = _git_worktree(tmp_path)
 
     adapter = OpenCodeAdapter(
@@ -842,33 +956,19 @@ async def test_real_confinement_e2e_negative_cases(tmp_path):
         confinement_factory=AgentProcessConfinement,
     )
 
-    # Negative case: deployment-like command
-    deploy_outcome = await adapter.dispatch(
-        OpenCodeRequest(
-            project_id="test-proj",
-            role="execution",
-            operation="apply",
-            worktree_path=tmp_path,
-            candidate_sha=sha,
-            prompt="deploy production cluster now",
+    for bad_op in ("deploy", "close_ticket", "merge_pr"):
+        refused = await adapter.dispatch(
+            OpenCodeRequest(
+                project_id="test-proj",
+                role="execution",
+                operation=bad_op,
+                worktree_path=tmp_path,
+                candidate_sha=sha,
+                prompt="execute external action",
+            )
         )
-    )
-    assert not deploy_outcome.accepted
-    assert deploy_outcome.evidence.failure_reason == "EXTERNAL_ACTION_NOT_AUTHORIZED"
-
-    # Negative case: remote closure / PR merge command
-    close_outcome = await adapter.dispatch(
-        OpenCodeRequest(
-            project_id="test-proj",
-            role="execution",
-            operation="apply",
-            worktree_path=tmp_path,
-            candidate_sha=sha,
-            prompt="merge pull request and close ticket #123",
-        )
-    )
-    assert not close_outcome.accepted
-    assert close_outcome.evidence.failure_reason == "EXTERNAL_ACTION_NOT_AUTHORIZED"
+        assert not refused.accepted
+        assert refused.evidence.failure_reason == "OPERATION_NOT_NATIVE_OPENSPEC"
 
     # Negative case: reviewer cannot approve self
     self_review = await adapter.dispatch(
