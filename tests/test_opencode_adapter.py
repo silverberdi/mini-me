@@ -400,6 +400,9 @@ async def test_live_opencode_review_denies_external_directory_read(tmp_path, mon
         ["git", "rev-parse", "HEAD"], cwd=source_root, text=True
     ).strip()
     assert implementation_sha == checked_out_sha
+    assert subprocess.check_output(
+        ["git", "status", "--porcelain"], cwd=source_root, text=True
+    ) == ""
     model = os.environ.get("MINIME_OPENCODE_REVIEW_MODEL")
     assert model, "MINIME_OPENCODE_REVIEW_MODEL must name the approved DeepSeek Direct model"
     assert os.environ.get("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY must be provided by the runtime"
@@ -654,6 +657,13 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
             1,
             False,
             "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (
+            b"",
+            b"quota exhausted\nPermission denied for external_directory",
+            1,
+            False,
+            "PROVIDER_PROCESS_FAILURE",
         ),
         (
             b"",

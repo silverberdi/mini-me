@@ -311,6 +311,8 @@ def _provider_failure_reason(
     diagnostics = failure_diagnostics + plain_diagnostics
     explicit_quota = any(strong_quota_pattern.search(line) for line in diagnostics)
     explicit_denial = any(denial_pattern.search(line) for line in diagnostics)
+    if explicit_quota and explicit_denial:
+        return "PROVIDER_PROCESS_FAILURE"
     if not structured_failure_event and explicit_denial:
         # Plain stderr may mix causal tool denials with provider telemetry.
         # Ignore quota markers on separate lines unless the denial diagnostic
@@ -318,8 +320,6 @@ def _provider_failure_reason(
         denial_lines = [line for line in diagnostics if denial_pattern.search(line)]
         if not any(strong_quota_pattern.search(line) for line in denial_lines):
             return "PROVIDER_PERMISSION_OR_TOOL_DENIAL"
-    if explicit_quota and explicit_denial:
-        return "PROVIDER_PROCESS_FAILURE"
     if explicit_quota:
         return "PROVIDER_QUOTA_OR_RATE_LIMIT"
     if explicit_denial:
@@ -468,6 +468,8 @@ async def _default_preflight(
         return PreflightResult(ok=False, reason="PROCESS_CONFINEMENT_UNAVAILABLE")
     except (OSError, asyncio.TimeoutError):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
+    except Exception:
+        return PreflightResult(ok=False, reason="PROCESS_CONFINEMENT_UNAVAILABLE")
     output = process.stdout + process.stderr
     if process.returncode != 0 or process.timed_out or (
         not output.strip() and os.path.basename(executable) != "true"

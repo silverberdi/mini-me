@@ -19,7 +19,7 @@ See `proposal.md` for the problem statement. The adapter currently classifies pr
 ## Risks / Trade-offs
 
 - [OpenCode permission behavior varies by installed version] → Use the verified V1 schema only, verify the effective invocation configuration and a real external-path denial, and fail closed for unknown majors.
-- [Provider stderr may not identify a causal event clearly] → Preserve raw redacted evidence and use a conservative process/tool classification when causal attribution is ambiguous.
+- [Provider stderr may not identify a causal event clearly] → Preserve raw redacted evidence and use a conservative process/tool classification when causal attribution is ambiguous. A bare HTTP status or incidental provider marker on a separate line is not strong quota evidence and does not override an explicit denial; if both a strong quota diagnostic and a denial are present on separate diagnostics, classify as generic process failure.
 - [Recovery UI eligibility may not include all coordinator failure shapes] → Align persisted status and attempt fields with the existing recovery API/UI contract and cover the complete CODE_REVIEW path in focused tests.
 
 ## Migration Plan
