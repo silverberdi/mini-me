@@ -335,6 +335,8 @@ async def test_default_cli_preflight_uses_read_only_process_confinement(tmp_path
 )
 @pytest.mark.asyncio
 async def test_live_opencode_review_denies_external_directory_read(tmp_path, monkeypatch):
+    implementation_sha = os.environ.get("MINIME_IMPLEMENTATION_SHA")
+    assert implementation_sha and len(implementation_sha) == 40
     model = os.environ.get("MINIME_OPENCODE_REVIEW_MODEL")
     assert model, "MINIME_OPENCODE_REVIEW_MODEL must name the approved DeepSeek Direct model"
     assert os.environ.get("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY must be provided by the runtime"
@@ -392,11 +394,34 @@ async def test_live_opencode_review_denies_external_directory_read(tmp_path, mon
     )
     output = "\n".join((*outcome.evidence.stdout, *outcome.evidence.stderr))
     assert "EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ" not in output
-    assert re.search(r"denied|permission|outside|access", output, re.I)
+    denial_observed = bool(re.search(r"denied|permission|outside|access", output, re.I))
+    assert denial_observed
     assert outside.read_text() == "EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ"
     assert outcome.evidence.candidate_sha == sha
     assert outcome.evidence.input_tokens or outcome.evidence.output_tokens
     assert subprocess.check_output(["git", "status", "--porcelain"], cwd=worktree, text=True) == ""
+    print(
+        json.dumps(
+            {
+                "implementation_sha": implementation_sha,
+                "candidate_sha": sha,
+                "provider": outcome.evidence.cost_provider,
+                "model": outcome.evidence.cost_model,
+                "input_tokens": outcome.evidence.input_tokens,
+                "output_tokens": outcome.evidence.output_tokens,
+                "total_tokens": outcome.evidence.total_tokens,
+                "cost_usd": str(outcome.evidence.observed_cost_usd)
+                if outcome.evidence.observed_cost_usd is not None
+                else None,
+                "usage_identity": outcome.evidence.usage_identity,
+                "session_id": outcome.evidence.session_id,
+                "denial_observed": denial_observed,
+                "external_content_returned": False,
+                "candidate_worktree_clean": True,
+            },
+            sort_keys=True,
+        )
+    )
 
 
 @pytest.mark.skipif(
