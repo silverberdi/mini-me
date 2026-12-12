@@ -619,8 +619,6 @@ class WatchdogObservationService:
         )
         snapshot = worktree_snapshot_identity(worktree_path) if worktree_path else None
         dirty = bool(snapshot and snapshot.get("dirty"))
-        if snapshot is not None and not dirty:
-            return None
 
         canonical_path = None
         if worktree_path:
@@ -651,6 +649,8 @@ class WatchdogObservationService:
             )
         except (OSError, TypeError, ValueError):
             process_gone = False
+        if snapshot is not None and not dirty and candidate_matches and process_gone:
+            return None
         retry_limit = int(start_evidence.get("recovery_count", 0) or 0) < 3
         can_resume = bool(dirty and candidate_matches and process_gone and retry_limit)
         identity = {

@@ -908,12 +908,16 @@ def test_partial_implementing_orphan_with_ambiguous_identity_has_hold_only_gate(
     assert [option["response_text"] for option in gate["options"]] == [HOLD_PARTIAL_IMPLEMENTATION]
 
 
-def test_clean_implementing_orphan_uses_existing_recovery_without_partial_gate(tmp_path):
+@pytest.mark.parametrize("ambiguous_identity", [False, True])
+def test_clean_implementing_orphan_requires_proven_candidate_identity(
+    tmp_path, monkeypatch, ambiguous_identity
+):
     import subprocess
     from tests.conftest import InMemoryPersistenceUnitOfWork
     from minime.domain.enums import OrchestrationStage
     from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
     from minime.services.watchdog_service import WatchdogObservationService
+    import minime.services.watchdog_service as watchdog_module
 
     worktree = tmp_path / "clean-worktree"
     worktree.mkdir()
@@ -944,11 +948,26 @@ def test_clean_implementing_orphan_uses_existing_recovery_without_partial_gate(t
             "attempt_id": attempt_id,
             "candidate": {
                 "run_id": run.run_id, "stage": "APPLY",
-                "worktree": str(worktree.resolve()), "branch": "main",
+                "worktree": "/wrong/worktree" if ambiguous_identity else str(worktree.resolve()),
+                "branch": "main",
                 "generation": 1, "candidate_sha": candidate_sha,
             },
         },
     ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_PROCESS_STARTED",
+        evidence_references={
+            "attempt_id": attempt_id,
+            "process_identity": {
+                "status": "AVAILABLE", "host": "host", "boot_id": "boot",
+                "pid": 100, "start_marker": "orphaned",
+            },
+        },
+    ))
+    monkeypatch.setattr(watchdog_module, "process_identity_state", lambda _identity: "GONE")
     observation = {
         "run_id": run.run_id, "stage": "IMPLEMENTING", "status": "OBSERVED",
         "root_cause": "orphaned_stage_process", "attempt_id": attempt_id,
@@ -960,9 +979,16 @@ def test_clean_implementing_orphan_uses_existing_recovery_without_partial_gate(t
         uow, run, observation, worktree_path=worktree
     )
 
-    assert gate is None
-    assert run.human_gate is None
-    assert len(uow.orchestration_stage_events.list_by_run(run.run_id)) == event_count
+    if ambiguous_identity:
+        from minime.services.watchdog_service import HOLD_PARTIAL_IMPLEMENTATION
+
+        assert gate is not None
+        assert [item["response_text"] for item in gate["options"]] == [HOLD_PARTIAL_IMPLEMENTATION]
+        assert run.human_gate.value == "NEEDS_HUMAN"
+    else:
+        assert gate is None
+        assert run.human_gate is None
+        assert len(uow.orchestration_stage_events.list_by_run(run.run_id)) == event_count
     assert source.read_text() == "value = 'base'\n"
 
 

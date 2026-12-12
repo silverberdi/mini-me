@@ -195,30 +195,69 @@ def test_watchdog_migration_and_postgres_persistence_are_idempotent():
         engine.dispose()
 
 
-def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch):
+def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch, tmp_path):
     """The on-demand path writes the real action before scheduler reconciliation."""
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     project_id = f"watchdog-ondemand-{uuid4().hex}"
     run_id = f"watchdog-ondemand-run-{uuid4().hex}"
+    job_id = f"watchdog-ondemand-job-{uuid4().hex}"
+    worktree = tmp_path / "clean-managed-worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "watchdog-test"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.email", "watchdog-test@example.com"], cwd=worktree, check=True)
+    (worktree / "source.py").write_text("value = 'clean'\n")
+    subprocess.run(["git", "add", "source.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "clean candidate"], cwd=worktree, check=True, capture_output=True)
+    candidate_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+    ).strip()
     session = session_factory()
     settings_before = None
     try:
         uow = PostgresPersistenceUnitOfWork(session)
         settings_before = uow.watchdog.get_settings()
         uow.projects.save(Project(project_id=project_id, display_name="Watchdog on-demand", repository="test/watchdog-ondemand"))
+        uow.jobs.save(Job(
+            job_id=job_id,
+            project_id=project_id,
+            change_name="watchdog-ondemand-change",
+            implementer_role="codex",
+        ))
         run = OrchestrationRun(
             run_id=run_id, project_id=project_id, change_name="watchdog-ondemand-change",
-            base_sha="base", current_candidate_sha="candidate", current_generation=4,
-            current_stage=OrchestrationStage.IMPLEMENTING, active_job_id=None, is_active=True,
+            base_sha=candidate_sha, current_candidate_sha=candidate_sha, current_generation=4,
+            current_stage=OrchestrationStage.IMPLEMENTING, active_job_id=job_id, is_active=True,
             updated_at=datetime.now(UTC) - timedelta(minutes=10),
         )
         uow.orchestration_runs.save(run)
+        uow.orchestration_worktree_ownerships.save(OrchestrationWorktreeOwnership(
+            project_id=project_id,
+            job_id=job_id,
+            run_id=run_id,
+            change_name=run.change_name,
+            canonical_worktree_path=str(worktree.resolve()),
+            source_repository_identity="github.com/test/watchdog-ondemand",
+            source_base_sha=candidate_sha,
+            branch="main",
+            creation_state=WorktreeCreationState.CREATED,
+        ))
         started_at = run.updated_at
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
             to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_STARTED",
-            created_at=started_at, evidence_references={"attempt_id": "ondemand-attempt", "candidate": {"stage": "IMPLEMENTING"}},
+            created_at=started_at, evidence_references={
+                "attempt_id": "ondemand-attempt",
+                "candidate": {
+                    "run_id": run_id,
+                    "stage": "APPLY",
+                    "worktree": str(worktree.resolve()),
+                    "branch": "main",
+                    "generation": 4,
+                    "candidate_sha": candidate_sha,
+                },
+            },
         ))
         uow.orchestration_stage_events.save(OrchestrationStageEvent(
             run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
@@ -243,11 +282,13 @@ def test_forced_watchdog_retry_is_durable_and_candidate_bound(monkeypatch):
         assert action.status == OperatorActionStatus.ACCEPTED
         assert action.actor_identity == "system:watchdog_ondemand"
         assert action.run_id == run_id
-        assert action.parameters_json["candidate_sha"] == "candidate"
+        assert action.parameters_json["candidate_sha"] == candidate_sha
     finally:
         session.rollback()
         session.execute(text("DELETE FROM operator_action_records WHERE project_id = :project_id"), {"project_id": project_id})
+        session.execute(text("DELETE FROM orchestration_worktree_ownerships WHERE run_id = :run_id"), {"run_id": run_id})
         session.execute(text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": run_id})
+        session.execute(text("DELETE FROM jobs WHERE id = :job_id"), {"job_id": job_id})
         session.execute(text("DELETE FROM projects WHERE id = :project_id"), {"project_id": project_id})
         if settings_before is not None:
             session.execute(text("DELETE FROM watchdog_settings WHERE settings_id = 'global'"))
