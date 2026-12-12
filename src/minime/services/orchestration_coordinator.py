@@ -4175,11 +4175,6 @@ class NativeOrchestrationCoordinator:
                     current_stage=OrchestrationStage.PROPOSING,
                     message="Propose recovery authorization is required before dispatch.",
                 )
-            if auto_propose_retry:
-                details = dict(active_run.stop_details or {})
-                details["propose_auto_retries"] = 1
-                details.pop("recovery_hold", None)
-                self._persist_run_stop_details(active_run, details)
             existing_proposal = (
                 active_run.current_stage == OrchestrationStage.VALIDATING and complete_proposal
             ) or reused_orphan_proposal
@@ -4199,7 +4194,7 @@ class NativeOrchestrationCoordinator:
                         f"{active_run.run_id}:{change_name}:{issue_number}:{thinker_provider}".encode()
                     ).hexdigest(),
                     attempt_fields={"change_name": change_name},
-                    is_recovery=propose_recovery_needed and not pending_revision,
+                    is_recovery=propose_recovery_needed and not pending_revision and not auto_propose_retry,
                     recovery_authorization_id=propose_recovery_authorization_id,
                 )
                 if dispatch is None:
@@ -4209,6 +4204,11 @@ class NativeOrchestrationCoordinator:
                         current_stage=OrchestrationStage.PROPOSING,
                         message="Propose dispatch is already owned or its durable intent is ambiguous.",
                     )
+                if auto_propose_retry:
+                    details = dict(active_run.stop_details or {})
+                    details["propose_auto_retries"] = 1
+                    details.pop("recovery_hold", None)
+                    self._persist_run_stop_details(active_run, details)
                 proposal_project = (
                     uow.projects.get_by_id(project_id)
                     if project_id and hasattr(uow, "projects")
