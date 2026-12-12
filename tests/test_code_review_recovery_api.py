@@ -1,7 +1,7 @@
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
-
 from tests.conftest import setup_managed_repository_fixture
 
 from minime.api.app import app, get_current_operator, get_uow
@@ -9,7 +9,8 @@ from minime.domain.enums import OrchestrationStage
 from minime.domain.models import AuthorizedOperator, OrchestrationRun, Project
 
 
-def test_code_review_recovery_authorization_is_run_bound(in_memory_uow, tmp_path: Path):
+@pytest.mark.parametrize("review_status", ["invalid_response", "provider_error"])
+def test_code_review_recovery_authorization_is_run_bound(in_memory_uow, tmp_path: Path, review_status: str):
     repo_root = tmp_path / "repo"
     worktrees = tmp_path / "worktrees"
     repo_root.mkdir()
@@ -42,7 +43,7 @@ def test_code_review_recovery_authorization_is_run_bound(in_memory_uow, tmp_path
                 "issue_number": 208,
                 "code_review": {
                     "attempt_id": "attempt-review",
-                    "status": "invalid_response",
+                    "status": review_status,
                     "candidate_sha": "candidate",
                 },
             },
@@ -63,6 +64,12 @@ def test_code_review_recovery_authorization_is_run_bound(in_memory_uow, tmp_path
             "run_id": "run-review",
             "status": "ACCEPTED",
         }
+        if review_status == "provider_error":
+            stored = in_memory_uow.orchestration_runs.get_by_id("run-review")
+            review = stored.stop_details["code_review"]
+            assert review["status"] == "provider_error"
+            assert review["candidate_sha"] == stored.candidate_sha
+            assert review["attempt_id"] == "attempt-review"
 
         duplicate = client.post(
             "/api/v1/projects/proj-review/runs/run-review/code-review-recovery-authorizations",

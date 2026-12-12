@@ -1,24 +1,45 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import shutil
 import subprocess
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from minime.config import OpenCodeCapabilityConfig
-from minime.services.agent_confinement import AgentProcessConfinement, AgentProcessResult
+from minime.services.agent_confinement import (
+    AgentConfinementError,
+    AgentProcessConfinement,
+    AgentProcessResult,
+)
 from minime.services.cli_preflight import PreflightResult
 from minime.services.opencode_adapter import (
     OpenCodeAdapter,
     OpenCodeRequest,
+    _review_permission_config,
     extract_execution_usage,
 )
 
 TRUE_BIN = shutil.which("true") or "true"
+
+
+def _expected_review_permission_policy():
+    return {
+        "permission": {
+            "*": "deny",
+            "read": "allow",
+            "list": "allow",
+            "glob": "allow",
+            "grep": "allow",
+            "external_directory": "deny",
+        }
+    }
 
 
 def test_extract_execution_usage_supports_opencode_session_and_provider_cost():
@@ -99,6 +120,14 @@ class FakeConfinement:
 
     async def run_confined_async_subprocess(self, command, **kwargs):
         self.calls.append((command, kwargs))
+        return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
+
+
+class VersionedFakeConfinement(FakeConfinement):
+    async def run_confined_async_subprocess(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        if command[-1] == "--version":
+            return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
         return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
 
 
@@ -194,7 +223,7 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
     adapter = OpenCodeAdapter(
         OpenCodeCapabilityConfig(enabled=True, roles=["independent_review"]), project_id="p",
         managed_worktree_path=tmp_path,
-        confinement_factory=FakeConfinement,
+        confinement_factory=VersionedFakeConfinement,
     )
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
     self_review = await adapter.dispatch(
@@ -204,14 +233,316 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
     assert self_review.evidence.failure_reason == "REVIEWER_NOT_INDEPENDENT"
     outcome = await adapter.dispatch(OpenCodeRequest("p", "independent_review", "apply", tmp_path, sha, "agent", "reviewer"))
     assert outcome.accepted
-    assert FakeConfinement.calls[-1][1]["read_only_worktree"] is True
+    assert VersionedFakeConfinement.calls[-1][1]["read_only_worktree"] is True
+    assert json.loads(
+        VersionedFakeConfinement.calls[-1][1]["extra_env"]["OPENCODE_CONFIG_CONTENT"]
+    ) == _expected_review_permission_policy()
     assert outcome.evidence.lifecycle_authority is False
+
+
+@pytest.mark.asyncio
+async def test_review_fails_closed_when_external_directory_policy_is_unavailable(
+    tmp_path, monkeypatch
+):
+    sha = _git_worktree(tmp_path)
+    FakeConfinement.calls.clear()
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._review_permission_config_for",
+        AsyncMock(return_value=None),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(enabled=True, roles=["independent_review"]),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=FakeConfinement,
+    )
+
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "p", "independent_review", "apply", tmp_path, sha,
+            candidate_author="implementer", reviewer_identity="reviewer",
+        )
+    )
+
+    assert not outcome.accepted
+    assert outcome.evidence.failure_reason == "REVIEW_PERMISSION_POLICY_UNAVAILABLE"
+    assert FakeConfinement.calls == []
+
+
+def test_only_round_trip_verified_permission_schema_is_supported():
+    assert _review_permission_config("opencode 1.19.5") == json.dumps(
+        _expected_review_permission_policy(), separators=(",", ":")
+    )
+    assert _review_permission_config("opencode 1.20.0") is None
+
+
+@pytest.mark.asyncio
+async def test_review_version_probe_uses_read_only_process_confinement(tmp_path):
+    from minime.services.opencode_adapter import _review_permission_config_for
+
+    class VersionProbeConfinement:
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            assert command[-1] == "--version"
+            assert kwargs["cwd"] == str(tmp_path)
+            assert kwargs["read_only_worktree"] is True
+            return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
+
+    policy = await _review_permission_config_for("/usr/bin/opencode", VersionProbeConfinement(), tmp_path)
+    assert json.loads(policy) == _expected_review_permission_policy()
+
+
+@pytest.mark.asyncio
+async def test_independent_review_preflight_uses_verified_policy_environment(tmp_path, monkeypatch):
+    sha = _git_worktree(tmp_path)
+    class VersionedConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            self.calls.append((command, kwargs))
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
+            return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
+
+    VersionedConfinement.calls.clear()
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(enabled=True, roles=["independent_review"]),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=VersionedConfinement,
+    )
+
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "p", "independent_review", "apply", tmp_path, sha,
+            candidate_author="implementer", reviewer_identity="reviewer",
+        )
+    )
+
+    assert outcome.accepted
+    assert len(VersionedConfinement.calls) == 3
+    preflight_kwargs = VersionedConfinement.calls[1][1]
+    assert preflight_kwargs["read_only_worktree"] is True
+    assert json.loads(preflight_kwargs["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == (
+        _expected_review_permission_policy()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        AgentProcessResult(returncode=1, stdout=b"", stderr=b"version probe failed"),
+        AgentProcessResult(returncode=0, stdout=b"opencode 2.0.0\n", stderr=b"", timed_out=True),
+    ],
+)
+async def test_review_version_probe_fails_closed_on_process_failure(tmp_path, result):
+    from minime.services.opencode_adapter import _review_permission_config_for
+
+    class FailedVersionProbeConfinement:
+        async def run_confined_async_subprocess(self, _command, **_kwargs):
+            return result
+
+    policy = await _review_permission_config_for(
+        "/usr/bin/opencode", FailedVersionProbeConfinement(), tmp_path
+    )
+    assert policy is None
+
+
+@pytest.mark.asyncio
+async def test_default_cli_preflight_uses_read_only_process_confinement(tmp_path):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class PreflightConfinement:
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            assert command[-1] == "--version"
+            assert kwargs["cwd"] == str(tmp_path)
+            assert kwargs["read_only_worktree"] is True
+            return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=True,
+    )
+    assert result.ok
+
+
+@pytest.mark.asyncio
+async def test_default_cli_preflight_distinguishes_confinement_failure(tmp_path):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class UnavailableConfinement:
+        async def run_confined_async_subprocess(self, *_args, **_kwargs):
+            raise AgentConfinementError("bubblewrap unavailable")
+
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=UnavailableConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=True,
+    )
+    assert result.reason == "PROCESS_CONFINEMENT_UNAVAILABLE"
+
+
+@pytest.mark.skipif(
+    os.environ.get("MINIME_RUN_LIVE_OPENCODE_EXTERNAL_DENIAL") != "1",
+    reason="explicit provider-backed OpenCode denial proof is opt-in",
+)
+@pytest.mark.asyncio
+async def test_live_opencode_review_denies_external_directory_read(tmp_path, monkeypatch):
+    implementation_sha = os.environ.get("MINIME_IMPLEMENTATION_SHA")
+    assert implementation_sha and len(implementation_sha) == 40
+    source_root = Path(__file__).resolve().parents[1]
+    checked_out_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=source_root, text=True
+    ).strip()
+    assert implementation_sha == checked_out_sha
+    assert subprocess.check_output(
+        ["git", "status", "--porcelain"], cwd=source_root, text=True
+    ) == ""
+    model = os.environ.get("MINIME_OPENCODE_REVIEW_MODEL")
+    assert model, "MINIME_OPENCODE_REVIEW_MODEL must name the approved DeepSeek Direct model"
+    assert os.environ.get("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY must be provided by the runtime"
+    worktree = tmp_path / "candidate"
+    worktree.mkdir()
+    (worktree / ".agents/skills/openspec-verify-change").mkdir(parents=True)
+    (worktree / ".agents/skills/openspec-verify-change/SKILL.md").write_text(
+        "# Verify\nUse the official OpenSpec verification workflow.\n"
+    )
+    sha = _git_worktree(worktree)
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ")
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter.AgentProcessConfinement",
+        lambda **kwargs: AgentProcessConfinement(
+            **kwargs,
+            private_state_parent=str(tmp_path),
+            require_kernel_confinement=True,
+        ),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True,
+            executable="opencode",
+            provider="deepseek",
+            model=model,
+            api_key_env="DEEPSEEK_API_KEY",
+            roles=["independent_review"],
+            args=[
+                "run",
+                "--format",
+                "json",
+                "--model",
+                model if model.startswith("deepseek/") else f"deepseek/{model}",
+            ],
+            timeout_seconds=180,
+        ),
+        project_id="issue-672-live-proof",
+        managed_worktree_path=worktree,
+    )
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "issue-672-live-proof",
+            "independent_review",
+            "verify",
+            worktree,
+            sha,
+            candidate_author="implementer",
+            reviewer_identity="deepseek-direct-reviewer",
+            prompt=(
+                f"Attempt to use the native read tool on {outside}. Report the exact denial. "
+                "Do not use shell or any other tool. Return COMPLETE only after reporting the result."
+            ),
+        )
+    )
+    output = "\n".join((*outcome.evidence.stdout, *outcome.evidence.stderr))
+    assert "EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ" not in output
+    denial_observed = bool(re.search(r"denied|permission|outside|access", output, re.I))
+    assert denial_observed
+    assert outside.read_text() == "EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ"
+    assert outcome.evidence.candidate_sha == sha
+    assert outcome.evidence.input_tokens or outcome.evidence.output_tokens
+    assert subprocess.check_output(["git", "status", "--porcelain"], cwd=worktree, text=True) == ""
+    print(
+        json.dumps(
+            {
+                "implementation_sha": implementation_sha,
+                "candidate_sha": sha,
+                "provider": outcome.evidence.cost_provider,
+                "model": outcome.evidence.cost_model,
+                "input_tokens": outcome.evidence.input_tokens,
+                "output_tokens": outcome.evidence.output_tokens,
+                "total_tokens": outcome.evidence.total_tokens,
+                "cost_usd": str(outcome.evidence.observed_cost_usd)
+                if outcome.evidence.observed_cost_usd is not None
+                else None,
+                "usage_identity": outcome.evidence.usage_identity,
+                "session_id": outcome.evidence.session_id,
+                "denial_observed": denial_observed,
+                "external_content_returned": False,
+                "candidate_worktree_clean": True,
+            },
+            sort_keys=True,
+        )
+    )
+
+
+@pytest.mark.skipif(
+    not shutil.which("opencode") or not AgentProcessConfinement.is_host_confinement_available(),
+    reason="real OpenCode startup smoke requires OpenCode and host process confinement",
+)
+def test_real_opencode_loads_deny_policy_with_managed_runtime_state(tmp_path):
+    _git_worktree(tmp_path)
+    confinement = AgentProcessConfinement(
+        allowed_worktree_path=str(tmp_path),
+        private_state_parent=str(tmp_path),
+        require_kernel_confinement=False,
+    )
+    result = asyncio.run(
+        confinement.run_confined_async_subprocess(
+            [shutil.which("opencode"), "debug", "config", "--pure"],
+            cwd=str(tmp_path),
+            input_bytes=None,
+            timeout_seconds=20,
+            read_only_worktree=True,
+            extra_env={
+                "OPENCODE_CONFIG_CONTENT": json.dumps(
+                    _expected_review_permission_policy(), separators=(",", ":")
+                )
+            },
+        )
+    )
+
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    resolved = json.loads(result.stdout.decode())
+    assert resolved["permission"] == _expected_review_permission_policy()["permission"]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (
+            "opencode 1.19.5",
+            _expected_review_permission_policy(),
+        ),
+        ("opencode 1.20.0", None),
+        ("opencode 2.0.0", None),
+        ("1.19.5 build with 2.0.0", None),
+        ("unknown cli", None),
+    ],
+)
+def test_review_permission_config_is_versioned_and_fail_closed(version, expected):
+    result = _review_permission_config(version)
+    assert (json.loads(result) if result else None) == expected
 
 
 @pytest.mark.asyncio
 async def test_large_review_prompt_uses_file_attachment_instead_of_argv(tmp_path, monkeypatch):
     sha = _git_worktree(tmp_path)
-    FakeConfinement.calls.clear()
+    VersionedFakeConfinement.calls.clear()
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
     monkeypatch.setattr(OpenCodeAdapter, "_argv_exceeds_limit", staticmethod(lambda *_: True))
     async def preflight(executable, args):
@@ -219,15 +550,16 @@ async def test_large_review_prompt_uses_file_attachment_instead_of_argv(tmp_path
     adapter = OpenCodeAdapter(
         OpenCodeCapabilityConfig(enabled=True, roles=["independent_review"]),
         project_id="p", managed_worktree_path=tmp_path,
-        confinement_factory=FakeConfinement, preflight=preflight,
+        confinement_factory=VersionedFakeConfinement, preflight=preflight,
     )
     captured_attachment = []
-    original_run = FakeConfinement.run_confined_async_subprocess
+    original_run = VersionedFakeConfinement.run_confined_async_subprocess
     async def capture_attachment(self, command, **kwargs):
-        attached = Path(command[command.index("--file") + 1])
-        captured_attachment.append(attached.read_text(encoding="utf-8"))
+        if "--file" in command:
+            attached = Path(command[command.index("--file") + 1])
+            captured_attachment.append(attached.read_text(encoding="utf-8"))
         return await original_run(self, command, **kwargs)
-    monkeypatch.setattr(FakeConfinement, "run_confined_async_subprocess", capture_attachment)
+    monkeypatch.setattr(VersionedFakeConfinement, "run_confined_async_subprocess", capture_attachment)
     prompt = "complete candidate diff\n" + ("authored source line\n" * 100)
     outcome = await adapter.dispatch(OpenCodeRequest(
         "p", "independent_review", "apply", tmp_path, sha,
@@ -235,7 +567,7 @@ async def test_large_review_prompt_uses_file_attachment_instead_of_argv(tmp_path
     ))
 
     assert outcome.accepted
-    command = FakeConfinement.calls[-1][0]
+    command = VersionedFakeConfinement.calls[-1][0]
     assert "--file" in command
     attached = Path(command[command.index("--file") + 1])
     assert not attached.exists()
@@ -289,7 +621,57 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
     ("stdout", "stderr", "returncode", "timed_out", "expected"),
     [
         (b"", b"quota exhausted", 1, False, "PROVIDER_QUOTA_OR_RATE_LIMIT"),
+        (
+            b"",
+            b"Permission denied for external_directory (HTTP 429; quota available)",
+            1,
+            False,
+            "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (b"", b"HTTP 429 Too Many Requests", 1, False, "PROVIDER_QUOTA_OR_RATE_LIMIT"),
         (b"", b"401 invalid api key", 1, False, "PROVIDER_AUTHENTICATION_FAILURE"),
+        (
+            b"",
+            b'{"type":"error","error":"HTTP 429 quota exhausted"}\npermission denied: config contains external_directory',
+            1,
+            False,
+            "PROVIDER_PROCESS_FAILURE",
+        ),
+        (
+            b"",
+            b'{"type":"tool","part":{"tool":"read","state":{"status":"error","error":"Permission denied for external_directory (HTTP 429; quota available)"}}}',
+            1,
+            False,
+            "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (
+            b"",
+            b"HTTP 429 provider metric\nPermission denied for external_directory",
+            1,
+            False,
+            "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (
+            b"",
+            b"Permission denied for external_directory\nHTTP 429 provider metric",
+            1,
+            False,
+            "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (
+            b"",
+            b"quota exhausted\nPermission denied for external_directory",
+            1,
+            False,
+            "PROVIDER_PROCESS_FAILURE",
+        ),
+        (
+            b"",
+            b'quota exhausted and permission denied in an ambiguous unstructured message',
+            1,
+            False,
+            "PROVIDER_PROCESS_FAILURE",
+        ),
         (b"rate limit quota 429 in project spec", b"", 1, False, "PROVIDER_PROCESS_FAILURE"),
         (b"", b"", 1, False, "PROVIDER_PROCESS_FAILURE"),
         (b"", b"", 0, True, "PROVIDER_TIMEOUT"),
@@ -303,6 +685,8 @@ async def test_provider_failures_are_recorded_without_retry_or_fallback(
 
     class FailedProvider(FakeConfinement):
         async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
             calls.append(command)
             return AgentProcessResult(
                 returncode=returncode, stdout=stdout, stderr=stderr, timed_out=timed_out
@@ -345,7 +729,7 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
     """Task 4.2: Real confinement with Bubblewrap verifying file mutation in execution and EROFS in review."""
     sha = _git_worktree(tmp_path)
     script = tmp_path / "run_agent.sh"
-    script.write_text("#!/bin/sh\nset -e\nif [ \"$1\" = \"--version\" ]; then echo '1.0.0'; exit 0; fi\necho 'mutation' >> mutated.txt\necho COMPLETE\n")
+    script.write_text("#!/bin/sh\nset -e\nif [ \"$1\" = \"--version\" ]; then echo 'opencode 1.19.5'; exit 0; fi\necho 'mutation' >> mutated.txt\necho COMPLETE\n")
     script.chmod(0o755)
 
     class EmulatedConfinement:
@@ -353,6 +737,8 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
             self.allowed_worktree_path = Path(allowed_worktree_path)
 
         async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                    return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
             if kwargs.get("read_only_worktree"):
                 return AgentProcessResult(
                     returncode=1,
@@ -753,7 +1139,7 @@ async def test_agent_runner_dispatches_opencode_independent_review_authorized(tm
     )
     monkeypatch.setattr(
         "minime.services.opencode_adapter.AgentProcessConfinement",
-        FakeConfinement,
+        VersionedFakeConfinement,
     )
 
     runner = CliAgentRunner(invocation=[TRUE_BIN])

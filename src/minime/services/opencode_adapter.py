@@ -163,6 +163,55 @@ def _forbidden_external_action(prompt: str) -> bool:
     return any(pattern.search(normalized) for pattern in _FORBIDDEN_EXTERNAL_ACTION_PATTERNS)
 
 
+def _review_permission_config(version_output: str) -> str | None:
+    """Build a deny-by-default review policy for the verified OpenCode V1 schema."""
+    match = re.fullmatch(
+        r"\s*(?:opencode\s+)?v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\s*",
+        version_output,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    if (major, minor) != (1, 19):
+        # Only the deployed and round-trip-tested 1.19 schema is supported.
+        # Refuse later minors and V2 until their actual CLI schemas and denial
+        # behavior have been verified; never guess a policy format.
+        return None
+    policy: dict[str, Any] = {
+        "permission": {
+            "*": "deny",
+            "read": "allow",
+            "list": "allow",
+            "glob": "allow",
+            "grep": "allow",
+            "external_directory": "deny",
+        }
+    }
+    return json.dumps(policy, separators=(",", ":"))
+
+
+async def _review_permission_config_for(
+    executable: str, confinement: AgentProcessConfinement, worktree: Path
+) -> str | None:
+    """Resolve a supported OpenCode permission schema without invoking a model."""
+    try:
+        process = await confinement.run_confined_async_subprocess(
+            [executable, "--version"],
+            cwd=str(worktree),
+            input_bytes=None,
+            timeout_seconds=10.0,
+            read_only_worktree=True,
+        )
+    except (AgentConfinementError, OSError, asyncio.TimeoutError):
+        return None
+    if process.returncode != 0 or process.timed_out:
+        return None
+    output = process.stdout.decode(errors="replace") + process.stderr.decode(errors="replace")
+    return _review_permission_config(output)
+
+
 def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
     """Require an explicit terminal result before accepting CLI output."""
     valid_results = {"COMPLETE", "INCOMPLETE", "HUMAN_REQUIRED", "READY_TO_MERGE", "CHANGES_REQUIRED"}
@@ -219,11 +268,64 @@ def _provider_failure_reason(
     """
     if timed_out:
         return "PROVIDER_TIMEOUT"
-    # Inspect stderr only (and word-bounded HTTP codes) so project/OpenSpec text
-    # echoed on stdout (e.g., "rate limit", "quota", "429") is never misclassified
-    # as a provider quota or authentication failure.
-    stderr_text = "\n".join(stderr).lower()
-    if any(marker in stderr_text for marker in ("quota", "insufficient balance", "rate limit")) or re.search(
+    denial_pattern = re.compile(
+        r"\bpermission(?:\s+was)?\s+denied\b|\bpermission_denied\b|"
+        r"\btool(?:\s+call)?\s+(?:was\s+)?(?:denied|rejected)\b|"
+        r"\baccess(?:\s+was)?\s+denied\b|\brejected\s+by\s+policy\b",
+        re.IGNORECASE,
+    )
+    strong_quota_pattern = re.compile(
+        r"\bquota\s+(?:is\s+)?(?:exhausted|exceeded)\b|"
+        r"\binsufficient\s+balance\b|\brate\s+limit(?:ed)?\b|"
+        r"\btoo\s+many\s+requests\b|\bpayment\s+required\b",
+        re.IGNORECASE,
+    )
+    failure_diagnostics: list[str] = []
+    plain_diagnostics: list[str] = []
+    structured_failure_event = False
+    for line in stderr:
+        try:
+            payload = json.loads(line)
+        except (TypeError, json.JSONDecodeError):
+            plain_diagnostics.append(line)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        event_type = str(payload.get("type") or "").lower()
+        part = payload.get("part") if isinstance(payload.get("part"), dict) else {}
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        status = str(state.get("status") or part.get("status") or payload.get("status") or "").lower()
+        if event_type in {"error", "tool_error"} or (
+            event_type == "tool" and status in {"error", "failed"}
+        ):
+            structured_failure_event = True
+            for source in (state, part, payload):
+                for field in ("error", "message", "cause", "diagnostic"):
+                    value = source.get(field)
+                    if isinstance(value, str) and value.strip():
+                        failure_diagnostics.append(value.strip())
+
+    # Structured failure events provide the causal diagnostic. For CLI versions
+    # that emit plain stderr, only the final non-empty diagnostic is attributable
+    # to the failed process result; unrelated earlier logs must not override it.
+    diagnostics = failure_diagnostics + plain_diagnostics
+    explicit_quota = any(strong_quota_pattern.search(line) for line in diagnostics)
+    explicit_denial = any(denial_pattern.search(line) for line in diagnostics)
+    if explicit_quota and explicit_denial:
+        return "PROVIDER_PROCESS_FAILURE"
+    if not structured_failure_event and explicit_denial:
+        # Plain stderr may mix causal tool denials with provider telemetry.
+        # Ignore quota markers on separate lines unless the denial diagnostic
+        # itself attributes the failure to quota/rate limiting.
+        denial_lines = [line for line in diagnostics if denial_pattern.search(line)]
+        if not any(strong_quota_pattern.search(line) for line in denial_lines):
+            return "PROVIDER_PERMISSION_OR_TOOL_DENIAL"
+    if explicit_quota:
+        return "PROVIDER_QUOTA_OR_RATE_LIMIT"
+    if explicit_denial:
+        return "PROVIDER_PERMISSION_OR_TOOL_DENIAL"
+    stderr_text = "\n".join(diagnostics).lower()
+    if "quota" in stderr_text or "insufficient balance" in stderr_text or re.search(
         r"\b(?:429|402)\b", stderr_text
     ):
         return "PROVIDER_QUOTA_OR_RATE_LIMIT"
@@ -343,17 +445,35 @@ def _git_artifacts(worktree: Path) -> tuple[str, ...]:
     return tuple(line[3:].strip() for line in output.splitlines() if len(line) > 3)
 
 
-async def _default_preflight(executable: str, args: tuple[str, ...]) -> PreflightResult:
+async def _default_preflight(
+    executable: str,
+    args: tuple[str, ...],
+    *,
+    confinement: AgentProcessConfinement,
+    worktree: Path,
+    read_only_worktree: bool,
+    extra_env: dict[str, str] | None = None,
+) -> PreflightResult:
     """Prove the installed CLI and configured model/args respond before any worktree dispatch."""
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable, "--version", stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, cwd=tempfile.gettempdir(),
+        process = await confinement.run_confined_async_subprocess(
+            [executable, "--version"],
+            cwd=str(worktree),
+            input_bytes=None,
+            timeout_seconds=10.0,
+            read_only_worktree=read_only_worktree,
+            extra_env=extra_env or {},
         )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10.0)
+    except AgentConfinementError:
+        return PreflightResult(ok=False, reason="PROCESS_CONFINEMENT_UNAVAILABLE")
     except (OSError, asyncio.TimeoutError):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
-    if process.returncode != 0 or (not (stdout + stderr).strip() and os.path.basename(executable) != "true"):
+    except Exception:
+        return PreflightResult(ok=False, reason="PROCESS_CONFINEMENT_UNAVAILABLE")
+    output = process.stdout + process.stderr
+    if process.returncode != 0 or process.timed_out or (
+        not output.strip() and os.path.basename(executable) != "true"
+    ):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
     if "--model" in args:
         idx = args.index("--model")
@@ -495,6 +615,14 @@ class OpenCodeAdapter:
         if effective_prompt not in args:
             args.append(effective_prompt)
         extra_env = {"SHELL": "/bin/bash"}
+        confinement = self._confinement_factory(allowed_worktree_path=str(worktree))
+        if role == "independent_review":
+            permission_config = await _review_permission_config_for(
+                executable, confinement, worktree
+            )
+            if permission_config is None:
+                return self._refuse(request, "REVIEW_PERMISSION_POLICY_UNAVAILABLE")
+            extra_env["OPENCODE_CONFIG_CONTENT"] = permission_config
         if self.config.api_key_env and self.config.api_key_env in os.environ:
             extra_env[self.config.api_key_env] = os.environ[self.config.api_key_env]
         prompt_attachment: Path | None = None
@@ -516,9 +644,21 @@ class OpenCodeAdapter:
                     prompt_attachment.unlink(missing_ok=True)
                 return self._refuse(request, f"REVIEW_INPUT_ATTACHMENT_FAILED:{type(exc).__name__}")
 
-        preflight = self._preflight or _default_preflight
+        preflight = self._preflight
         try:
-            result = await preflight(executable, tuple(args))
+            if preflight is None:
+                # The first read-only version probe selects the supported schema;
+                # this second probe loads the selected policy and validates startup.
+                result = await _default_preflight(
+                    executable,
+                    tuple(args),
+                    confinement=confinement,
+                    worktree=worktree,
+                    read_only_worktree=role == "independent_review",
+                    extra_env=extra_env,
+                )
+            else:
+                result = await preflight(executable, tuple(args))
         except Exception as exc:
             if prompt_attachment:
                 prompt_attachment.unlink(missing_ok=True)
@@ -527,7 +667,6 @@ class OpenCodeAdapter:
             if prompt_attachment:
                 prompt_attachment.unlink(missing_ok=True)
             return self._refuse(request, result.reason or "PREFLIGHT_FAILED")
-        confinement = self._confinement_factory(allowed_worktree_path=str(worktree))
         try:
             call_kwargs = {
                 "cwd": str(worktree),

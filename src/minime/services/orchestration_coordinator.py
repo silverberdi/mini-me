@@ -9120,8 +9120,10 @@ class NativeOrchestrationCoordinator:
         stderr = getattr(res, "stderr", None) or []
         tail = " | ".join(str(line) for line in stderr[-4:]).strip()
         if tail:
-            return f"{reason} :: {tail[:500]}"
-        return reason
+            message = f"{reason} :: {tail}"
+        else:
+            message = str(reason)
+        return redact_secrets(message)[:500]
 
     @staticmethod
     def _compute_proposal_artifacts_hashes(worktree_path: Path, change_name: str) -> dict[str, str]:
@@ -9305,8 +9307,8 @@ class NativeOrchestrationCoordinator:
                     "status": "invalid_response",
                     "verdict": None,
                     "findings": [],
-                    "error": str(exc),
-                    "raw_diagnostic": raw_diagnostic,
+                    "error": redact_secrets(str(exc)),
+                    "raw_diagnostic": redact_secrets(raw_diagnostic),
                 }
             )
 
@@ -10432,8 +10434,8 @@ class NativeOrchestrationCoordinator:
                         "status": "invalid_response",
                         "verdict": None,
                         "findings": [],
-                        "error": str(exc),
-                        "raw_diagnostic": raw_text[:500],
+                        "error": redact_secrets(str(exc)),
+                        "raw_diagnostic": redact_secrets(raw_text[:500]),
                     }
                 )
 

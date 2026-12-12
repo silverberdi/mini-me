@@ -296,6 +296,138 @@ async def test_reentry_code_review_no_approval_pauses(base_setup):
 
 
 @pytest.mark.asyncio
+async def test_code_review_provider_error_exposes_run_bound_recovery_without_redispatch(base_setup):
+    uow, candidate_worktree, _change_dir = base_setup
+    candidate_sha = subprocess.check_output(
+        ["git", "-C", str(candidate_worktree), "rev-parse", "HEAD"], text=True
+    ).strip()
+    run = OrchestrationRun(
+        project_id="mini-me",
+        run_id="run-review-provider-error",
+        change_name="gacela-05-ui-self-hosted",
+        base_sha="base_sha_123",
+        current_candidate_sha=candidate_sha,
+        current_stage=OrchestrationStage.CODE_REVIEW,
+        stop_details=make_stop_details(
+            {
+                "code_review": {
+                    "attempt_id": "review-attempt-1",
+                    "status": "provider_error",
+                    "error": "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+                    "candidate_sha": candidate_sha,
+                },
+            }
+        ),
+    )
+    uow.orchestration_runs.save(run)
+    coordinator = NativeOrchestrationCoordinator(
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        uow_factory=lambda: uow,
+    )
+    coordinator.worktree_manager.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(
+            path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
+        )
+    )
+
+    result = await coordinator.execute_project_request("mini-me")
+
+    assert result.status == "PAUSED"
+    assert result.current_stage == OrchestrationStage.CODE_REVIEW
+    assert "provider failed: PROVIDER_PERMISSION_OR_TOOL_DENIAL" in result.message
+    assert "Recovery authorization is required to retry" in result.message
+    assert uow.orchestration_runs.get_by_id(run.run_id).stop_details["code_review"]["attempt_id"] == "review-attempt-1"
+    coordinator.agent_runner.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_new_code_review_provider_error_is_persisted_before_recovery_pause(base_setup):
+    uow, candidate_worktree, _change_dir = base_setup
+    candidate_sha = subprocess.check_output(
+        ["git", "-C", str(candidate_worktree), "rev-parse", "HEAD"], text=True
+    ).strip()
+    run = OrchestrationRun(
+        project_id="mini-me",
+        run_id="run-review-provider-error-new",
+        change_name="gacela-05-ui-self-hosted",
+        base_sha="base_sha_123",
+        current_candidate_sha=candidate_sha,
+        current_stage=OrchestrationStage.CODE_REVIEW,
+        stop_details=make_stop_details(),
+    )
+    uow.orchestration_runs.save(run)
+    coordinator = NativeOrchestrationCoordinator(
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        uow_factory=lambda: uow,
+    )
+    coordinator.worktree_manager.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(
+            path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
+        )
+    )
+    coordinator._code_review_input = AsyncMock(
+        return_value=("candidate diff", {"files": []})
+    )
+    synthetic_secret = "Bearer abcdefghijklmnopsecret"
+    failed_execution = make_mock_execution("", exit_code=1)
+    failed_execution.stderr = [synthetic_secret]
+    coordinator.agent_runner.run = AsyncMock(return_value=failed_execution)
+
+    result = await coordinator.execute_project_request("mini-me")
+
+    saved = uow.orchestration_runs.get_by_id(run.run_id)
+    review = saved.stop_details["code_review"]
+    assert result.status == "PAUSED"
+    assert result.current_stage == OrchestrationStage.CODE_REVIEW
+    assert "Execution error" in result.message
+    assert review["status"] == "provider_error"
+    assert review["attempt_id"]
+    assert review["candidate_sha"] == candidate_sha
+    assert review["candidate_run_id"] == run.run_id
+    assert review["reviewer_provider"] == "antigravity"
+    assert synthetic_secret not in str(review)
+    assert "abcdefghijklmnopsecret" not in result.message
+    coordinator.agent_runner.run.assert_awaited_once()
+
+    resumed = await coordinator.execute_project_request("mini-me")
+    assert resumed.status == "PAUSED"
+    assert "Recovery authorization is required" in resumed.message
+    coordinator.agent_runner.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_code_review_malformed_response_diagnostic_is_redacted(base_setup):
+    _uow, candidate_worktree, _change_dir = base_setup
+    coordinator = NativeOrchestrationCoordinator(
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        uow_factory=lambda: _uow,
+    )
+    coordinator._code_review_input = AsyncMock(return_value=("candidate diff", {"files": []}))
+    secret = "Bearer abcdefghijklmnopsecret"
+    coordinator.agent_runner.run = AsyncMock(return_value=make_mock_execution(secret))
+
+    result = await coordinator._run_code_review(
+        candidate_worktree,
+        "deepseek",
+        "gacela-05-ui-self-hosted",
+        project_id="mini-me",
+        candidate_sha=subprocess.check_output(
+            ["git", "-C", str(candidate_worktree), "rev-parse", "HEAD"], text=True
+        ).strip(),
+    )
+
+    assert result["status"] == "invalid_response"
+    assert "abcdefghijklmnopsecret" not in result["raw_diagnostic"]
+    assert "abcdefghijklmnopsecret" not in result["error"]
+
+
+@pytest.mark.asyncio
 async def test_pr1_entry_gate_rejects_premature_stage(base_setup):
     uow, candidate_worktree, change_dir = base_setup
     run = OrchestrationRun(

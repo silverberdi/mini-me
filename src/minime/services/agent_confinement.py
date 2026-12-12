@@ -1070,6 +1070,7 @@ class AgentProcessConfinement:
         runtime_root: str,
         private_state_root: str | None = None,
         secure_cache_path: str | None = None,
+        read_only_worktree: bool = False,
     ) -> str:
         """Deny host writes except the assigned worktree and private session state."""
         private_allows: list[str] = []
@@ -1085,10 +1086,16 @@ class AgentProcessConfinement:
                 private_allows.append(f'(allow file-write* (subpath "{resolved_cache}"))\n')
         private_allow = "".join(private_allows)
 
-        worktree_allows: list[str] = [f'(allow file-write* (subpath "{allowed_worktree_path}"))\n']
-        resolved_worktree = str(Path(allowed_worktree_path).resolve())
-        if resolved_worktree != allowed_worktree_path:
-            worktree_allows.append(f'(allow file-write* (subpath "{resolved_worktree}"))\n')
+        worktree_allows: list[str] = []
+        if not read_only_worktree:
+            worktree_allows.append(
+                f'(allow file-write* (subpath "{allowed_worktree_path}"))\n'
+            )
+            resolved_worktree = str(Path(allowed_worktree_path).resolve())
+            if resolved_worktree != allowed_worktree_path:
+                worktree_allows.append(
+                    f'(allow file-write* (subpath "{resolved_worktree}"))\n'
+                )
         worktree_allow = "".join(worktree_allows)
 
         runtime_denies: list[str] = [f'(deny file-write* (subpath "{runtime_root}"))\n']
@@ -1119,12 +1126,14 @@ class AgentProcessConfinement:
         self,
         private_state_root: str | None = None,
         secure_cache_path: str | None = None,
+        read_only_worktree: bool = False,
     ) -> str:
         return self._build_darwin_sandbox_profile(
             self.allowed_worktree_path,
             self.runtime_root,
             private_state_root,
             secure_cache_path,
+            read_only_worktree,
         )
 
     def _generate_darwin_sandbox_profile(self) -> str:
@@ -1321,6 +1330,7 @@ class AgentProcessConfinement:
             profile = self._generate_profile(
                 str(runtime_state.host_root) if runtime_state is not None else None,
                 str(validated_cache) if validated_cache is not None else None,
+                read_only_worktree=read_only_worktree,
             )
             sandbox_bin = (
                 "/usr/bin/sandbox-exec"
