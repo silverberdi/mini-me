@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,6 +17,7 @@ from minime.services.cli_preflight import PreflightResult
 from minime.services.opencode_adapter import (
     OpenCodeAdapter,
     OpenCodeRequest,
+    _review_permission_config,
     extract_execution_usage,
 )
 
@@ -197,6 +200,10 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
         confinement_factory=FakeConfinement,
     )
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._review_permission_config_for",
+        _known_review_permission_policy,
+    )
     self_review = await adapter.dispatch(
         OpenCodeRequest("p", "independent_review", "apply", tmp_path, sha, "agent", "agent")
     )
@@ -205,7 +212,96 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
     outcome = await adapter.dispatch(OpenCodeRequest("p", "independent_review", "apply", tmp_path, sha, "agent", "reviewer"))
     assert outcome.accepted
     assert FakeConfinement.calls[-1][1]["read_only_worktree"] is True
+    assert json.loads(FakeConfinement.calls[-1][1]["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == {
+        "permission": {"external_directory": "deny"}
+    }
     assert outcome.evidence.lifecycle_authority is False
+
+
+async def _known_review_permission_policy(_executable):
+    return '{"permission":{"external_directory":"deny"}}'
+
+
+@pytest.mark.asyncio
+async def test_review_fails_closed_when_external_directory_policy_is_unavailable(
+    tmp_path, monkeypatch
+):
+    sha = _git_worktree(tmp_path)
+    FakeConfinement.calls.clear()
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._review_permission_config_for",
+        AsyncMock(return_value=None),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(enabled=True, roles=["independent_review"]),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=FakeConfinement,
+    )
+
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "p", "independent_review", "apply", tmp_path, sha,
+            candidate_author="implementer", reviewer_identity="reviewer",
+        )
+    )
+
+    assert not outcome.accepted
+    assert outcome.evidence.failure_reason == "REVIEW_PERMISSION_POLICY_UNAVAILABLE"
+    assert FakeConfinement.calls == []
+
+
+@pytest.mark.skipif(
+    not shutil.which("opencode") or not AgentProcessConfinement.is_host_confinement_available(),
+    reason="real OpenCode startup smoke requires OpenCode and host process confinement",
+)
+def test_real_opencode_loads_deny_policy_with_managed_runtime_state(tmp_path):
+    _git_worktree(tmp_path)
+    confinement = AgentProcessConfinement(
+        allowed_worktree_path=str(tmp_path),
+        private_state_parent=str(tmp_path),
+        require_kernel_confinement=False,
+    )
+    result = asyncio.run(
+        confinement.run_confined_async_subprocess(
+            [shutil.which("opencode"), "debug", "config", "--pure"],
+            cwd=str(tmp_path),
+            input_bytes=None,
+            timeout_seconds=20,
+            read_only_worktree=True,
+            extra_env={
+                "OPENCODE_CONFIG_CONTENT": '{"permission":{"external_directory":"deny"}}'
+            },
+        )
+    )
+
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    resolved = json.loads(result.stdout.decode())
+    assert resolved["permission"]["external_directory"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (
+            "opencode 1.18.31",
+            {"permission": {"external_directory": "deny"}},
+        ),
+        (
+            "opencode 2.0.0",
+            {
+                "permissions": [
+                    {"action": "external_directory", "resource": "*", "effect": "deny"}
+                ]
+            },
+        ),
+        ("unknown cli", None),
+    ],
+)
+def test_review_permission_config_is_versioned_and_fail_closed(version, expected):
+    result = _review_permission_config(version)
+    assert (json.loads(result) if result else None) == expected
 
 
 @pytest.mark.asyncio
@@ -213,6 +309,10 @@ async def test_large_review_prompt_uses_file_attachment_instead_of_argv(tmp_path
     sha = _git_worktree(tmp_path)
     FakeConfinement.calls.clear()
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._review_permission_config_for",
+        _known_review_permission_policy,
+    )
     monkeypatch.setattr(OpenCodeAdapter, "_argv_exceeds_limit", staticmethod(lambda *_: True))
     async def preflight(executable, args):
         return PreflightResult(ok=True)
@@ -289,6 +389,14 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
     ("stdout", "stderr", "returncode", "timed_out", "expected"),
     [
         (b"", b"quota exhausted", 1, False, "PROVIDER_QUOTA_OR_RATE_LIMIT"),
+        (
+            b"",
+            b"Permission denied for external_directory (HTTP 429; quota available)",
+            1,
+            False,
+            "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+        ),
+        (b"", b"HTTP 429 Too Many Requests", 1, False, "PROVIDER_QUOTA_OR_RATE_LIMIT"),
         (b"", b"401 invalid api key", 1, False, "PROVIDER_AUTHENTICATION_FAILURE"),
         (b"rate limit quota 429 in project spec", b"", 1, False, "PROVIDER_PROCESS_FAILURE"),
         (b"", b"", 1, False, "PROVIDER_PROCESS_FAILURE"),
@@ -736,6 +844,10 @@ async def test_agent_runner_dispatches_opencode_independent_review_authorized(tm
     (skill_dir / "SKILL.md").write_text("# Skill\n")
 
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._review_permission_config_for",
+        _known_review_permission_policy,
+    )
     monkeypatch.setattr(
         "minime.services.agent_runner.load_config",
         lambda: AppConfig(

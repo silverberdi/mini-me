@@ -296,6 +296,53 @@ async def test_reentry_code_review_no_approval_pauses(base_setup):
 
 
 @pytest.mark.asyncio
+async def test_code_review_provider_error_exposes_run_bound_recovery_without_redispatch(base_setup):
+    uow, candidate_worktree, _change_dir = base_setup
+    candidate_sha = subprocess.check_output(
+        ["git", "-C", str(candidate_worktree), "rev-parse", "HEAD"], text=True
+    ).strip()
+    run = OrchestrationRun(
+        project_id="mini-me",
+        run_id="run-review-provider-error",
+        change_name="gacela-05-ui-self-hosted",
+        base_sha="base_sha_123",
+        current_candidate_sha=candidate_sha,
+        current_stage=OrchestrationStage.CODE_REVIEW,
+        stop_details=make_stop_details(
+            {
+                "code_review": {
+                    "attempt_id": "review-attempt-1",
+                    "status": "provider_error",
+                    "error": "PROVIDER_PERMISSION_OR_TOOL_DENIAL",
+                    "candidate_sha": candidate_sha,
+                },
+            }
+        ),
+    )
+    uow.orchestration_runs.save(run)
+    coordinator = NativeOrchestrationCoordinator(
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        uow_factory=lambda: uow,
+    )
+    coordinator.worktree_manager.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(
+            path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
+        )
+    )
+
+    result = await coordinator.execute_project_request("mini-me")
+
+    assert result.status == "PAUSED"
+    assert result.current_stage == OrchestrationStage.CODE_REVIEW
+    assert "provider failed: PROVIDER_PERMISSION_OR_TOOL_DENIAL" in result.message
+    assert "Recovery authorization is required to retry" in result.message
+    assert uow.orchestration_runs.get_by_id(run.run_id).stop_details["code_review"]["attempt_id"] == "review-attempt-1"
+    coordinator.agent_runner.run.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_pr1_entry_gate_rejects_premature_stage(base_setup):
     uow, candidate_worktree, change_dir = base_setup
     run = OrchestrationRun(

@@ -163,6 +163,56 @@ def _forbidden_external_action(prompt: str) -> bool:
     return any(pattern.search(normalized) for pattern in _FORBIDDEN_EXTERNAL_ACTION_PATTERNS)
 
 
+def _review_permission_config(version_output: str) -> str | None:
+    """Build the native deny policy for a known OpenCode permission schema."""
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b", version_output)
+    if match is None:
+        return None
+    major = int(match.group(1))
+    if major == 1:
+        policy: dict[str, Any] = {"permission": {"external_directory": "deny"}}
+    elif major == 2:
+        policy = {
+            "permissions": [
+                {"action": "external_directory", "resource": "*", "effect": "deny"}
+            ]
+        }
+    else:
+        return None
+    return json.dumps(policy, separators=(",", ":"))
+
+
+async def _review_permission_config_for(executable: str) -> str | None:
+    """Resolve a supported OpenCode permission schema without invoking a model."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=tempfile.gettempdir(),
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tempfile.gettempdir(),
+                "TMPDIR": tempfile.gettempdir(),
+                "LANG": "C",
+            },
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10.0)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        return None
+    if process.returncode != 0:
+        return None
+    output = (stdout + stderr).decode(errors="replace")
+    return _review_permission_config(output)
+
+
 def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
     """Require an explicit terminal result before accepting CLI output."""
     valid_results = {"COMPLETE", "INCOMPLETE", "HUMAN_REQUIRED", "READY_TO_MERGE", "CHANGES_REQUIRED"}
@@ -219,10 +269,24 @@ def _provider_failure_reason(
     """
     if timed_out:
         return "PROVIDER_TIMEOUT"
-    # Inspect stderr only (and word-bounded HTTP codes) so project/OpenSpec text
-    # echoed on stdout (e.g., "rate limit", "quota", "429") is never misclassified
-    # as a provider quota or authentication failure.
+    # A specific tool/permission denial is causal evidence and takes precedence over
+    # incidental provider markers echoed in the same diagnostic.
     stderr_text = "\n".join(stderr).lower()
+    if any(
+        marker in stderr_text
+        for marker in (
+            "permission denied",
+            "permission_denied",
+            "external_directory",
+            "tool denied",
+            "tool rejected",
+            "access denied",
+            "rejected by policy",
+        )
+    ):
+        return "PROVIDER_PERMISSION_OR_TOOL_DENIAL"
+    # Provider classification is intentionally restricted to stderr; project and
+    # OpenSpec text echoed on stdout is not provider failure evidence.
     if any(marker in stderr_text for marker in ("quota", "insufficient balance", "rate limit")) or re.search(
         r"\b(?:429|402)\b", stderr_text
     ):
@@ -495,6 +559,11 @@ class OpenCodeAdapter:
         if effective_prompt not in args:
             args.append(effective_prompt)
         extra_env = {"SHELL": "/bin/bash"}
+        if role == "independent_review":
+            permission_config = await _review_permission_config_for(executable)
+            if permission_config is None:
+                return self._refuse(request, "REVIEW_PERMISSION_POLICY_UNAVAILABLE")
+            extra_env["OPENCODE_CONFIG_CONTENT"] = permission_config
         if self.config.api_key_env and self.config.api_key_env in os.environ:
             extra_env[self.config.api_key_env] = os.environ[self.config.api_key_env]
         prompt_attachment: Path | None = None

@@ -376,7 +376,7 @@ interface RunWatchdogData {
             <div>
               <h3 class="text-base font-bold text-white">Revisión independiente pendiente</h3>
               <p class="text-xs text-slate-300 mt-1">
-                El intento anterior no produjo un veredicto estructurado. Puedes autorizar una repetición sobre el mismo Run y candidato.
+                {{ codeReviewFailureMessage() }} Puedes autorizar una repetición sobre el mismo Run y candidato.
               </p>
             </div>
           </div>
@@ -804,6 +804,16 @@ export class TrabajoActualComponent implements OnDestroy {
 
   codeReviewAttemptId(): string {
     return String(this.codeReviewDetails()?.['attempt_id'] || 'N/A');
+  }
+
+  codeReviewFailureMessage(): string {
+    const details = this.codeReviewDetails();
+    const status = String(details?.['status'] || '').toLowerCase();
+    const error = String(details?.['error'] || details?.['raw_diagnostic'] || '').trim();
+    if (status === 'provider_error') {
+      return `El proveedor de revisión falló: ${error || 'causa no disponible'}. No hubo reintento automático.`;
+    }
+    return 'El intento anterior no produjo un veredicto estructurado.';
   }
 
   codeReviewCandidateSha(): string {
