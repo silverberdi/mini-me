@@ -4422,6 +4422,26 @@ class WorktreeManager:
         ownership_repo.save(ownership)
         self._flush_uow()
 
+        branch_name = (getattr(ownership, "branch", None) or "").strip()
+        if branch_name.startswith(("request-", "doc-close-")) and not any(
+            other.worktree_id != ownership.worktree_id
+            and other.creation_state != WorktreeCreationState.DELETED
+            and getattr(other, "branch", None) == branch_name
+            for other in ownership_repo.list_by_project(project_id)
+        ):
+            try:
+                await self._git(
+                    ["branch", "-D", branch_name],
+                    cwd=self.project_root,
+                    job_id=job_id,
+                    project_id=project_id,
+                    operation_type="branch_delete",
+                    managed_worktree_path=path,
+                )
+            except Exception:
+                # Branch may already be absent after an earlier cleanup or external delete.
+                pass
+
         return WorktreeCleanupResult(
             outcome=ExternalOutcome.SUCCESS,
             reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
