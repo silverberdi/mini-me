@@ -369,15 +369,13 @@ async def test_new_code_review_provider_error_is_persisted_before_recovery_pause
             path=candidate_worktree, branch_name="feature/f5", base_sha="base_sha_123"
         )
     )
-    coordinator._run_code_review = AsyncMock(
-        return_value={
-            "status": "provider_error",
-            "reviewer_provider": "deepseek",
-            "reviewer_model": "deepseek-chat",
-            "candidate_sha": candidate_sha,
-            "error": "provider failed safely",
-        }
+    coordinator._code_review_input = AsyncMock(
+        return_value=("candidate diff", {"files": []})
     )
+    synthetic_secret = "Bearer abcdefghijklmnopsecret"
+    failed_execution = make_mock_execution("", exit_code=1)
+    failed_execution.stderr = [synthetic_secret]
+    coordinator.agent_runner.run = AsyncMock(return_value=failed_execution)
 
     result = await coordinator.execute_project_request("mini-me")
 
@@ -385,18 +383,20 @@ async def test_new_code_review_provider_error_is_persisted_before_recovery_pause
     review = saved.stop_details["code_review"]
     assert result.status == "PAUSED"
     assert result.current_stage == OrchestrationStage.CODE_REVIEW
-    assert "provider failed safely" in result.message
+    assert "Execution error" in result.message
     assert review["status"] == "provider_error"
     assert review["attempt_id"]
     assert review["candidate_sha"] == candidate_sha
     assert review["candidate_run_id"] == run.run_id
-    assert review["reviewer_provider"] == "deepseek"
-    coordinator._run_code_review.assert_awaited_once()
+    assert review["reviewer_provider"] == "antigravity"
+    assert synthetic_secret not in str(review)
+    assert "abcdefghijklmnopsecret" not in result.message
+    coordinator.agent_runner.run.assert_awaited_once()
 
     resumed = await coordinator.execute_project_request("mini-me")
     assert resumed.status == "PAUSED"
     assert "Recovery authorization is required" in resumed.message
-    coordinator._run_code_review.assert_awaited_once()
+    coordinator.agent_runner.run.assert_awaited_once()
 
 
 @pytest.mark.asyncio
