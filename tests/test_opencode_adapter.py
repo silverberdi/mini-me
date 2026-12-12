@@ -308,6 +308,27 @@ async def test_review_version_probe_fails_closed_on_process_failure(tmp_path, re
     assert policy is None
 
 
+@pytest.mark.asyncio
+async def test_default_cli_preflight_uses_read_only_process_confinement(tmp_path):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class PreflightConfinement:
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            assert command[-1] == "--version"
+            assert kwargs["cwd"] == str(tmp_path)
+            assert kwargs["read_only_worktree"] is True
+            return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=True,
+    )
+    assert result.ok
+
+
 @pytest.mark.skipif(
     os.environ.get("MINIME_RUN_LIVE_OPENCODE_EXTERNAL_DENIAL") != "1",
     reason="explicit provider-backed OpenCode denial proof is opt-in",
@@ -342,7 +363,13 @@ async def test_live_opencode_review_denies_external_directory_read(tmp_path, mon
             model=model,
             api_key_env="DEEPSEEK_API_KEY",
             roles=["independent_review"],
-            args=["run"],
+            args=[
+                "run",
+                "--format",
+                "json",
+                "--model",
+                model if model.startswith("deepseek/") else f"deepseek/{model}",
+            ],
             timeout_seconds=180,
         ),
         project_id="issue-672-live-proof",
@@ -527,6 +554,8 @@ async def test_provider_failures_are_recorded_without_retry_or_fallback(
 
     class FailedProvider(FakeConfinement):
         async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
             calls.append(command)
             return AgentProcessResult(
                 returncode=returncode, stdout=stdout, stderr=stderr, timed_out=timed_out

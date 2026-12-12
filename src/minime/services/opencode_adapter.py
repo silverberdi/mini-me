@@ -404,17 +404,29 @@ def _git_artifacts(worktree: Path) -> tuple[str, ...]:
     return tuple(line[3:].strip() for line in output.splitlines() if len(line) > 3)
 
 
-async def _default_preflight(executable: str, args: tuple[str, ...]) -> PreflightResult:
+async def _default_preflight(
+    executable: str,
+    args: tuple[str, ...],
+    *,
+    confinement: AgentProcessConfinement,
+    worktree: Path,
+    read_only_worktree: bool,
+) -> PreflightResult:
     """Prove the installed CLI and configured model/args respond before any worktree dispatch."""
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable, "--version", stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, cwd=tempfile.gettempdir(),
+        process = await confinement.run_confined_async_subprocess(
+            [executable, "--version"],
+            cwd=str(worktree),
+            input_bytes=None,
+            timeout_seconds=10.0,
+            read_only_worktree=read_only_worktree,
         )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10.0)
-    except (OSError, asyncio.TimeoutError):
+    except (AgentConfinementError, OSError, asyncio.TimeoutError):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
-    if process.returncode != 0 or (not (stdout + stderr).strip() and os.path.basename(executable) != "true"):
+    output = process.stdout + process.stderr
+    if process.returncode != 0 or process.timed_out or (
+        not output.strip() and os.path.basename(executable) != "true"
+    ):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
     if "--model" in args:
         idx = args.index("--model")
@@ -585,9 +597,18 @@ class OpenCodeAdapter:
                     prompt_attachment.unlink(missing_ok=True)
                 return self._refuse(request, f"REVIEW_INPUT_ATTACHMENT_FAILED:{type(exc).__name__}")
 
-        preflight = self._preflight or _default_preflight
+        preflight = self._preflight
         try:
-            result = await preflight(executable, tuple(args))
+            if preflight is None:
+                result = await _default_preflight(
+                    executable,
+                    tuple(args),
+                    confinement=confinement,
+                    worktree=worktree,
+                    read_only_worktree=role == "independent_review",
+                )
+            else:
+                result = await preflight(executable, tuple(args))
         except Exception as exc:
             if prompt_attachment:
                 prompt_attachment.unlink(missing_ok=True)
