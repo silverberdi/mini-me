@@ -1484,6 +1484,13 @@ class InMemoryOrchestrationStageEventRepository(OrchestrationStageEventRepositor
                 return e.model_copy(deep=True)
         return None
 
+    def update_evidence(self, event_id: str, evidence: dict[str, Any]) -> None:
+        for event in self._store:
+            if event.event_id == event_id and event.event_type == "STAGE_INVOCATION_STARTED":
+                event.evidence_references = dict(evidence)
+                return
+        raise ValueError("Invocation-start event not found.")
+
 
 class InMemoryOrchestrationCandidateRepository(OrchestrationCandidateRepositoryInterface):
     def __init__(self):

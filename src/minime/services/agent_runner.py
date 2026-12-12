@@ -723,6 +723,7 @@ class CliAgentRunner:
         candidate_author: str | None = None,
         reviewer_identity: str | None = None,
         process_start_observer: Any = None,
+        execution_identity_observer: Any = None,
         run_id: str | None = None,
     ) -> AgentExecutionResult:
         """Execute agent under confinement with capacity preflight."""
@@ -758,6 +759,12 @@ class CliAgentRunner:
         model_evidence = (
             invocation_profile.model if selected_profile_name and invocation_profile else None
         )
+        if execution_identity_observer is not None:
+            execution_identity_observer({
+                "provider_id": provider_evidence,
+                "model_id": model_evidence,
+                "profile_used": selected_profile_name,
+            })
         if selected_profile_name == "fallback" and workflow is not None:
             workflow = self.resolve_workflow(
                 worktree_path=worktree_path,

@@ -998,7 +998,8 @@ class NativeOrchestrationCoordinator:
         }
 
     async def _recover_dirty_documentation_invocation(
-        self, uow: Any, run: OrchestrationRun, worktree_path: Path, stage: str
+        self, uow: Any, run: OrchestrationRun, worktree_path: Path, stage: str,
+        execution_identity: dict[str, str] | None = None,
     ) -> tuple[bool, StageInvocation | None]:
         """Recover a proven-abandoned DOC_CLOSING operation before hashing its dirty tree."""
         stage = stage.upper()
@@ -1184,6 +1185,7 @@ class NativeOrchestrationCoordinator:
                     "fence_token": context.fence_token,
                     "candidate": candidate,
                     "started_at": utc_now().isoformat(),
+                    **(execution_identity or {}),
                     "coordinator_process": current,
                     "recovery_proof": "AWAITING_WORKFLOW_PROCESS_IDENTITY",
                     "recovery_count": recovery_count,
@@ -1216,6 +1218,7 @@ class NativeOrchestrationCoordinator:
         stage: str,
         *,
         allow_human_resume: bool = False,
+        execution_identity: dict[str, str] | None = None,
     ) -> tuple[bool, StageInvocation | None]:
         """Recover an abandoned APPLY operation whose worktree was left dirty by an interrupted runner."""
         stage = stage.upper()
@@ -1429,6 +1432,7 @@ class NativeOrchestrationCoordinator:
                     "fence_token": context.fence_token,
                     "candidate": candidate,
                     "started_at": utc_now().isoformat(),
+                    **(execution_identity or {}),
                     "coordinator_process": current,
                     "recovery_proof": "AWAITING_WORKFLOW_PROCESS_IDENTITY",
                     "recovery_count": recovery_count,
@@ -1797,7 +1801,9 @@ class NativeOrchestrationCoordinator:
         operator_action_id: str | None = None,
         allow_doc_sync_replay: bool = False,
         preclaimed_recovery: RecoveryClaimContext | None = None,
+        execution_role: str | None = None,
     ) -> StageInvocation | None:
+        execution_identity = self._stage_execution_identity(uow, run, execution_role)
         claims = getattr(uow, "claims", None)
         if claims is None or not all(
             callable(getattr(claims, method, None))
@@ -1805,12 +1811,13 @@ class NativeOrchestrationCoordinator:
         ):
             return None
         recovery_handled, recovered_invocation = await self._recover_dirty_documentation_invocation(
-            uow, run, worktree_path, stage
+            uow, run, worktree_path, stage, execution_identity
         )
         if recovery_handled:
             return recovered_invocation
         recovery_handled, recovered_invocation = await self._recover_dirty_apply_invocation(
-            uow, run, worktree_path, stage, allow_human_resume=allow_human_resume
+            uow, run, worktree_path, stage, allow_human_resume=allow_human_resume,
+            execution_identity=execution_identity,
         )
         if recovery_handled:
             return recovered_invocation
@@ -2096,6 +2103,7 @@ class NativeOrchestrationCoordinator:
                     "fence_token": context.fence_token,
                     "candidate": candidate,
                     "started_at": utc_now().isoformat(),
+                    **execution_identity,
                     "coordinator_process": coordinator_identity,
                     "recovery_proof": (
                         "UNAVAILABLE"
@@ -2125,6 +2133,29 @@ class NativeOrchestrationCoordinator:
             raise
         return invocation
 
+    @classmethod
+    def _stage_execution_identity(
+        cls, uow: Any, run: OrchestrationRun, role: str | None
+    ) -> dict[str, str]:
+        """Return the explicitly selected role profile without inferring a stage role."""
+        if role not in {"thinking", "execution", "independent_review", "fallback"}:
+            return {}
+        project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None
+        profiles = getattr(project, "agent_profiles", {}) if project else {}
+        profile_key = cls._profile_key_for_role(role)
+        profile = profiles.get(profile_key) if isinstance(profiles, dict) else None
+        if hasattr(profile, "model_dump"):
+            profile = profile.model_dump()
+        identity: dict[str, str] = {"execution_role": role}
+        if isinstance(profile, dict):
+            provider = profile.get("provider_id") or profile.get("harness_id") or profile.get("agent_id")
+            model = profile.get("model_id")
+            if provider:
+                identity["provider_id"] = str(provider).strip().lower()
+            if model:
+                identity["model_id"] = str(model).strip()
+        return identity
+
     def _observe_stage_process(
         self, uow: Any, run: OrchestrationRun, invocation: StageInvocation
     ) -> Any:
@@ -2143,6 +2174,34 @@ class NativeOrchestrationCoordinator:
                     "observed_at": utc_now().isoformat(),
                 },
             )
+
+        return observe
+
+    def _observe_stage_execution_identity(
+        self, uow: Any, run: OrchestrationRun, invocation: StageInvocation
+    ) -> Any:
+        def observe(identity: dict[str, Any]) -> None:
+            repository = getattr(uow, "orchestration_stage_events", None)
+            if repository is None or not callable(getattr(repository, "update_evidence", None)):
+                raise RuntimeError("Invocation identity evidence cannot be updated safely.")
+            starts = [
+                event for event in repository.list_by_run(run.run_id)
+                if event.event_type == "STAGE_INVOCATION_STARTED"
+                and (event.evidence_references or {}).get("attempt_id") == invocation.attempt_id
+            ]
+            if len(starts) != 1:
+                raise RuntimeError("Invocation start evidence is missing or ambiguous.")
+            evidence = dict(starts[0].evidence_references or {})
+            if identity.get("profile_used") == "fallback":
+                evidence.pop("provider_id", None)
+                evidence.pop("model_id", None)
+            if identity.get("provider_id"):
+                evidence["provider_id"] = identity["provider_id"]
+            if identity.get("model_id"):
+                evidence["model_id"] = identity["model_id"]
+            evidence["profile_used"] = identity.get("profile_used")
+            repository.update_evidence(starts[0].event_id, evidence)
+            uow.commit()
 
         return observe
 
@@ -2323,6 +2382,7 @@ class NativeOrchestrationCoordinator:
             operation.upper(),
             allow_human_resume=allow_human_resume,
             authorized_retry=authorized_retry,
+            execution_role="thinking",
         )
         if invocation is None:
             self._finish_native_dispatch(
@@ -2407,6 +2467,7 @@ class NativeOrchestrationCoordinator:
             worktree_path,
             stage,
             allow_human_resume=allow_human_resume,
+            execution_role="thinking",
         )
         if invocation is None:
             return False
@@ -2830,7 +2891,8 @@ class NativeOrchestrationCoordinator:
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Run pre-Explore normalization under the existing durable stage authority."""
         invocation = await self._begin_stage_invocation(
-            uow, active_run, worktree_path, OrchestrationStage.PREPARING_EXECUTION.value
+            uow, active_run, worktree_path, OrchestrationStage.PREPARING_EXECUTION.value,
+            execution_role="thinking",
         )
         if invocation is None:
             return None, "Normalization stage invocation is already active or ambiguous."
@@ -4504,6 +4566,7 @@ class NativeOrchestrationCoordinator:
                     "PROPOSAL_REVIEW",
                     allow_human_resume=bool(operator_clarification or action == _REVIEW_STALE),
                     authorized_retry=needs_auth,
+                    execution_role="independent_review",
                 )
                 if review_invocation is None:
                     return OrchestrationCoordinationResult(
@@ -4920,6 +4983,7 @@ class NativeOrchestrationCoordinator:
                     operator_action_id=(
                         operator_action_id if accepted_apply_gate_response else None
                     ),
+                    execution_role="execution",
                 )
                 if invocation is None:
                     gate = self._escalate_observed_watchdog_stall(
@@ -4957,6 +5021,9 @@ class NativeOrchestrationCoordinator:
                             base_branch=base_branch,
                             operator_response=operator_clarification,
                             process_start_observer=self._observe_stage_process(
+                                uow, active_run, invocation
+                            ),
+                            execution_identity_observer=self._observe_stage_execution_identity(
                                 uow, active_run, invocation
                             ),
                         ),
@@ -5235,6 +5302,7 @@ class NativeOrchestrationCoordinator:
                 allow_human_resume=bool(operator_clarification),
                 authorized_retry=has_valid_candidate,
                 preclaimed_recovery=watchdog_recovery_claim,
+                execution_role="execution",
             )
             if invocation is None:
                 if watchdog_recovery_claim is not None and getattr(uow, "claims", None):
@@ -5535,6 +5603,7 @@ class NativeOrchestrationCoordinator:
                     "CODE_REVIEW",
                     allow_human_resume=bool(operator_clarification or action == _REVIEW_STALE),
                     authorized_retry=needs_auth,
+                    execution_role="independent_review",
                 )
                 if review_invocation is None:
                     return OrchestrationCoordinationResult(
@@ -8198,6 +8267,7 @@ class NativeOrchestrationCoordinator:
                 "UPDATE",
                 allow_human_resume=bool(operator_response),
                 operator_action_id=operator_action_id,
+                execution_role="thinking",
             )
             if invocation is None:
                 checkpoint.update(
@@ -9251,6 +9321,7 @@ class NativeOrchestrationCoordinator:
         run_id: str | None = None,
         base_branch: str = "main",
         process_start_observer: Any = None,
+        execution_identity_observer: Any = None,
         operator_response: str | None = None,
     ) -> ApplyOutcome:
         """Dispatch configured implementer agent to execute official OpenSpec Apply workflow."""
@@ -9311,6 +9382,7 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            execution_identity_observer=execution_identity_observer,
             run_id=run_id,
         )
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
@@ -10496,6 +10568,7 @@ class NativeOrchestrationCoordinator:
                 allow_human_resume=bool(operator_response),
                 operator_action_id=operator_action_id,
                 allow_doc_sync_replay=allow_doc_sync_replay,
+                execution_role="thinking",
             )
             if invocation is None:
                 raise RuntimeError(f"{operation.title()} invocation is already active or ambiguous")

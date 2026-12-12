@@ -3123,6 +3123,12 @@ class PostgresOrchestrationStageEventRepository(OrchestrationStageEventRepositor
         model = self.session.scalars(stmt).first()
         return orchestration_stage_event_model_to_domain(model) if model else None
 
+    def update_evidence(self, event_id: str, evidence: dict[str, Any]) -> None:
+        model = self.session.get(OrchestrationStageEventModel, event_id)
+        if model is None or model.event_type != "STAGE_INVOCATION_STARTED":
+            raise ValueError("Only an existing invocation-start event can be enriched.")
+        model.evidence_references = evidence
+
 
 class PostgresOrchestrationCandidateRepository(OrchestrationCandidateRepositoryInterface):
     def __init__(self, session: Session):

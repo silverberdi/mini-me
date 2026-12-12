@@ -728,7 +728,10 @@ def get_run_watchdog_records(
     run = uow.orchestration_runs.get_by_id(run_id)
     if run is None or run.project_id != project_id:
         raise HTTPException(status_code=404, detail="Run not found")
-    events = uow.orchestration_stage_events.list_by_run(run_id)
+    events = [
+        event for event in uow.orchestration_stage_events.list_by_run(run_id)
+        if getattr(event, "run_id", run_id) == run_id
+    ]
     logs = uow.job_logs.list_by_job(run.active_job_id, limit=500) if run.active_job_id and getattr(uow, "job_logs", None) else []
     current_stage = getattr(run.current_stage, "value", run.current_stage)
     stage_events = [event for event in events if getattr(getattr(event, "to_stage", None), "value", event.to_stage) == current_stage]
@@ -747,6 +750,72 @@ def get_run_watchdog_records(
     comparable_stage_start = (
         stage_started.replace(tzinfo=UTC) if stage_started and stage_started.tzinfo is None else stage_started
     )
+    terminal_types = {
+        "STAGE_INVOCATION_COMPLETED",
+        "STAGE_INVOCATION_HUMAN_REQUIRED",
+        "STAGE_INVOCATION_FAILED",
+        "STAGE_INVOCATION_ABANDONED",
+    }
+    starts: dict[str, tuple[Any, dict[str, Any]]] = {}
+    duplicate_attempts: set[str] = set()
+    terminals: set[str] = set()
+    for event in events:
+        evidence = getattr(event, "evidence_references", None) or {}
+        attempt_id = str(evidence.get("attempt_id") or "").strip()
+        event_type = str(getattr(event, "event_type", ""))
+        if event_type == "STAGE_INVOCATION_STARTED":
+            if not attempt_id or attempt_id in starts:
+                duplicate_attempts.add(attempt_id)
+            else:
+                starts[attempt_id] = (event, evidence)
+        elif event_type in terminal_types and attempt_id:
+            terminals.add(attempt_id)
+    unmatched = [
+        (attempt_id, event, evidence)
+        for attempt_id, (event, evidence) in starts.items()
+        if attempt_id not in terminals and attempt_id not in duplicate_attempts
+    ]
+    human_gate_value = getattr(getattr(run, "human_gate", None), "value", getattr(run, "human_gate", None))
+    stop_outcome = getattr(getattr(run, "stop_outcome", None), "value", getattr(run, "stop_outcome", None))
+    human_gate = bool(get_active_human_payload(run)) or human_gate_value in {
+        "NEEDS_HUMAN", "HUMAN_REQUIRED",
+    } or stop_outcome == "NEEDS_HUMAN"
+    active_invocation = None
+    if getattr(run, "is_active", False) and not human_gate and not duplicate_attempts and len(unmatched) == 1:
+        attempt_id, event, evidence = unmatched[0]
+        started_at = evidence.get("started_at") or getattr(event, "created_at", None)
+        if started_at is not None and evidence.get("attempt_id"):
+            active_invocation = {
+                "attempt_id": attempt_id,
+                "stage": getattr(getattr(event, "from_stage", None), "value", None)
+                or current_stage,
+                "execution_role": evidence.get("execution_role"),
+                "provider_id": evidence.get("provider_id"),
+                "model_id": evidence.get("model_id"),
+                "started_at": started_at,
+            }
+    recovery_types = {
+        "WATCHDOG_WORKTREE_REMEDIATED",
+        "WORKTREE_LOCK_RECOVERED",
+        "WORKTREE_RECOVERY_SNAPSHOT",
+    }
+    recovery_events = [
+        event for event in events
+        if str(getattr(event, "event_type", "")) in recovery_types
+    ]
+    latest_recovery = max(recovery_events, key=lambda event: event.created_at, default=None)
+    latest_worktree_recovery = None
+    if latest_recovery is not None:
+        raw_evidence = latest_recovery.evidence_references or {}
+        safe_evidence_keys = {
+            "stage", "candidate_sha", "remediated", "recovery_count", "recovered",
+            "status", "observed_at", "recovery_proof",
+        }
+        latest_worktree_recovery = {
+            "event_type": latest_recovery.event_type,
+            "observed_at": latest_recovery.created_at,
+            "evidence": {key: raw_evidence[key] for key in safe_evidence_keys if key in raw_evidence},
+        }
     return {
         "run_id": run_id,
         "project_id": project_id,
@@ -755,6 +824,8 @@ def get_run_watchdog_records(
         "last_activity_at": last_activity,
         "elapsed_stage_seconds": max(0, int((now - comparable_stage_start).total_seconds())) if comparable_stage_start else None,
         "activity_state": activity_state,
+        "active_invocation": active_invocation,
+        "latest_worktree_recovery": latest_worktree_recovery,
         "inactive_threshold_minutes": settings["inactivity_threshold_minutes"],
         "elapsed_activity_seconds": elapsed_seconds,
         "items": list(reversed(uow.watchdog.list_diagnoses(run_id=run_id, limit=50))),

@@ -1,4 +1,4 @@
-import { Component, ElementRef, ViewChild, computed, effect, signal, inject } from '@angular/core';
+import { Component, ElementRef, ViewChild, computed, effect, signal, inject, OnDestroy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule, ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
@@ -21,6 +21,19 @@ interface RunWatchdogData {
   elapsed_stage_seconds: number | null;
   elapsed_activity_seconds: number | null;
   activity_state: 'recent' | 'stalled' | 'unknown';
+  active_invocation: {
+    attempt_id: string;
+    stage: string;
+    execution_role: string | null;
+    provider_id: string | null;
+    model_id: string | null;
+    started_at: string;
+  } | null;
+  latest_worktree_recovery: {
+    event_type: string;
+    observed_at: string;
+    evidence: Record<string, unknown>;
+  } | null;
   inactive_threshold_minutes: number;
   items: Array<{ id: string; status: string; root_cause: string; summary: string; action: string | null; action_result: Record<string, unknown>; created_at: string }>;
 }
@@ -434,6 +447,17 @@ interface RunWatchdogData {
             <h3 class="text-base font-semibold text-white">Diagnóstico & Supervisión</h3>
             <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
               <div *ngIf="watchdogData() as supervision" class="space-y-1">
+                <section *ngIf="supervision.active_invocation as invocation" data-testid="active-invocation-progress" class="rounded-lg border border-sky-500/30 bg-slate-900/70 p-3 space-y-1">
+                  <strong class="text-sky-200">Invocación activa · {{ invocation.stage }}</strong>
+                  <div>Agente: <span data-testid="invocation-role">{{ invocation.execution_role || 'No disponible' }}</span></div>
+                  <div>Proveedor: <span data-testid="invocation-provider">{{ invocation.provider_id || 'No disponible' }}</span> · Modelo: <span data-testid="invocation-model">{{ invocation.model_id || 'No disponible' }}</span></div>
+                  <div>Inicio real: <time [attr.datetime]="invocation.started_at">{{ invocation.started_at | date:'medium' }}</time></div>
+                  <div>Tiempo transcurrido: <span data-testid="invocation-elapsed">{{ elapsedInvocationSeconds() }} s</span></div>
+                </section>
+                <section *ngIf="supervision.latest_worktree_recovery as recovery" data-testid="worktree-recovery-history" class="text-amber-200">
+                  Última recuperación/remediación: {{ recovery.event_type }} · {{ recovery.observed_at | date:'medium' }}
+                  <span *ngIf="recovery.evidence['remediated'] !== undefined"> · Remediado: {{ recovery.evidence['remediated'] ? 'Sí' : 'No' }}</span>
+                </section>
                 <div>Etapa: <span class="font-mono">{{ supervision.stage_started_at ? (supervision.elapsed_stage_seconds || 0) + ' s' : 'Sin evidencia' }}</span></div>
                 <div class="flex items-center gap-2">Pulso de actividad:
                   <span class="h-2 w-2 rounded-full" [ngClass]="supervision.activity_state === 'recent' ? 'bg-emerald-400 animate-pulse' : supervision.activity_state === 'stalled' ? 'bg-amber-400' : 'bg-slate-500'"></span>
@@ -478,7 +502,7 @@ interface RunWatchdogData {
     </div>
   `
 })
-export class TrabajoActualComponent {
+export class TrabajoActualComponent implements OnDestroy {
   private route = inject(ActivatedRoute);
   private api = inject(ApiService);
   public refresh = inject(RefreshService);
@@ -505,10 +529,18 @@ export class TrabajoActualComponent {
   readonly cancellationMessage = signal<string | null>(null);
   readonly cancellationSuccess = signal<boolean>(false);
   readonly watchdogData = signal<RunWatchdogData | null>(null);
+  private readonly invocationClock = signal(Date.now());
+  readonly elapsedInvocationSeconds = computed(() => {
+    const invocation = this.watchdogData()?.active_invocation;
+    if (!invocation?.started_at) return 0;
+    const started = Date.parse(invocation.started_at);
+    return Number.isFinite(started) ? Math.max(0, Math.floor((this.invocationClock() - started) / 1000)) : 0;
+  });
   readonly watchdogRequestState = signal<'idle' | 'running' | 'accepted' | 'completed' | 'error'>('idle');
   readonly watchdogRequestMessage = signal<string | null>(null);
   private clipboardFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogFetchKey = '';
+  private invocationTimer: ReturnType<typeof setInterval> | null = null;
 
   readonly pipelineStages = PIPELINE_STAGES;
 
@@ -554,14 +586,28 @@ export class TrabajoActualComponent {
   constructor() {
     effect(() => {
       const run = this.targetRun();
-      const key = run ? `${run.project_id}:${run.run_id}:${run.updated_at || ''}` : '';
+      const refreshedAt = this.refresh.lastUpdated()?.getTime() || 0;
+      const key = run ? `${run.project_id}:${run.run_id}:${run.updated_at || ''}:${refreshedAt}` : '';
       if (key === this.watchdogFetchKey) return;
       this.watchdogFetchKey = key;
       if (!run) {
         this.watchdogData.set(null);
         return;
       }
+      const previousData = this.watchdogData();
+      if (previousData && previousData.run_id !== run.run_id) this.watchdogData.set(null);
       void this.loadWatchdogData(run.project_id, run.run_id);
+    });
+    effect((onCleanup) => {
+      const invocation = this.watchdogData()?.active_invocation;
+      if (!invocation?.started_at) return;
+      this.invocationClock.set(Date.now());
+      const timer = setInterval(() => this.invocationClock.set(Date.now()), 1000);
+      this.invocationTimer = timer;
+      onCleanup(() => {
+        clearInterval(timer);
+        if (this.invocationTimer === timer) this.invocationTimer = null;
+      });
     });
     effect(() => {
       const pending = this.pendingGateAcknowledgement();
@@ -590,9 +636,19 @@ export class TrabajoActualComponent {
     });
   }
 
+  ngOnDestroy(): void {
+    if (this.invocationTimer !== null) {
+      clearInterval(this.invocationTimer);
+      this.invocationTimer = null;
+    }
+  }
+
   private async loadWatchdogData(projectId: string, runId: string): Promise<void> {
     const response = await this.api.get<RunWatchdogData>(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/watchdog`);
-    if (response.ok && response.data && response.data.run_id === runId && response.data.project_id === projectId) {
+    if (
+      response.ok && response.data && response.data.run_id === runId && response.data.project_id === projectId &&
+      this.targetRun()?.run_id === runId && this.targetRun()?.project_id === projectId
+    ) {
       this.watchdogData.set(response.data);
     } else {
       this.watchdogData.set(null);
