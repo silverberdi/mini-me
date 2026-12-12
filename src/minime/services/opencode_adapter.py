@@ -164,21 +164,29 @@ def _forbidden_external_action(prompt: str) -> bool:
 
 
 def _review_permission_config(version_output: str) -> str | None:
-    """Build the native deny policy for a known OpenCode permission schema."""
-    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b", version_output)
+    """Build a deny-by-default review policy for the verified OpenCode V1 schema."""
+    match = re.fullmatch(
+        r"\s*(?:opencode\s+)?v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\s*",
+        version_output,
+        flags=re.IGNORECASE,
+    )
     if match is None:
         return None
     major = int(match.group(1))
-    if major == 1:
-        policy: dict[str, Any] = {"permission": {"external_directory": "deny"}}
-    elif major == 2:
-        policy = {
-            "permissions": [
-                {"action": "external_directory", "resource": "*", "effect": "deny"}
-            ]
-        }
-    else:
+    if major != 1:
+        # V2 uses a different permission schema. Refuse it until a real V2 CLI
+        # round-trip and denial test are available; never guess a policy format.
         return None
+    policy: dict[str, Any] = {
+        "permission": {
+            "*": "deny",
+            "read": "allow",
+            "list": "allow",
+            "glob": "allow",
+            "grep": "allow",
+            "external_directory": "deny",
+        }
+    }
     return json.dumps(policy, separators=(",", ":"))
 
 

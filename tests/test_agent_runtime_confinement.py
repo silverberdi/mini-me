@@ -48,6 +48,16 @@ def _confinement(tmp_path: Path) -> tuple[AgentProcessConfinement, Path, Path]:
     )
 
 
+def test_darwin_profile_keeps_candidate_read_only_for_reviewer(tmp_path: Path):
+    worktree = tmp_path / "candidate"
+    profile = AgentProcessConfinement._build_darwin_sandbox_profile(
+        str(worktree), "/opt/minime/runtime", read_only_worktree=True
+    )
+
+    assert "(deny file-write*)" in profile
+    assert f'(allow file-write* (subpath "{worktree}"))' not in profile
+
+
 def test_runtime_root_uses_explicit_environment_and_missing_fallback_fails_closed(
     tmp_path: Path, monkeypatch
 ):
@@ -454,6 +464,33 @@ def test_real_bubblewrap_projects_only_antigravity_auth_and_enforces_write_bound
     assert not (runtime_root / "denied.txt").exists()
     assert unrelated_file.read_text(encoding="utf-8") == "host-only"
     assert source.read_text(encoding="utf-8") == "private-auth-token-for-test"
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not AgentProcessConfinement.is_host_confinement_available(),
+    reason="real read-only candidate write denial requires macOS sandbox-exec",
+)
+def test_real_darwin_confinement_denies_writes_to_read_only_candidate(tmp_path: Path):
+    confinement, worktree, _runtime_root = _confinement(tmp_path)
+    candidate_file = worktree / "candidate.txt"
+    candidate_file.write_text("candidate", encoding="utf-8")
+
+    result = asyncio.run(
+        confinement.run_confined_async_subprocess(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; Path('candidate.txt').write_text('mutated')",
+            ],
+            cwd=str(worktree),
+            input_bytes=None,
+            timeout_seconds=10,
+            read_only_worktree=True,
+        )
+    )
+
+    assert result.returncode != 0
+    assert candidate_file.read_text(encoding="utf-8") == "candidate"
 
 
 @pytest.mark.skipif(

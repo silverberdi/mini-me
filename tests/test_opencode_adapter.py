@@ -24,6 +24,19 @@ from minime.services.opencode_adapter import (
 TRUE_BIN = shutil.which("true") or "true"
 
 
+def _expected_review_permission_policy():
+    return {
+        "permission": {
+            "*": "deny",
+            "read": "allow",
+            "list": "allow",
+            "glob": "allow",
+            "grep": "allow",
+            "external_directory": "deny",
+        }
+    }
+
+
 def test_extract_execution_usage_supports_opencode_session_and_provider_cost():
     events = (
         '{"type":"step_finish","sessionID":"session-42",'
@@ -212,14 +225,14 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
     outcome = await adapter.dispatch(OpenCodeRequest("p", "independent_review", "apply", tmp_path, sha, "agent", "reviewer"))
     assert outcome.accepted
     assert FakeConfinement.calls[-1][1]["read_only_worktree"] is True
-    assert json.loads(FakeConfinement.calls[-1][1]["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == {
-        "permission": {"external_directory": "deny"}
-    }
+    assert json.loads(
+        FakeConfinement.calls[-1][1]["extra_env"]["OPENCODE_CONFIG_CONTENT"]
+    ) == _expected_review_permission_policy()
     assert outcome.evidence.lifecycle_authority is False
 
 
 async def _known_review_permission_policy(_executable):
-    return '{"permission":{"external_directory":"deny"}}'
+    return json.dumps(_expected_review_permission_policy(), separators=(",", ":"))
 
 
 @pytest.mark.asyncio
@@ -271,14 +284,16 @@ def test_real_opencode_loads_deny_policy_with_managed_runtime_state(tmp_path):
             timeout_seconds=20,
             read_only_worktree=True,
             extra_env={
-                "OPENCODE_CONFIG_CONTENT": '{"permission":{"external_directory":"deny"}}'
+                "OPENCODE_CONFIG_CONTENT": json.dumps(
+                    _expected_review_permission_policy(), separators=(",", ":")
+                )
             },
         )
     )
 
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     resolved = json.loads(result.stdout.decode())
-    assert resolved["permission"]["external_directory"] == "deny"
+    assert resolved["permission"] == _expected_review_permission_policy()["permission"]
 
 
 @pytest.mark.parametrize(
@@ -286,16 +301,10 @@ def test_real_opencode_loads_deny_policy_with_managed_runtime_state(tmp_path):
     [
         (
             "opencode 1.18.31",
-            {"permission": {"external_directory": "deny"}},
+            _expected_review_permission_policy(),
         ),
-        (
-            "opencode 2.0.0",
-            {
-                "permissions": [
-                    {"action": "external_directory", "resource": "*", "effect": "deny"}
-                ]
-            },
-        ),
+        ("opencode 2.0.0", None),
+        ("1.18.31 build with 2.0.0", None),
         ("unknown cli", None),
     ],
 )
