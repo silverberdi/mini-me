@@ -727,6 +727,245 @@ def test_watchdog_mechanical_recovery_eligibility_respects_semantic_classificati
         assert classification in (reason or "")
 
 
+def test_partial_implementing_orphan_opens_gate_before_semantic_diagnosis(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    from tests.conftest import InMemoryPersistenceUnitOfWork
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
+    from minime.services.watchdog_service import (
+        PARTIAL_IMPLEMENTING_RECOVERY_GATE,
+        RESUME_PARTIAL_IMPLEMENTATION,
+        WatchdogObservationService,
+    )
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=worktree, check=True)
+    source = worktree / "module.py"
+    source.write_text("value = 'base'\n")
+    subprocess.run(["git", "add", "module.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=worktree, check=True, capture_output=True)
+    candidate_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+    ).strip()
+    source.write_text("value = 'partial work'\n")
+    (worktree / "scratch.txt").write_text("untracked partial work\n")
+
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        run_id="partial-implementing-run",
+        project_id="partial-implementing-project",
+        change_name="issue-674",
+        base_sha=candidate_sha,
+        current_stage=OrchestrationStage.IMPLEMENTING,
+        current_generation=1,
+    )
+    uow.orchestration_runs.save(run)
+    attempt_id = "orphaned-implementing-attempt"
+    candidate = {
+        "run_id": run.run_id,
+        "stage": "APPLY",
+        "worktree": str(worktree.resolve()),
+        "branch": "main",
+        "generation": 1,
+        "candidate_sha": candidate_sha,
+        "candidate_fingerprint": "entry-fingerprint",
+        "fingerprint": "entry-identity",
+    }
+    claim_key = f"stage-invocation:{run.run_id}:APPLY:entry-identity"
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": attempt_id,
+            "claim_key": claim_key,
+            "candidate": candidate,
+            "recovery_count": 0,
+            "coordinator_process": {"status": "AVAILABLE", "host": "host", "boot_id": "boot", "pid": 100, "start_marker": "one"},
+        },
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_PROCESS_STARTED",
+        evidence_references={
+            "attempt_id": attempt_id,
+            "process_identity": {"status": "AVAILABLE", "host": "host", "boot_id": "boot", "pid": 101, "start_marker": "two"},
+        },
+    ))
+    monkeypatch.setattr(watchdog_service, "process_identity_state", lambda _identity: "GONE")
+
+    observation = {
+        "run_id": run.run_id,
+        "stage": "IMPLEMENTING",
+        "status": "OBSERVED",
+        "root_cause": "orphaned_stage_process",
+        "attempt_id": attempt_id,
+        "event_identity": "orphan-event-1",
+        "evidence": {"process_absence_proven": True, "attempt_id": attempt_id},
+    }
+    original_tracked = source.read_text()
+    original_untracked = (worktree / "scratch.txt").read_text()
+    gate = WatchdogObservationService().prepare_partial_implementation_gate(
+        uow, run, observation, worktree_path=worktree
+    )
+
+    assert gate is not None
+    assert gate["gate"] == PARTIAL_IMPLEMENTING_RECOVERY_GATE
+    assert [option["response_text"] for option in gate["options"]] == [
+        RESUME_PARTIAL_IMPLEMENTATION,
+        "CONSERVAR_WORKTREE_Y_MANTENER_RUN_DETENIDO",
+    ]
+    assert run.human_gate.value == "NEEDS_HUMAN"
+    assert observation["status"] == "HUMAN_REQUIRED"
+    assert source.read_text() == original_tracked
+    assert (worktree / "scratch.txt").read_text() == original_untracked
+    events = uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert "WATCHDOG_PARTIAL_IMPLEMENTING_GATE_REQUIRED" in [event.event_type for event in events]
+    event_count = len(events)
+    duplicate_gate = WatchdogObservationService().prepare_partial_implementation_gate(
+        uow, run, observation, worktree_path=worktree
+    )
+    assert duplicate_gate is None
+    assert len(uow.orchestration_stage_events.list_by_run(run.run_id)) == event_count
+
+
+def test_partial_implementing_orphan_with_ambiguous_identity_has_hold_only_gate(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    from tests.conftest import InMemoryPersistenceUnitOfWork
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
+    from minime.services.watchdog_service import (
+        HOLD_PARTIAL_IMPLEMENTATION,
+        WatchdogObservationService,
+    )
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=worktree, check=True)
+    (worktree / "module.py").write_text("value = 'base'\n")
+    subprocess.run(["git", "add", "module.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=worktree, check=True, capture_output=True)
+    candidate_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+    ).strip()
+    (worktree / "module.py").write_text("value = 'partial'\n")
+
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        run_id="ambiguous-partial-run", project_id="project", change_name="issue-674",
+        base_sha=candidate_sha, current_stage=OrchestrationStage.IMPLEMENTING,
+        current_generation=1,
+    )
+    uow.orchestration_runs.save(run)
+    attempt_id = "ambiguous-attempt"
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": attempt_id,
+            "claim_key": f"stage-invocation:{run.run_id}:APPLY:wrong",
+            "candidate": {
+                "run_id": run.run_id, "stage": "APPLY", "worktree": "/wrong/worktree",
+                "branch": "main", "generation": 1, "candidate_sha": candidate_sha,
+            },
+        },
+    ))
+    monkeypatch.setattr(watchdog_service, "process_identity_state", lambda _identity: "GONE")
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_PROCESS_STARTED",
+        evidence_references={
+            "attempt_id": attempt_id,
+            "process_identity": {"status": "AVAILABLE", "host": "host", "boot_id": "boot", "pid": 101, "start_marker": "two"},
+        },
+    ))
+    observation = {
+        "run_id": run.run_id, "stage": "IMPLEMENTING", "status": "OBSERVED",
+        "root_cause": "orphaned_stage_process", "attempt_id": attempt_id,
+        "event_identity": "ambiguous-orphan",
+        "evidence": {"process_absence_proven": True, "attempt_id": attempt_id},
+    }
+    gate = WatchdogObservationService().prepare_partial_implementation_gate(
+        uow, run, observation, worktree_path=worktree
+    )
+    assert gate is not None
+    assert [option["response_text"] for option in gate["options"]] == [HOLD_PARTIAL_IMPLEMENTATION]
+
+
+def test_clean_implementing_orphan_uses_existing_recovery_without_partial_gate(tmp_path):
+    import subprocess
+    from tests.conftest import InMemoryPersistenceUnitOfWork
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
+    from minime.services.watchdog_service import WatchdogObservationService
+
+    worktree = tmp_path / "clean-worktree"
+    worktree.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=worktree, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=worktree, check=True)
+    source = worktree / "module.py"
+    source.write_text("value = 'base'\n")
+    subprocess.run(["git", "add", "module.py"], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=worktree, check=True, capture_output=True)
+    candidate_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+    ).strip()
+    run = OrchestrationRun(
+        run_id="clean-partial-run", project_id="clean-partial-project",
+        change_name="issue-674", base_sha=candidate_sha,
+        current_stage=OrchestrationStage.IMPLEMENTING, current_generation=1,
+    )
+    uow = InMemoryPersistenceUnitOfWork()
+    uow.orchestration_runs.save(run)
+    attempt_id = "clean-orphan-attempt"
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": attempt_id,
+            "candidate": {
+                "run_id": run.run_id, "stage": "APPLY",
+                "worktree": str(worktree.resolve()), "branch": "main",
+                "generation": 1, "candidate_sha": candidate_sha,
+            },
+        },
+    ))
+    observation = {
+        "run_id": run.run_id, "stage": "IMPLEMENTING", "status": "OBSERVED",
+        "root_cause": "orphaned_stage_process", "attempt_id": attempt_id,
+        "evidence": {"process_absence_proven": True, "attempt_id": attempt_id},
+    }
+    event_count = len(uow.orchestration_stage_events.list_by_run(run.run_id))
+
+    gate = WatchdogObservationService().prepare_partial_implementation_gate(
+        uow, run, observation, worktree_path=worktree
+    )
+
+    assert gate is None
+    assert run.human_gate is None
+    assert len(uow.orchestration_stage_events.list_by_run(run.run_id)) == event_count
+    assert source.read_text() == "value = 'base'\n"
+
+
 @pytest.mark.asyncio
 async def test_watchdog_add_semantic_diagnosis_resolves_provider_role_dynamically(
     monkeypatch, tmp_path
