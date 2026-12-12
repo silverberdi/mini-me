@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
 
 from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome
 from minime.domain.models import OrchestrationRun, OrchestrationWorktreeOwnership
 from minime.services.run_cancellation_service import RunCancellationError, RunCancellationService
 from minime.services.worktree_manager import WorktreeManager
-from tests.conftest import InMemoryPersistenceUnitOfWork, setup_managed_repository_fixture
 
 
 def _run(uow, *, run_id="run-1", project_id="project-1", **changes):
@@ -167,3 +167,53 @@ async def test_cancellation_removes_dirty_owned_worktree_after_terminal_transiti
     assert result["status"] == "CANCELLED"
     assert result["workspace_cleanup"] == "CLEANED"
     assert not info.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_deletes_managed_request_branch_with_worktree(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "cancel-branch-repo"
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow, "project-1", repo, repo / ".minime" / "worktrees",
+        canonical_repository_identity="github.com/example/project-1",
+    )
+    run = _run(
+        uow,
+        change_name="req-72-test",
+        branch_name="request-72-test",
+        stop_outcome=None,
+        human_gate=None,
+    )
+    manager = WorktreeManager(repo, uow=uow)
+    info = await manager.create_worktree(
+        run.run_id,
+        run.change_name,
+        "main",
+        project_id=run.project_id,
+        run_id=run.run_id,
+        branch_name="request-72-test",
+    )
+    (info.path / "candidate.txt").write_text("partial", encoding="utf-8")
+    subprocess.run(["git", "-C", str(info.path), "add", "candidate.txt"], check=True)
+    subprocess.run(["git", "-C", str(info.path), "commit", "-m", "partial commit"], check=True)
+
+    result = await RunCancellationService(uow).cancel(
+        project_id="project-1",
+        run_id=run.run_id,
+        reason="Cancel run with committed candidate on managed branch",
+        actor_identity="operator@example.test",
+        source_interface="test",
+        idempotency_key="cancel-branch-cleanup",
+    )
+    assert result["status"] == "CANCELLED"
+    assert result["workspace_cleanup"] == "CLEANED"
+    assert not info.path.exists()
+    branches = subprocess.run(
+        ["git", "-C", str(repo), "branch", "--list", "request-72-test"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert branches == ""
