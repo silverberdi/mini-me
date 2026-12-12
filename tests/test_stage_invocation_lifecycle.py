@@ -703,3 +703,51 @@ async def test_propose_incomplete_allows_one_bounded_retry_then_fails_closed(tmp
     events = uow.orchestration_stage_events.list_by_run(run.run_id)
     assert events[2].evidence_references["recovery_reason"] == "incomplete_propose_retry"
 
+
+@pytest.mark.asyncio
+async def test_propose_auto_retry_prepares_dispatch_without_operator_action(tmp_path):
+    from minime.domain.enums import ExternalActionType
+
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        run_id="run-propose-auto-retry",
+        project_id="proj-1",
+        change_name="req-72-test",
+        branch_name="request-72-test",
+        base_sha="main",
+        current_stage=OrchestrationStage.PROPOSING,
+        stop_details={
+            "propose_attempt": {
+                "attempt_id": "att-failed-1",
+                "status": "FAILED",
+                "error": "OpenSpec planning is not complete: pending proposal",
+            },
+            "recovery_hold": {"stage": "propose"},
+        },
+    )
+    uow.orchestration_runs.save(run)
+    candidate = tmp_path / "propose-auto-retry-candidate"
+    _git_candidate(candidate)
+    coordinator = _coordinator(uow)
+
+    # Bounded auto_propose_retry dispatches without requiring a single-use OperatorActionRecord.
+    dispatch = coordinator._prepare_native_dispatch(
+        uow=uow,
+        run=run,
+        issue_number=72,
+        provider="codex",
+        operation="propose",
+        action_type=ExternalActionType.OPENSPEC_EXPLORE_DISPATCH,
+        target_identity="proj-1:72:req-72-test:codex",
+        request_fingerprint="fp-72",
+        attempt_fields={"change_name": "req-72-test"},
+        is_recovery=False,
+        recovery_authorization_id=None,
+    )
+    assert dispatch is not None
+    actions = uow.orchestration_external_actions.list_by_run(run.run_id)
+    assert len(actions) == 1
+    assert actions[0].run_id == run.run_id
+    assert "recovery_hold" not in (run.stop_details or {})
+
+
