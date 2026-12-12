@@ -786,8 +786,12 @@ def scheduler_run_cmd(
     """Run autonomous background runner for active project."""
     import hashlib
     import json
+    import atexit
+    import signal
+    from contextlib import ExitStack
+    from threading import Event
 
-    from minime.adapters.github import GitHubAdapter
+    from minime.services.github_adapter_registry import GitHubAdapterRegistry
     from minime.domain.enums import OperatorActionStatus, OperatorActionType, OrchestrationStage
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.capacity_lifecycle_service import CapacityLifecycleService
@@ -798,16 +802,53 @@ def scheduler_run_cmd(
     from minime.services.worktree_manager import WorktreeManager
 
     iterations = 0
+    shutdown_requested = Event()
     database_url = db_manager.engine.url.set(drivername="postgresql").render_as_string(
         hide_password=False
     )
     wakeup = SchedulerWakeupBridge(database_url)
-    wakeup.start()
+    github_adapter_registry = GitHubAdapterRegistry()
+    github_adapter_registry.start()
+    prior_signal_handlers: dict[int, Any] = {}
+    runtime_closed = False
+
+    def request_shutdown(_signum: int, _frame: Any) -> None:
+        shutdown_requested.set()
+        wakeup.wake()
+
+    def close_scheduler_runtime() -> None:
+        nonlocal runtime_closed
+        if runtime_closed:
+            return
+        runtime_closed = True
+        try:
+            wakeup.stop()
+        finally:
+            try:
+                github_adapter_registry.close_all()
+            finally:
+                for signum, handler in prior_signal_handlers.items():
+                    signal.signal(signum, handler)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        prior_signal_handlers[signum] = signal.signal(signum, request_shutdown)
+    atexit.register(close_scheduler_runtime)
+    try:
+        wakeup.start()
+    except BaseException:
+        close_scheduler_runtime()
+        atexit.unregister(close_scheduler_runtime)
+        raise
     typer.echo(f"Autonomous SDLC scheduler started (poll_interval={poll_interval}s).")
 
     while True:
+        if shutdown_requested.is_set():
+            close_scheduler_runtime()
+            atexit.unregister(close_scheduler_runtime)
+            break
         if max_iterations is not None and iterations >= max_iterations:
-            wakeup.stop()
+            close_scheduler_runtime()
+            atexit.unregister(close_scheduler_runtime)
             break
         iterations += 1
 
@@ -1077,17 +1118,28 @@ def scheduler_run_cmd(
                             "READY_FOR_HUMAN_MERGE",
                         ) and accepted_gate_action is None and accepted_recovery_action is None and not is_auto_recoverable_gate:
                             # Awaiting human attention: check if the remote issue was closed in GitHub
-                            if proj and getattr(proj, "repository", None):
+                            ticket_connection = (
+                                (getattr(proj, "provider_connections", {}) or {}).get("tickets", {})
+                                if proj else {}
+                            )
+                            ticket_repository = (
+                                ticket_connection.get("repository_url")
+                                if isinstance(ticket_connection, dict)
+                                else None
+                            )
+                            if ticket_repository:
                                 from minime.services.remote_request_intake import RemoteRequestIntakeService
-                                intake_check = RemoteRequestIntakeService(github_adapter=GitHubAdapter(), uow=uow)
-                                if intake_check.reconcile_closed_issue(project_id, proj.repository, active_run):
+                                with github_adapter_registry.acquire(proj, "tickets") as ticket_adapter:
+                                    intake_check = RemoteRequestIntakeService(github_adapter=ticket_adapter, uow=uow)
+                                    issue_is_closed = intake_check.reconcile_closed_issue(
+                                        project_id, ticket_repository, active_run
+                                    )
+                                if issue_is_closed:
                                     typer.echo(f"[{project_id}] Stale active run {active_run.run_id} was reconciled (issue closed remotely on GitHub).")
                                     continue
                             continue
 
                     repo_root = Path(binding.managed_repository_root)
-                    wt_manager = WorktreeManager(project_root=repo_root, uow=uow)
-                    github = GitHubAdapter()
                     try:
                         agent_runner = CliAgentRunner.for_project_profiles(
                             proj.agent_profiles,
@@ -1097,65 +1149,80 @@ def scheduler_run_cmd(
                         typer.echo(f"[{project_id}] Agent profiles error: {err}")
                         continue
 
-                    coordinator = NativeOrchestrationCoordinator(
-                        uow_factory=uow_factory,
-                        github_adapter=github,
-                        worktree_manager=wt_manager,
-                        agent_runner=agent_runner,
-                        semantic_pr_agent=True,
-                        watchdog_mechanical_remediation=bool(
-                            watchdog_settings
-                            and watchdog_settings.get("mode") == "mechanical_remediation"
-                        ),
-                    )
-
                     typer.echo(f"[{project_id}] Checking / executing eligible request...")
                     recovery_stage = (
                         str(accepted_recovery_action.parameters_json.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore")
                         if accepted_recovery_action else None
                     )
-                    result = asyncio.run(
-                        coordinator.execute_project_request(
-                            project_id=project_id,
-                            operator_clarification=(
-                                accepted_gate_action.parameters_json["accepted_response"]
-                                if accepted_gate_action else None
-                            ),
-                            operator_action_id=(
-                                accepted_gate_action.action_request_id
-                                if accepted_gate_action else (
-                                    accepted_recovery_action.action_request_id
-                                    if accepted_recovery_action else None
-                                )
-                            ),
-                            explore_recovery_authorization_id=(
-                                accepted_recovery_action.action_request_id
-                                if recovery_stage == "explore" else None
-                            ),
-                            propose_recovery_authorization_id=(
-                                accepted_recovery_action.action_request_id
-                                if recovery_stage == "propose" else None
-                            ),
-                            proposal_review_recovery_authorization_id=(
-                                accepted_recovery_action.action_request_id
-                                if recovery_stage == "proposal_review" else None
-                            ),
-                            code_review_recovery_authorization_id=(
-                                accepted_recovery_action.action_request_id
-                                if recovery_stage == "code_review" else None
-                            ),
-                            thinker_provider=agent_runner.provider_for_role("thinker"),
-                            implementer_provider=agent_runner.provider_for_role("implementer"),
-                            reviewer_provider=agent_runner.provider_for_role("reviewer"),
-                            target_run_id=(
-                                accepted_gate_action.run_id
-                                if accepted_gate_action else (
-                                    accepted_recovery_action.run_id
-                                    if accepted_recovery_action else None
-                                )
+                    adapter_leases = ExitStack()
+                    try:
+                        ticket_adapter = adapter_leases.enter_context(
+                            github_adapter_registry.acquire(proj, "tickets")
+                        )
+                        git_pr_adapter = adapter_leases.enter_context(
+                            github_adapter_registry.acquire(proj, "git_pr")
+                        )
+                        wt_manager = WorktreeManager(
+                            project_root=repo_root,
+                            uow=uow,
+                            github_adapter=git_pr_adapter,
+                        )
+                        coordinator = NativeOrchestrationCoordinator(
+                            uow_factory=uow_factory,
+                            github_adapter=git_pr_adapter,
+                            ticket_adapter=ticket_adapter,
+                            worktree_manager=wt_manager,
+                            agent_runner=agent_runner,
+                            semantic_pr_agent=True,
+                            watchdog_mechanical_remediation=bool(
+                                watchdog_settings
+                                and watchdog_settings.get("mode") == "mechanical_remediation"
                             ),
                         )
-                    )
+                        result = asyncio.run(
+                            coordinator.execute_project_request(
+                                project_id=project_id,
+                                operator_clarification=(
+                                    accepted_gate_action.parameters_json["accepted_response"]
+                                    if accepted_gate_action else None
+                                ),
+                                operator_action_id=(
+                                    accepted_gate_action.action_request_id
+                                    if accepted_gate_action else (
+                                        accepted_recovery_action.action_request_id
+                                        if accepted_recovery_action else None
+                                    )
+                                ),
+                                explore_recovery_authorization_id=(
+                                    accepted_recovery_action.action_request_id
+                                    if recovery_stage == "explore" else None
+                                ),
+                                propose_recovery_authorization_id=(
+                                    accepted_recovery_action.action_request_id
+                                    if recovery_stage == "propose" else None
+                                ),
+                                proposal_review_recovery_authorization_id=(
+                                    accepted_recovery_action.action_request_id
+                                    if recovery_stage == "proposal_review" else None
+                                ),
+                                code_review_recovery_authorization_id=(
+                                    accepted_recovery_action.action_request_id
+                                    if recovery_stage == "code_review" else None
+                                ),
+                                thinker_provider=agent_runner.provider_for_role("thinker"),
+                                implementer_provider=agent_runner.provider_for_role("implementer"),
+                                reviewer_provider=agent_runner.provider_for_role("reviewer"),
+                                target_run_id=(
+                                    accepted_gate_action.run_id
+                                    if accepted_gate_action else (
+                                        accepted_recovery_action.run_id
+                                        if accepted_recovery_action else None
+                                    )
+                                ),
+                            )
+                        )
+                    finally:
+                        adapter_leases.close()
                     if accepted_gate_action is not None:
                         accepted_gate_action.status = OperatorActionStatus.COMPLETED
                         accepted_gate_action.summary = "Accepted response for the current human gate processed by Scheduler."
@@ -1216,6 +1283,13 @@ def scheduler_run_cmd(
 
         except Exception as exc:
             typer.echo(f"Scheduler loop error: {exc}", err=True)
+
+        if shutdown_requested.is_set() or (
+            max_iterations is not None and iterations >= max_iterations
+        ):
+            close_scheduler_runtime()
+            atexit.unregister(close_scheduler_runtime)
+            break
 
         if active_work_progress:
             wakeup.wait(0.05)
