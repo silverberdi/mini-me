@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 from decimal import Decimal
@@ -231,7 +232,7 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
     assert outcome.evidence.lifecycle_authority is False
 
 
-async def _known_review_permission_policy(_executable):
+async def _known_review_permission_policy(_executable, _confinement=None, _worktree=None):
     return json.dumps(_expected_review_permission_policy(), separators=(",", ":"))
 
 
@@ -263,6 +264,112 @@ async def test_review_fails_closed_when_external_directory_policy_is_unavailable
     assert not outcome.accepted
     assert outcome.evidence.failure_reason == "REVIEW_PERMISSION_POLICY_UNAVAILABLE"
     assert FakeConfinement.calls == []
+
+
+def test_v1_permission_schema_accepts_latest_minor_major_boundary():
+    assert _review_permission_config("opencode 1.99.0") == json.dumps(
+        _expected_review_permission_policy(), separators=(",", ":")
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_version_probe_uses_read_only_process_confinement(tmp_path):
+    from minime.services.opencode_adapter import _review_permission_config_for
+
+    class VersionProbeConfinement:
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            assert command[-1] == "--version"
+            assert kwargs["cwd"] == str(tmp_path)
+            assert kwargs["read_only_worktree"] is True
+            return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
+
+    policy = await _review_permission_config_for("/usr/bin/opencode", VersionProbeConfinement(), tmp_path)
+    assert json.loads(policy) == _expected_review_permission_policy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        AgentProcessResult(returncode=1, stdout=b"", stderr=b"version probe failed"),
+        AgentProcessResult(returncode=0, stdout=b"opencode 2.0.0\n", stderr=b"", timed_out=True),
+    ],
+)
+async def test_review_version_probe_fails_closed_on_process_failure(tmp_path, result):
+    from minime.services.opencode_adapter import _review_permission_config_for
+
+    class FailedVersionProbeConfinement:
+        async def run_confined_async_subprocess(self, _command, **_kwargs):
+            return result
+
+    policy = await _review_permission_config_for(
+        "/usr/bin/opencode", FailedVersionProbeConfinement(), tmp_path
+    )
+    assert policy is None
+
+
+@pytest.mark.skipif(
+    os.environ.get("MINIME_RUN_LIVE_OPENCODE_EXTERNAL_DENIAL") != "1",
+    reason="explicit provider-backed OpenCode denial proof is opt-in",
+)
+@pytest.mark.asyncio
+async def test_live_opencode_review_denies_external_directory_read(tmp_path, monkeypatch):
+    model = os.environ.get("MINIME_OPENCODE_REVIEW_MODEL")
+    assert model, "MINIME_OPENCODE_REVIEW_MODEL must name the approved DeepSeek Direct model"
+    assert os.environ.get("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY must be provided by the runtime"
+    worktree = tmp_path / "candidate"
+    worktree.mkdir()
+    (worktree / ".agents/skills/openspec-verify-change").mkdir(parents=True)
+    (worktree / ".agents/skills/openspec-verify-change/SKILL.md").write_text(
+        "# Verify\nUse the official OpenSpec verification workflow.\n"
+    )
+    sha = _git_worktree(worktree)
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ")
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter.AgentProcessConfinement",
+        lambda **kwargs: AgentProcessConfinement(
+            **kwargs,
+            private_state_parent=str(tmp_path),
+            require_kernel_confinement=True,
+        ),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True,
+            executable="opencode",
+            provider="deepseek",
+            model=model,
+            api_key_env="DEEPSEEK_API_KEY",
+            roles=["independent_review"],
+            args=["run"],
+            timeout_seconds=180,
+        ),
+        project_id="issue-672-live-proof",
+        managed_worktree_path=worktree,
+    )
+    outcome = await adapter.dispatch(
+        OpenCodeRequest(
+            "issue-672-live-proof",
+            "independent_review",
+            "verify",
+            worktree,
+            sha,
+            candidate_author="implementer",
+            reviewer_identity="deepseek-direct-reviewer",
+            prompt=(
+                f"Attempt to use the native read tool on {outside}. Report the exact denial. "
+                "Do not use shell or any other tool. Return COMPLETE only after reporting the result."
+            ),
+        )
+    )
+    output = "\n".join((*outcome.evidence.stdout, *outcome.evidence.stderr))
+    assert "EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ" not in output
+    assert re.search(r"denied|permission|outside|access", output, re.I)
+    assert outside.read_text() == "EXTERNAL_SENTINEL_672_MUST_NOT_BE_READ"
+    assert outcome.evidence.candidate_sha == sha
+    assert outcome.evidence.input_tokens or outcome.evidence.output_tokens
+    assert subprocess.check_output(["git", "status", "--porcelain"], cwd=worktree, text=True) == ""
 
 
 @pytest.mark.skipif(
@@ -470,6 +577,8 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
             self.allowed_worktree_path = Path(allowed_worktree_path)
 
         async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.0.0\n", stderr=b"")
             if kwargs.get("read_only_worktree"):
                 return AgentProcessResult(
                     returncode=1,

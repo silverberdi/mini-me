@@ -190,34 +190,23 @@ def _review_permission_config(version_output: str) -> str | None:
     return json.dumps(policy, separators=(",", ":"))
 
 
-async def _review_permission_config_for(executable: str) -> str | None:
+async def _review_permission_config_for(
+    executable: str, confinement: AgentProcessConfinement, worktree: Path
+) -> str | None:
     """Resolve a supported OpenCode permission schema without invoking a model."""
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable,
-            "--version",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=tempfile.gettempdir(),
-            env={
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": tempfile.gettempdir(),
-                "TMPDIR": tempfile.gettempdir(),
-                "LANG": "C",
-            },
-            start_new_session=True,
+        process = await confinement.run_confined_async_subprocess(
+            [executable, "--version"],
+            cwd=str(worktree),
+            input_bytes=None,
+            timeout_seconds=10.0,
+            read_only_worktree=True,
         )
-    except OSError:
+    except (AgentConfinementError, OSError, asyncio.TimeoutError):
         return None
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10.0)
-    except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
+    if process.returncode != 0 or process.timed_out:
         return None
-    if process.returncode != 0:
-        return None
-    output = (stdout + stderr).decode(errors="replace")
+    output = process.stdout.decode(errors="replace") + process.stderr.decode(errors="replace")
     return _review_permission_config(output)
 
 
@@ -567,8 +556,11 @@ class OpenCodeAdapter:
         if effective_prompt not in args:
             args.append(effective_prompt)
         extra_env = {"SHELL": "/bin/bash"}
+        confinement = self._confinement_factory(allowed_worktree_path=str(worktree))
         if role == "independent_review":
-            permission_config = await _review_permission_config_for(executable)
+            permission_config = await _review_permission_config_for(
+                executable, confinement, worktree
+            )
             if permission_config is None:
                 return self._refuse(request, "REVIEW_PERMISSION_POLICY_UNAVAILABLE")
             extra_env["OPENCODE_CONFIG_CONTENT"] = permission_config
@@ -604,7 +596,6 @@ class OpenCodeAdapter:
             if prompt_attachment:
                 prompt_attachment.unlink(missing_ok=True)
             return self._refuse(request, result.reason or "PREFLIGHT_FAILED")
-        confinement = self._confinement_factory(allowed_worktree_path=str(worktree))
         try:
             call_kwargs = {
                 "cwd": str(worktree),

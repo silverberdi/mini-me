@@ -9118,10 +9118,10 @@ class NativeOrchestrationCoordinator:
         if not reason:
             return "Reviewer agent execution failed"
         stderr = getattr(res, "stderr", None) or []
-        tail = " | ".join(str(line) for line in stderr[-4:]).strip()
+        tail = redact_secrets(" | ".join(str(line) for line in stderr[-4:])).strip()
         if tail:
-            return f"{reason} :: {tail[:500]}"
-        return reason
+            return redact_secrets(f"{reason} :: {tail[:500]}")
+        return redact_secrets(str(reason))
 
     @staticmethod
     def _compute_proposal_artifacts_hashes(worktree_path: Path, change_name: str) -> dict[str, str]:
@@ -9305,8 +9305,8 @@ class NativeOrchestrationCoordinator:
                     "status": "invalid_response",
                     "verdict": None,
                     "findings": [],
-                    "error": str(exc),
-                    "raw_diagnostic": raw_diagnostic,
+                    "error": redact_secrets(str(exc)),
+                    "raw_diagnostic": redact_secrets(raw_diagnostic),
                 }
             )
 
@@ -10432,8 +10432,8 @@ class NativeOrchestrationCoordinator:
                         "status": "invalid_response",
                         "verdict": None,
                         "findings": [],
-                        "error": str(exc),
-                        "raw_diagnostic": raw_text[:500],
+                        "error": redact_secrets(str(exc)),
+                        "raw_diagnostic": redact_secrets(raw_text[:500]),
                     }
                 )
 
