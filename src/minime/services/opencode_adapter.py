@@ -173,9 +173,11 @@ def _review_permission_config(version_output: str) -> str | None:
     if match is None:
         return None
     major = int(match.group(1))
-    if major != 1:
-        # V2 uses a different permission schema. Refuse it until a real V2 CLI
-        # round-trip and denial test are available; never guess a policy format.
+    minor = int(match.group(2))
+    if (major, minor) != (1, 19):
+        # Only the deployed and round-trip-tested 1.19 schema is supported.
+        # Refuse later minors and V2 until their actual CLI schemas and denial
+        # behavior have been verified; never guess a policy format.
         return None
     policy: dict[str, Any] = {
         "permission": {
@@ -306,11 +308,7 @@ def _provider_failure_reason(
     # Structured failure events provide the causal diagnostic. For CLI versions
     # that emit plain stderr, only the final non-empty diagnostic is attributable
     # to the failed process result; unrelated earlier logs must not override it.
-    diagnostics = (
-        failure_diagnostics
-        if structured_failure_event
-        else plain_diagnostics
-    )
+    diagnostics = failure_diagnostics + plain_diagnostics
     explicit_quota = any(strong_quota_pattern.search(line) for line in diagnostics)
     explicit_denial = any(denial_pattern.search(line) for line in diagnostics)
     if not structured_failure_event and explicit_denial:
@@ -466,7 +464,9 @@ async def _default_preflight(
             read_only_worktree=read_only_worktree,
             extra_env=extra_env or {},
         )
-    except (AgentConfinementError, OSError, asyncio.TimeoutError):
+    except AgentConfinementError:
+        return PreflightResult(ok=False, reason="PROCESS_CONFINEMENT_UNAVAILABLE")
+    except (OSError, asyncio.TimeoutError):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
     output = process.stdout + process.stderr
     if process.returncode != 0 or process.timed_out or (

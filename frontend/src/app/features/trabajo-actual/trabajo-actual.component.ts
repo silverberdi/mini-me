@@ -809,7 +809,11 @@ export class TrabajoActualComponent implements OnDestroy {
   codeReviewFailureMessage(): string {
     const details = this.codeReviewDetails();
     const status = String(details?.['status'] || '').toLowerCase();
-    const error = String(details?.['error'] || details?.['raw_diagnostic'] || '').trim();
+    const error = String(details?.['error'] || details?.['raw_diagnostic'] || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 300);
     if (status === 'provider_error') {
       return `El proveedor de revisión falló: ${error || 'causa no disponible'}. No hubo reintento automático.`;
     }
