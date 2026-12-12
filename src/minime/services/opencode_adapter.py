@@ -266,25 +266,61 @@ def _provider_failure_reason(
     """
     if timed_out:
         return "PROVIDER_TIMEOUT"
-    # A specific tool/permission denial is causal evidence and takes precedence over
-    # incidental provider markers echoed in the same diagnostic.
-    stderr_text = "\n".join(stderr).lower()
-    if any(
-        marker in stderr_text
-        for marker in (
-            "permission denied",
-            "permission_denied",
-            "external_directory",
-            "tool denied",
-            "tool rejected",
-            "access denied",
-            "rejected by policy",
-        )
-    ):
+    denial_pattern = re.compile(
+        r"\bpermission(?:\s+was)?\s+denied\b|\bpermission_denied\b|"
+        r"\btool(?:\s+call)?\s+(?:was\s+)?(?:denied|rejected)\b|"
+        r"\baccess(?:\s+was)?\s+denied\b|\brejected\s+by\s+policy\b",
+        re.IGNORECASE,
+    )
+    strong_quota_pattern = re.compile(
+        r"\bquota\s+(?:is\s+)?(?:exhausted|exceeded)\b|"
+        r"\binsufficient\s+balance\b|\brate\s+limit(?:ed)?\b|"
+        r"\btoo\s+many\s+requests\b|\bpayment\s+required\b",
+        re.IGNORECASE,
+    )
+    failure_diagnostics: list[str] = []
+    plain_diagnostics: list[str] = []
+    structured_failure_event = False
+    for line in stderr:
+        try:
+            payload = json.loads(line)
+        except (TypeError, json.JSONDecodeError):
+            plain_diagnostics.append(line)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        event_type = str(payload.get("type") or "").lower()
+        part = payload.get("part") if isinstance(payload.get("part"), dict) else {}
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        status = str(state.get("status") or part.get("status") or payload.get("status") or "").lower()
+        if event_type in {"error", "tool_error"} or (
+            event_type == "tool" and status in {"error", "failed"}
+        ):
+            structured_failure_event = True
+            for source in (state, part, payload):
+                for field in ("error", "message", "cause", "diagnostic"):
+                    value = source.get(field)
+                    if isinstance(value, str) and value.strip():
+                        failure_diagnostics.append(value.strip())
+
+    # Structured failure events provide the causal diagnostic. For CLI versions
+    # that emit plain stderr, only the final non-empty diagnostic is attributable
+    # to the failed process result; unrelated earlier logs must not override it.
+    diagnostics = (
+        failure_diagnostics
+        if structured_failure_event
+        else plain_diagnostics[-1:]
+    )
+    explicit_quota = any(strong_quota_pattern.search(line) for line in diagnostics)
+    explicit_denial = any(denial_pattern.search(line) for line in diagnostics)
+    if explicit_quota and explicit_denial:
+        return "PROVIDER_PROCESS_FAILURE"
+    if explicit_quota:
+        return "PROVIDER_QUOTA_OR_RATE_LIMIT"
+    if explicit_denial:
         return "PROVIDER_PERMISSION_OR_TOOL_DENIAL"
-    # Provider classification is intentionally restricted to stderr; project and
-    # OpenSpec text echoed on stdout is not provider failure evidence.
-    if any(marker in stderr_text for marker in ("quota", "insufficient balance", "rate limit")) or re.search(
+    stderr_text = "\n".join(diagnostics).lower()
+    if "quota" in stderr_text or "insufficient balance" in stderr_text or re.search(
         r"\b(?:429|402)\b", stderr_text
     ):
         return "PROVIDER_QUOTA_OR_RATE_LIMIT"

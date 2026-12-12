@@ -494,6 +494,33 @@ def test_real_darwin_confinement_denies_writes_to_read_only_candidate(tmp_path: 
 
 
 @pytest.mark.skipif(
+    sys.platform != "linux" or not AgentProcessConfinement.is_host_confinement_available(),
+    reason="real Bubblewrap is required for read-only candidate proof",
+)
+def test_real_bubblewrap_denies_writes_to_read_only_candidate(tmp_path: Path):
+    confinement, worktree, _runtime_root = _confinement(tmp_path)
+    candidate_file = worktree / "candidate.txt"
+    candidate_file.write_text("candidate", encoding="utf-8")
+
+    result = asyncio.run(
+        confinement.run_confined_async_subprocess(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; Path('candidate.txt').write_text('mutated')",
+            ],
+            cwd=str(worktree),
+            input_bytes=None,
+            timeout_seconds=10,
+            read_only_worktree=True,
+        )
+    )
+
+    assert result.returncode != 0
+    assert candidate_file.read_text(encoding="utf-8") == "candidate"
+
+
+@pytest.mark.skipif(
     not AgentProcessConfinement.is_host_confinement_available() or not shutil.which("agy"),
     reason="real Bubblewrap and Antigravity CLI are required for catalog-auth proof",
 )
