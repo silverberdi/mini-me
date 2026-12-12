@@ -601,6 +601,9 @@ class OrchestrationStageEventRepositoryInterface(ABC):
     @abstractmethod
     def get_by_transition_key(self, transition_key: str) -> OrchestrationStageEvent | None: ...
 
+    @abstractmethod
+    def update_evidence(self, event_id: str, evidence: dict[str, Any]) -> None: ...
+
 
 class OrchestrationCandidateRepositoryInterface(ABC):
     @abstractmethod

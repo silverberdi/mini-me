@@ -46,6 +46,62 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_postgres_invocation_start_identity_enrichment_is_durable():
+    """Persist the runner-resolved provider/model on its original start event."""
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id, run_id = str(uuid4()), str(uuid4())
+    session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)()
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("select current_database()")).scalar_one() == "minime_test"
+        uow = PostgresPersistenceUnitOfWork(session)
+        uow.projects.save(Project(
+            project_id=project_id,
+            display_name="Invocation identity persistence E2E",
+            repository="org/invocation-identity-test",
+        ))
+        uow.orchestration_runs.save(OrchestrationRun(
+            run_id=run_id,
+            project_id=project_id,
+            change_name="issue-665-live-invocation-progress-test",
+            base_sha="main",
+            current_stage=OrchestrationStage.IMPLEMENTING,
+        ))
+        event = OrchestrationStageEvent(
+            run_id=run_id,
+            from_stage=OrchestrationStage.IMPLEMENTING,
+            to_stage=OrchestrationStage.IMPLEMENTING,
+            event_type="STAGE_INVOCATION_STARTED",
+            evidence_references={
+                "attempt_id": "attempt-identity-test",
+                "execution_role": "execution",
+                "provider_id": "openai",
+                "model_id": "primary-model",
+            },
+        )
+        uow.orchestration_stage_events.save(event)
+        uow.commit()
+
+        resolved = dict(event.evidence_references)
+        resolved.update({"provider_id": "anthropic", "model_id": "fallback-model"})
+        uow.orchestration_stage_events.update_evidence(event.event_id, resolved)
+        uow.commit()
+
+        persisted = next(
+            item for item in uow.orchestration_stage_events.list_by_run(run_id)
+            if item.event_id == event.event_id
+        )
+        assert persisted.event_type == "STAGE_INVOCATION_STARTED"
+        assert persisted.evidence_references["provider_id"] == "anthropic"
+        assert persisted.evidence_references["model_id"] == "fallback-model"
+    finally:
+        session.execute(text("delete from orchestration_runs where id = :id"), {"id": run_id})
+        session.execute(text("delete from projects where id = :id"), {"id": project_id})
+        session.commit()
+        session.close()
+        engine.dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["SYNC", "ARCHIVE"])
 async def test_postgres_doc_closing_recovers_owned_worktree_before_fingerprinting(

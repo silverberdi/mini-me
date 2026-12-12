@@ -341,3 +341,104 @@ async def test_proposal_review_approval_does_not_block_on_feasibility_revalidati
     assert saved_run.stop_details["proposal_review"]["verdict"] == "READY_TO_MERGE"
     coordinator._rebase_complexity_assessment_hashes.assert_not_called()
     coordinator._run_apply.assert_awaited_once()
+
+
+def test_invocation_identity_uses_selected_role_profile_without_guessing_missing_fields():
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(project_id="project-1")
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(), github_adapter=MagicMock(), worktree_manager=MagicMock(), agent_runner=MagicMock(),
+    )
+    uow = SimpleNamespace(projects=SimpleNamespace(get_by_id=lambda _project_id: SimpleNamespace(
+        agent_profiles={
+            "execution": {"agent_id": "codex", "provider_id": "openai", "model_id": "gpt-5"}
+        }
+    )))
+
+    identity = coordinator._stage_execution_identity(uow, run, "execution")
+
+    assert identity == {
+        "execution_role": "execution",
+        "provider_id": "openai",
+        "model_id": "gpt-5",
+    }
+
+
+def test_invocation_identity_leaves_unobserved_profile_fields_absent():
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(project_id="project-1")
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(), github_adapter=MagicMock(), worktree_manager=MagicMock(), agent_runner=MagicMock(),
+    )
+    uow = SimpleNamespace(projects=SimpleNamespace(get_by_id=lambda _project_id: SimpleNamespace(
+        agent_profiles={"thinking": {"agent_id": "codex"}}
+    )))
+
+    assert coordinator._stage_execution_identity(uow, run, "thinking") == {
+        "execution_role": "thinking",
+        "provider_id": "codex",
+    }
+
+
+def test_apply_runner_resolution_updates_started_invocation_identity():
+    from types import SimpleNamespace
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationStageEvent
+    from minime.services.orchestration_coordinator import StageInvocation
+
+    event = OrchestrationStageEvent(
+        run_id="run-1",
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": "attempt-1",
+            "execution_role": "execution",
+            "provider_id": "openai",
+            "model_id": "primary-model",
+        },
+    )
+
+    class Events:
+        def list_by_run(self, run_id):
+            assert run_id == "run-1"
+            return [event]
+
+        def update_evidence(self, event_id, evidence):
+            assert event_id == event.event_id
+            event.evidence_references = evidence
+
+    uow = SimpleNamespace(orchestration_stage_events=Events(), commit=MagicMock())
+    run = SimpleNamespace(run_id="run-1")
+    invocation = StageInvocation(
+        attempt_id="attempt-1", claim=None, claim_key="claim", candidate={},
+        recovery_count=0, started_monotonic=0.0,
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(), github_adapter=MagicMock(),
+        worktree_manager=MagicMock(), agent_runner=MagicMock(),
+    )
+
+    coordinator._observe_stage_execution_identity(uow, run, invocation)({
+        "provider_id": "anthropic",
+        "model_id": "fallback-model",
+        "profile_used": "fallback",
+    })
+
+    assert event.evidence_references["provider_id"] == "anthropic"
+    assert event.evidence_references["model_id"] == "fallback-model"
+    assert event.evidence_references["profile_used"] == "fallback"
+    uow.commit.assert_called_once()
+
+    event.evidence_references.update({
+        "provider_id": "openai",
+        "model_id": "primary-model",
+    })
+    coordinator._observe_stage_execution_identity(uow, run, invocation)({
+        "provider_id": None,
+        "model_id": None,
+        "profile_used": None,
+    })
+    assert event.evidence_references["provider_id"] == "openai"
+    assert event.evidence_references["model_id"] == "primary-model"
