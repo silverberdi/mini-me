@@ -6237,7 +6237,30 @@ class NativeOrchestrationCoordinator:
                     message=f"Failed to merge PR1: {err_msg}. Worktree preserved.",
                 )
             self._clear_current_human_gate(uow, active_run)
-            self._update_stage(uow, active_run, OrchestrationStage.PR1_MERGED)
+            preview_cfg = self._resolve_project_test_environment(uow, project_id)
+            if preview_cfg["enabled"]:
+                merge_commit_sha = await self._fetch_pr_merge_commit_sha(
+                    repository, pr1_number, candidate_sha
+                )
+                details = dict(active_run.stop_details or {})
+                if merge_commit_sha:
+                    details["pr1_merge_commit_sha"] = merge_commit_sha
+                details["pr1_merged_at"] = utc_now().isoformat()
+                active_run.stop_details = details
+                self._update_stage(uow, active_run, OrchestrationStage.POST_PR1_E2E_PENDING)
+            else:
+                self._update_stage(uow, active_run, OrchestrationStage.PR1_MERGED)
+
+        # Step 10.5: Post-PR1 E2E Gate on configured test environment (Issue #683)
+        if active_run.current_stage == OrchestrationStage.POST_PR1_E2E_PENDING:
+            e2e_gate_result = await self._evaluate_post_pr1_e2e_gate(
+                uow,
+                active_run,
+                repository=repository,
+                worktree_info=worktree_info,
+            )
+            if e2e_gate_result is not None:
+                return e2e_gate_result
 
         # Step 11: Fresh Documentation Worktree & Sync/Archive (PR2)
         if active_run.current_stage not in (
@@ -6711,21 +6734,21 @@ class NativeOrchestrationCoordinator:
             uow.commit()
         return admitted
 
-    async def _confirm_pr_merged(
+    async def _fetch_pr_merge_commit_sha(
         self, repository: str, pr_number: int, candidate_sha: str | None = None
-    ) -> bool:
-        """Re-read the remote PR; a merge request response alone is not proof."""
+    ) -> str | None:
+        """Re-read the remote PR and return its merge_commit_sha when merge proof is valid."""
         getter = getattr(self.github_adapter, "get_pull_request_details", None)
         if not getter:
-            return False
+            return None
         result = getter(repository=repository, pr_number=pr_number)
         result = await result if inspect.isawaitable(result) else result
         if not self._external_success(result):
-            return False
+            return None
         data = result.data if hasattr(result, "data") else result
         if not isinstance(data, dict):
-            return False
-        return (
+            return None
+        is_valid = (
             bool(data.get("is_merged") or data.get("merged"))
             and data.get("merge_commit_sha") is not None
             and (
@@ -6734,6 +6757,13 @@ class NativeOrchestrationCoordinator:
                 or data.get("head_sha") == candidate_sha
             )
         )
+        return str(data["merge_commit_sha"]) if is_valid else None
+
+    async def _confirm_pr_merged(
+        self, repository: str, pr_number: int, candidate_sha: str | None = None
+    ) -> bool:
+        """Re-read the remote PR; a merge request response alone is not proof."""
+        return bool(await self._fetch_pr_merge_commit_sha(repository, pr_number, candidate_sha))
 
     async def _confirm_pr_open(
         self,
@@ -6859,6 +6889,309 @@ class NativeOrchestrationCoordinator:
                 message=wait_message,
             )
         return None
+
+    _POST_PR1_E2E_MISSING_GRACE_SECONDS = 180
+
+    @staticmethod
+    def _resolve_project_test_environment(uow: Any, project_id: str) -> dict[str, Any]:
+        project = None
+        if getattr(uow, "projects", None) is not None:
+            getter = getattr(uow.projects, "get_by_id", None) or getattr(uow.projects, "get", None)
+            project = getter(project_id) if callable(getter) else None
+        raw = getattr(project, "deployment_preview", None) if project is not None else None
+        if not isinstance(raw, dict):
+            return {"enabled": False, "environment_name": "staging", "e2e_check_name": "e2e-staging"}
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "environment_name": str(raw.get("environment_name") or "").strip() or "staging",
+            "e2e_check_name": str(raw.get("e2e_check_name") or "").strip() or "e2e-staging",
+        }
+
+    @staticmethod
+    def _max_post_pr1_e2e_correction_attempts(uow: Any, project_id: str) -> int:
+        max_attempts = 1
+        if getattr(uow, "projects", None) is not None:
+            getter = getattr(uow.projects, "get_by_id", None) or getattr(uow.projects, "get", None)
+            proj = getter(project_id) if callable(getter) else None
+            policy = getattr(proj, "execution_policy", None) if proj is not None else None
+            if isinstance(policy, dict) and policy.get("max_correction_attempts") is not None:
+                try:
+                    max_attempts = max(0, min(int(policy["max_correction_attempts"]), 3))
+                except (TypeError, ValueError):
+                    max_attempts = 1
+        return max_attempts
+
+    def _block_post_pr1_e2e_fail_closed(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        evidence: dict[str, Any],
+        reason: str,
+        reason_es: str,
+    ) -> OrchestrationCoordinationResult:
+        details = dict(run.stop_details or {})
+        details["post_pr1_e2e_evidence"] = evidence
+        run.stop_details = details
+        self._record_current_human_gate(
+            uow,
+            run,
+            gate="post_pr1_e2e_blocked",
+            question=reason,
+            question_es=reason_es,
+            payload={"evidence": evidence},
+        )
+        return OrchestrationCoordinationResult(
+            status="PAUSED",
+            run_id=run.run_id,
+            current_stage=OrchestrationStage.POST_PR1_E2E_PENDING,
+            pr1_url=details.get("pr1_url"),
+            message=reason,
+        )
+
+    async def _evaluate_post_pr1_e2e_gate(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        repository: str,
+        worktree_info: Any = None,
+    ) -> OrchestrationCoordinationResult | None:
+        """Verify post-PR1 E2E check on the exact PR1 merge commit SHA."""
+        preview = self._resolve_project_test_environment(uow, run.project_id)
+        if not preview["enabled"]:
+            self._update_stage(uow, run, OrchestrationStage.PR1_MERGED)
+            return None
+
+        env_name = preview["environment_name"]
+        check_name = preview["e2e_check_name"]
+        details = dict(run.stop_details or {})
+        merge_sha = str(details.get("pr1_merge_commit_sha") or "").strip()
+
+        if not re.fullmatch(r"[0-9a-f]{40,64}", merge_sha, re.IGNORECASE):
+            evidence = {
+                "environment": env_name,
+                "check_name": check_name,
+                "sha": merge_sha or None,
+                "status": "invalid_sha",
+                "conclusion": None,
+                "url": None,
+                "observed_at": utc_now().isoformat(),
+            }
+            return self._block_post_pr1_e2e_fail_closed(
+                uow,
+                run,
+                evidence=evidence,
+                reason=f"Post-PR1 E2E gate blocked: invalid or missing PR1 merge_commit_sha for {env_name}.",
+                reason_es=f"Gate E2E post-PR1 bloqueado: falta un merge_commit_sha válido para {env_name}.",
+            )
+
+        getter = getattr(self.github_adapter, "get_check_run_status", None)
+        if not callable(getter):
+            evidence = {
+                "environment": env_name,
+                "check_name": check_name,
+                "sha": merge_sha,
+                "status": "unobservable",
+                "conclusion": None,
+                "url": None,
+                "observed_at": utc_now().isoformat(),
+            }
+            return self._block_post_pr1_e2e_fail_closed(
+                uow,
+                run,
+                evidence=evidence,
+                reason=f"Post-PR1 E2E gate blocked: GitHub check lookup is unavailable for '{check_name}'.",
+                reason_es=f"Gate E2E post-PR1 bloqueado: no se puede consultar el check '{check_name}' en GitHub.",
+            )
+
+        result = getter(repository=repository, head_sha=merge_sha, check_name=check_name)
+        if inspect.isawaitable(result):
+            result = await result
+        if not self._external_success(result):
+            evidence = {
+                "environment": env_name,
+                "check_name": check_name,
+                "sha": merge_sha,
+                "status": "lookup_error",
+                "conclusion": None,
+                "url": None,
+                "observed_at": utc_now().isoformat(),
+            }
+            return self._block_post_pr1_e2e_fail_closed(
+                uow,
+                run,
+                evidence=evidence,
+                reason=f"Post-PR1 E2E gate blocked: GitHub lookup failed for '{check_name}' on {merge_sha}.",
+                reason_es=f"Gate E2E post-PR1 bloqueado: falló la consulta en GitHub del check '{check_name}' para {merge_sha[:12]}.",
+            )
+
+        data = result.data if hasattr(result, "data") else result
+        observed_sha = str(data.get("head_sha") or "").strip() if isinstance(data, dict) else ""
+        observed_check = str(data.get("check_name") or "").strip() if isinstance(data, dict) else ""
+        if (
+            not isinstance(data, dict)
+            or observed_sha.lower() != merge_sha.lower()
+            or observed_check != check_name
+        ):
+            evidence = {
+                "environment": env_name,
+                "check_name": observed_check or check_name,
+                "expected_sha": merge_sha,
+                "sha": observed_sha or None,
+                "status": "sha_mismatch",
+                "conclusion": data.get("conclusion") if isinstance(data, dict) else None,
+                "url": data.get("html_url") if isinstance(data, dict) else None,
+                "observed_at": utc_now().isoformat(),
+            }
+            return self._block_post_pr1_e2e_fail_closed(
+                uow,
+                run,
+                evidence=evidence,
+                reason=f"Post-PR1 E2E gate blocked: check '{check_name}' identity/SHA mismatch (expected {merge_sha}, got {observed_sha or 'none'}).",
+                reason_es=f"Gate E2E post-PR1 bloqueado: discrepancia de SHA/check para '{check_name}' (esperado {merge_sha[:12]}, recibido {(observed_sha or 'ninguno')[:12]}).",
+            )
+
+        check_status = str(data.get("status") or "missing").lower()
+        conclusion = data.get("conclusion")
+        html_url = data.get("html_url")
+        evidence = {
+            "environment": env_name,
+            "check_name": check_name,
+            "sha": merge_sha,
+            "status": check_status,
+            "conclusion": conclusion,
+            "url": html_url,
+            "check_run_id": data.get("check_run_id"),
+            "observed_at": utc_now().isoformat(),
+        }
+        details["post_pr1_e2e_evidence"] = evidence
+
+        if check_status == "missing":
+            merged_at_raw = details.get("pr1_merged_at")
+            elapsed_seconds = 0.0
+            if isinstance(merged_at_raw, str) and merged_at_raw:
+                try:
+                    elapsed_seconds = (utc_now() - datetime.fromisoformat(merged_at_raw)).total_seconds()
+                except ValueError:
+                    elapsed_seconds = float(self._POST_PR1_E2E_MISSING_GRACE_SECONDS + 1)
+            else:
+                details["pr1_merged_at"] = utc_now().isoformat()
+            if elapsed_seconds <= self._POST_PR1_E2E_MISSING_GRACE_SECONDS:
+                run.stop_details = details
+                if hasattr(uow, "orchestration_runs"):
+                    uow.orchestration_runs.save(run)
+                    if hasattr(uow, "commit"):
+                        uow.commit()
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=run.run_id,
+                    current_stage=OrchestrationStage.POST_PR1_E2E_PENDING,
+                    pr1_url=details.get("pr1_url"),
+                    message=f"Waiting for post-PR1 E2E check '{check_name}' on {env_name} ({merge_sha[:12]}).",
+                )
+            return self._block_post_pr1_e2e_fail_closed(
+                uow,
+                run,
+                evidence=evidence,
+                reason=f"Post-PR1 E2E gate blocked: check '{check_name}' was not published for {merge_sha}.",
+                reason_es=f"Gate E2E post-PR1 bloqueado: el check '{check_name}' no apareció en {env_name} para el SHA {merge_sha[:12]}.",
+            )
+
+        if check_status != "completed":
+            run.stop_details = details
+            if hasattr(uow, "orchestration_runs"):
+                uow.orchestration_runs.save(run)
+                if hasattr(uow, "commit"):
+                    uow.commit()
+            return OrchestrationCoordinationResult(
+                status="PAUSED",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.POST_PR1_E2E_PENDING,
+                pr1_url=details.get("pr1_url"),
+                message=f"Waiting for post-PR1 E2E check '{check_name}' ({check_status}) on {env_name} ({merge_sha[:12]}).",
+            )
+
+        history = list(details.get("post_pr1_e2e_history") or [])
+        history.append(evidence)
+        details["post_pr1_e2e_history"] = history
+
+        if str(conclusion or "").lower() == "success":
+            run.stop_details = details
+            self._clear_current_human_gate(uow, run)
+            self._update_stage(uow, run, OrchestrationStage.PR1_MERGED)
+            if hasattr(uow, "orchestration_runs"):
+                uow.orchestration_runs.save(run)
+                if hasattr(uow, "commit"):
+                    uow.commit()
+            return None
+
+        # Check completed with failure conclusion -> return to IMPLEMENTING if budget permits
+        attempts = int(details.get("post_pr1_e2e_correction_attempts") or 0) + 1
+        max_attempts = self._max_post_pr1_e2e_correction_attempts(uow, run.project_id)
+        if attempts > max_attempts:
+            details["post_pr1_e2e_evidence"] = evidence
+            run.stop_details = details
+            return self._block_post_pr1_e2e_fail_closed(
+                uow,
+                run,
+                evidence=evidence,
+                reason=(
+                    f"Post-PR1 E2E check '{check_name}' failed ({conclusion}) on {env_name} "
+                    f"after {attempts - 1} correction attempt(s) (limit={max_attempts})."
+                ),
+                reason_es=(
+                    f"Gate E2E post-PR1 bloqueado: el check '{check_name}' falló ({conclusion}) en {env_name} "
+                    f"tras agotar los reintentos ({attempts - 1}/{max_attempts})."
+                ),
+            )
+
+        details["post_pr1_e2e_correction_attempts"] = attempts
+        details["pending_corrections"] = [
+            {
+                "severity": "MAJOR",
+                "location": f"Post-PR1 E2E ({env_name}: {check_name})",
+                "violated_requirement": (
+                    f"Post-PR1 E2E check '{check_name}' must pass on '{env_name}' for merged SHA {merge_sha}."
+                ),
+                "expected_correction": (
+                    f"Fix the failure reported by '{check_name}' on {env_name} (conclusion={conclusion}, "
+                    f"sha={merge_sha}, url={html_url or 'N/A'}) from updated base branch and prepare a corrective PR."
+                ),
+            }
+        ]
+        for key in ("pr1_number", "pr1_url", "pr1_merge_commit_sha", "pr1_merged_at", "candidate_sha", "code_review"):
+            details.pop(key, None)
+        run.candidate_sha = None
+        run.stop_details = details
+
+        if worktree_info is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
+            try:
+                cleanup_call = self.worktree_manager.remove_clean_worktree_path(
+                    worktree_info.path,
+                    getattr(worktree_info, "branch_name", ""),
+                    force=True,
+                )
+                if inspect.isawaitable(cleanup_call):
+                    await cleanup_call
+            except Exception as exc:
+                logger.warning("Unable to remove merged PR1 worktree before E2E remediation: %s", exc)
+
+        self._clear_current_human_gate(uow, run)
+        self._update_stage(uow, run, OrchestrationStage.IMPLEMENTING)
+        if hasattr(uow, "orchestration_runs"):
+            uow.orchestration_runs.save(run)
+            if hasattr(uow, "commit"):
+                uow.commit()
+        return OrchestrationCoordinationResult(
+            status="RUNNING",
+            run_id=run.run_id,
+            current_stage=OrchestrationStage.IMPLEMENTING,
+            message=(
+                f"Post-PR1 E2E check '{check_name}' failed ({conclusion}) on {env_name}; "
+                f"returning to IMPLEMENTING (attempt {attempts}/{max_attempts})."
+            ),
+        )
 
     async def _confirm_issue_closed(self, repository: str, issue_number: int) -> bool:
         getter = getattr(self.ticket_adapter, "get_issue", None)

@@ -264,6 +264,28 @@ class ProjectGitHubAppCredentials(BaseModel):
     private_key: SecretStr
 
 
+class ProjectDeploymentPreview(BaseModel):
+    """Optional test environment configuration for post-PR1 E2E gating."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    environment_name: str = "staging"
+    e2e_check_name: str = "e2e-staging"
+
+    @field_validator("environment_name", mode="before")
+    @classmethod
+    def normalize_environment_name(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return text or "staging"
+
+    @field_validator("e2e_check_name", mode="before")
+    @classmethod
+    def normalize_e2e_check_name(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return text or "e2e-staging"
+
+
 class ProjectConfigurationInput(BaseModel):
     """Validated shared contract for project configuration before persistence."""
 
@@ -277,6 +299,7 @@ class ProjectConfigurationInput(BaseModel):
     provider_connections: dict[str, ProjectProviderConnection]
     agent_profiles: dict[str, ProjectAgentProfile]
     execution_policy: ProjectExecutionPolicy = Field(default_factory=ProjectExecutionPolicy)
+    deployment_preview: ProjectDeploymentPreview = Field(default_factory=ProjectDeploymentPreview)
     test_database: ProjectTestDatabase | None = None
     github_app_credentials: ProjectGitHubAppCredentials | None = None
 
@@ -333,6 +356,7 @@ class ProjectConfigurationPatch(BaseModel):
     provider_connections: dict[str, ProjectProviderConnection] | None = None
     agent_profiles: dict[str, ProjectAgentProfile] | None = None
     execution_policy: ProjectExecutionPolicy | None = None
+    deployment_preview: ProjectDeploymentPreview | None = None
     test_database: ProjectTestDatabase | None = None
     github_app_credentials: ProjectGitHubAppCredentials | None = None
 
