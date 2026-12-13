@@ -6225,10 +6225,7 @@ class NativeOrchestrationCoordinator:
             if not self._external_success(merge_res):
                 is_merged = False
             else:
-                merge_commit_sha = await self._fetch_pr_merge_commit_sha(
-                    repository, pr1_number, candidate_sha
-                )
-                is_merged = bool(merge_commit_sha)
+                is_merged = await self._confirm_pr_merged(repository, pr1_number, candidate_sha)
 
             if not is_merged:
                 err_msg = getattr(merge_res, "error_message", "Merge failed")
@@ -6240,12 +6237,16 @@ class NativeOrchestrationCoordinator:
                     message=f"Failed to merge PR1: {err_msg}. Worktree preserved.",
                 )
             self._clear_current_human_gate(uow, active_run)
-            details = dict(active_run.stop_details or {})
-            details["pr1_merge_commit_sha"] = merge_commit_sha
-            details["pr1_merged_at"] = utc_now().isoformat()
-            active_run.stop_details = details
             preview_cfg = self._resolve_project_test_environment(uow, project_id)
             if preview_cfg["enabled"]:
+                merge_commit_sha = await self._fetch_pr_merge_commit_sha(
+                    repository, pr1_number, candidate_sha
+                )
+                details = dict(active_run.stop_details or {})
+                if merge_commit_sha:
+                    details["pr1_merge_commit_sha"] = merge_commit_sha
+                details["pr1_merged_at"] = utc_now().isoformat()
+                active_run.stop_details = details
                 self._update_stage(uow, active_run, OrchestrationStage.POST_PR1_E2E_PENDING)
             else:
                 self._update_stage(uow, active_run, OrchestrationStage.PR1_MERGED)
