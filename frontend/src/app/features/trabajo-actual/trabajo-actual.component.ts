@@ -109,24 +109,12 @@ interface RunWatchdogData {
                 <span>Inicio: <strong class="text-slate-300">{{ targetRun()?.created_at || 'N/A' }}</strong></span>
               </div>
             </div>
-            <div class="grid grid-cols-2 gap-2 lg:grid-cols-1">
+            <div>
               <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2">
                 <span class="block text-[10px] uppercase tracking-wide text-slate-400 font-mono">Etapa actual</span>
                 <span class="mt-1 block text-sm font-bold text-sky-400 font-mono" data-testid="current-run-stage">
                 {{ targetRun()?.stage }}
                 </span>
-              </div>
-              <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2" aria-label="Complejidad asignada" data-testid="assigned-complexity-summary">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-[10px] uppercase tracking-wide text-slate-400 font-mono">Complejidad</span>
-                  <strong class="text-xs font-bold text-sky-300 font-mono">{{ assignedComplexity() }}</strong>
-                </div>
-                <p *ngIf="complexityEvidence()" class="mt-1 text-[11px] text-slate-300 whitespace-pre-wrap">
-                  <strong class="text-slate-400">Evidencia:</strong> {{ complexityEvidence() }}
-                </p>
-                <p *ngIf="isHighComplexity()" class="mt-1 text-[11px] text-amber-200" role="status">
-                  La complejidad alta requiere revisión de propuesta y revisión de código; esta indicación no confirma que esas revisiones ya hayan ocurrido.
-                </p>
               </div>
             </div>
           </div>
@@ -188,6 +176,19 @@ interface RunWatchdogData {
           <div *ngIf="activeApplyCycle() as cycle" class="p-3 rounded-xl bg-slate-900/70 border border-sky-500/20 text-xs font-mono text-slate-300" role="status" aria-label="Ciclo activo de Apply">
             Ciclo de Apply: <strong class="text-white">{{ cycle.attempts }}/{{ cycle.hard_limit }}</strong>
             <span class="text-slate-500"> · Sin progreso: {{ cycle.no_progress }}/{{ cycle.no_progress_limit }}</span>
+          </div>
+
+          <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2.5" aria-label="Complejidad asignada" data-testid="assigned-complexity-summary">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[10px] uppercase tracking-wide text-slate-400 font-mono">Complejidad</span>
+              <strong class="text-xs font-bold text-sky-300 font-mono">{{ assignedComplexity() }}</strong>
+            </div>
+            <p *ngIf="complexityEvidence()" class="mt-1 text-[11px] text-slate-300 whitespace-pre-wrap">
+              <strong class="text-slate-400">Evidencia:</strong> {{ complexityEvidence() }}
+            </p>
+            <p *ngIf="isHighComplexity()" class="mt-1 text-[11px] text-amber-200" role="status">
+              La complejidad alta requiere revisión de propuesta y revisión de código; esta indicación no confirma que esas revisiones ya hayan ocurrido.
+            </p>
           </div>
 
           <div *ngIf="targetRun()?.stop_details?.['apply_gate_update'] as update" class="p-3 rounded-xl bg-slate-900/70 border border-amber-500/20 text-xs text-slate-300 space-y-1" role="status" aria-label="Resultado de actualización OpenSpec del gate Apply">
