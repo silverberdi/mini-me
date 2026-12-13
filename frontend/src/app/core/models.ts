@@ -32,6 +32,11 @@ export interface Project {
   status?: string;
   agent_profiles?: Record<string, ProjectAgentProfile>;
   execution_policy?: ProjectExecutionPolicy;
+  deployment_preview?: {
+    enabled?: boolean;
+    environment_name?: string;
+    e2e_check_name?: string;
+  };
   provider_connections?: Record<string, any>;
   onboarding_status?: string;
   active_run_id?: string | null;

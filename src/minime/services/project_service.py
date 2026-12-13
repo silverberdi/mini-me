@@ -147,6 +147,7 @@ class ProjectService:
                     for key, value in configuration.agent_profiles.items()
                 },
                 execution_policy=exec_policy,
+                deployment_preview=configuration.deployment_preview.model_dump(mode="json"),
                 onboarding_status=(
                     ProjectOnboardingStatus.BOOTSTRAPPING
                     if configuration.project_type == ProjectType.GREENFIELD
@@ -550,6 +551,8 @@ class ProjectService:
                 }
             if patch.execution_policy is not None:
                 project.execution_policy = patch.execution_policy.model_dump(mode="json")
+            if patch.deployment_preview is not None:
+                project.deployment_preview = patch.deployment_preview.model_dump(mode="json")
             if "test_database" in patch.model_fields_set:
                 project.test_database = patch.test_database
             project.updated_at = utc_now()
@@ -632,6 +635,13 @@ class ProjectService:
         policy.setdefault("rotation_enabled", False)
         policy.setdefault("effective_pause", False)
         policy.setdefault("global_pause", False)
+        preview = payload.get("deployment_preview")
+        if not isinstance(preview, dict):
+            preview = {}
+            payload["deployment_preview"] = preview
+        preview.setdefault("enabled", False)
+        preview.setdefault("environment_name", "staging")
+        preview.setdefault("e2e_check_name", "e2e-staging")
         return payload
 
     def public_project_runtime_payload(self, project: Project) -> dict[str, Any]:

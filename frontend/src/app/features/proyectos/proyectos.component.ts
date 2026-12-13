@@ -244,6 +244,20 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
                    class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
           </div>
 
+          <div class="p-3 rounded-xl border border-slate-800 bg-slate-800/40 space-y-2">
+            <label class="flex items-center gap-2.5 cursor-pointer text-slate-200 font-medium">
+              <input type="checkbox" [(ngModel)]="newProject.deployment_preview_enabled" name="new_deployment_preview_enabled"
+                     class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500">
+              <span>Ambiente de pruebas (Gate E2E post-PR1)</span>
+            </label>
+            <div *ngIf="newProject.deployment_preview_enabled" class="pt-1">
+              <label class="block text-xs text-slate-400 mb-1">Nombre del check E2E en GitHub (opcional)</label>
+              <input type="text" [(ngModel)]="newProject.deployment_preview_check_name" name="new_deployment_preview_check_name"
+                     placeholder="e2e-staging"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-sky-500 font-mono">
+            </div>
+          </div>
+
           <div class="pt-3 border-t border-slate-800 space-y-3">
             <h3 class="font-bold text-slate-200">Modelos Asignados por Rol</h3>
 
@@ -437,6 +451,20 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
                    class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
           </div>
 
+          <div class="p-3 rounded-xl border border-slate-800 bg-slate-800/40 space-y-2">
+            <label class="flex items-center gap-2.5 cursor-pointer text-slate-200 font-medium">
+              <input type="checkbox" [(ngModel)]="editProject.deployment_preview_enabled" name="edit_deployment_preview_enabled"
+                     class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500">
+              <span>Ambiente de pruebas (Gate E2E post-PR1)</span>
+            </label>
+            <div *ngIf="editProject.deployment_preview_enabled" class="pt-1">
+              <label class="block text-xs text-slate-400 mb-1">Nombre del check E2E en GitHub (opcional)</label>
+              <input type="text" [(ngModel)]="editProject.deployment_preview_check_name" name="edit_deployment_preview_check_name"
+                     placeholder="e2e-staging"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-sky-500 font-mono">
+            </div>
+          </div>
+
           <div class="pt-3 border-t border-slate-800 space-y-3">
             <h3 class="font-bold text-slate-200">Asignación de Modelos por Rol</h3>
 
@@ -602,6 +630,8 @@ export class ProyectosComponent implements OnInit {
     display_name: '',
     repository: '',
     base_branch: 'main',
+    deployment_preview_enabled: false,
+    deployment_preview_check_name: 'e2e-staging',
   };
 
   newProjectProfiles = {
@@ -622,6 +652,8 @@ export class ProyectosComponent implements OnInit {
     project_id: '',
     display_name: '',
     base_branch: 'main',
+    deployment_preview_enabled: false,
+    deployment_preview_check_name: 'e2e-staging',
   };
 
   editProjectProfiles = {
@@ -978,6 +1010,8 @@ export class ProyectosComponent implements OnInit {
       display_name: '',
       repository: '',
       base_branch: 'main',
+      deployment_preview_enabled: false,
+      deployment_preview_check_name: 'e2e-staging',
     };
     this.newProjectProfiles = {
       thinking: 'gpt-5.6-luna',
@@ -1002,10 +1036,13 @@ export class ProyectosComponent implements OnInit {
     this.actionMsg.set(null);
     const proj = this.refresh.activeProject();
     if (!proj) return;
+    const preview = proj.deployment_preview || {};
     this.editProject = {
       project_id: proj.project_id,
       display_name: proj.display_name || proj.name || proj.project_id,
       base_branch: proj.base_branch || 'main',
+      deployment_preview_enabled: preview.enabled === true,
+      deployment_preview_check_name: preview.e2e_check_name || 'e2e-staging',
     };
 
     const profiles = proj.agent_profiles || {};
@@ -1180,6 +1217,11 @@ export class ProyectosComponent implements OnInit {
         max_correction_attempts: 1,
         code_review_policy: 'risk_based',
       },
+      deployment_preview: {
+        enabled: this.newProject.deployment_preview_enabled === true,
+        environment_name: 'staging',
+        e2e_check_name: (this.newProject.deployment_preview_check_name || '').trim() || 'e2e-staging',
+      },
     };
 
     try {
@@ -1229,6 +1271,11 @@ export class ProyectosComponent implements OnInit {
         execution: this.buildProfile('execution', this.editProjectProfiles.execution, this.editProjectEfforts.execution),
         independent_review: this.buildProfile('independent_review', this.editProjectProfiles.independent_review, this.editProjectEfforts.independent_review),
         fallback: this.buildProfile('fallback', this.editProjectProfiles.fallback, this.editProjectEfforts.fallback),
+      },
+      deployment_preview: {
+        enabled: this.editProject.deployment_preview_enabled === true,
+        environment_name: 'staging',
+        e2e_check_name: (this.editProject.deployment_preview_check_name || '').trim() || 'e2e-staging',
       },
     };
 
