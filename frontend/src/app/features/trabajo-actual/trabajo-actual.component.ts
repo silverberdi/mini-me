@@ -5,6 +5,8 @@ import { FormsModule } from '@angular/forms';
 import { RefreshService } from '../../core/refresh.service';
 import { ApiService } from '../../core/api.service';
 import {
+  getGlobalPipelineProgress,
+  getNonOpenSpecStageProgress,
   getStageBadgeClass,
   getStageIllustrationPath,
   getStagePanelClass,
@@ -130,21 +132,52 @@ interface RunWatchdogData {
           </div>
 
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-700/60 pt-3">
-            <h2 class="text-sm font-bold text-white uppercase tracking-wider font-mono">Fases del Pipeline de Orquestación</h2>
-            <span class="text-xs text-slate-500 font-mono">10 Etapas Verificables</span>
+            <h2 class="text-sm font-bold text-white uppercase tracking-wider font-mono">Progreso del Pipeline de Orquestación</h2>
+            <span class="text-xs text-slate-400 font-mono" *ngIf="globalProgress() as gp">
+              Etapa {{ gp.step }}/{{ gp.total }} · {{ gp.label }} ({{ gp.percent }}%)
+            </span>
           </div>
 
-          <div class="grid grid-cols-2 gap-2 sm:grid-cols-5 lg:grid-cols-10">
-            <div *ngFor="let stage of pipelineStages; let idx = index"
-                 class="p-2.5 rounded-xl border flex flex-col items-center text-center transition-all"
-                 [ngClass]="getStageClass(stage.key)">
-              <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold font-mono mb-1.5"
-                    [ngClass]="getBadgeClass(stage.key)">
-                {{ idx + 1 }}
+          <div *ngIf="globalProgress() as gp" class="space-y-2" data-testid="global-pipeline-progress">
+            <div class="w-full h-3 rounded-full bg-slate-800/90 border border-slate-700/70 overflow-hidden"
+                 role="progressbar"
+                 [attr.aria-valuenow]="gp.percent"
+                 aria-valuemin="0"
+                 aria-valuemax="100">
+              <div class="h-full rounded-full transition-all duration-500"
+                   [ngClass]="gp.percent === 100 ? 'bg-emerald-500' : 'bg-sky-500'"
+                   [style.width.%]="gp.percent"></div>
+            </div>
+          </div>
+
+          <div *ngIf="nonOpenSpecProgress() as sub" class="p-3 rounded-xl bg-slate-900/70 border border-slate-700/70 space-y-2" data-testid="non-openspec-stage-progress">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <span class="text-slate-200 font-semibold">{{ sub.title }}</span>
+              <span class="flex items-center gap-2">
+                <span [ngClass]="{
+                  'text-emerald-300': sub.tone === 'emerald',
+                  'text-rose-300': sub.tone === 'rose',
+                  'text-amber-300': sub.tone === 'amber',
+                  'text-sky-300': sub.tone === 'sky'
+                }">{{ sub.detail }}</span>
+                <a *ngIf="sub.url" [href]="sub.url" target="_blank" rel="noopener noreferrer"
+                   class="text-sky-400 underline hover:text-sky-300">Ver check</a>
               </span>
-              <span class="text-[11px] font-semibold leading-tight line-clamp-2">
-                {{ stage.label }}
-              </span>
+            </div>
+            <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden"
+                 role="progressbar"
+                 [attr.aria-valuenow]="sub.indeterminate ? null : sub.percent"
+                 aria-valuemin="0"
+                 aria-valuemax="100">
+              <div class="h-full rounded-full transition-all duration-500"
+                   [ngClass]="{
+                     'bg-emerald-500': sub.tone === 'emerald',
+                     'bg-rose-500': sub.tone === 'rose',
+                     'bg-amber-500': sub.tone === 'amber',
+                     'bg-sky-500': sub.tone === 'sky',
+                     'animate-pulse w-2/3': sub.indeterminate && sub.percent === null
+                   }"
+                   [style.width.%]="sub.percent !== null ? sub.percent : null"></div>
             </div>
           </div>
 
@@ -543,6 +576,9 @@ export class TrabajoActualComponent implements OnDestroy {
   private invocationTimer: ReturnType<typeof setInterval> | null = null;
 
   readonly pipelineStages = PIPELINE_STAGES;
+
+  readonly globalProgress = computed(() => getGlobalPipelineProgress(this.targetRun()?.stage));
+  readonly nonOpenSpecProgress = computed(() => getNonOpenSpecStageProgress(this.targetRun()));
 
   readonly targetRun = computed(() => {
     const all = this.refresh.allRuns();
