@@ -377,3 +377,67 @@ def test_minime_real_e2e_proof_skills_enforce_ui_and_staging_entrypoint() -> Non
         assert "npm run test:e2e:staging" in text
         assert "POST_PR1_E2E_PENDING" in text
         assert "NO sustituir acciones del usuario por llamadas internas" in text
+
+
+@pytest.mark.asyncio
+async def test_verify_staging_e2e_wiring_flags_unwired_and_accepts_wired(tmp_path: Path) -> None:
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    coord = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(),
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+    )
+    pkg = tmp_path / "package.json"
+    pkg.write_text(
+        json.dumps(
+            {
+                "scripts": {
+                    "test:e2e:staging": "node --test tests/staging-smoke-e2e.test.js",
+                    "test:req148:e2e": "node --test tests/request-148-a04-e2e.test.js",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    coord._git_run = AsyncMock(
+        return_value=SimpleNamespace(returncode=0, stdout="tests/request-148-a04-e2e.test.js\n")
+    )
+    unwired = await coord._verify_staging_e2e_wiring(tmp_path, "abc123")
+    assert unwired == ["tests/request-148-a04-e2e.test.js"]
+
+    pkg.write_text(
+        json.dumps(
+            {
+                "scripts": {
+                    "test:e2e:staging": "node --test tests/staging-smoke-e2e.test.js tests/request-148-a04-e2e.test.js",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    wired = await coord._verify_staging_e2e_wiring(tmp_path, "abc123")
+    assert wired == []
+
+
+def test_build_issue_closure_comment_includes_suite_summary_when_present() -> None:
+    merged_sha = "d" * 40
+    comment = NativeOrchestrationCoordinator._build_issue_closure_comment(
+        issue_number=148,
+        pr1_number=196,
+        pr1_url="https://github.com/Pilopia/multiplo/pull/196",
+        pr2_number=197,
+        pr2_url="https://github.com/Pilopia/multiplo/pull/197",
+        change_name="req-148",
+        merged_sha=merged_sha,
+        post_pr1_e2e_evidence={
+            "sha": merged_sha,
+            "check_name": "e2e-staging",
+            "conclusion": "success",
+            "suite_summary": "9/9 staging E2E specs passed",
+            "url": "https://github.com/Pilopia/multiplo/actions/runs/123/job/456",
+        },
+    )
+    assert "9/9 staging E2E specs passed" in comment

@@ -6229,6 +6229,38 @@ class NativeOrchestrationCoordinator:
                     )
                 active_run.candidate_sha = candidate_sha
 
+                preview_cfg_pre = self._resolve_project_test_environment(uow, project_id)
+                if preview_cfg_pre["enabled"]:
+                    unwired = await self._verify_staging_e2e_wiring(
+                        worktree_path, active_run.base_sha
+                    )
+                    if unwired:
+                        details = dict(active_run.stop_details or {})
+                        details["pending_corrections"] = [
+                            {
+                                "severity": "MAJOR",
+                                "location": "package.json (scripts.test:e2e:staging)",
+                                "violated_requirement": (
+                                    "Every new UI/browser E2E spec added in a project with a staging environment "
+                                    "must be wired into 'test:e2e:staging' instead of only an isolated script."
+                                ),
+                                "expected_correction": (
+                                    f"Add {', '.join(unwired)} to scripts['test:e2e:staging'] (and 'test:e2e') in package.json."
+                                ),
+                            }
+                        ]
+                        active_run.stop_details = details
+                        self._update_stage(uow, active_run, OrchestrationStage.IMPLEMENTING)
+                        return OrchestrationCoordinationResult(
+                            status="RUNNING",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.IMPLEMENTING,
+                            message=(
+                                f"Staging E2E wiring missing for {', '.join(unwired)}; "
+                                "returning to IMPLEMENTING to wire test:e2e:staging."
+                            ),
+                        )
+
                 self._update_stage(uow, active_run, OrchestrationStage.PR1_PENDING)
                 test_evidence = str(active_run.stop_details.get("test_evidence") or "").strip()
                 if not test_evidence:
@@ -6805,6 +6837,42 @@ class NativeOrchestrationCoordinator:
             message=f"Request #{issue_number} successfully implemented, verified, merged, and closed.",
         )
 
+    async def _verify_staging_e2e_wiring(
+        self, worktree_path: Path, base_sha: str | None
+    ) -> list[str]:
+        """Ensure newly added E2E test files are wired into package.json test:e2e:staging."""
+        pkg_path = worktree_path / "package.json"
+        if not pkg_path.is_file():
+            return []
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+        staging_cmd = scripts.get("test:e2e:staging") if isinstance(scripts, dict) else None
+        if not isinstance(staging_cmd, str) or not staging_cmd.strip():
+            return []
+        # Skip if the staging script already uses a directory or wildcard runner.
+        if any(token in staging_cmd for token in ("*", "playwright test")):
+            return []
+
+        diff_ref = f"{base_sha}..HEAD" if base_sha and base_sha != "main" else "HEAD~1..HEAD"
+        res = await self._git_run(worktree_path, ["diff", "--name-only", "--diff-filter=A", diff_ref])
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        added_e2e = [
+            line.strip()
+            for line in res.stdout.splitlines()
+            if line.strip().startswith("tests/")
+            and "e2e" in Path(line.strip()).name.lower()
+            and ".test." in Path(line.strip()).name.lower()
+        ]
+        return [
+            path
+            for path in added_e2e
+            if path not in staging_cmd and Path(path).name not in staging_cmd
+        ]
+
     @staticmethod
     def _build_issue_closure_comment(
         *,
@@ -6842,6 +6910,9 @@ class NativeOrchestrationCoordinator:
                 detail = f"- Validación staging (`{check_name}`): `{conclusion}` para SHA `{sha}`"
                 if run_id:
                     detail += f" · Run ID `{run_id}`"
+                suite_summary = str(post_pr1_e2e_evidence.get("suite_summary") or "").strip()
+                if suite_summary:
+                    detail += f" · {suite_summary}"
                 if url:
                     detail += f" ({url})"
                 lines.append(detail)
@@ -7277,6 +7348,10 @@ class NativeOrchestrationCoordinator:
         check_status = str(data.get("status") or "missing").lower()
         conclusion = data.get("conclusion")
         html_url = data.get("html_url")
+        output_obj = data.get("output") if isinstance(data.get("output"), dict) else {}
+        suite_summary = str(
+            output_obj.get("title") or output_obj.get("summary") or data.get("summary") or ""
+        ).strip()[:200]
         evidence = {
             "environment": env_name,
             "check_name": check_name,
@@ -7285,6 +7360,7 @@ class NativeOrchestrationCoordinator:
             "conclusion": conclusion,
             "url": html_url,
             "check_run_id": data.get("check_run_id"),
+            **({"suite_summary": suite_summary} if suite_summary else {}),
             "observed_at": utc_now().isoformat(),
         }
         details["post_pr1_e2e_evidence"] = evidence
