@@ -640,6 +640,140 @@ class NativeOrchestrationCoordinator:
         observed_evidence.update(evidence or {})
         return self._record_watchdog_escalation(uow, run, reason=reason, evidence=observed_evidence)
 
+    def _reanchor_post_pr1_base_state(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        new_base_sha: str | None,
+    ) -> str | None:
+        """Update durable Run/Job/WorktreeOwnership base SHAs after a post-PR1 merge."""
+        resolved_sha = str(new_base_sha or "").strip()
+        if not resolved_sha:
+            return None
+        if hasattr(run, "base_sha"):
+            run.base_sha = resolved_sha
+        jobs_repo = getattr(uow, "jobs", None)
+        if jobs_repo is not None and getattr(run, "active_job_id", None):
+            get_job = getattr(jobs_repo, "get_by_id", None) or getattr(jobs_repo, "get", None)
+            if callable(get_job):
+                job = get_job(run.active_job_id)
+                if job is not None and hasattr(job, "base_sha"):
+                    job.base_sha = resolved_sha
+                    if callable(getattr(jobs_repo, "save", None)):
+                        jobs_repo.save(job)
+        ownership_repo = getattr(uow, "worktree_ownership", None)
+        if ownership_repo is not None and callable(getattr(ownership_repo, "list_by_run", None)):
+            for ownership in ownership_repo.list_by_run(run.run_id) or []:
+                if getattr(ownership, "project_id", None) == run.project_id:
+                    ownership.source_base_sha = resolved_sha
+                    if callable(getattr(ownership_repo, "save", None)):
+                        ownership_repo.save(ownership)
+        return resolved_sha
+
+    async def execute_watchdog_playbook(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        action: OperatorActionRecord,
+        worktree_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Execute bounded SRE Unblocker Playbooks D, E, or F for the exact Run/worktree."""
+        params = dict(getattr(action, "parameters_json", None) or {})
+        playbook = str(params.get("playbook") or "").strip().upper()
+        if playbook not in {"D", "E", "F"}:
+            return {"status": "SKIPPED", "reason": f"Unsupported playbook '{playbook}'."}
+
+        details = dict(getattr(run, "stop_details", None) or {})
+        outcome: dict[str, Any] = {"status": "BLOCKED", "playbook": playbook}
+
+        if playbook == "D":
+            target_sha = str(
+                params.get("new_base_sha")
+                or details.get("pr1_merge_commit_sha")
+                or getattr(run, "base_sha", None)
+                or ""
+            ).strip()
+            anchored = self._reanchor_post_pr1_base_state(uow, run, target_sha)
+            if worktree_path is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
+                remove_fn = self.worktree_manager.remove_clean_worktree_path
+                res = remove_fn(worktree_path, getattr(run, "branch_name", "") or "", force=True)
+                if inspect.isawaitable(res):
+                    await res
+            if hasattr(uow, "orchestration_runs"):
+                uow.orchestration_runs.save(run)
+            outcome = {
+                "status": "RESOLVED",
+                "playbook": "D",
+                "action": "reanchor_post_pr1_worktree",
+                "reanchored_base_sha": anchored,
+            }
+
+        elif playbook == "E":
+            cleared_keys: list[str] = []
+            for key in ("partial_implementation_recovery", "recovery_hold"):
+                if key in details:
+                    details.pop(key, None)
+                    cleared_keys.append(key)
+            run.stop_details = details
+            self._clear_current_human_gate(uow, run, commit=False)
+            claims = getattr(uow, "claims", None)
+            if claims is not None and callable(getattr(claims, "release_claims_for_run", None)):
+                claims.release_claims_for_run(run.run_id)
+            if hasattr(uow, "orchestration_runs"):
+                uow.orchestration_runs.save(run)
+            outcome = {
+                "status": "RESOLVED",
+                "playbook": "E",
+                "action": "clear_orphaned_recovery_claim",
+                "cleared_keys": cleared_keys,
+            }
+
+        elif playbook == "F":
+            current_stage = getattr(run, "current_stage", None)
+            if current_stage not in (
+                OrchestrationStage.DOC_CLOSING,
+                OrchestrationStage.PR2_PENDING,
+                OrchestrationStage.PR1_MERGED,
+            ):
+                return {
+                    "status": "BLOCKED",
+                    "playbook": "F",
+                    "reason": f"Playbook F requires DOC_CLOSING/PR2_PENDING/PR1_MERGED, got {current_stage}.",
+                }
+            if worktree_path is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
+                remove_fn = self.worktree_manager.remove_clean_worktree_path
+                res = remove_fn(worktree_path, f"doc-close-{run.change_name}", force=True)
+                if inspect.isawaitable(res):
+                    await res
+            for key in ("pr2_number", "pr2_url", "doc_worktree_path"):
+                details.pop(key, None)
+            run.stop_details = details
+            self._clear_current_human_gate(uow, run, commit=False)
+            self._update_stage(uow, run, OrchestrationStage.PR1_MERGED)
+            if hasattr(uow, "orchestration_runs"):
+                uow.orchestration_runs.save(run)
+            outcome = {
+                "status": "RESOLVED",
+                "playbook": "F",
+                "action": "resync_doc_close_branch",
+                "reset_stage": OrchestrationStage.PR1_MERGED.value,
+            }
+
+        action.status = OperatorActionStatus.COMPLETED
+        action.result_payload_json = {**(action.result_payload_json or {}), **outcome}
+        if hasattr(uow, "operator_actions") and callable(getattr(uow.operator_actions, "save", None)):
+            uow.operator_actions.save(action)
+        WatchdogObservationService.record_intervention_event(
+            uow,
+            run,
+            event_type="SRE_UNBLOCKER_RESOLVED",
+            transition_key=f"sre-unblocker:playbook-{playbook}:{action.action_request_id}",
+            evidence=outcome,
+        )
+        if hasattr(uow, "commit") and callable(getattr(uow, "commit", None)):
+            uow.commit()
+        return outcome
+
     def _can_auto_recover_watchdog_escalation(
         self,
         uow: Any,
@@ -3850,6 +3984,22 @@ class NativeOrchestrationCoordinator:
             gate_pending = False
             pending_gate = None
             accepted_checkpoint_recovery_response = True
+        actions_repo = getattr(uow, "operator_actions", None)
+        if actions_repo is not None and callable(getattr(actions_repo, "list_by_run", None)):
+            pending_wd_action = next(
+                (
+                    act
+                    for act in (actions_repo.list_by_run(active_run.run_id) or [])
+                    if getattr(act, "action_type", None) == OperatorActionType.RETRY
+                    and getattr(act, "source_interface", None) == "watchdog"
+                    and getattr(act, "status", None) == OperatorActionStatus.ACCEPTED
+                    and str((getattr(act, "parameters_json", None) or {}).get("playbook") or "").upper()
+                    in {"D", "E", "F"}
+                ),
+                None,
+            )
+            if pending_wd_action is not None:
+                await self.execute_watchdog_playbook(uow, active_run, pending_wd_action)
         details = dict(active_run.stop_details or {})
         if (
             gate_pending
@@ -7203,10 +7353,12 @@ class NativeOrchestrationCoordinator:
                 ),
             }
         ]
+        merge_sha_for_reanchor = merge_sha or details.get("pr1_merge_commit_sha")
         for key in ("pr1_number", "pr1_url", "pr1_merge_commit_sha", "pr1_merged_at", "candidate_sha", "code_review"):
             details.pop(key, None)
         run.candidate_sha = None
         run.stop_details = details
+        self._reanchor_post_pr1_base_state(uow, run, merge_sha_for_reanchor)
 
         if worktree_info is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
             try:

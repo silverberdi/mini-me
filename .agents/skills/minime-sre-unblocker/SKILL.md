@@ -28,11 +28,28 @@ Use this only for a classified MCP authentication 401 on a configured `oauth2` c
 
 Delegate to existing managed-worktree lock recovery only after process absence is proven, durable project/Run/Job/change ownership matches, the exact candidate SHA is unchanged, and the lock path is inside that worktree's Git directory. Preserve the lock when any evidence is uncertain. Never perform generic cleanup, remove external locks, or use unrestricted `git checkout -- .`.
 
+### D. Post-PR1 worktree / `source_base_sha` re-anchoring (`reanchor_post_pr1_worktree`)
+
+Use only when a Run returned from `POST_PR1_E2E_PENDING` to `IMPLEMENTING` (or failed PR1 publication/check due to diverged base SHA) and the managed worktree's `source_base_sha` or `.minime_worktree_ownership.json` is anchored to an older commit than `origin/<base>` or `pr1_merge_commit_sha`. Delegate to the coordinator's deterministic re-anchoring authority bound to `run_id`, `change_name`, and the managed worktree only. Never force-reset dirty uncommitted work without preserving or proving clean state, and never touch unrelated worktrees.
+
+### E. Orphaned partial implementation recovery / `recovery_hold` (`clear_orphaned_recovery_claim`)
+
+Use only when `stop_details` retains an orphaned `partial_implementation_recovery` or `recovery_hold` after a scheduler restart and `process_absence_proven` is `true` with no live child process owning the invocation. Delegate to the coordinator's bounded claim-clearing authority for that exact `run_id` and `stage` so the Run can resume cleanly instead of looping on an expired hold.
+
+### F. Out-of-sync `doc-close-*` branch / worktree (`resync_doc_close_branch`)
+
+Use only when `DOC_CLOSING` or `PR2_PENDING` is blocked because the Run's `doc-close-*` branch or documentation worktree is out of sync with `origin/<base>` (e.g., non-fast-forward push rejection or stale base commit). Delegate to the coordinator's bounded documentation worktree/branch resync authority for that `run_id` and `change_name`.
+
+## Anti-loop and escalation criteria
+
+- If `pending_corrections` repeats across cycles on the same requirement/location or the Run has repeated `Verify -> Apply` returns without measurable progress, classify as `structural_improvement_required` with `playbook: "none"` and concrete RCA (`what_is_happening`, `why_it_is_happening`, `optimal_solution`) so the Run escalates cleanly to `NEEDS_HUMAN` instead of looping.
+- Never fabricate a runtime playbook for product/scope decisions or structural bugs.
+
 ## Output
 
-Classify every diagnosis into exactly one `classification`:
+Classify every diagnosis into exactly one `classification` and one `playbook` (`A|B|C|D|E|F|none`):
 
-1. `runtime_remediation`: blocker is safely resolvable in runtime through an existing deterministic `mini me` recovery authority (e.g. `mechanical_retry`, `clear_stale_worktree_lock`, `refresh_mcp_oauth`).
+1. `runtime_remediation`: blocker is safely resolvable in runtime through an existing deterministic `mini me` recovery authority (e.g. `mechanical_retry`, `clear_stale_worktree_lock`, `refresh_mcp_oauth`, `reanchor_post_pr1_worktree`, `clear_orphaned_recovery_claim`, `resync_doc_close_branch`).
 2. `human_decision_required`: blocker requires a business, product-scope, credential, or irreversible human decision. Preserve the original question/options unchanged and attach concrete `suggested_options` + technical context.
 3. `structural_improvement_required`: blocker cannot be resolved safely in runtime because it stems from a code bug, missing sandbox/host capability, or recurring orchestration/workflow gap. Always document:
    - **Qué está pasando** (`what_is_happening`)
