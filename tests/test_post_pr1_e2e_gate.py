@@ -325,3 +325,47 @@ async def test_post_pr1_e2e_gate_skips_when_disabled() -> None:
     assert res is None
     assert run.current_stage == OrchestrationStage.PR1_MERGED
     gh.get_check_run_status.assert_not_called()
+
+
+def test_build_issue_closure_comment_includes_staging_e2e_evidence_when_present() -> None:
+    sha = "d" * 40
+    comment = NativeOrchestrationCoordinator._build_issue_closure_comment(
+        issue_number=692,
+        pr1_number=693,
+        pr1_url="https://github.com/silverberdi/mini-me/pull/693",
+        pr2_number=694,
+        pr2_url="https://github.com/silverberdi/mini-me/pull/694",
+        change_name="issue-692-ui-e2e-staging-evidence",
+        post_pr1_e2e_evidence={
+            "sha": sha,
+            "check_name": "e2e-staging",
+            "conclusion": "success",
+            "url": "https://github.com/Pilopia/multiplo/runs/123",
+        },
+    )
+    assert f"Validación staging (`e2e-staging`): `success` para SHA `{sha}` (https://github.com/Pilopia/multiplo/runs/123)" in comment
+
+
+def test_build_issue_closure_comment_preserves_base_format_without_evidence() -> None:
+    comment = NativeOrchestrationCoordinator._build_issue_closure_comment(
+        issue_number=692,
+        pr1_number=693,
+        pr1_url="https://github.com/silverberdi/mini-me/pull/693",
+        pr2_number=694,
+        pr2_url="https://github.com/silverberdi/mini-me/pull/694",
+        change_name="issue-692-ui-e2e-staging-evidence",
+        post_pr1_e2e_evidence=None,
+    )
+    assert "Validación staging" not in comment
+    assert "- Change OpenSpec: `issue-692-ui-e2e-staging-evidence` archivado." in comment
+
+
+def test_minime_real_e2e_proof_skills_enforce_ui_and_staging_entrypoint() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in (".agent/skills/minime-real-e2e-proof/SKILL.md", ".agents/skills/minime-real-e2e-proof/SKILL.md"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "npm run test:e2e:staging" in text
+        assert "POST_PR1_E2E_PENDING" in text
+        assert "NO sustituir acciones del usuario por llamadas internas" in text

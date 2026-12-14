@@ -6495,26 +6495,25 @@ class NativeOrchestrationCoordinator:
         self._update_stage(uow, active_run, OrchestrationStage.PR2_MERGED)
 
         # Step 13: Remote Issue Closure and Lock Release
+        closure_comment = self._build_issue_closure_comment(
+            issue_number=issue_number,
+            pr1_number=pr1_number,
+            pr1_url=pr1_url,
+            pr2_number=pr2_number,
+            pr2_url=pr2_url,
+            change_name=change_name,
+            post_pr1_e2e_evidence=(active_run.stop_details or {}).get("post_pr1_e2e_evidence"),
+        )
         close_call = (
             self.ticket_adapter.close_issue(
                 repository=ticket_repository,
                 issue_number=issue_number,
-                comment=(
-                    f"Ciclo completado por mini me.\n\n"
-                    f"- PR de implementación: #{pr1_number} ({pr1_url})\n"
-                    f"- PR documental: #{pr2_number} ({pr2_url})\n"
-                    f"- Change OpenSpec: `{change_name}` archivado."
-                ),
+                comment=closure_comment,
             )
             if hasattr(self.ticket_adapter, "_repo")
             else self.ticket_adapter.close_issue(
                 issue_number=issue_number,
-                comment=(
-                    f"Ciclo completado por mini me.\n\n"
-                    f"- PR de implementación: #{pr1_number} ({pr1_url})\n"
-                    f"- PR documental: #{pr2_number} ({pr2_url})\n"
-                    f"- Change OpenSpec: `{change_name}` archivado."
-                ),
+                comment=closure_comment,
             )
         )
         close_res = await close_call if inspect.isawaitable(close_call) else close_call
@@ -6624,6 +6623,37 @@ class NativeOrchestrationCoordinator:
             pr2_url=pr2_url,
             message=f"Request #{issue_number} successfully implemented, verified, merged, and closed.",
         )
+
+    @staticmethod
+    def _build_issue_closure_comment(
+        *,
+        issue_number: int,
+        pr1_number: Any,
+        pr1_url: Any,
+        pr2_number: Any,
+        pr2_url: Any,
+        change_name: str,
+        post_pr1_e2e_evidence: Any = None,
+    ) -> str:
+        """Build the final issue closure comment including verified staging E2E evidence when present."""
+        lines = [
+            "Ciclo completado por mini me.",
+            "",
+            f"- PR de implementación: #{pr1_number} ({pr1_url})",
+            f"- PR documental: #{pr2_number} ({pr2_url})",
+            f"- Change OpenSpec: `{change_name}` archivado.",
+        ]
+        if isinstance(post_pr1_e2e_evidence, dict):
+            sha = str(post_pr1_e2e_evidence.get("sha") or "").strip()
+            check_name = str(post_pr1_e2e_evidence.get("check_name") or "").strip()
+            conclusion = str(post_pr1_e2e_evidence.get("conclusion") or "").strip()
+            url = str(post_pr1_e2e_evidence.get("url") or "").strip()
+            if sha and check_name and conclusion:
+                detail = f"- Validación staging (`{check_name}`): `{conclusion}` para SHA `{sha}`"
+                if url:
+                    detail += f" ({url})"
+                lines.append(detail)
+        return "\n".join(lines)
 
     @staticmethod
     def _apply_deferred_transitions(uow: PersistenceUnitOfWork, project_id: str) -> list[str]:
