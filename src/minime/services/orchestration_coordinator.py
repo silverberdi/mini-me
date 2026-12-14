@@ -6502,6 +6502,8 @@ class NativeOrchestrationCoordinator:
             pr2_number=pr2_number,
             pr2_url=pr2_url,
             change_name=change_name,
+            candidate_sha=active_run.current_candidate_sha,
+            merged_sha=active_run.pr1_merge_commit_sha,
             post_pr1_e2e_evidence=(active_run.stop_details or {}).get("post_pr1_e2e_evidence"),
         )
         close_call = (
@@ -6633,9 +6635,11 @@ class NativeOrchestrationCoordinator:
         pr2_number: Any,
         pr2_url: Any,
         change_name: str,
+        candidate_sha: str | None = None,
+        merged_sha: str | None = None,
         post_pr1_e2e_evidence: Any = None,
     ) -> str:
-        """Build the final issue closure comment including verified staging E2E evidence when present."""
+        """Build the final issue closure comment including candidate, merge, and staging E2E evidence."""
         lines = [
             "Ciclo completado por mini me.",
             "",
@@ -6643,13 +6647,22 @@ class NativeOrchestrationCoordinator:
             f"- PR documental: #{pr2_number} ({pr2_url})",
             f"- Change OpenSpec: `{change_name}` archivado.",
         ]
+        if candidate_sha:
+            lines.append(f"- SHA candidato pre-merge: `{candidate_sha}`")
+        if merged_sha:
+            lines.append(f"- SHA fusionado en main: `{merged_sha}`")
         if isinstance(post_pr1_e2e_evidence, dict):
             sha = str(post_pr1_e2e_evidence.get("sha") or "").strip()
             check_name = str(post_pr1_e2e_evidence.get("check_name") or "").strip()
             conclusion = str(post_pr1_e2e_evidence.get("conclusion") or "").strip()
             url = str(post_pr1_e2e_evidence.get("url") or "").strip()
             if sha and check_name and conclusion:
+                run_id = ""
+                if "/actions/runs/" in url:
+                    run_id = url.split("/actions/runs/", 1)[1].split("/", 1)[0].strip()
                 detail = f"- Validación staging (`{check_name}`): `{conclusion}` para SHA `{sha}`"
+                if run_id:
+                    detail += f" · Run ID `{run_id}`"
                 if url:
                     detail += f" ({url})"
                 lines.append(detail)
