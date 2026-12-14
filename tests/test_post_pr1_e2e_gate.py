@@ -328,7 +328,8 @@ async def test_post_pr1_e2e_gate_skips_when_disabled() -> None:
 
 
 def test_build_issue_closure_comment_includes_staging_e2e_evidence_when_present() -> None:
-    sha = "d" * 40
+    candidate_sha = "b" * 40
+    merged_sha = "d" * 40
     comment = NativeOrchestrationCoordinator._build_issue_closure_comment(
         issue_number=692,
         pr1_number=693,
@@ -336,14 +337,21 @@ def test_build_issue_closure_comment_includes_staging_e2e_evidence_when_present(
         pr2_number=694,
         pr2_url="https://github.com/silverberdi/mini-me/pull/694",
         change_name="issue-692-ui-e2e-staging-evidence",
+        candidate_sha=candidate_sha,
+        merged_sha=merged_sha,
         post_pr1_e2e_evidence={
-            "sha": sha,
+            "sha": merged_sha,
             "check_name": "e2e-staging",
             "conclusion": "success",
-            "url": "https://github.com/Pilopia/multiplo/runs/123",
+            "url": "https://github.com/Pilopia/multiplo/actions/runs/49241383847/job/151488494661",
         },
     )
-    assert f"Validación staging (`e2e-staging`): `success` para SHA `{sha}` (https://github.com/Pilopia/multiplo/runs/123)" in comment
+    assert f"- SHA candidato pre-merge: `{candidate_sha}`" in comment
+    assert f"- SHA fusionado en main: `{merged_sha}`" in comment
+    assert (
+        f"Validación staging (`e2e-staging`): `success` para SHA `{merged_sha}` · Run ID `49241383847` "
+        "(https://github.com/Pilopia/multiplo/actions/runs/49241383847/job/151488494661)"
+    ) in comment
 
 
 def test_build_issue_closure_comment_preserves_base_format_without_evidence() -> None:
