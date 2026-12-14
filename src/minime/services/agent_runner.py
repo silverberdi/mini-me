@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1124,7 +1127,26 @@ class CliAgentRunner:
                 )
             auth_kwargs: dict[str, str] = {}
             if normalized_provider == "codex":
-                auth_kwargs["codex_auth_source"] = confinement.codex_auth_source(env)
+                codex_auth_path = confinement.codex_auth_source(env)
+                auth_kwargs["codex_auth_source"] = codex_auth_path
+                codex_auth_err = (
+                    await self._ensure_fresh_codex_auth(codex_auth_path)
+                    if codex_auth_path
+                    else None
+                )
+                if codex_auth_err:
+                    cleanup_structured_output()
+                    duration_ms = int((asyncio.get_running_loop().time() - start) * 1000)
+                    return AgentExecutionResult(
+                        exit_code=-2,
+                        timed_out=False,
+                        stdout=[],
+                        stderr=[redact_secrets(codex_auth_err)],
+                        duration_ms=duration_ms,
+                        preflight_error="codex_auth_expired",
+                        environment_error=True,
+                        workflow=workflow,
+                    )
             elif normalized_provider == "antigravity":
                 auth_kwargs["antigravity_auth_source"] = confinement.antigravity_auth_source(env)
             result = await confinement.run_confined_async_subprocess(
@@ -1263,6 +1285,20 @@ class CliAgentRunner:
             if result.credential_rotation_detected and not result.credential_access_refresh_only
             else None
         )
+        if (
+            rotation_error is None
+            and normalized_provider == "codex"
+            and result.returncode != 0
+            and any(
+                marker in "\n".join(stderr_lines)
+                for marker in (
+                    "refresh_token_reused",
+                    "token_expired",
+                    "Your refresh token has already been used",
+                )
+            )
+        ):
+            rotation_error = "codex_auth_expired"
         try:
             return AgentExecutionResult(
                 exit_code=result.returncode,
@@ -1310,6 +1346,108 @@ class CliAgentRunner:
             )
         finally:
             cleanup_structured_output()
+
+    @staticmethod
+    def _decode_jwt_payload(token: str) -> dict[str, Any]:
+        parts = token.split(".")
+        if len(parts) < 2:
+            return {}
+        try:
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+            payload = json.loads(decoded.decode("utf-8"))
+            return payload if isinstance(payload, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    async def _ensure_fresh_codex_auth(cls, auth_source: str | None) -> str | None:
+        """Refresh expiring Codex OAuth tokens on the host before entering bwrap."""
+        if not auth_source:
+            return None
+        path = Path(auth_source)
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        tokens = raw.get("tokens")
+        if not isinstance(tokens, dict):
+            return None
+        access_token = tokens.get("access_token")
+        refresh_token = tokens.get("refresh_token")
+        if not isinstance(access_token, str) or not isinstance(refresh_token, str) or not refresh_token:
+            return None
+        jwt_payload = cls._decode_jwt_payload(access_token)
+        exp = jwt_payload.get("exp")
+        if isinstance(exp, (int, float)) and exp > time.time() + 1800:
+            return None
+
+        aud = jwt_payload.get("aud")
+        client_id = (
+            aud[0]
+            if isinstance(aud, list) and aud and isinstance(aud[0], str)
+            else (aud if isinstance(aud, str) and aud else "app_EMoamEEZ73f0CkXaXp7hrann")
+        )
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    "https://auth.openai.com/oauth/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                        "client_id": client_id,
+                    },
+                )
+        except Exception as exc:
+            logger.warning("Codex host preflight token refresh failed transiently: %s", exc)
+            return None
+
+        if resp.status_code in (400, 401, 403):
+            body_text = resp.text[:400]
+            if any(
+                marker in body_text
+                for marker in ("refresh_token_reused", "token_expired", "invalid_grant")
+            ):
+                return (
+                    "Codex OAuth refresh token expired or reused; "
+                    "re-authenticate via 'codex login --device-auth'."
+                )
+            return None
+        if resp.status_code != 200:
+            return None
+
+        try:
+            data = resp.json()
+        except ValueError:
+            return None
+        new_access = data.get("access_token")
+        if not isinstance(new_access, str) or not new_access:
+            return None
+        tokens["access_token"] = new_access
+        if isinstance(data.get("refresh_token"), str) and data["refresh_token"]:
+            tokens["refresh_token"] = data["refresh_token"]
+        if isinstance(data.get("id_token"), str) and data["id_token"]:
+            tokens["id_token"] = data["id_token"]
+        raw["last_refresh"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        fd, tmp_name = tempfile.mkstemp(prefix=".auth.", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(raw, handle, indent=2)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        except OSError as exc:
+            logger.warning("Unable to persist refreshed Codex auth.json: %s", exc)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        return None
 
 
 def validate_openai_strict_schema(schema: dict[str, Any], path: str = "root") -> None:
