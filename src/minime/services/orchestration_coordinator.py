@@ -6503,7 +6503,7 @@ class NativeOrchestrationCoordinator:
             pr2_url=pr2_url,
             change_name=change_name,
             candidate_sha=active_run.current_candidate_sha,
-            merged_sha=active_run.pr1_merge_commit_sha,
+            merged_sha=(active_run.stop_details or {}).get("pr1_merge_commit_sha"),
             post_pr1_e2e_evidence=(active_run.stop_details or {}).get("post_pr1_e2e_evidence"),
         )
         close_call = (
