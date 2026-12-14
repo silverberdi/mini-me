@@ -34,7 +34,8 @@ rules:
     - Conservar seguridad de repositorio, decisiones humanas, identidad de candidato, gasto autorizado e idempotencia mínima; no capas nuevas sin justificación.
   tasks:
     - Todas las tareas del Issue en UN Change, ordenadas y con señales verificables; no arrastrar Issues futuros.
-    - Incluir integración y E2E reales pertinentes, además de eliminación de consumidores/código/DB obsoletos del alcance.
+    - Incluir integración y E2E reales pertinentes (incluyendo soporte/conexión a `test:e2e:staging` y ejecución local pre-PR cuando aplique), además de eliminación de consumidores/código/DB obsoletos del alcance.
+    - `tasks.md` solo debe contener tareas ejecutables y verificables dentro de `Apply` / `Verify` pre-PR; PROHIBIDO incluir etapas posteriores del orquestador (`CODE_REVIEW`, creación/merge de `PR1`, ejecución post-merge `POST_PR1_E2E_PENDING`, `DOC_CLOSING` / `doc-close`).
     - El Change requiere evidencia observable de la invocación, su resultado y sus efectos; no declarar completo por tareas marcadas ni informe del ejecutor.
 operations:
   apply:
