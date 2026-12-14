@@ -6107,6 +6107,12 @@ class NativeOrchestrationCoordinator:
                     if hasattr(uow, "commit"):
                         uow.commit()
 
+                prior_findings = (
+                    stored_code_review.get("findings")
+                    if isinstance(stored_code_review, dict)
+                    and isinstance(stored_code_review.get("findings"), list)
+                    else None
+                )
                 try:
                     code_review_res = await self._run_claimed(
                         uow,
@@ -6122,6 +6128,7 @@ class NativeOrchestrationCoordinator:
                                 uow, active_run, review_invocation
                             ),
                             base_sha=active_run.base_sha,
+                            prior_findings=prior_findings,
                         ),
                     )
                     review_status = (
@@ -6256,6 +6263,28 @@ class NativeOrchestrationCoordinator:
                             request_body=issue_body,
                         )
                     except (NativeOpenSpecWorkflowUnavailable, ValueError, OSError) as exc:
+                        if "codex_auth_expired" in str(exc):
+                            return OrchestrationCoordinationResult(
+                                status="HUMAN_REQUIRED",
+                                run_id=active_run.run_id,
+                                current_stage=OrchestrationStage.PR1_PENDING,
+                                message=(
+                                    "Codex OAuth session expired or refresh token was reused. "
+                                    "Re-authenticate on the server via 'codex login --device-auth'."
+                                ),
+                                human_payload=self._record_current_human_gate(
+                                    uow,
+                                    active_run,
+                                    gate="codex_auth_required",
+                                    question="Codex OAuth session expired; re-authenticate via 'codex login --device-auth'.",
+                                    question_es=(
+                                        "La sesión OAuth de Codex expiró o su refresh token fue reutilizado. "
+                                        "Ejecuta 'codex login --device-auth' como usuario minime y luego reanuda."
+                                    ),
+                                    options=[{"id": "resume", "label": "Reanudar tras autenticar Codex", "response_text": "CODEX_REAUTHENTICATED"}],
+                                    options_es=["Reanudar tras autenticar Codex"],
+                                ),
+                            )
                         return OrchestrationCoordinationResult(
                             status="PAUSED",
                             run_id=active_run.run_id,
@@ -8334,6 +8363,11 @@ class NativeOrchestrationCoordinator:
             or result.structured_output_missing
             or result.structured_output_too_large
         ):
+            if result.preflight_error == "codex_auth_expired":
+                raise ValueError(
+                    "codex_auth_expired: Codex OAuth refresh token expired or reused; "
+                    "re-authenticate via 'codex login --device-auth'."
+                )
             raise ValueError("PR semantic agent did not produce verified content")
         payload = self._parse_json_object(result.response_output)
         if (
@@ -9985,6 +10019,17 @@ class NativeOrchestrationCoordinator:
         return redact_secrets(message)[:500]
 
     @staticmethod
+    def _apply_failure_error(res: Any) -> str:
+        """Build a diagnostic error string for a failed Apply execution."""
+        reason = getattr(res, "preflight_error", None) or getattr(res, "error_message", None)
+        if not reason:
+            return "Apply agent execution failed"
+        stderr = getattr(res, "stderr", None) or []
+        tail = " | ".join(str(line) for line in stderr[-4:]).strip()
+        message = f"{reason} :: {tail}" if tail else str(reason)
+        return redact_secrets(message)[:500]
+
+    @staticmethod
     def _compute_proposal_artifacts_hashes(worktree_path: Path, change_name: str) -> dict[str, str]:
         """Compute stable SHA256 hashes of all proposal planning artifacts."""
         change_dir = worktree_path / "openspec" / "changes" / change_name
@@ -10354,7 +10399,7 @@ class NativeOrchestrationCoordinator:
         # were not checked.
         ready = successful and (not automated_pending or bool(tests_passed))
         status = "COMPLETE" if ready else ("PARTIAL" if successful else "FAILED")
-        error = None if successful else self._review_failure_error(result)
+        error = None if successful else self._apply_failure_error(result)
         return ApplyOutcome(
             status,
             completed_ids,
@@ -11142,6 +11187,7 @@ class NativeOrchestrationCoordinator:
         uow: Any = None,
         process_start_observer: Any = None,
         base_sha: str | None = None,
+        prior_findings: list[dict[str, Any]] | None = None,
     ) -> ReviewResult:
         """Execute independent read-only code review for high-complexity changes."""
         diff_range = "HEAD~1..HEAD"
@@ -11177,8 +11223,17 @@ class NativeOrchestrationCoordinator:
             "parent/sibling directories outside the worktree. "
             "Deployment happens post-merge via CI/CD outside mini me; NEVER emit findings "
             "requiring live verification against public production URLs before merge.\n"
-            "Do not use APPROVED prose.\n\nCandidate Diff:\n"
+            "Do not use APPROVED prose.\n"
         )
+        if prior_findings:
+            prior_summary = json.dumps(prior_findings[:10], ensure_ascii=False)[:4000]
+            prompt_prefix += (
+                "\nPrior round findings (already addressed by the implementer; do NOT contradict or "
+                "reverse a directive you previously requested—if two spec requirements genuinely "
+                "conflict, report a single MAJOR finding explaining the spec conflict instead of "
+                f"oscillating):\n{prior_summary}\n"
+            )
+        prompt_prefix += "\nCandidate Diff:\n"
         prompt_suffix = "\n\n"
         context_limit = self._configured_review_context_tokens(uow, project_id)
         review_input["provider_context_limit_tokens"] = context_limit
