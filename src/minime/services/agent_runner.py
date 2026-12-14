@@ -1129,7 +1129,11 @@ class CliAgentRunner:
             if normalized_provider == "codex":
                 codex_auth_path = confinement.codex_auth_source(env)
                 auth_kwargs["codex_auth_source"] = codex_auth_path
-                codex_auth_err = await self._ensure_fresh_codex_auth(codex_auth_path)
+                codex_auth_err = (
+                    await self._ensure_fresh_codex_auth(codex_auth_path)
+                    if codex_auth_path
+                    else None
+                )
                 if codex_auth_err:
                     cleanup_structured_output()
                     duration_ms = int((asyncio.get_running_loop().time() - start) * 1000)
@@ -1357,8 +1361,10 @@ class CliAgentRunner:
             return {}
 
     @classmethod
-    async def _ensure_fresh_codex_auth(cls, auth_source: str) -> str | None:
+    async def _ensure_fresh_codex_auth(cls, auth_source: str | None) -> str | None:
         """Refresh expiring Codex OAuth tokens on the host before entering bwrap."""
+        if not auth_source:
+            return None
         path = Path(auth_source)
         if not path.is_file() or path.is_symlink():
             return None
