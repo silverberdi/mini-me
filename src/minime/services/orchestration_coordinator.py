@@ -8784,6 +8784,13 @@ class NativeOrchestrationCoordinator:
                 "physical-only follow-up post-merge and do not use it to block browser-automatable work. Do not "
                 "invent dependencies or ask a human to run a command that the configured executor can run.\n"
             )
+        prompt += (
+            "\nScope rule for tasks.md:\n"
+            "- Include ONLY tasks executable and verifiable inside Apply / Verify pre-PR "
+            "(including preparing staging E2E support, connecting it to npm run test:e2e:staging / CI, and running local E2E).\n"
+            "- NEVER include orchestrator post-Apply stages (CODE_REVIEW, PR1 creation/merge, "
+            "post-merge POST_PR1_E2E_PENDING execution, or DOC_CLOSING / doc-close) as tasks.md checkboxes.\n"
+        )
         if operation in ("propose", "update"):
             prompt += (
                 "\nOpenSpec authoring reminder: every Requirement in every delta spec must contain at least one concrete Scenario. "

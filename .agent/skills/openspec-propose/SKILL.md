@@ -138,6 +138,7 @@ After completing all artifacts, summarize:
 - Use `template` as the structure for your output file - fill in its sections
 - **IMPORTANT**: `context` and `rules` are constraints for YOU, not content for the file
   - Do NOT copy `<context>`, `<rules>`, `<project_context>` blocks into the artifact
+- **`tasks.md` scope**: Include ONLY tasks executable and verifiable inside `Apply` / `Verify` pre-PR (including preparing staging E2E support via env var, connecting it to `npm run test:e2e:staging` / CI staging command, and running local E2E). NEVER include orchestrator post-Apply stages (`CODE_REVIEW`, `PR1` creation/merge, post-merge `POST_PR1_E2E_PENDING` execution, `DOC_CLOSING` / `doc-close`) as `tasks.md` checkboxes.
   - These guide what you write, but should never appear in the output
 
 **Guardrails**
