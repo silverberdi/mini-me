@@ -279,6 +279,18 @@ class WatchdogObservationService:
                 result_block = failure_ref.get("result")
                 if isinstance(result_block, dict) and result_block.get("error"):
                     last_failure_error = redact_secrets(str(result_block["error"]))[:1000]
+        details = getattr(run, "stop_details", None) or {}
+        run_context = {
+            key: redact_secrets(details[key])
+            for key in (
+                "pending_corrections",
+                "pr1_merge_commit_sha",
+                "partial_implementation_recovery",
+                "post_pr1_e2e_evidence",
+                "recovery_hold",
+            )
+            if details.get(key)
+        }
         evidence = {
             "last_activity_at": last_activity.isoformat() if last_activity else None,
             "observed_at": now.isoformat(),
@@ -288,6 +300,7 @@ class WatchdogObservationService:
             "child_process_state": process_state,
             "process_absence_proven": proven_absent,
             **({"last_failure_error": last_failure_error} if last_failure_error else {}),
+            **({"run_context": run_context} if run_context else {}),
             "event_count": len(events),
             "job_log_count": len(job_logs or []),
         }
@@ -498,6 +511,24 @@ class WatchdogObservationService:
         )
         details = dict(getattr(run, "stop_details", None) or {})
         gate = str((details.get("human_payload") or {}).get("gate") or "")
+        semantic_structured = (observation.get("evidence") or {}).get("semantic_structured")
+        raw_playbook = (
+            str(semantic_structured.get("playbook") or "").strip().upper()
+            if isinstance(semantic_structured, dict)
+            else ""
+        )
+        playbook = raw_playbook if raw_playbook in {"A", "B", "C", "D", "E", "F"} else "none"
+        parameters_json: dict[str, Any] = {
+            "diagnosis_identity": event_id,
+            "candidate_sha": run.current_candidate_sha,
+            "candidate_generation": run.current_generation,
+            "stage": target_stage,
+            "playbook": playbook,
+        }
+        if isinstance(semantic_structured, dict) and semantic_structured.get("recommended_action"):
+            parameters_json["remediation_context"] = redact_secrets(
+                str(semantic_structured["recommended_action"])
+            )[:500]
         action = OperatorActionRecord(
             action_request_id=event_id,
             project_id=run.project_id,
@@ -512,12 +543,7 @@ class WatchdogObservationService:
             status=OperatorActionStatus.ACCEPTED,
             summary=summary_text,
             evidence_reference=observation.get("id"),
-            parameters_json={
-                "diagnosis_identity": event_id,
-                "candidate_sha": run.current_candidate_sha,
-                "candidate_generation": run.current_generation,
-                "stage": target_stage,
-            },
+            parameters_json=parameters_json,
             result_payload_json={"status": "ACCEPTED", "diagnosis_id": observation.get("id")},
         )
         action_repo.save(action)
@@ -927,7 +953,7 @@ class WatchdogObservationService:
                 "no las parafrasees ni sustituyas.\n"
                 "Responde en español con un único bloque JSON válido:\n"
                 '{"classification":"runtime_remediation|human_decision_required|structural_improvement_required",'
-                '"playbook":"A|B|C|none",'
+                '"playbook":"A|B|C|D|E|F|none",'
                 '"what_is_happening":"...",'
                 '"why_it_is_happening":"...",'
                 '"optimal_solution":"...",'
@@ -1023,6 +1049,10 @@ class WatchdogObservationService:
                 "human_decision_required",
                 "structural_improvement_required",
             }:
+                raw_pb = str(parsed.get("playbook") or "none").strip().upper()
+                parsed["playbook"] = (
+                    raw_pb if raw_pb in {"A", "B", "C", "D", "E", "F"} else "none"
+                )
                 return parsed
         return None
 

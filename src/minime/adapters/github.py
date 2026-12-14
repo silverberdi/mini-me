@@ -1280,35 +1280,45 @@ class GitHubAdapter(GitHubAdapterInterface):
         repo = self._repo(repository)
         owner = repo.split("/", 1)[0]
         try:
-            response = self._request(
-                "GET",
-                f"/repos/{repo}/pulls",
-                params={"head": f"{owner}:{branch}", "base": base, "state": "all", "per_page": 20},
-            )
-            if response.status_code in (401, 403):
-                raise GitHubAuthorizationError(
-                    "GitHub App is unauthorized for pull-request lookup."
+            records: list[Any] | None = None
+            for state_filter in ("open", "all"):
+                response = self._request(
+                    "GET",
+                    f"/repos/{repo}/pulls",
+                    params={
+                        "head": f"{owner}:{branch}",
+                        "base": base,
+                        "state": state_filter,
+                        "per_page": 20,
+                    },
                 )
-            if (
-                response.status_code == 404
-                or response.status_code >= 500
-                or response.status_code == 429
-            ):
-                return PullRequestLookupResult(
-                    state=PullRequestLookupState.UNOBSERVABLE,
-                    detail="GitHub PR lookup is unobservable.",
-                )
-            if response.status_code >= 400:
-                return PullRequestLookupResult(
-                    state=PullRequestLookupState.UNOBSERVABLE,
-                    detail=f"GitHub PR lookup failed (HTTP {response.status_code}).",
-                )
-            records = response.json()
-            if not isinstance(records, list):
-                return PullRequestLookupResult(
-                    state=PullRequestLookupState.AMBIGUOUS,
-                    detail="GitHub returned an invalid PR list.",
-                )
+                if response.status_code in (401, 403):
+                    raise GitHubAuthorizationError(
+                        "GitHub App is unauthorized for pull-request lookup."
+                    )
+                if (
+                    response.status_code == 404
+                    or response.status_code >= 500
+                    or response.status_code == 429
+                ):
+                    return PullRequestLookupResult(
+                        state=PullRequestLookupState.UNOBSERVABLE,
+                        detail="GitHub PR lookup is unobservable.",
+                    )
+                if response.status_code >= 400:
+                    return PullRequestLookupResult(
+                        state=PullRequestLookupState.UNOBSERVABLE,
+                        detail=f"GitHub PR lookup failed (HTTP {response.status_code}).",
+                    )
+                payload = response.json()
+                if not isinstance(payload, list):
+                    return PullRequestLookupResult(
+                        state=PullRequestLookupState.AMBIGUOUS,
+                        detail="GitHub returned an invalid PR list.",
+                    )
+                records = payload
+                if records:
+                    break
             if not records:
                 return PullRequestLookupResult(state=PullRequestLookupState.NOT_FOUND)
             if len(records) != 1 or not isinstance(records[0], dict):
