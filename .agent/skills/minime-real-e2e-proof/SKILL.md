@@ -19,7 +19,11 @@ Extensión de OpenSpec propose/design/apply/verify. Consulta `AGENTS.md`, `opens
 1. Happy path real y transición por etapa nueva; acción observable por API/UI/GitHub.
 2. Rechazos relevantes: auth/quota, tool ausente, repo equivocado, filesystem escape, retries duplicados, sin reviewer independiente, falta de presupuesto, side effect UNKNOWN.
 3. Recuperación: kill/restart en checkpoint y entre side effect/ack. Preservar el mismo Run/Job/worktree.
-4. UI: navegador real desktop/tablet/mobile y escenarios humanos cuando aplica.
+4. UI: navegador real desktop/tablet/mobile y escenarios humanos cuando aplica. Para todo Change que modifique interfaz:
+   - Cubre el comportamiento nuevo entrando por el recorrido normal de la aplicación e interactuando por la UI (clics/teclado); se permite preparar estado determinista previo, pero NO sustituir acciones del usuario por llamadas internas.
+   - Mantén las combinaciones extensas en pruebas unitarias o de integración; la E2E valida recorridos representativos en navegador.
+   - Ejecuta la E2E localmente antes de PR1 sobre el candidato del worktree registrando comando, SHA y resultado. Si staging aún no tiene el candidato, la validación en staging queda pendiente para `POST_PR1_E2E_PENDING` y NO se simula.
+   - Si el proyecto tiene `deployment_preview.enabled = true`, exige que la E2E soporte la URL de staging por variable de entorno y quede conectada a `npm run test:e2e:staging` (o al workflow `e2e-staging` del repo); un smoke genérico que no ejercite el cambio NO acredita cumplimiento en `Verify`.
 5. Regresión de las capacidades críticas pertinentes después de cualquier retiro dentro del Change.
 6. Ejecutar el nivel apropiado para el proyecto; HTTP 200, una colección vacía o `pytest PASSED` sin pruebas no acreditan funcionalidad.
 
