@@ -191,7 +191,12 @@ class WatchdogObservationService:
         )
         last_activity = max(activity_timestamps, default=started_at or _as_utc(run.updated_at))
         elapsed = (now - last_activity).total_seconds() if last_activity else None
-        proven_absent = bool(pending and process_state == "GONE")
+        orphaned_process = bool(pending and process_state == "GONE")
+        if attempt_id is None and not pending:
+            process_state = "NONE"
+            proven_absent = True
+        else:
+            proven_absent = orphaned_process
         effective_threshold_minutes = (
             max(threshold_minutes, 10)
             if not forced and stage in {"PR1_PENDING", "PR2_PENDING"}
@@ -240,7 +245,7 @@ class WatchdogObservationService:
                 },
                 "El Run conserva un recovery_hold; se inspeccionó el estado actual sin saltar la autoridad de recovery.",
             )
-        if not proven_absent and not stale:
+        if not orphaned_process and not stale:
             return None
         if len(pending) > 1:
             result = self._observation(
@@ -288,6 +293,7 @@ class WatchdogObservationService:
                 "partial_implementation_recovery",
                 "post_pr1_e2e_evidence",
                 "recovery_hold",
+                "last_preflight_error",
             )
             if details.get(key)
         }
@@ -304,10 +310,10 @@ class WatchdogObservationService:
             "event_count": len(events),
             "job_log_count": len(job_logs or []),
         }
-        cause = "orphaned_stage_process" if proven_absent else "no_recent_activity"
+        cause = "orphaned_stage_process" if orphaned_process else "no_recent_activity"
         summary = (
             "El proceso registrado para la invocación ya no existe; la recuperación debe pasar por el coordinador nativo."
-            if proven_absent
+            if orphaned_process
             else f"No se observó actividad durable durante {evidence['inactive_seconds']} segundos."
         )
         result = self._observation(run, stage, cause, "OBSERVED", now, evidence, summary)

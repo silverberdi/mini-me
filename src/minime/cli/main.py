@@ -778,6 +778,63 @@ def _pause_run_for_structural_improvement(
     uow.orchestration_runs.save(active_run)
 
 
+def _record_scheduler_preflight_error(
+    uow_factory: Any, project_id: str | None, exc: BaseException
+) -> None:
+    """Persist redacted scheduler preflight error on the active Run without repeating identical ticks."""
+    if not project_id:
+        return
+    try:
+        from minime.domain.models import utc_now
+        from minime.services.watchdog_service import redact_secrets
+
+        message = redact_secrets(str(exc) or type(exc).__name__).strip()[:500]
+        with uow_factory() as err_uow:
+            run = err_uow.orchestration_runs.get_active_for_project(project_id)
+            if run is None:
+                return
+            stage_val = getattr(run.current_stage, "value", str(run.current_stage))
+            details = dict(run.stop_details or {})
+            existing = details.get("last_preflight_error")
+            if (
+                isinstance(existing, dict)
+                and existing.get("message") == message
+                and existing.get("stage") == stage_val
+            ):
+                return
+            details["last_preflight_error"] = {
+                "message": message,
+                "error_type": type(exc).__name__,
+                "stage": stage_val,
+                "observed_at": utc_now().isoformat(),
+            }
+            run.stop_details = details
+            err_uow.orchestration_runs.save(run)
+            err_uow.commit()
+    except Exception:
+        pass
+
+
+def _clear_scheduler_preflight_error(uow_factory: Any, project_id: str | None) -> None:
+    """Clear any prior preflight error once a scheduler cycle succeeds for the active Run."""
+    if not project_id:
+        return
+    try:
+        with uow_factory() as clear_uow:
+            run = clear_uow.orchestration_runs.get_active_for_project(project_id)
+            if run is None or not isinstance(run.stop_details, dict):
+                return
+            if "last_preflight_error" not in run.stop_details:
+                return
+            details = dict(run.stop_details)
+            details.pop("last_preflight_error", None)
+            run.stop_details = details
+            clear_uow.orchestration_runs.save(run)
+            clear_uow.commit()
+    except Exception:
+        pass
+
+
 @scheduler_app.command("run")
 def scheduler_run_cmd(
     poll_interval: int = typer.Option(30, "--interval", "-i", help="Poll interval in seconds"),
@@ -1298,10 +1355,12 @@ def scheduler_run_cmd(
                         active_work_progress = True
                     elif accepted_gate_action is not None and result.status != "PAUSED":
                         active_work_progress = True
+                    _clear_scheduler_preflight_error(uow_factory, project_id)
                     typer.echo(f"[{project_id}] Result: status={result.status}, run_id={result.run_id}, message={result.message}")
 
         except Exception as exc:
             typer.echo(f"Scheduler loop error: {exc}", err=True)
+            _record_scheduler_preflight_error(uow_factory, locals().get("project_id"), exc)
 
         if shutdown_requested.is_set() or (
             max_iterations is not None and iterations >= max_iterations
