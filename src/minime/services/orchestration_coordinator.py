@@ -10335,6 +10335,7 @@ class NativeOrchestrationCoordinator:
             f"Workflow command: {wf.dispatch_command}\n\n"
             f"Implement all pending tasks specified in tasks.md, write unit and E2E tests, "
             f"ensure relevant automated tests pass with exit code 0, and mark implementation tasks [x] as soon as their work is present in the active worktree and passing relevant tests support completion. "
+            "E2E tests must write runtime screenshots/artifacts only to a unique path under the OS temp directory (e.g., os.tmpdir() with process.pid), never overwriting tracked files under openspec/changes/ or fixed shared /tmp paths; whenever a validator or schema contract changes, update any affected test fixtures in the same Apply pass. "
             "Do not wait for the coordinator to consolidate the candidate or provide its final immutable candidate SHA; that SHA is established after Apply and binds evidence during Verify and independent review. "
             "For immutable external assets or intentionally untracked fixtures, a deterministic check against the expected SHA-256 plus passing relevant local tests is valid Apply evidence; do not require a Git commit for a file intentionally excluded from Git. "
             "This does not let evidence from a published application, build, or version satisfy a candidate-specific criterion unless its immutable SHA matches the candidate being verified. "
