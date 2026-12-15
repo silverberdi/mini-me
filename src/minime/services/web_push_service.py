@@ -202,6 +202,20 @@ class WebPushService:
                 subscription.last_error = str(ex)
             return False
 
+    @staticmethod
+    def _operator_allows_external(uow: Any, operator_id: str, category: str | None) -> bool:
+        prefs_repo = getattr(uow, "notification_preferences", None)
+        if prefs_repo is None or not operator_id:
+            return True
+        pref = prefs_repo.get_for_operator(operator_id)
+        if pref is None:
+            return True
+        if not getattr(pref, "external_delivery_enabled", True):
+            return False
+        if category and hasattr(pref, category) and not getattr(pref, category):
+            return False
+        return True
+
     def send_to_operator(
         self,
         uow: Any,
@@ -214,9 +228,14 @@ class WebPushService:
         """Send push notification to all active devices of an operator."""
         if not hasattr(uow, "push_subscriptions"):
             return 0
+        if not self._operator_allows_external(uow, operator_id, category):
+            return 0
         subs = uow.push_subscriptions.list_by_operator(operator_id, active_only=True)
         sent_count = 0
         for sub in subs:
+            op_id = getattr(sub, "operator_id", "")
+            if not self._operator_allows_external(uow, op_id, category):
+                continue
             success = self.send_to_subscription(
                 subscription=sub,
                 title=title,
@@ -256,6 +275,9 @@ class WebPushService:
 
         sent_count = 0
         for sub in subs:
+            op_id = getattr(sub, "operator_id", "")
+            if not self._operator_allows_external(uow, op_id, category):
+                continue
             success = self.send_to_subscription(
                 subscription=sub,
                 title=title,

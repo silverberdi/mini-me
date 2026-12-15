@@ -2,6 +2,7 @@ import { CommonModule } from '@angular/common';
 import { Component, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
+import { PushNotificationCategories, PushNotificationService } from '../../core/push-notification.service';
 
 interface RegistryModel {
   id: string;
@@ -151,6 +152,93 @@ interface HarnessResult {
           </table>
         </div>
       </section>
+
+      <section aria-labelledby="admin-notifications-heading"
+               data-testid="admin-notifications-section"
+               class="space-y-4 rounded-xl border border-slate-700 bg-slate-800/40 p-4 sm:p-5">
+        <div class="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 id="admin-notifications-heading" class="text-lg font-semibold">Notificaciones</h2>
+            <p class="mt-1 text-sm text-slate-400">Preferencias de envío externo por los canales configurados; desactivarlo no oculta la bandeja ni borra el historial.</p>
+          </div>
+          <span class="px-2.5 py-1 rounded-full text-xs font-semibold self-start sm:self-center"
+                [ngClass]="pushService.isSubscribed() ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-700 text-slate-300'">
+            {{ pushService.isSubscribed() ? 'Dispositivo suscrito' : 'Dispositivo sin suscripción Push' }}
+          </span>
+        </div>
+
+        <p *ngIf="pushService.errorMessage()" role="alert" class="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">{{ pushService.errorMessage() }}</p>
+        <p *ngIf="pushService.successMessage()" role="status" class="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">{{ pushService.successMessage() }}</p>
+
+        <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 p-4 space-y-3">
+          <label class="flex items-center justify-between text-sm text-slate-200 cursor-pointer">
+            <span>Enviar avisos por canales externos</span>
+            <input type="checkbox"
+                   data-testid="admin-external-delivery-toggle"
+                   [checked]="pushService.externalDeliveryEnabled()"
+                   [disabled]="pushService.savingPreferences()"
+                   (change)="onExternalDeliveryChange($event)"
+                   class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-sky-500">
+          </label>
+
+          <div class="pt-3 border-t border-slate-800 space-y-2">
+            <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider block">Categorías externas</span>
+
+            <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+              <span>Atención humana requerida (HUMAN_REQUIRED)</span>
+              <input type="checkbox"
+                     [checked]="pushService.categories().human_required"
+                     [disabled]="pushService.savingPreferences()"
+                     (change)="onCategoryChange('human_required', $event)"
+                     class="rounded bg-slate-700 border-slate-600 text-sky-500 focus:ring-0">
+            </label>
+
+            <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+              <span>Resultados terminales y publicación (COMPLETED / FAILED)</span>
+              <input type="checkbox"
+                     [checked]="pushService.categories().terminal_outcomes"
+                     [disabled]="pushService.savingPreferences()"
+                     (change)="onCategoryChange('terminal_outcomes', $event)"
+                     class="rounded bg-slate-700 border-slate-600 text-sky-500 focus:ring-0">
+            </label>
+
+            <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+              <span>Transiciones de etapa</span>
+              <input type="checkbox"
+                     [checked]="pushService.categories().stage_transitions"
+                     [disabled]="pushService.savingPreferences()"
+                     (change)="onCategoryChange('stage_transitions', $event)"
+                     class="rounded bg-slate-700 border-slate-600 text-sky-500 focus:ring-0">
+            </label>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <button *ngIf="!pushService.isSubscribed()"
+                  type="button"
+                  (click)="pushService.subscribe()"
+                  [disabled]="pushService.isLoading() || !pushService.isSupported()"
+                  class="rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-bold text-slate-950 cursor-pointer">
+            {{ pushService.isLoading() ? 'Procesando…' : 'Activar Push en este dispositivo' }}
+          </button>
+
+          <button *ngIf="pushService.isSubscribed()"
+                  type="button"
+                  (click)="pushService.sendTest()"
+                  [disabled]="pushService.isLoading()"
+                  class="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-semibold text-slate-200 cursor-pointer">
+            Probar Notificación
+          </button>
+
+          <button *ngIf="pushService.isSubscribed()"
+                  type="button"
+                  (click)="pushService.unsubscribe()"
+                  [disabled]="pushService.isLoading()"
+                  class="rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs font-semibold text-rose-300 cursor-pointer">
+            Desactivar en este dispositivo
+          </button>
+        </div>
+      </section>
     </section>
   `
 })
@@ -168,9 +256,13 @@ export class AdminModelsComponent implements OnInit {
   watchdogMode: WatchdogSettings['mode'] = 'diagnostic_only';
   savingWatchdog = false;
 
-  constructor(private readonly api: ApiService) {}
+  constructor(
+    private readonly api: ApiService,
+    public readonly pushService: PushNotificationService
+  ) {}
 
   async ngOnInit(): Promise<void> {
+    void this.pushService.loadPreferences();
     const [catalogResponse, watchdogResponse, agentCatalogResponse] = await Promise.all([
       this.api.get<ProviderCatalog>('/api/v1/admin/providers/catalog'),
       this.api.get<WatchdogSettings>('/api/v1/admin/watchdog/settings'),
@@ -326,5 +418,15 @@ export class AdminModelsComponent implements OnInit {
       this.errorMessage = `No se pudo cambiar ${model.canonical_model_id}: ${response.error || 'conflicto o error del servidor'}`;
     }
     this.busyModelId = null;
+  }
+
+  onExternalDeliveryChange(event: Event): void {
+    const enabled = (event.target as HTMLInputElement).checked;
+    void this.pushService.setExternalDeliveryEnabled(enabled);
+  }
+
+  onCategoryChange(category: keyof PushNotificationCategories, event: Event): void {
+    const enabled = (event.target as HTMLInputElement).checked;
+    void this.pushService.updateCategory(category, enabled);
   }
 }
