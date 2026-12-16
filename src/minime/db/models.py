@@ -1691,3 +1691,41 @@ class PushSubscriptionModel(Base):
     )
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class OperatorNotificationPreferenceModel(Base):
+    """Per-operator external notification delivery preferences (independent of device push subs)."""
+
+    __tablename__ = "operator_notification_preferences"
+
+    operator_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    external_delivery_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    human_required: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    terminal_outcomes: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    stage_transitions: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class OperationalNoticeModel(Base):
+    """Durable in-app operational notices shown in the global header bell inbox."""
+
+    __tablename__ = "operational_notices"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    notice_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    project_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    issue_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(64), nullable=False)
+    failure_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    candidate_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    published_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False, index=True
+    )

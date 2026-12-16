@@ -3,7 +3,7 @@ import { CommonModule } from '@angular/common';
 import { RouterModule, Router } from '@angular/router';
 import { SwUpdate } from '@angular/service-worker';
 import { AuthService } from './core/auth.service';
-import { PushNotificationService } from './core/push-notification.service';
+import { NoticesService } from './core/notices.service';
 import { RefreshService } from './core/refresh.service';
 import { VersionService } from './core/version.service';
 
@@ -73,13 +73,19 @@ import { VersionService } from './core/version.service';
           {{ refresh.isConnected() ? 'Conectado' : 'Sin conexión' }}
         </span>
 
-        <!-- Push Notification Toggle / Modal Button -->
-        <button (click)="togglePushModal()"
-                [class.text-amber-400]="pushService.isSubscribed()"
-                class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 transition-colors relative"
-                title="Supervisión móvil (Web Push)" aria-label="Notificaciones Push">
-          <span class="text-sm">🔔</span>
-          <span *ngIf="pushService.isSubscribed()" class="absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-400"></span>
+        <!-- Operational Notices Bell Inbox Button -->
+        <button type="button"
+                (click)="toggleNoticesInbox()"
+                [attr.aria-expanded]="showNoticesInbox"
+                aria-label="Bandeja de avisos"
+                data-testid="notices-bell-button"
+                class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 transition-colors relative cursor-pointer">
+          <span class="text-sm" aria-hidden="true">🔔</span>
+          <span *ngIf="notices.unreadCount() > 0"
+                data-testid="notices-unread-badge"
+                class="absolute -top-1 -right-1 min-w-[1.15rem] h-[1.15rem] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+            {{ notices.unreadCount() }}
+          </span>
         </button>
 
         <!-- Logout Button -->
@@ -90,96 +96,107 @@ import { VersionService } from './core/version.service';
       </div>
     </header>
 
-    <!-- Push Notification Configuration Modal -->
-    <div *ngIf="showPushModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
-      <div class="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl relative">
-        <button (click)="showPushModal = false" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg">✕</button>
-        
-        <div class="flex items-center gap-3 mb-4">
-          <div class="w-10 h-10 rounded-xl bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-xl">
-            🔔
-          </div>
+    <!-- Operational Notices Inbox Drawer / Modal -->
+    <div *ngIf="showNoticesInbox"
+         data-testid="notices-inbox-panel"
+         class="fixed inset-0 z-50 flex items-start justify-end p-4 pt-20 bg-slate-950/60 backdrop-blur-[1px]">
+      <div role="dialog" aria-modal="true" aria-labelledby="notices-inbox-heading"
+           class="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-5 shadow-2xl relative max-h-[80vh] flex flex-col">
+        <div class="flex items-center justify-between gap-3 pb-3 border-b border-slate-800">
           <div>
-            <h3 class="font-bold text-white text-base">Supervisión Móvil (Web Push)</h3>
-            <p class="text-xs text-slate-400">Recibe alertas en tu dispositivo cuando el flujo requiera atención.</p>
+            <h3 id="notices-inbox-heading" class="font-bold text-white text-base">Avisos operativos</h3>
+            <p class="text-xs text-slate-400">
+              {{ notices.unreadCount() > 0 ? notices.unreadCount() + ' sin leer' : 'Todo al día' }}
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button *ngIf="notices.unreadCount() > 0"
+                    type="button"
+                    (click)="notices.markAllRead()"
+                    data-testid="notices-mark-all-read"
+                    class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer">
+              Marcar todo leído
+            </button>
+            <button type="button"
+                    (click)="showNoticesInbox = false"
+                    aria-label="Cerrar bandeja de avisos"
+                    class="text-slate-400 hover:text-white text-lg px-1 cursor-pointer">✕</button>
           </div>
         </div>
 
-        <!-- Support warning -->
-        <div *ngIf="!pushService.isSupported()" class="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-amber-300 text-xs mb-4">
-          Tu navegador o entorno no soporta Service Workers o la API Web Push.
-        </div>
+        <p *ngIf="notices.errorMessage()" role="alert" class="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+          {{ notices.errorMessage() }}
+        </p>
 
-        <div *ngIf="pushService.errorMessage()" class="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-300 text-xs mb-4">
-          {{ pushService.errorMessage() }}
-        </div>
-
-        <div *ngIf="pushService.successMessage()" class="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-300 text-xs mb-4">
-          {{ pushService.successMessage() }}
-        </div>
-
-        <!-- Subscription Status -->
-        <div class="p-4 bg-slate-800/50 border border-slate-700/50 rounded-xl space-y-3 mb-5">
-          <div class="flex items-center justify-between">
-            <span class="text-xs text-slate-300 font-medium">Estado del dispositivo</span>
-            <span class="px-2 py-0.5 rounded-full text-xs font-semibold"
-                  [ngClass]="pushService.isSubscribed() ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-700 text-slate-400'">
-              {{ pushService.isSubscribed() ? 'Suscrito y activo' : 'No suscrito' }}
-            </span>
+        <div class="mt-3 space-y-2.5 flex-1" style="overflow-y: auto">
+          <div *ngIf="notices.isLoading()" class="py-6 text-center text-xs text-slate-400">
+            Cargando avisos…
           </div>
 
-          <!-- Category Preferences -->
-          <div class="pt-2 border-t border-slate-700/50 space-y-2">
-            <span class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block">Categorías notificables</span>
-            
-            <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
-              <span>Atención humana requerida (HUMAN_REQUIRED)</span>
-              <input type="checkbox"
-                     [checked]="pushService.categories().human_required"
-                     (change)="onCategoryChange('human_required', $event)"
-                     class="rounded bg-slate-700 border-slate-600 text-sky-500 focus:ring-0">
-            </label>
-
-            <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
-              <span>Resultados terminales (COMPLETED / FAILED)</span>
-              <input type="checkbox"
-                     [checked]="pushService.categories().terminal_outcomes"
-                     (change)="onCategoryChange('terminal_outcomes', $event)"
-                     class="rounded bg-slate-700 border-slate-600 text-sky-500 focus:ring-0">
-            </label>
-
-            <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
-              <span>Transiciones de etapa (10 fases de pipeline)</span>
-              <input type="checkbox"
-                     [checked]="pushService.categories().stage_transitions"
-                     (change)="onCategoryChange('stage_transitions', $event)"
-                     class="rounded bg-slate-700 border-slate-600 text-sky-500 focus:ring-0">
-            </label>
+          <div *ngIf="!notices.isLoading() && notices.items().length === 0"
+               data-testid="notices-empty-state"
+               class="py-8 text-center space-y-1.5">
+            <p class="text-sm font-medium text-slate-300">No hay avisos operativos</p>
+            <p class="text-xs text-slate-400">Cuando ocurra un evento relevante aparecerá aquí sin pausar la cola.</p>
           </div>
+
+          <article *ngFor="let item of notices.items()"
+                   [attr.data-testid]="'notice-item-' + item.id"
+                   [ngClass]="item.is_read ? 'border-slate-800 bg-slate-900/60 opacity-80' : 'border-amber-500/40 bg-slate-800/70'"
+                   class="rounded-xl border p-3.5 space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span *ngIf="!item.is_read"
+                      data-testid="notice-unread-dot"
+                      class="w-2 h-2 rounded-full bg-amber-400 shrink-0"
+                      title="No leído"></span>
+                <h4 class="text-xs font-semibold text-white truncate">{{ item.title }}</h4>
+              </div>
+              <span class="rounded-full bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 text-[10px] font-semibold text-rose-300 shrink-0">
+                {{ item.status }}
+              </span>
+            </div>
+
+            <p class="text-xs text-slate-300 leading-relaxed">{{ item.message }}</p>
+
+            <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-slate-400">
+              <div><dt class="inline text-slate-500">Proyecto:</dt> <dd class="inline text-slate-200">{{ item.project_id }}</dd></div>
+              <div *ngIf="item.issue_number"><dt class="inline text-slate-500">Issue:</dt> <dd class="inline text-slate-200">#{{ item.issue_number }}</dd></div>
+              <div *ngIf="!item.issue_number && item.run_id"><dt class="inline text-slate-500">Run:</dt> <dd class="inline font-mono text-slate-200">{{ item.run_id }}</dd></div>
+              <div *ngIf="item.candidate_version"><dt class="inline text-slate-500">Candidata:</dt> <dd class="inline font-mono text-slate-200">{{ item.candidate_version }}</dd></div>
+              <div *ngIf="item.published_version"><dt class="inline text-slate-500">Publicada:</dt> <dd class="inline font-mono text-slate-200">{{ item.published_version }}</dd></div>
+              <div *ngIf="item.created_at" class="col-span-2"><dt class="inline text-slate-500">Fecha:</dt> <dd class="inline">{{ item.created_at | date:'dd/MM/yyyy HH:mm' }}</dd></div>
+            </dl>
+
+            <div class="flex items-center justify-between pt-1">
+              <a *ngIf="item.failure_url"
+                 [href]="item.failure_url"
+                 target="_blank"
+                 rel="noopener noreferrer"
+                 class="text-xs font-medium text-sky-400 hover:text-sky-300 underline">
+                Ver fallo
+              </a>
+              <span *ngIf="!item.failure_url"></span>
+
+              <button *ngIf="!item.is_read"
+                      type="button"
+                      (click)="notices.markRead(item.id)"
+                      data-testid="notice-mark-read"
+                      class="rounded-lg border border-slate-600 bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-700 cursor-pointer">
+                Marcar como leído
+              </button>
+              <span *ngIf="item.is_read" class="text-[11px] text-slate-500">Leído</span>
+            </div>
+          </article>
         </div>
 
-        <!-- Action Buttons -->
-        <div class="flex items-center gap-3">
-          <button *ngIf="!pushService.isSubscribed()"
-                  (click)="pushService.subscribe()"
-                  [disabled]="pushService.isLoading() || !pushService.isSupported()"
-                  class="flex-1 py-2 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition-colors">
-            {{ pushService.isLoading() ? 'Procesando…' : 'Activar Notificaciones' }}
-          </button>
-
-          <button *ngIf="pushService.isSubscribed()"
-                  (click)="pushService.sendTest()"
-                  [disabled]="pushService.isLoading()"
-                  class="flex-1 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-xs transition-colors">
-            Probar Notificación
-          </button>
-
-          <button *ngIf="pushService.isSubscribed()"
-                  (click)="pushService.unsubscribe()"
-                  [disabled]="pushService.isLoading()"
-                  class="py-2 px-3 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 font-semibold text-xs transition-colors">
-            Desactivar
-          </button>
+        <div class="mt-3 pt-3 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+          <span>Preferencias de envío externo</span>
+          <a routerLink="/administracion/modelos-proveedores"
+             (click)="showNoticesInbox = false"
+             class="text-sky-400 hover:text-sky-300 font-medium">
+            Administración → Notificaciones
+          </a>
         </div>
       </div>
     </div>
@@ -280,14 +297,14 @@ import { VersionService } from './core/version.service';
   `
 })
 export class AppComponent implements OnInit {
-  showPushModal = false;
+  showNoticesInbox = false;
   updateAvailable = false;
   mobileNavigationOpen = false;
 
   constructor(
     public auth: AuthService,
     public refresh: RefreshService,
-    public pushService: PushNotificationService,
+    public notices: NoticesService,
     public version: VersionService,
     private swUpdate: SwUpdate,
     private router: Router
@@ -314,6 +331,7 @@ export class AppComponent implements OnInit {
     if (isAuthed) {
       this.refresh.start();
       await this.refresh.read();
+      void this.notices.load();
     }
   }
 
@@ -358,14 +376,10 @@ export class AppComponent implements OnInit {
     }
   }
 
-  togglePushModal(): void {
-    this.showPushModal = !this.showPushModal;
-    if (this.showPushModal) {
-      this.pushService.checkCurrentSubscription();
+  toggleNoticesInbox(): void {
+    this.showNoticesInbox = !this.showNoticesInbox;
+    if (this.showNoticesInbox) {
+      void this.notices.load();
     }
-  }
-
-  onCategoryChange(category: any, event: any): void {
-    this.pushService.updateCategory(category, event.target.checked);
   }
 }

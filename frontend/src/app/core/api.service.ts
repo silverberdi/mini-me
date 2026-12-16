@@ -21,6 +21,18 @@ export class ApiService {
     });
   }
 
+  async put<T>(path: string, body: any, options: RequestInit = {}): Promise<ApiResponse<T>> {
+    return this.request<T>(path, {
+      ...options,
+      method: "PUT",
+      body: JSON.stringify(body),
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {})
+      }
+    });
+  }
+
   async patch<T>(path: string, body: any, options: RequestInit = {}): Promise<ApiResponse<T>> {
     return this.request<T>(path, {
       ...options,

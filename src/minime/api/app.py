@@ -3593,6 +3593,175 @@ def send_test_push_notification(
     }
 
 
+class NotificationPreferencesPayload(BaseModel):
+    external_delivery_enabled: bool = True
+    human_required: bool = True
+    terminal_outcomes: bool = True
+    stage_transitions: bool = True
+
+
+class PromotionOutcomePayload(BaseModel):
+    project_id: str
+    target_kind: str = "production"
+    issue_number: int | None = None
+    run_id: str | None = None
+    workflow_status: str | None = None
+    deploy_step_conclusion: str | None = None
+    retries_exhausted: bool = True
+    planned_skip: bool = False
+    published: bool = False
+    failure_url: str | None = None
+    candidate_version: str | None = None
+    published_version: str | None = None
+    source_ref: str | None = None
+
+
+def _serialize_notice(notice: Any) -> dict[str, Any]:
+    return {
+        "id": notice.id,
+        "notice_type": notice.notice_type,
+        "project_id": notice.project_id,
+        "issue_number": notice.issue_number,
+        "run_id": notice.run_id,
+        "title": notice.title,
+        "message": notice.message,
+        "status": notice.status,
+        "failure_url": notice.failure_url,
+        "candidate_version": notice.candidate_version,
+        "published_version": notice.published_version,
+        "read_at": notice.read_at.isoformat() if notice.read_at else None,
+        "is_read": notice.read_at is not None,
+        "created_at": notice.created_at.isoformat() if notice.created_at else None,
+    }
+
+
+@app.get("/api/v1/notices", tags=["notices"])
+def list_operational_notices(
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List operational notices ordered newest first with unread count."""
+    items = uow.operational_notices.list_recent(limit=limit)
+    unread_count = uow.operational_notices.count_unread()
+    return {
+        "items": [_serialize_notice(item) for item in items],
+        "unread_count": unread_count,
+    }
+
+
+@app.post("/api/v1/notices/{notice_id}/read", tags=["notices"])
+def mark_operational_notice_read(
+    notice_id: str,
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Mark a single operational notice as read."""
+    notice = uow.operational_notices.mark_read(notice_id)
+    if notice is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notice not found")
+    uow.commit()
+    return {
+        "item": _serialize_notice(notice),
+        "unread_count": uow.operational_notices.count_unread(),
+    }
+
+
+@app.post("/api/v1/notices/read-all", tags=["notices"])
+def mark_all_operational_notices_read(
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Mark all operational notices as read."""
+    updated_count = uow.operational_notices.mark_all_read()
+    uow.commit()
+    return {
+        "updated_count": updated_count,
+        "unread_count": uow.operational_notices.count_unread(),
+    }
+
+
+@app.post("/api/v1/notices/promotion-outcomes", tags=["notices"])
+def record_promotion_outcome(
+    payload: PromotionOutcomePayload,
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Evaluate a production/Pages promotion outcome and persist an operational notice if failed."""
+    from minime.services.operational_notice_service import (
+        OperationalNoticeService,
+        PromotionOutcomeInput,
+    )
+
+    service = OperationalNoticeService(uow=uow, push_service=web_push_service)
+    notice, created = service.evaluate_promotion_outcome(
+        PromotionOutcomeInput(
+            project_id=payload.project_id,
+            target_kind=payload.target_kind,
+            issue_number=payload.issue_number,
+            run_id=payload.run_id,
+            workflow_status=payload.workflow_status,
+            deploy_step_conclusion=payload.deploy_step_conclusion,
+            retries_exhausted=payload.retries_exhausted,
+            planned_skip=payload.planned_skip,
+            published=payload.published,
+            failure_url=payload.failure_url,
+            candidate_version=payload.candidate_version,
+            published_version=payload.published_version,
+            source_ref=payload.source_ref,
+        )
+    )
+    uow.commit()
+    return {
+        "created": created,
+        "recorded": notice is not None,
+        "item": _serialize_notice(notice) if notice is not None else None,
+        "unread_count": uow.operational_notices.count_unread(),
+    }
+
+
+@app.get("/api/v1/notifications/preferences", tags=["push"])
+def get_notification_preferences(
+    operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Return persisted external notification delivery preferences for the authenticated operator."""
+    pref = uow.notification_preferences.get_for_operator(operator.email)
+    return {
+        "operator_id": operator.email,
+        "external_delivery_enabled": getattr(pref, "external_delivery_enabled", True),
+        "human_required": getattr(pref, "human_required", True),
+        "terminal_outcomes": getattr(pref, "terminal_outcomes", True),
+        "stage_transitions": getattr(pref, "stage_transitions", True),
+        "updated_at": pref.updated_at.isoformat() if pref and getattr(pref, "updated_at", None) else None,
+    }
+
+
+@app.put("/api/v1/notifications/preferences", tags=["push"])
+def update_notification_preferences(
+    payload: NotificationPreferencesPayload,
+    operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Persist external notification delivery preferences for the authenticated operator."""
+    pref = uow.notification_preferences.upsert(
+        operator.email,
+        external_delivery_enabled=payload.external_delivery_enabled,
+        human_required=payload.human_required,
+        terminal_outcomes=payload.terminal_outcomes,
+        stage_transitions=payload.stage_transitions,
+    )
+    uow.commit()
+    return {
+        "operator_id": operator.email,
+        "external_delivery_enabled": pref.external_delivery_enabled,
+        "human_required": pref.human_required,
+        "terminal_outcomes": pref.terminal_outcomes,
+        "stage_transitions": pref.stage_transitions,
+        "updated_at": pref.updated_at.isoformat() if pref.updated_at else None,
+    }
+
+
 # -----------------------------------------------------------------------------
 # Static UI Mounting & Index
 # -----------------------------------------------------------------------------

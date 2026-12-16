@@ -40,7 +40,9 @@ from minime.db.models import (
     JobLogModel,
     JobModel,
     OpenRouterPricingSnapshotModel,
+    OperationalNoticeModel,
     OperatorActionRecordModel,
+    OperatorNotificationPreferenceModel,
     OrchestrationCandidateModel,
     OrchestrationExternalActionModel,
     OrchestrationRunModel,
@@ -150,6 +152,8 @@ from minime.domain.interfaces import (
     ProjectRepositoryInterface,
     ProviderEfficiencyMetricsRepositoryInterface,
     ProviderHealthRepositoryInterface,
+    OperationalNoticeRepositoryInterface,
+    OperatorNotificationPreferenceRepositoryInterface,
     PushSubscriptionRepositoryInterface,
     RecoveryClaimRepositoryInterface,
     RecoveryDecisionRepositoryInterface,
@@ -5406,6 +5410,148 @@ class PostgresPushSubscriptionRepository(PushSubscriptionRepositoryInterface):
         return False
 
 
+class PostgresOperatorNotificationPreferenceRepository(OperatorNotificationPreferenceRepositoryInterface):
+    def __init__(self, session: Session):
+        self.session = session
+
+    def get_for_operator(self, operator_id: str) -> OperatorNotificationPreferenceModel | None:
+        return self.session.get(OperatorNotificationPreferenceModel, operator_id)
+
+    def upsert(
+        self,
+        operator_id: str,
+        *,
+        external_delivery_enabled: bool,
+        human_required: bool,
+        terminal_outcomes: bool,
+        stage_transitions: bool,
+    ) -> OperatorNotificationPreferenceModel:
+        model = self.get_for_operator(operator_id)
+        now = utc_now()
+        if model is None:
+            model = OperatorNotificationPreferenceModel(
+                operator_id=operator_id,
+                external_delivery_enabled=external_delivery_enabled,
+                human_required=human_required,
+                terminal_outcomes=terminal_outcomes,
+                stage_transitions=stage_transitions,
+                updated_at=now,
+            )
+            self.session.add(model)
+        else:
+            model.external_delivery_enabled = external_delivery_enabled
+            model.human_required = human_required
+            model.terminal_outcomes = terminal_outcomes
+            model.stage_transitions = stage_transitions
+            model.updated_at = now
+        # Keep active device subscriptions aligned when external delivery is enabled.
+        subs = list(
+            self.session.scalars(
+                select(PushSubscriptionModel).where(
+                    PushSubscriptionModel.operator_id == operator_id,
+                    PushSubscriptionModel.is_active.is_(True),
+                )
+            ).all()
+        )
+        for sub in subs:
+            sub.category_human_required = human_required
+            sub.category_terminal_outcomes = terminal_outcomes
+            sub.category_stage_transitions = stage_transitions
+            sub.updated_at = now
+        self.session.flush()
+        return model
+
+
+class PostgresOperationalNoticeRepository(OperationalNoticeRepositoryInterface):
+    def __init__(self, session: Session):
+        self.session = session
+
+    def list_recent(self, limit: int = 50) -> list[OperationalNoticeModel]:
+        stmt = (
+            select(OperationalNoticeModel)
+            .order_by(desc(OperationalNoticeModel.created_at), desc(OperationalNoticeModel.id))
+            .limit(max(1, min(limit, 200)))
+        )
+        return list(self.session.scalars(stmt).all())
+
+    def count_unread(self) -> int:
+        stmt = select(func.count()).select_from(OperationalNoticeModel).where(
+            OperationalNoticeModel.read_at.is_(None)
+        )
+        return int(self.session.scalar(stmt) or 0)
+
+    def get_by_dedupe_key(self, dedupe_key: str) -> OperationalNoticeModel | None:
+        stmt = select(OperationalNoticeModel).where(OperationalNoticeModel.dedupe_key == dedupe_key)
+        return self.session.scalars(stmt).first()
+
+    def create_idempotent(
+        self,
+        *,
+        dedupe_key: str,
+        notice_type: str,
+        project_id: str,
+        title: str,
+        message: str,
+        status: str,
+        issue_number: int | None = None,
+        run_id: str | None = None,
+        failure_url: str | None = None,
+        candidate_version: str | None = None,
+        published_version: str | None = None,
+    ) -> tuple[OperationalNoticeModel, bool]:
+        existing = self.get_by_dedupe_key(dedupe_key)
+        if existing is not None:
+            return existing, False
+        import uuid
+
+        model = OperationalNoticeModel(
+            id=f"notice-{uuid.uuid4().hex[:16]}",
+            dedupe_key=dedupe_key,
+            notice_type=notice_type,
+            project_id=project_id,
+            issue_number=issue_number,
+            run_id=run_id,
+            title=title,
+            message=message,
+            status=status,
+            failure_url=failure_url,
+            candidate_version=candidate_version,
+            published_version=published_version,
+            read_at=None,
+            created_at=utc_now(),
+        )
+        self.session.add(model)
+        try:
+            self.session.flush()
+            return model, True
+        except IntegrityError:
+            self.session.rollback()
+            existing = self.get_by_dedupe_key(dedupe_key)
+            if existing is not None:
+                return existing, False
+            raise
+
+    def mark_read(self, notice_id: str) -> OperationalNoticeModel | None:
+        model = self.session.get(OperationalNoticeModel, notice_id)
+        if model is None:
+            return None
+        if model.read_at is None:
+            model.read_at = utc_now()
+            self.session.flush()
+        return model
+
+    def mark_all_read(self) -> int:
+        now = utc_now()
+        stmt = (
+            update(OperationalNoticeModel)
+            .where(OperationalNoticeModel.read_at.is_(None))
+            .values(read_at=now)
+        )
+        result = self.session.execute(stmt)
+        self.session.flush()
+        return int(result.rowcount or 0)
+
+
 class PostgresProviderModelRegistryRepository:
     """Persistence adapter kept separate from project connections and secrets."""
 
@@ -5485,6 +5631,8 @@ class PostgresPersistenceUnitOfWork(PersistenceUnitOfWork):
         self.durable_sagas = PostgresDurableSagaRepository(session)
         self.deferred_transitions = PostgresDeferredTransitionRepository(session)
         self.push_subscriptions = PostgresPushSubscriptionRepository(session)
+        self.notification_preferences = PostgresOperatorNotificationPreferenceRepository(session)
+        self.operational_notices = PostgresOperationalNoticeRepository(session)
         self.claims = PostgresRecoveryClaimRepository(session)
         self.recovery_decisions = PostgresRecoveryDecisionRepository(session)
         self.external_action_attempts = PostgresExternalActionAttemptRepository(session)

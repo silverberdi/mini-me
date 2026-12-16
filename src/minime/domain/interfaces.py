@@ -854,6 +854,8 @@ class PersistenceUnitOfWork(ABC):
     durable_sagas: DurableSagaRepositoryInterface
     deferred_transitions: DeferredTransitionRepositoryInterface
     push_subscriptions: PushSubscriptionRepositoryInterface
+    notification_preferences: OperatorNotificationPreferenceRepositoryInterface
+    operational_notices: OperationalNoticeRepositoryInterface
 
     @abstractmethod
     def commit(self) -> None: ...
@@ -1406,3 +1408,53 @@ class PushSubscriptionRepositoryInterface(ABC):
 
     @abstractmethod
     def deactivate(self, endpoint: str, error: str | None = None) -> bool: ...
+
+
+class OperatorNotificationPreferenceRepositoryInterface(ABC):
+    @abstractmethod
+    def get_for_operator(self, operator_id: str) -> Any | None: ...
+
+    @abstractmethod
+    def upsert(
+        self,
+        operator_id: str,
+        *,
+        external_delivery_enabled: bool,
+        human_required: bool,
+        terminal_outcomes: bool,
+        stage_transitions: bool,
+    ) -> Any: ...
+
+
+class OperationalNoticeRepositoryInterface(ABC):
+    @abstractmethod
+    def list_recent(self, limit: int = 50) -> list[Any]: ...
+
+    @abstractmethod
+    def count_unread(self) -> int: ...
+
+    @abstractmethod
+    def get_by_dedupe_key(self, dedupe_key: str) -> Any | None: ...
+
+    @abstractmethod
+    def create_idempotent(
+        self,
+        *,
+        dedupe_key: str,
+        notice_type: str,
+        project_id: str,
+        title: str,
+        message: str,
+        status: str,
+        issue_number: int | None = None,
+        run_id: str | None = None,
+        failure_url: str | None = None,
+        candidate_version: str | None = None,
+        published_version: str | None = None,
+    ) -> tuple[Any, bool]: ...
+
+    @abstractmethod
+    def mark_read(self, notice_id: str) -> Any | None: ...
+
+    @abstractmethod
+    def mark_all_read(self) -> int: ...

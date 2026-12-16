@@ -7,6 +7,13 @@ export interface PushNotificationCategories {
   terminal_outcomes: boolean;
 }
 
+export interface NotificationPreferences {
+  external_delivery_enabled: boolean;
+  stage_transitions: boolean;
+  human_required: boolean;
+  terminal_outcomes: boolean;
+}
+
 @Injectable({
   providedIn: "root"
 })
@@ -15,8 +22,10 @@ export class PushNotificationService {
   permission = signal<NotificationPermission>("default");
   isSubscribed = signal<boolean>(false);
   isLoading = signal<boolean>(false);
+  savingPreferences = signal<boolean>(false);
   errorMessage = signal<string | null>(null);
   successMessage = signal<string | null>(null);
+  externalDeliveryEnabled = signal<boolean>(true);
 
   categories = signal<PushNotificationCategories>({
     stage_transitions: true,
@@ -27,8 +36,22 @@ export class PushNotificationService {
   constructor(private api: ApiService) {
     if (typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window) {
       this.isSupported.set(true);
-      this.permission.set(Notification.permission);
+      if (typeof Notification !== "undefined") {
+        this.permission.set(Notification.permission);
+      }
       this.checkCurrentSubscription();
+    }
+  }
+
+  async loadPreferences(): Promise<void> {
+    const res = await this.api.get<NotificationPreferences>("/api/v1/notifications/preferences");
+    if (res.ok && res.data) {
+      this.externalDeliveryEnabled.set(res.data.external_delivery_enabled);
+      this.categories.set({
+        human_required: res.data.human_required,
+        terminal_outcomes: res.data.terminal_outcomes,
+        stage_transitions: res.data.stage_transitions,
+      });
     }
   }
 
@@ -170,12 +193,35 @@ export class PushNotificationService {
     }
   }
 
-  updateCategory(category: keyof PushNotificationCategories, enabled: boolean): void {
+  async setExternalDeliveryEnabled(enabled: boolean): Promise<void> {
+    this.externalDeliveryEnabled.set(enabled);
+    await this.persistPreferences(enabled, this.categories());
+  }
+
+  async updateCategory(category: keyof PushNotificationCategories, enabled: boolean): Promise<void> {
     const updated = { ...this.categories(), [category]: enabled };
     this.categories.set(updated);
-    // If subscribed, update preferences on server
-    if (this.isSubscribed()) {
-      navigator.serviceWorker.ready.then(async (reg) => {
+    await this.persistPreferences(this.externalDeliveryEnabled(), updated);
+  }
+
+  private async persistPreferences(
+    externalDeliveryEnabled: boolean,
+    categories: PushNotificationCategories
+  ): Promise<void> {
+    this.savingPreferences.set(true);
+    this.errorMessage.set(null);
+    try {
+      const res = await this.api.put<NotificationPreferences>("/api/v1/notifications/preferences", {
+        external_delivery_enabled: externalDeliveryEnabled,
+        ...categories,
+      });
+      if (!res.ok) {
+        this.errorMessage.set(res.error || "No se pudieron guardar las preferencias.");
+      } else {
+        this.successMessage.set("Preferencias de envío guardadas.");
+      }
+      if (this.isSubscribed() && this.isSupported()) {
+        const reg = await navigator.serviceWorker.ready;
         const sub = await reg.pushManager.getSubscription();
         if (sub) {
           const subJson = sub.toJSON();
@@ -185,10 +231,12 @@ export class PushNotificationService {
               p256dh: subJson.keys?.["p256dh"] || "",
               auth: subJson.keys?.["auth"] || ""
             },
-            categories: updated
+            categories
           });
         }
-      });
+      }
+    } finally {
+      this.savingPreferences.set(false);
     }
   }
 }
