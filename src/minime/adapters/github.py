@@ -1275,13 +1275,14 @@ class GitHubAdapter(GitHubAdapterInterface):
         )
 
     def _get_pull_request_lookup(
-        self, repository: str, branch: str, base: str = "main"
+        self, repository: str, branch: str, base: str = "main", *, include_closed: bool = True
     ) -> PullRequestLookupResult:
         repo = self._repo(repository)
         owner = repo.split("/", 1)[0]
         try:
             records: list[Any] | None = None
-            for state_filter in ("open", "all"):
+            state_filters = ("open", "all") if include_closed else ("open",)
+            for state_filter in state_filters:
                 response = self._request(
                     "GET",
                     f"/repos/{repo}/pulls",
@@ -1369,9 +1370,11 @@ class GitHubAdapter(GitHubAdapterInterface):
             )
 
     def get_pull_request(
-        self, repository: str, branch: str, base: str = "main"
+        self, repository: str, branch: str, base: str = "main", *, include_closed: bool = True
     ) -> ExternalActionResult[dict[str, Any]]:
-        lookup = self._get_pull_request_lookup(repository, branch, base)
+        lookup = self._get_pull_request_lookup(
+            repository, branch, base, include_closed=include_closed
+        )
         if lookup.state == PullRequestLookupState.FOUND_EXACT and lookup.pull_request:
             return ExternalActionResult(
                 outcome=ExternalOutcome.SUCCESS,
@@ -1414,9 +1417,11 @@ class GitHubAdapter(GitHubAdapterInterface):
         body: str,
         head_sha: str,
         draft: bool = True,
+        *,
+        include_closed: bool = True,
     ) -> ExternalActionResult[dict[str, Any]]:
         repo = self._repo(repository)
-        existing = self.get_pull_request(repo, branch, base)
+        existing = self.get_pull_request(repo, branch, base, include_closed=include_closed)
         if existing.outcome == ExternalOutcome.SUCCESS and existing.data:
             if existing.data.get("head_sha") == head_sha or existing.data.get("merged") or existing.data.get("state") == "closed":
                 return ExternalActionResult(
