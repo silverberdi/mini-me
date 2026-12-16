@@ -128,7 +128,7 @@ import { VersionService } from './core/version.service';
           {{ notices.errorMessage() }}
         </p>
 
-        <div class="mt-3 overflow-y-auto space-y-2.5 flex-1">
+        <div class="mt-3 space-y-2.5 flex-1" style="overflow-y: auto">
           <div *ngIf="notices.isLoading()" class="py-6 text-center text-xs text-slate-400">
             Cargando avisos…
           </div>
