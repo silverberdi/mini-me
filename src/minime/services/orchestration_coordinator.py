@@ -7463,20 +7463,40 @@ class NativeOrchestrationCoordinator:
         for key in ("pr1_number", "pr1_url", "pr1_merge_commit_sha", "pr1_merged_at", "candidate_sha", "code_review"):
             details.pop(key, None)
         run.candidate_sha = None
+        if hasattr(run, "current_candidate_sha"):
+            run.current_candidate_sha = None
         run.stop_details = details
         self._reanchor_post_pr1_base_state(uow, run, merge_sha_for_reanchor)
 
-        if worktree_info is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
-            try:
-                cleanup_call = self.worktree_manager.remove_clean_worktree_path(
-                    worktree_info.path,
-                    getattr(worktree_info, "branch_name", ""),
-                    force=True,
-                )
-                if inspect.isawaitable(cleanup_call):
-                    await cleanup_call
-            except Exception as exc:
-                logger.warning("Unable to remove merged PR1 worktree before E2E remediation: %s", exc)
+        cleanup_targets: list[tuple[Any, str]] = []
+        if worktree_info is not None:
+            cleanup_targets.append((worktree_info.path, getattr(worktree_info, "branch_name", "")))
+        else:
+            ownership_repo = getattr(uow, "orchestration_worktree_ownerships", None)
+            if ownership_repo is not None and callable(getattr(ownership_repo, "list_by_run", None)):
+                for ownership in ownership_repo.list_by_run(run.run_id) or []:
+                    if getattr(ownership, "project_id", None) == run.project_id and getattr(
+                        ownership, "canonical_worktree_path", None
+                    ):
+                        cleanup_targets.append(
+                            (
+                                Path(ownership.canonical_worktree_path),
+                                getattr(ownership, "branch", "") or "",
+                            )
+                        )
+
+        if hasattr(self.worktree_manager, "remove_clean_worktree_path"):
+            for wt_path, wt_branch in cleanup_targets:
+                try:
+                    cleanup_call = self.worktree_manager.remove_clean_worktree_path(
+                        wt_path,
+                        wt_branch,
+                        force=True,
+                    )
+                    if inspect.isawaitable(cleanup_call):
+                        await cleanup_call
+                except Exception as exc:
+                    logger.warning("Unable to remove merged PR1 worktree before E2E remediation: %s", exc)
 
         self._clear_current_human_gate(uow, run)
         self._update_stage(uow, run, OrchestrationStage.IMPLEMENTING)
