@@ -6339,7 +6339,7 @@ class NativeOrchestrationCoordinator:
                         message=f"Unable to publish PR1 branch: {exc}. Worktree preserved.",
                     )
 
-                # Open PR via GitHubAdapter
+                # Open PR via GitHubAdapter (only consider open PRs; prior closed/merged PRs must not block a new PR1)
                 opened_pr_call = (
                     self.github_adapter.create_pull_request(
                         repository=repository,
@@ -6349,6 +6349,7 @@ class NativeOrchestrationCoordinator:
                         body=prepared_pr.body,
                         head_sha=candidate_sha,
                         draft=False,
+                        include_closed=False,
                     )
                     if hasattr(self.github_adapter, "_repo")
                     else self.github_adapter.create_pull_request(
