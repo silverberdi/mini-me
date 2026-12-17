@@ -7473,7 +7473,7 @@ class NativeOrchestrationCoordinator:
             cleanup_targets.append((worktree_info.path, getattr(worktree_info, "branch_name", "")))
         else:
             ownership_repo = getattr(uow, "orchestration_worktree_ownerships", None)
-            if ownership_repo is not None and callable(getattr(ownership_repo, "list_by_run", None)):
+            if ownership_repo is not None:
                 for ownership in ownership_repo.list_by_run(run.run_id) or []:
                     if getattr(ownership, "project_id", None) == run.project_id and getattr(
                         ownership, "canonical_worktree_path", None

@@ -205,6 +205,30 @@ class Project(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    def effective_execution_provider(self) -> str:
+        """Authoritative execution provider derived from agent_profiles.execution with legacy fallback."""
+        profile = (self.agent_profiles or {}).get("execution")
+        if isinstance(profile, dict):
+            provider = str(profile.get("provider_id") or profile.get("agent_id") or "").strip()
+            if provider:
+                return provider
+        return self.implementer
+
+    def effective_review_provider(self) -> str:
+        """Authoritative review provider derived from agent_profiles.independent_review with legacy fallback."""
+        profile = (self.agent_profiles or {}).get("independent_review")
+        if isinstance(profile, dict):
+            provider = str(profile.get("provider_id") or profile.get("agent_id") or "").strip()
+            if provider:
+                return provider
+        return self.reviewer
+
+    def sync_role_providers_from_profiles(self) -> None:
+        """Keep projected implementer/reviewer fields aligned with agent_profiles."""
+        if self.agent_profiles:
+            self.implementer = self.effective_execution_provider()
+            self.reviewer = self.effective_review_provider()
+
 
 class ProjectProviderConnection(BaseModel):
     """Non-secret connection metadata for one project/provider responsibility."""
