@@ -163,6 +163,7 @@ class ProjectService:
                 created_at=now,
                 updated_at=now,
             )
+            provisional_project.sync_role_providers_from_profiles()
 
             if validate_grants:
                 with self._project_adapter(provisional_project, "git_pr") as git_adapter:
@@ -549,6 +550,7 @@ class ProjectService:
                     key: value.model_dump(mode="json")
                     for key, value in patch.agent_profiles.items()
                 }
+                project.sync_role_providers_from_profiles()
             if patch.execution_policy is not None:
                 project.execution_policy = patch.execution_policy.model_dump(mode="json")
             if patch.deployment_preview is not None:

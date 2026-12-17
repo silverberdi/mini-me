@@ -145,6 +145,9 @@ class OrchestrationWorktreeOwnershipRepositoryInterface(ABC):
     def list_by_project(self, project_id: str) -> list[OrchestrationWorktreeOwnership]: ...
 
     @abstractmethod
+    def list_by_run(self, run_id: str) -> list[OrchestrationWorktreeOwnership]: ...
+
+    @abstractmethod
     def list_active(self) -> list[OrchestrationWorktreeOwnership]: ...
 
     @abstractmethod

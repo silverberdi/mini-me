@@ -55,7 +55,8 @@ class CapacityLifecycleService:
             project = self.uow.projects.get_by_id(project_id)
             if project:
                 pair_avail, reason = self.health_service.is_pair_available(
-                    project.implementer, project.reviewer
+                    project.effective_execution_provider(),
+                    project.effective_review_provider(),
                 )
             else:
                 pair_avail, reason = False, f"Project '{project_id}' not found"
@@ -168,7 +169,7 @@ class CapacityLifecycleService:
             normalized = provider.strip().lower()
             return "antigravity" if normalized == "agy" else normalized
 
-        implementer = normalize_provider(project.implementer)
+        implementer = normalize_provider(project.effective_execution_provider())
         selected = normalize_provider(primary_provider)
         if selected != implementer:
             return False
@@ -232,10 +233,10 @@ class CapacityLifecycleService:
             normalized = value.strip().lower()
             return "antigravity" if normalized == "agy" else normalized
 
-        implementer_provider = normalize_provider(project.implementer)
+        implementer_provider = normalize_provider(project.effective_execution_provider())
         primary_providers = {
             implementer_provider,
-            normalize_provider(project.reviewer),
+            normalize_provider(project.effective_review_provider()),
         }
         if normalize_provider(primary_provider) != implementer_provider:
             return None

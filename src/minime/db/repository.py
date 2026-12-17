@@ -4602,6 +4602,13 @@ class PostgresOrchestrationWorktreeOwnershipRepository(
         models = self.session.scalars(stmt).all()
         return [orchestration_worktree_ownership_model_to_domain(m) for m in models]
 
+    def list_by_run(self, run_id: str) -> list[OrchestrationWorktreeOwnership]:
+        stmt = select(OrchestrationWorktreeOwnershipModel).where(
+            OrchestrationWorktreeOwnershipModel.run_id == run_id
+        )
+        models = self.session.scalars(stmt).all()
+        return [orchestration_worktree_ownership_model_to_domain(m) for m in models]
+
     def list_active(self) -> list[OrchestrationWorktreeOwnership]:
         stmt = select(OrchestrationWorktreeOwnershipModel).where(
             OrchestrationWorktreeOwnershipModel.creation_state.in_(
