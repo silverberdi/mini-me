@@ -696,7 +696,11 @@ class NativeOrchestrationCoordinator:
             anchored = self._reanchor_post_pr1_base_state(uow, run, target_sha)
             if worktree_path is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
                 remove_fn = self.worktree_manager.remove_clean_worktree_path
-                res = remove_fn(worktree_path, getattr(run, "branch_name", "") or "", force=True)
+                res = remove_fn(
+                    worktree_path,
+                    getattr(run, "active_job_id", None) or run.run_id,
+                    run.project_id,
+                )
                 if inspect.isawaitable(res):
                     await res
             if hasattr(uow, "orchestration_runs"):
@@ -742,7 +746,11 @@ class NativeOrchestrationCoordinator:
                 }
             if worktree_path is not None and hasattr(self.worktree_manager, "remove_clean_worktree_path"):
                 remove_fn = self.worktree_manager.remove_clean_worktree_path
-                res = remove_fn(worktree_path, f"doc-close-{run.change_name}", force=True)
+                res = remove_fn(
+                    worktree_path,
+                    getattr(run, "active_job_id", None) or run.run_id,
+                    run.project_id,
+                )
                 if inspect.isawaitable(res):
                     await res
             for key in ("pr2_number", "pr2_url", "doc_worktree_path"):
@@ -7470,7 +7478,9 @@ class NativeOrchestrationCoordinator:
 
         cleanup_targets: list[tuple[Any, str]] = []
         if worktree_info is not None:
-            cleanup_targets.append((worktree_info.path, getattr(worktree_info, "branch_name", "")))
+            cleanup_targets.append(
+                (worktree_info.path, getattr(run, "active_job_id", None) or run.run_id)
+            )
         else:
             ownership_repo = getattr(uow, "orchestration_worktree_ownerships", None)
             if ownership_repo is not None:
@@ -7481,17 +7491,19 @@ class NativeOrchestrationCoordinator:
                         cleanup_targets.append(
                             (
                                 Path(ownership.canonical_worktree_path),
-                                getattr(ownership, "branch", "") or "",
+                                getattr(ownership, "job_id", None)
+                                or getattr(run, "active_job_id", None)
+                                or run.run_id,
                             )
                         )
 
         if hasattr(self.worktree_manager, "remove_clean_worktree_path"):
-            for wt_path, wt_branch in cleanup_targets:
+            for wt_path, wt_job_id in cleanup_targets:
                 try:
                     cleanup_call = self.worktree_manager.remove_clean_worktree_path(
                         wt_path,
-                        wt_branch,
-                        force=True,
+                        wt_job_id,
+                        run.project_id,
                     )
                     if inspect.isawaitable(cleanup_call):
                         await cleanup_call

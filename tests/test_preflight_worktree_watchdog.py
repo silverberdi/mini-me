@@ -10,10 +10,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from minime.cli.main import _clear_scheduler_preflight_error, _record_scheduler_preflight_error
-from minime.domain.enums import ExternalOutcome, ExternalReasonCode, OrchestrationStage
+from minime.domain.enums import (
+    ExternalOutcome,
+    ExternalReasonCode,
+    OrchestrationStage,
+    WorkspaceRole,
+    WorktreeCreationState,
+)
 from minime.domain.models import ExternalActionResult
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.watchdog_service import WatchdogObservationService
+from minime.services.worktree_manager import WorktreeManager
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -31,7 +38,8 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
     _git(repo, "commit", "-m", "initial")
     base_sha = _git(repo, "rev-parse", "HEAD")
 
-    wt_path = tmp_path / "wt-152"
+    wt_path = repo / ".minime" / "worktrees" / "wt-152"
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
     _git(repo, "worktree", "add", "-b", "request-152-test", str(wt_path), base_sha)
     assert wt_path.exists()
 
@@ -39,12 +47,6 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
     (repo / "app.txt").write_text("v2\n")
     _git(repo, "commit", "-am", "merge pr1")
     merged_sha = _git(repo, "rev-parse", "HEAD")
-
-    removed_calls: list[tuple[Path, str, bool]] = []
-
-    async def _remove_clean(path: Path, branch: str, force: bool = False) -> None:
-        removed_calls.append((Path(path), branch, force))
-        _git(repo, "worktree", "remove", "--force", str(path))
 
     run = SimpleNamespace(
         run_id="run-152",
@@ -57,6 +59,7 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
         current_stage=OrchestrationStage.POST_PR1_E2E_PENDING,
         human_gate=None,
         stop_outcome=None,
+        is_active=False,
         stop_details={
             "pr1_number": 10,
             "pr1_merge_commit_sha": merged_sha,
@@ -64,10 +67,22 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
         },
     )
     ownership = SimpleNamespace(
+        worktree_id="wt-152",
         project_id="multiplo",
-        canonical_worktree_path=str(wt_path),
+        job_id="run-152",
+        run_id="run-152",
+        canonical_worktree_path=str(wt_path.resolve()),
         branch="request-152-test",
         source_base_sha=base_sha,
+        creation_state=WorktreeCreationState.CREATED,
+    )
+    binding = SimpleNamespace(
+        is_valid=True,
+        mismatch_reasons=[],
+        managed_repository_root=str(repo.resolve()),
+        worktree_parent_dir=str((repo / ".minime" / "worktrees").resolve()),
+        canonical_repository_identity="example/repo",
+        remote_name="origin",
     )
     uow = SimpleNamespace(
         projects=SimpleNamespace(
@@ -80,12 +95,16 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
                 execution_policy={"max_correction_attempts": 2},
             )
         ),
-        orchestration_runs=SimpleNamespace(save=MagicMock()),
+        project_managed_repository_bindings=SimpleNamespace(get_by_project_id=lambda _pid: binding),
+        orchestration_runs=SimpleNamespace(save=MagicMock(), get_by_id=lambda _id: run),
         orchestration_stage_events=SimpleNamespace(save=MagicMock(), list_by_run=lambda _id: []),
         orchestration_worktree_ownerships=SimpleNamespace(
             list_by_run=lambda _id: [ownership],
+            get_by_canonical_path=lambda _p: ownership,
+            delete=MagicMock(),
             save=MagicMock(),
         ),
+        git_operations=SimpleNamespace(save=MagicMock(), update_status=MagicMock()),
         jobs=None,
         worktree_ownership=None,
         commit=MagicMock(),
@@ -108,11 +127,20 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
             )
         )
     )
+    workspace_guard = SimpleNamespace(
+        evaluate_mutation=lambda _req: SimpleNamespace(
+            allowed=True,
+            workspace_role=WorkspaceRole.MANAGED_REPOSITORY,
+            outcome=ExternalOutcome.SUCCESS,
+            provider_detail="",
+        )
+    )
+    real_worktree_manager = WorktreeManager(repo, uow=uow, workspace_guard=workspace_guard)
     coord = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=github_adapter,
         ticket_adapter=MagicMock(),
-        worktree_manager=SimpleNamespace(remove_clean_worktree_path=_remove_clean),
+        worktree_manager=real_worktree_manager,
         agent_runner=MagicMock(),
     )
     res = asyncio.run(
@@ -128,7 +156,6 @@ def test_post_pr1_failure_clears_current_candidate_sha_and_removes_ownership_wor
     assert run.candidate_sha is None
     assert run.current_candidate_sha is None
     assert run.base_sha == merged_sha
-    assert removed_calls == [(wt_path, "request-152-test", True)]
     assert not wt_path.exists()
 
 
