@@ -1690,3 +1690,54 @@ def test_agent_catalog_api_filters_disabled_models(monkeypatch):
     assert "openrouter/deepseek/deepseek-chat" in agents[0]["models"]
     assert "openrouter/other/disabled-model" not in agents[0]["models"]
 
+
+
+@pytest.mark.asyncio
+async def test_openrouter_models_share_transport_without_self_review(monkeypatch, in_memory_uow):
+    from minime.services.project_catalog_service import ProjectCatalogService
+
+    m4 = "openrouter/minimax/minimax-m4"
+    deepseek = "openrouter/deepseek/deepseek-v4-pro"
+    author_variant = m4 + ":nitro"
+    profiles = {
+        name: ProjectAgentProfile(
+            agent_id="opencode",
+            provider_id="openrouter",
+            harness_id="opencode",
+            route="openrouter",
+            model_id=deepseek if name in {"independent_review", "fallback"} else m4,
+            effort="medium",
+        )
+        for name in ("thinking", "execution", "independent_review", "fallback")
+    }
+
+    async def observed_catalog(_root=None):
+        return {"agents": [{
+            "id": "opencode",
+            "roles": ["implementer", "reviewer"],
+            "invocations": {"implementer": {}, "reviewer": {}},
+            "file_edit_roles": ["implementer"],
+            "read_only_roles": ["reviewer"],
+            "capability_status": "OBSERVED_READ_ONLY",
+            "models": {m4: None, deepseek: None, author_variant: None},
+            "native_openspec_setup": True,
+        }]}
+
+    catalog = ProjectCatalogService()
+    monkeypatch.setattr(catalog, "agent_catalog", observed_catalog)
+    service = ProjectService(in_memory_uow)
+    service.create_configured_project(_configuration())
+
+    await catalog.validate_project_profiles(profiles)
+    saved = service.update_configuration("demo", ProjectConfigurationPatch(agent_profiles=profiles))
+    assert saved.agent_profiles["independent_review"]["model_id"] == deepseek
+    assert saved.agent_profiles["execution"]["model_id"] == m4
+
+    profiles["independent_review"] = profiles["independent_review"].model_copy(
+        update={"model_id": author_variant}
+    )
+    with pytest.raises(ValueError, match="cannot be the configured thinking author"):
+        await catalog.validate_project_profiles(profiles)
+    with pytest.raises(ValueError, match="distinct from the thinking author"):
+        service.update_configuration("demo", ProjectConfigurationPatch(agent_profiles=profiles))
+    assert in_memory_uow.projects.get_by_id("demo").agent_profiles["independent_review"]["model_id"] == deepseek

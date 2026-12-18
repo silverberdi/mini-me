@@ -48,7 +48,7 @@ def _test_configuration(repo="owner/my-project"):
             "agent_profiles": {
                 name: ProjectAgentProfile(
                     agent_id="antigravity" if name == "independent_review" else "codex",
-                    model_id="gpt-5.6-luna",
+                    model_id="gemini-2.5-pro" if name == "independent_review" else "gpt-5.6-luna",
                     effort="medium",
                 ).model_dump()
                 for name in ("thinking", "execution", "independent_review", "fallback")

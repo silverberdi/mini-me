@@ -346,7 +346,7 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
             <!-- Independence warning -->
             <div *ngIf="isReviewerConflict(newProjectProfiles)"
                  class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
-              ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe ser de un proveedor distinto a la ejecución (ej. OpenCode o Codex ↔ Antigravity).
+              ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe usar un modelo distinto al de Thinking y Execution.
             </div>
 
             <!-- Architecture Info Banner -->
@@ -553,7 +553,7 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
             <!-- Independence warning -->
             <div *ngIf="isReviewerConflict(editProjectProfiles)"
                  class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
-              ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe ser de un proveedor distinto a la ejecución (ej. OpenCode o Codex ↔ Antigravity).
+              ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe usar un modelo distinto al de Thinking y Execution.
             </div>
 
             <!-- Architecture Info Banner -->
@@ -896,24 +896,21 @@ export class ProyectosComponent implements OnInit {
     }
   }
 
-  resolveProviderForModel(modelId: string): string {
-    const found = this.availableModels.find(
-      m => m.id === modelId || (m.variants !== undefined && Object.values(m.variants).includes(modelId))
+  private reviewModelKey(modelId: string): string {
+    const entry = this.availableModels.find(
+      m => m.id === modelId || Object.values(m.variants ?? {}).includes(modelId)
     );
-    if (found?.provider_id) return found.provider_id;
-    if (modelId.startsWith('openrouter/')) return 'openrouter';
-    if (modelId.startsWith('deepseek/') || modelId.startsWith('deepseek-')) return 'deepseek';
-    if (modelId.startsWith('gpt-')) return 'codex';
-    if (modelId.startsWith('claude-') || modelId.startsWith('gemini-')) return 'antigravity';
-    return found?.agent || '';
+    // Let the backend resolve cross-route aliases and enforce the authoritative rule.
+    return (entry?.id ?? modelId).trim().toLowerCase()
+      .replace(/^openrouter\//, '')
+      .replace(/^~(?=[^/]+\/)/, '')
+      .replace(/:(free|exact|nitro|extended|beta|floor|thinking)$/, '');
   }
 
   isReviewerConflict(profiles: { thinking: string; execution: string; independent_review: string }): boolean {
-    const execProvider = this.resolveProviderForModel(profiles.execution);
-    const thinkProvider = this.resolveProviderForModel(profiles.thinking);
-    const reviewProvider = this.resolveProviderForModel(profiles.independent_review);
-    if (!reviewProvider || !execProvider) return false;
-    return reviewProvider === execProvider || reviewProvider === thinkProvider;
+    const reviewer = this.reviewModelKey(profiles.independent_review);
+    return !!reviewer && [profiles.thinking, profiles.execution]
+      .some(author => this.reviewModelKey(author) === reviewer);
   }
 
   friendlyDeepseekName(modelKey: string): string {
@@ -1180,15 +1177,15 @@ export class ProyectosComponent implements OnInit {
   }
 
   async submitCreateProject() {
-    if (!this.isFormValid(this.newProjectProfiles)) {
+    if (this.isReviewerConflict(this.newProjectProfiles)) {
       this.actionOk.set(false);
-      this.actionMsg.set('Configuración incompleta: selecciona un modelo válido para cada rol.');
+      this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe usar un modelo distinto al de Thinking y Execution.');
       return;
     }
 
-    if (this.isReviewerConflict(this.newProjectProfiles)) {
+    if (!this.isFormValid(this.newProjectProfiles)) {
       this.actionOk.set(false);
-      this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe ser de un proveedor distinto a la ejecución.');
+      this.actionMsg.set('Configuración incompleta: selecciona un modelo válido para cada rol.');
       return;
     }
 
@@ -1245,15 +1242,15 @@ export class ProyectosComponent implements OnInit {
   }
 
   async submitEditProject() {
-    if (!this.isFormValid(this.editProjectProfiles)) {
+    if (this.isReviewerConflict(this.editProjectProfiles)) {
       this.actionOk.set(false);
-      this.actionMsg.set('Configuración incompleta: selecciona un modelo válido para cada rol.');
+      this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe usar un modelo distinto al de Thinking y Execution.');
       return;
     }
 
-    if (this.isReviewerConflict(this.editProjectProfiles)) {
+    if (!this.isFormValid(this.editProjectProfiles)) {
       this.actionOk.set(false);
-      this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe ser de un proveedor distinto a la ejecución.');
+      this.actionMsg.set('Configuración incompleta: selecciona un modelo válido para cada rol.');
       return;
     }
 

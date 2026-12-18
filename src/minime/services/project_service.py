@@ -21,6 +21,7 @@ from minime.domain.models import (
 )
 from minime.logging import redact_secrets
 from minime.services.project_credential_store import ProjectCredentialStore
+from minime.services.project_profile_independence import validate_independent_project_profiles
 from minime.services.repository_identity import (
     normalize_repository_identity as _normalize_repository_identity,
 )
@@ -92,7 +93,7 @@ class ProjectService:
             raise ValueError("GREENFIELD requires a validated ZIP bootstrap operation")
         project_id = configuration.project_id.strip()
         repository = normalize_repository_identity(configuration.repository)
-        self._validate_profile_author_separation(configuration.agent_profiles)
+        validate_independent_project_profiles(configuration.agent_profiles)
         normalized_connections: dict[str, dict[str, Any]] = {}
         for key, value in configuration.provider_connections.items():
             connection_repository = normalize_repository_identity(value.repository_url)
@@ -445,7 +446,7 @@ class ProjectService:
         if patch.github_app_credentials and patch.provider_connections is None:
             raise ValueError("updating GitHub App credentials requires an explicit provider connection update")
         if patch.agent_profiles is not None:
-            self._validate_profile_author_separation(patch.agent_profiles)
+            validate_independent_project_profiles(patch.agent_profiles)
 
         binding = self.uow.project_managed_repository_bindings.get_by_project_id(project_id)
         changed_base_branch = (
@@ -567,26 +568,6 @@ class ProjectService:
                 self.credential_store.remove_github_app(project_id, credential_ref)
             self.uow.rollback()
             raise
-
-    @staticmethod
-    def _validate_profile_author_separation(profiles) -> None:
-        """Keep author/reviewer identity distinct without consulting static catalogs.
-
-        Runtime model, effort, role, and transport capability checks belong to
-        ProjectCatalogService at the authenticated API/CLI boundary; static YAML
-        model lists are not authoritative for project profiles.
-        """
-        normalized_ids: dict[str, str] = {}
-        for role, profile in profiles.items():
-            agent_id = profile.agent_id.strip().lower()
-            provider_id = "antigravity" if agent_id == "agy" else agent_id
-            normalized_ids[role] = provider_id
-        reviewer_id = normalized_ids.get("independent_review")
-        for author_role in ("thinking", "execution"):
-            if reviewer_id and reviewer_id == normalized_ids.get(author_role):
-                raise ValueError(
-                    f"Independent review must use an agent distinct from the {author_role} author"
-                )
 
     def get_project(self, project_id: str) -> Project | None:
         return self.uow.projects.get_by_id(project_id)
