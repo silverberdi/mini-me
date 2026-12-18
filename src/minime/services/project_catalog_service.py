@@ -11,6 +11,7 @@ from typing import Any
 from minime.adapters.openspec import OpenSpecAdapter, OpenSpecConfigurationIncomplete
 from minime.adapters.provider_adapter import get_provider_adapter
 from minime.config import AppConfig, load_config, resolve_cli_invocation
+from minime.services.project_profile_independence import validate_independent_project_profiles
 
 
 class ProjectCatalogService:
@@ -403,17 +404,4 @@ class ProjectCatalogService:
                 profile.skills = [
                     w.lstrip("$") for w in profile.workflows
                 ]
-        reviewer = profiles.get("independent_review")
-        if reviewer is not None:
-            reviewer_id = reviewer.agent_id.strip().lower()
-            reviewer_id = "antigravity" if reviewer_id == "agy" else reviewer_id
-            for author_role in ("thinking", "execution"):
-                author = profiles.get(author_role)
-                if author is None:
-                    continue
-                author_id = author.agent_id.strip().lower()
-                author_id = "antigravity" if author_id == "agy" else author_id
-                if reviewer_id == author_id:
-                    raise ValueError(
-                        f"Independent reviewer cannot be the configured {author_role} author"
-                    )
+        validate_independent_project_profiles(profiles)
