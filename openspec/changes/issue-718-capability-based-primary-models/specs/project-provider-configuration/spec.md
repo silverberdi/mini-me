@@ -1,0 +1,19 @@
+## ADDED Requirements
+
+### Requirement: Stage-compatible primary profile validation
+The system SHALL accept a thinking or execution profile when its configured integration and effective model are verified as available, authorized, and capable of that stage, without requiring the integration or model to appear in a fixed vendor allowlist. The fallback role SHALL remain distinct from primary role assignments. The system SHALL reject incompatible profiles on save with a stage-specific reason.
+
+#### Scenario: OpenCode model is a valid primary
+- **GIVEN** an authorized OpenCode integration exposes MiniMax M4 through OpenRouter and its verified capabilities include the configured stage
+- **WHEN** an operator saves it as the thinking or execution primary
+- **THEN** the profile is accepted without adding OpenRouter or MiniMax to a policy allowlist
+
+#### Scenario: API catalog entry lacks execution capability
+- **GIVEN** a model appears in the catalog but its integration has no verified tools or editing capability for Apply
+- **WHEN** the model is saved as the execution primary
+- **THEN** the profile is rejected with the missing execution capability identified
+
+#### Scenario: Valid Codex and Antigravity profiles remain accepted
+- **GIVEN** an existing Codex or Antigravity profile is authorized and verified for its configured stage
+- **WHEN** the profile is saved
+- **THEN** it remains valid with the same effective role and behavior
