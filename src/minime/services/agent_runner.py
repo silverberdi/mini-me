@@ -728,6 +728,11 @@ class CliAgentRunner:
         process_start_observer: Any = None,
         execution_identity_observer: Any = None,
         run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        allow_insecure_local_provider: bool = False,
+        durable_budget_reserver: Any = None,
     ) -> AgentExecutionResult:
         """Execute agent under confinement with capacity preflight."""
         # 1. Capacity preflight
@@ -943,6 +948,19 @@ class CliAgentRunner:
                 project_id=proj_id,
                 managed_worktree_path=worktree_path,
             )
+            if provider_base_url is None:
+                billing_provider = (opencode_cfg.provider or "").strip().lower()
+                if billing_provider == "openrouter":
+                    provider_base_url = getattr(
+                        getattr(app_cfg, "openrouter", None),
+                        "base_url",
+                        "https://openrouter.ai/api/v1",
+                    )
+                elif billing_provider == "deepseek":
+                    provider_settings = getattr(app_cfg, "providers", {}).get("deepseek")
+                    provider_base_url = getattr(provider_settings, "base_url", None) or (
+                        "https://api.deepseek.com/v1"
+                    )
             request = OpenCodeRequest(
                 project_id=proj_id,
                 role=opencode_role,
@@ -954,6 +972,11 @@ class CliAgentRunner:
                 prompt=prompt_context,
                 process_start_observer=process_start_observer,
                 run_id=run_id,
+                stage_budget=stage_budget,
+                stage_eligibility=stage_eligibility,
+                provider_base_url=provider_base_url,
+                allow_insecure_local_provider=allow_insecure_local_provider,
+                durable_budget_reserver=durable_budget_reserver,
             )
             outcome = await adapter.dispatch(request)
 

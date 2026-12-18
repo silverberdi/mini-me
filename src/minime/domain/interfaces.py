@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
 
 from minime.domain.enums import (
@@ -445,6 +446,23 @@ class BudgetReservationRepositoryInterface(ABC):
 
     def get_by_id_for_update(self, reservation_id: str) -> BudgetReservation | None:
         return self.get_by_id(reservation_id)
+
+    def reserve_stage_request(
+        self,
+        *,
+        reservation_id: str,
+        project_id: str,
+        run_id: str,
+        model: str,
+        provider: str,
+        account_fingerprint: str,
+        authorization_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        amount_usd: Decimal,
+    ) -> tuple[bool, str, int | None, int, int, Decimal] | None:
+        """Atomically consume one request from an explicitly authorized stage reservation."""
+        return None
 
     @abstractmethod
     def list_by_project(self, project_id: str) -> list[BudgetReservation]: ...

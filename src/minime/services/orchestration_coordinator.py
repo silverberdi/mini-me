@@ -10338,6 +10338,11 @@ class NativeOrchestrationCoordinator:
         process_start_observer: Any = None,
         execution_identity_observer: Any = None,
         operator_response: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> ApplyOutcome:
         """Dispatch configured implementer agent to execute official OpenSpec Apply workflow."""
         wf = self.agent_runner.resolve_workflow(
@@ -10400,6 +10405,11 @@ class NativeOrchestrationCoordinator:
             process_start_observer=process_start_observer,
             execution_identity_observer=execution_identity_observer,
             run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            durable_budget_reserver=durable_budget_reserver,
+            allow_insecure_local_provider=allow_insecure_local_provider,
         )
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
         if not tasks_path.is_file():

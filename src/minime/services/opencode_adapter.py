@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,6 +26,11 @@ from minime.config import OpenCodeCapabilityConfig
 from minime.logging import redact_secrets
 from minime.services.agent_confinement import AgentConfinementError, AgentProcessConfinement
 from minime.services.cli_preflight import PreflightResult
+from minime.services.opencode_budget import OpenCodeBudgetGate, OpenCodeStageBudget
+from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+from minime.services.stage_eligibility import StageEligibilityResult
+
+_STAGE_BUDGET_GATES: dict[str, OpenCodeBudgetGate] = {}
 
 SUPPORTED_OPERATIONS = frozenset({"explore", "propose", "apply", "verify"})
 SUPPORTED_ROLES = frozenset({"thinking", "execution", "independent_review"})
@@ -55,6 +61,11 @@ class OpenCodeRequest:
     process_start_observer: Callable[[dict[str, Any]], None] | None = None
     run_id: str | None = None
     attempt_id: str | None = None
+    stage_budget: OpenCodeStageBudget | None = None
+    stage_eligibility: StageEligibilityResult | None = None
+    provider_base_url: str | None = None
+    allow_insecure_local_provider: bool = False
+    durable_budget_reserver: Callable[..., Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -536,6 +547,18 @@ class OpenCodeAdapter:
             return self._refuse(request, "ROLE_NOT_SUPPORTED")
         if operation not in SUPPORTED_OPERATIONS:
             return self._refuse(request, "OPERATION_NOT_NATIVE_OPENSPEC")
+        if (
+            request.stage_budget is None
+            or request.stage_eligibility is None
+            or not request.stage_eligibility.eligible
+            or request.stage_eligibility.budget_reservation_id
+            != request.stage_budget.reservation_id
+            or request.stage_eligibility.identity.canonical_model
+            != request.stage_budget.canonical_model
+            or not request.provider_base_url
+            or request.durable_budget_reserver is None
+        ):
+            return self._refuse(request, "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE")
         if bool(self.config.provider) != bool(self.config.model):
             return self._refuse(request, "MODEL_PROVIDER_CONFIGURATION_INCOMPLETE")
         if self.config.api_key_env and not os.environ.get(self.config.api_key_env):
@@ -590,19 +613,95 @@ class OpenCodeAdapter:
         else:
             effective_prompt = workflow_instruction
 
+        wire_model = request.stage_budget.wire_model or request.stage_budget.canonical_model
+        provider_id = "minime-budget"
+        if "--model" in args:
+            model_index = args.index("--model")
+            if model_index + 1 < len(args):
+                args[model_index + 1] = f"{provider_id}/{wire_model}"
+        else:
+            args.extend(["--model", f"{provider_id}/{wire_model}"])
         if effective_prompt not in args:
             args.append(effective_prompt)
         extra_env = {"SHELL": "/bin/bash"}
         confinement = self._confinement_factory(allowed_worktree_path=str(worktree))
+        if (
+            isinstance(confinement, AgentProcessConfinement)
+            and confinement.confinement_mechanism != "bubblewrap"
+        ):
+            return self._refuse(request, "NETWORK_EGRESS_ISOLATION_UNAVAILABLE")
+        permission_config = None
         if role == "independent_review":
             permission_config = await _review_permission_config_for(
                 executable, confinement, worktree
             )
             if permission_config is None:
                 return self._refuse(request, "REVIEW_PERMISSION_POLICY_UNAVAILABLE")
-            extra_env["OPENCODE_CONFIG_CONTENT"] = permission_config
-        if self.config.api_key_env and self.config.api_key_env in os.environ:
-            extra_env[self.config.api_key_env] = os.environ[self.config.api_key_env]
+        try:
+            provider_config = {
+                "autoupdate": False,
+                "share": "disabled",
+                "model": f"{provider_id}/{wire_model}",
+                "small_model": f"{provider_id}/{wire_model}",
+                "provider": {
+                    provider_id: {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": "Mini me budget gateway",
+                        "options": {
+                            "baseURL": "http://127.0.0.1:37971/v1",
+                            "apiKey": "minime-gateway-local-only",
+                        },
+                        "models": {
+                            wire_model: {
+                                "name": wire_model,
+                                "tool_call": True,
+                                "limit": {
+                                    "context": max(request.stage_budget.max_input_tokens, 1),
+                                    "output": request.stage_budget.max_output_tokens,
+                                },
+                            }
+                        },
+                    }
+                },
+                "permission": {
+                    "*": "deny",
+                    "bash": "allow",
+                    "read": "allow",
+                    "list": "allow",
+                    "glob": "allow",
+                    "grep": "allow",
+                    "edit": "allow" if role != "independent_review" else "deny",
+                    "write": "allow" if role != "independent_review" else "deny",
+                    "external_directory": "deny",
+                },
+                "tools": {"websearch": False, "webfetch": False},
+            }
+            if permission_config is not None:
+                provider_config.update(json.loads(permission_config))
+            extra_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+                provider_config, separators=(",", ":")
+            )
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return self._refuse(request, "BUDGET_GATE_CONFIGURATION_INVALID")
+        api_key = os.environ.get(self.config.api_key_env) if self.config.api_key_env else None
+        try:
+            gate = _STAGE_BUDGET_GATES.get(request.stage_budget.reservation_id)
+            if gate is None:
+                gate = OpenCodeBudgetGate(
+                    request.stage_budget,
+                    durable_reserver=request.durable_budget_reserver,
+                )
+                _STAGE_BUDGET_GATES[request.stage_budget.reservation_id] = gate
+            elif gate.budget != request.stage_budget:
+                return self._refuse(request, "STAGE_BUDGET_RESERVATION_CONFLICT")
+            gateway = OpenCodeBudgetGateway(
+                gate,
+                upstream_base_url=request.provider_base_url,
+                api_key=api_key,
+                allow_insecure_local_upstream=request.allow_insecure_local_provider,
+            )
+        except (TypeError, ValueError):
+            return self._refuse(request, "BUDGET_GATE_CONFIGURATION_INVALID")
         prompt_attachment: Path | None = None
         if role == "independent_review" and self._argv_exceeds_limit(executable, args, extra_env):
             try:
@@ -646,25 +745,46 @@ class OpenCodeAdapter:
                 prompt_attachment.unlink(missing_ok=True)
             return self._refuse(request, result.reason or "PREFLIGHT_FAILED")
         try:
+            async def _start_gateway(runtime_state):
+                socket_path = runtime_state.host_root / "budget-gateway.sock"
+                await gateway.start(str(socket_path))
+                runtime_state.environment["MINIME_BUDGET_GATEWAY_SOCKET"] = (
+                    runtime_state.sandbox_root + "/budget-gateway.sock"
+                )
+                return gateway.close
+
             call_kwargs = {
                 "cwd": str(worktree),
                 "input_bytes": b"",
                 "timeout_seconds": self.config.timeout_seconds,
                 "read_only_worktree": role == "independent_review",
                 "extra_env": extra_env,
+                "unshare_network": True,
+                "runtime_state_callback": _start_gateway,
             }
+
+            wrapped_command = [
+                sys.executable,
+                "-m",
+                "minime.services.opencode_network_forwarder",
+                "--port",
+                "37971",
+                "--",
+                executable,
+                *args,
+            ]
             if request.process_start_observer is not None:
                 call_kwargs["process_start_observer"] = request.process_start_observer
             try:
                 process = await confinement.run_confined_async_subprocess(
-                    [executable, *args], **call_kwargs
+                    wrapped_command, **call_kwargs
                 )
             except TypeError as exc:
                 if "extra_env" not in str(exc):
                     raise
                 call_kwargs.pop("extra_env", None)
                 process = await confinement.run_confined_async_subprocess(
-                    [executable, *args], **call_kwargs
+                    wrapped_command, **call_kwargs
                 )
         except (AgentConfinementError, OSError) as exc:
             if prompt_attachment:

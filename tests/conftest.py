@@ -964,8 +964,8 @@ class InMemoryProviderHealthRepository(ProviderHealthRepositoryInterface):
         self._store: dict[str, ProviderHealth] = {}
 
     def _validate_primary_provider(self, provider: str) -> None:
-        if provider not in PRIMARY_PROVIDERS | {"deepseek"}:
-            raise ValueError(f"Invalid provider '{provider}' for bounded capacity tracking.")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Provider identity is required for bounded capacity tracking.")
 
     def save(self, health: ProviderHealth) -> None:
         health.validate_primary()
@@ -1091,11 +1091,8 @@ class InMemoryCapacityWindowRepository(CapacityWindowRepositoryInterface):
         self._store: list[CapacityWindow] = []
 
     def _validate_primary_provider(self, provider: str) -> None:
-        if provider not in PRIMARY_PROVIDERS:
-            raise ValueError(
-                f"Invalid primary provider '{provider}'. "
-                f"005 capacity windows are restricted strictly to {PRIMARY_PROVIDERS}."
-            )
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Provider identity is required for capacity windows.")
 
     def save(self, window: CapacityWindow) -> None:
         window.validate_primary()

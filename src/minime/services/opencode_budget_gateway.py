@@ -1,0 +1,174 @@
+"""Unix-socket gateway that budgets OpenCode requests before provider forwarding."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+import httpx
+
+from minime.services.opencode_budget import BudgetGateDecision, OpenCodeBudgetGate
+
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class BudgetGatewayResult:
+    request_number: int | None
+    decision: str
+    reason: str
+    model: str | None
+    input_token_upper_bound: int
+    output_token_bound: int
+    reserved_cost_usd: str
+
+
+class OpenCodeBudgetGateway:
+    """Serve one stage's shared budget over a private Unix domain socket."""
+
+    def __init__(
+        self,
+        gate: OpenCodeBudgetGate,
+        *,
+        upstream_base_url: str,
+        api_key: str | None,
+        allow_insecure_local_upstream: bool = False,
+    ) -> None:
+        parsed = urlsplit(upstream_base_url)
+        local = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        if parsed.scheme != "https" and not (allow_insecure_local_upstream and local):
+            raise ValueError("Provider gateway requires HTTPS except for an explicit loopback test endpoint")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("Provider gateway endpoint contains unsupported URL components")
+        self.gate = gate
+        self.upstream_base_url = upstream_base_url.rstrip("/")
+        self.api_key = api_key
+        self.allow_insecure_local_upstream = allow_insecure_local_upstream
+        self._server: asyncio.AbstractServer | None = None
+        self.request_log = gate.request_log
+
+    async def start(self, socket_path: str) -> None:
+        self._server = await asyncio.start_unix_server(self._handle_client, path=socket_path)
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=10)
+            if len(request_line) > 8192 or not request_line.endswith(b"\r\n"):
+                await self._respond(writer, 400, {"error": "invalid request line"})
+                return
+            parts = request_line.decode("ascii", errors="strict").strip().split(" ")
+            if len(parts) != 3 or parts[0] != "POST" or not parts[2].startswith("HTTP/1."):
+                await self._respond(writer, 405, {"error": "only HTTP POST is supported"})
+                return
+            path = parts[1]
+            headers: dict[str, str] = {}
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=10)
+                if line in (b"\r\n", b"\n"):
+                    break
+                if len(line) > 8192 or b":" not in line:
+                    await self._respond(writer, 400, {"error": "invalid request headers"})
+                    return
+                name, value = line.decode("latin-1").split(":", 1)
+                headers[name.strip().lower()] = value.strip()
+            if headers.get("transfer-encoding", "").lower() == "chunked":
+                await self._respond(writer, 400, {"error": "chunked requests are unsupported"})
+                return
+            try:
+                body_size = int(headers.get("content-length", "-1"))
+            except ValueError:
+                body_size = -1
+            if body_size < 0 or body_size > MAX_REQUEST_BYTES:
+                await self._respond(writer, 413, {"error": "request body size is missing or too large"})
+                return
+            body = await asyncio.wait_for(reader.readexactly(body_size), timeout=10)
+            decision, payload = await self.gate.reserve_before_send(body)
+            try:
+                wire_model = json.loads(body).get("model")
+            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                wire_model = None
+            self.request_log.append(
+                BudgetGatewayResult(
+                    request_number=decision.request_number,
+                    decision="ALLOW" if decision.allowed else "BLOCK",
+                    reason=decision.reason,
+                    model=wire_model if isinstance(wire_model, str) else None,
+                    input_token_upper_bound=decision.reserved_input_tokens,
+                    output_token_bound=decision.reserved_output_tokens,
+                    reserved_cost_usd=str(decision.reserved_cost_usd),
+                )
+            )
+            if not decision.allowed or payload is None:
+                await self._respond(
+                    writer,
+                    402,
+                    {"error": {"type": "stage_budget_exceeded", "message": decision.reason}},
+                )
+                return
+            result = await self._forward(path, payload, decision)
+            await self._respond(writer, result[0], result[1], content_type=result[2])
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, UnicodeError, ValueError):
+            await self._respond(writer, 400, {"error": "malformed gateway request"})
+        except httpx.HTTPError:
+            await self._respond(writer, 502, {"error": "provider transport failed"})
+        except Exception:
+            await self._respond(writer, 502, {"error": "budget gateway failed closed"})
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def _forward(
+        self, path: str, payload: dict, decision: BudgetGateDecision
+    ) -> tuple[int, bytes, str]:
+        del decision
+        normalized_path = path.removeprefix("/v1")
+        if not normalized_path.startswith("/") or ".." in normalized_path.split("/"):
+            return 404, b'{"error":"unknown model route"}', "application/json"
+        url = self.upstream_base_url + normalized_path
+        auth = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
+            response = await client.post(
+                url,
+                content=json.dumps(payload, separators=(",", ":")).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-MiniMe-Budget-Gateway": "enforced",
+                    **auth,
+                },
+            )
+            return (
+                response.status_code,
+                response.content,
+                response.headers.get("content-type", "application/json"),
+            )
+
+    @staticmethod
+    async def _respond(
+        writer: asyncio.StreamWriter,
+        status: int,
+        payload: dict | bytes,
+        *,
+        content_type: str = "application/json",
+    ) -> None:
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        reason = {200: "OK", 400: "Bad Request", 402: "Payment Required", 404: "Not Found",
+                  405: "Method Not Allowed", 413: "Payload Too Large", 502: "Bad Gateway"}.get(status, "Error")
+        writer.write(
+            f"HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + body
+        )
+        await writer.drain()

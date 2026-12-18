@@ -1,3 +1,5 @@
+import os
+import re
 from logging.config import fileConfig
 
 from alembic import context
@@ -19,8 +21,16 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    app_config = load_config()
-    db_url = app_config.database.resolve_url()
+    test_url_env = context.get_x_argument(as_dictionary=True).get("test_database_url_env")
+    if test_url_env is not None:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*_TEST_DATABASE_URL", test_url_env):
+            raise ValueError("Alembic test database reference must end in _TEST_DATABASE_URL.")
+        db_url = os.environ.get(test_url_env)
+        if not db_url:
+            raise ValueError(f"Alembic test database environment variable {test_url_env} is unavailable.")
+    else:
+        app_config = load_config()
+        db_url = app_config.database.resolve_url()
     validate_postgres_url(db_url)
     if db_url.startswith("postgresql://"):
         db_url = db_url.replace("postgresql://", "postgresql+psycopg://", 1)

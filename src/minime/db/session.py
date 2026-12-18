@@ -24,7 +24,7 @@ class SchemaInvariantResult:
     reason: str | None = None
 
 
-EXPECTED_ALEMBIC_HEAD = "req552_global_mcp_connections"
+EXPECTED_ALEMBIC_HEAD = "issue718_stage_budget_reservations"
 
 
 def verify_physical_schema_invariants(engine: Engine) -> SchemaInvariantResult:

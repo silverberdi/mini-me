@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1358,17 +1359,23 @@ class AgentProcessConfinement:
         extra_env: dict[str, str] | None = None,
         antigravity_mcp_config: dict[str, Any] | None = None,
         process_start_observer: Callable[[dict[str, Any]], None] | None = None,
+        runtime_state_callback: Callable[[AgentRuntimeState], Any] | None = None,
     ) -> AgentProcessResult:
         """Run an async subprocess, guaranteeing process and private-state cleanup."""
         preflight = self.validate_command_preflight(cwd=cwd)
         if preflight.outcome != ExternalOutcome.SUCCESS:
             raise AgentConfinementError(preflight.error_message or "Confinement preflight failed.")
         runtime_state = None
+        runtime_state_cleanup = None
         try:
             with self.runtime_session(
                 env, codex_auth_source, antigravity_auth_source, extra_env=extra_env,
                 antigravity_mcp_config=antigravity_mcp_config,
             ) as runtime_state:
+                if runtime_state_callback is not None:
+                    runtime_state_cleanup = runtime_state_callback(runtime_state)
+                    if inspect.isawaitable(runtime_state_cleanup):
+                        runtime_state_cleanup = await runtime_state_cleanup
                 command = self.wrap_command(
                     cmd,
                     runtime_state,
@@ -1560,6 +1567,11 @@ class AgentProcessConfinement:
             raise AgentConfinementError(
                 "Confined process runtime could not be initialized."
             ) from exc
+        finally:
+            if callable(runtime_state_cleanup):
+                cleanup_result = runtime_state_cleanup()
+                if inspect.isawaitable(cleanup_result):
+                    await cleanup_result
 
     async def _terminate_process_group(self, process: asyncio.subprocess.Process) -> None:
         if process.returncode is not None:

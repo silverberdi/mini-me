@@ -1,0 +1,141 @@
+"""Durable cumulative stage-budget reservation through PostgreSQL row locks."""
+
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from minime.db.repository import PostgresBudgetReservationRepository, PostgresPersistenceUnitOfWork
+from minime.domain.models import (
+    BudgetReservation,
+    Job,
+    OpenRouterPricingSnapshot,
+    Project,
+)
+
+DATABASE_URL = os.environ.get("MINIME_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(
+    not DATABASE_URL,
+    reason="MINIME_TEST_DATABASE_URL must target an isolated PostgreSQL test database",
+)
+
+
+def test_stage_budget_counters_survive_repository_recreation_and_block_before_send():
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id, job_id, reservation_id, snapshot_id = (str(uuid4()) for _ in range(4))
+    account = "a" * 64
+    run_id = str(uuid4())
+    authorization_id = str(uuid4())
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("select current_database()")).scalar_one() == "minime_test"
+
+        Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(project_id=project_id, display_name="Stage budget E2E", repository="test/budget")
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(job_id=job_id, project_id=project_id, change_name="budget-e2e", implementer_role="opencode")
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity="vendor/test-model",
+                    routed_model_identity="test-model",
+                    prompt_price_per_token=Decimal("0.000001"),
+                    output_price_per_token=Decimal("0.000002"),
+                    source="operator_verified",
+                    provider="openrouter",
+                    account_fingerprint=account,
+                    billing_origin="openrouter",
+                )
+            )
+            uow.flush()
+            uow.budget_reservations.save(
+                BudgetReservation(
+                    reservation_id=reservation_id,
+                    project_id=project_id,
+                    job_id=job_id,
+                    run_id=run_id,
+                    change_id="issue-718",
+                    role="execution",
+                    canonical_model_identity="vendor/test-model",
+                    reserved_amount_usd=Decimal("0.001000"),
+                    status="RESERVED",
+                    pricing_snapshot_id=snapshot_id,
+                    provider="openrouter",
+                    account_fingerprint=account,
+                    stage="APPLY",
+                    billing_origin="openrouter",
+                    authorization_id=authorization_id,
+                    idempotency_key=f"stage-budget:{reservation_id}",
+                    max_requests=4,
+                    max_input_tokens=500,
+                    max_output_tokens=100,
+                )
+            )
+            uow.commit()
+
+        # Recreate the repository after every request, matching gateway/process restarts.
+        for expected_request in (1, 2):
+            with Session() as session:
+                result = PostgresBudgetReservationRepository(session).reserve_stage_request(
+                    reservation_id=reservation_id,
+                    project_id=project_id,
+                    run_id=run_id,
+                    model="vendor/test-model",
+                    provider="openrouter",
+                    account_fingerprint=account,
+                    authorization_id=authorization_id,
+                    input_tokens=100,
+                    output_tokens=20,
+                    amount_usd=Decimal("0.0003"),
+                )
+                assert result is not None
+                assert result[0] is True
+                assert result[2] == expected_request
+                session.commit()
+
+        with Session() as session:
+            blocked = PostgresBudgetReservationRepository(session).reserve_stage_request(
+                reservation_id=reservation_id,
+                project_id=project_id,
+                run_id=run_id,
+                model="vendor/test-model",
+                provider="openrouter",
+                account_fingerprint=account,
+                authorization_id=authorization_id,
+                input_tokens=100,
+                output_tokens=20,
+                amount_usd=Decimal("0.0005"),
+            )
+            assert blocked is not None
+            assert blocked[:2] == (False, "USD_LIMIT_EXCEEDED")
+            session.commit()
+
+        with Session() as session:
+            persisted = PostgresBudgetReservationRepository(session).get_by_id(reservation_id)
+            assert persisted is not None
+            assert persisted.consumed_requests == 2
+            assert persisted.consumed_input_tokens == 200
+            assert persisted.consumed_output_tokens == 40
+            assert persisted.consumed_amount_usd == Decimal("0.000600")
+    finally:
+        with engine.begin() as connection:
+            connection.execute(
+                text("delete from budget_reservations where id = :id"), {"id": reservation_id}
+            )
+            connection.execute(
+                text("delete from openrouter_pricing_snapshots where id = :id"), {"id": snapshot_id}
+            )
+            connection.execute(text("delete from jobs where id = :id"), {"id": job_id})
+            connection.execute(text("delete from projects where id = :id"), {"id": project_id})
+        engine.dispose()

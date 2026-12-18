@@ -63,8 +63,6 @@ from minime.db.models import (
 )
 from minime.db.notifications import notify_run_transition, notify_scheduler_wakeup
 from minime.domain.enums import (
-    PRIMARY_PROVIDERS,
-    READ_ONLY_REVIEW_PROVIDERS,
     AttemptProductivityClass,
     AuditFindingSeverity,
     AuditRiskLevel,
@@ -687,6 +685,13 @@ def budget_reservation_model_to_domain(model: BudgetReservationModel) -> BudgetR
         billing_origin=model.billing_origin,
         authorization_id=model.authorization_id,
         idempotency_key=model.idempotency_key,
+        max_requests=model.max_requests,
+        max_input_tokens=model.max_input_tokens,
+        max_output_tokens=model.max_output_tokens,
+        consumed_requests=model.consumed_requests,
+        consumed_input_tokens=model.consumed_input_tokens,
+        consumed_output_tokens=model.consumed_output_tokens,
+        consumed_amount_usd=_to_decimal(model.consumed_amount_usd),
         created_at=model.created_at,
         updated_at=model.updated_at,
     )
@@ -2069,8 +2074,8 @@ class PostgresProviderHealthRepository(ProviderHealthRepositoryInterface):
         self.session = session
 
     def _validate_primary_provider(self, provider: str) -> None:
-        if provider not in PRIMARY_PROVIDERS | READ_ONLY_REVIEW_PROVIDERS:
-            raise ValueError(f"Invalid provider '{provider}' for bounded capacity tracking.")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Provider identity is required for bounded capacity tracking.")
 
     def save(self, health: ProviderHealth) -> None:
         health.validate_primary()
@@ -2225,11 +2230,8 @@ class PostgresCapacityWindowRepository(CapacityWindowRepositoryInterface):
         self.session = session
 
     def _validate_primary_provider(self, provider: str) -> None:
-        if provider not in PRIMARY_PROVIDERS:
-            raise ValueError(
-                f"Invalid primary provider '{provider}'. "
-                f"005 capacity windows are restricted strictly to {PRIMARY_PROVIDERS}."
-            )
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Provider identity is required for capacity windows.")
 
     def save(self, window: CapacityWindow) -> None:
         window.validate_primary()
@@ -2422,6 +2424,13 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
                 billing_origin=reservation.billing_origin,
                 authorization_id=reservation.authorization_id,
                 idempotency_key=reservation.idempotency_key,
+                max_requests=reservation.max_requests,
+                max_input_tokens=reservation.max_input_tokens,
+                max_output_tokens=reservation.max_output_tokens,
+                consumed_requests=reservation.consumed_requests,
+                consumed_input_tokens=reservation.consumed_input_tokens,
+                consumed_output_tokens=reservation.consumed_output_tokens,
+                consumed_amount_usd=reservation.consumed_amount_usd,
                 created_at=reservation.created_at,
                 updated_at=reservation.updated_at,
             )
@@ -2447,6 +2456,65 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
         )
         model = self.session.scalars(stmt).first()
         return budget_reservation_model_to_domain(model) if model else None
+
+    def reserve_stage_request(
+        self,
+        *,
+        reservation_id: str,
+        project_id: str,
+        run_id: str,
+        model: str,
+        provider: str,
+        account_fingerprint: str,
+        authorization_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        amount_usd: Decimal,
+    ) -> tuple[bool, str, int | None, int, int, Decimal] | None:
+        stmt = (
+            select(BudgetReservationModel)
+            .where(BudgetReservationModel.id == reservation_id)
+            .with_for_update()
+        )
+        reservation = self.session.scalars(stmt).first()
+        if reservation is None:
+            return False, "STAGE_BUDGET_RESERVATION_MISSING", None, 0, 0, Decimal("0")
+        exact = (
+            reservation.status == "RESERVED"
+            and reservation.project_id == project_id
+            and reservation.run_id == run_id
+            and reservation.provider == provider
+            and reservation.account_fingerprint == account_fingerprint
+            and reservation.canonical_model_identity == model
+            and reservation.authorization_id == authorization_id
+            and reservation.max_requests is not None
+            and reservation.max_input_tokens is not None
+            and reservation.max_output_tokens is not None
+        )
+        if not exact:
+            return False, "STAGE_BUDGET_IDENTITY_OR_AUTHORIZATION_MISMATCH", None, 0, 0, Decimal("0")
+        request_number = reservation.consumed_requests + 1
+        next_input = reservation.consumed_input_tokens + input_tokens
+        next_output = reservation.consumed_output_tokens + output_tokens
+        next_amount = _to_decimal(reservation.consumed_amount_usd) + amount_usd
+        reason = None
+        if request_number > reservation.max_requests:
+            reason = "REQUEST_COUNT_LIMIT_EXCEEDED"
+        elif next_input > reservation.max_input_tokens:
+            reason = "INPUT_TOKEN_LIMIT_EXCEEDED"
+        elif next_output > reservation.max_output_tokens:
+            reason = "OUTPUT_TOKEN_LIMIT_EXCEEDED"
+        elif next_amount > _to_decimal(reservation.reserved_amount_usd):
+            reason = "USD_LIMIT_EXCEEDED"
+        if reason:
+            return False, reason, None, reservation.consumed_input_tokens, reservation.consumed_output_tokens, _to_decimal(reservation.consumed_amount_usd)
+        reservation.consumed_requests = request_number
+        reservation.consumed_input_tokens = next_input
+        reservation.consumed_output_tokens = next_output
+        reservation.consumed_amount_usd = next_amount
+        reservation.updated_at = utc_now()
+        self.session.flush()
+        return True, "RESERVED_BEFORE_SEND", request_number, next_input, next_output, next_amount
 
     def list_by_project(self, project_id: str) -> list[BudgetReservation]:
         return [
