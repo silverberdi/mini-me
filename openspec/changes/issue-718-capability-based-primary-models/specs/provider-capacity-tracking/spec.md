@@ -29,7 +29,7 @@ For every invocation in a configured primary role, the system SHALL classify the
 - **THEN** the result is classified against that primary role and its billing provider and model identities, while a separate OpenRouter fallback invocation remains governed by fallback policy.
 
 ### Requirement: Capacity windows and health persistence
-The system SHALL persist primary-provider health state (`available`, `temporarily_unavailable`, `exhausted`, `degraded`) and capacity windows in PostgreSQL for any configured primary billing provider, without a fixed provider-name allowlist. Health SHALL remain attributable to the billing provider; capacity evidence SHALL additionally be bound to the effective model, hashed account identity, and provider-reported quota scope when those are available. Capacity evidence SHALL be accepted only from a registered provider adapter's verified source, SHALL expire after 60 seconds, and SHALL NOT infer available capacity from a model catalog or aggregate account balance. Fallback-role and audit executions SHALL NOT update a provider's primary health solely by sharing its provider name.
+The system SHALL persist primary-provider health state (`available`, `temporarily_unavailable`, `exhausted`, `degraded`) and capacity windows in PostgreSQL for any configured primary billing provider, without a fixed provider-name allowlist. Health SHALL remain attributable to the billing provider; capacity evidence SHALL additionally be bound to the effective model, hashed account identity, and provider-reported quota scope when those are available. Capacity evidence SHALL be accepted only from a registered provider adapter's verified source, SHALL expire after 60 seconds, and SHALL NOT infer available capacity from a model catalog or aggregate account balance. Fallback-role and audit executions SHALL NOT update a provider's primary health solely by sharing its provider name. For a missing or expired observation, the system SHALL show the operator its scope, age, reason, cooldown, and next eligible probe time and SHALL offer an explicit, operator-triggered capacity-probe action only when an authorized budget reservation and enforceable probe limits are available. A probe SHALL NOT be launched automatically by a scheduler tick.
 
 #### Scenario: Explicit provider quota reset signal captured
 - **WHEN** a configured primary provider response includes an explicit reset timestamp and quota scope
@@ -56,6 +56,29 @@ The system SHALL persist primary-provider health state (`available`, `temporaril
 - **GIVEN** no verified capacity signal exists for the exact configured model/account/scope, or its 60-second validity has expired
 - **WHEN** the stage is prepared for dispatch
 - **THEN** the stage is rejected before claim with the precise missing or stale evidence reason and no model is substituted.
+
+#### Scenario: Cold start obtains evidence through an explicitly authorized probe
+- **GIVEN** a newly configured model/account has no capacity observation, or its observation has expired
+- **AND** a fresh verified price, an explicit probe spend authorization, and enforceable probe limits are available
+- **WHEN** the operator explicitly requests a capacity probe
+- **THEN** Mini Me dispatches only the bounded, budget-reserved probe, records its provider/model/account/scope, result, and cost, and does not claim or start the requested project stage
+- **AND** a successful probe yields a matching capacity observation valid for 60 seconds
+
+#### Scenario: Cold-start probe is unavailable or rejected
+- **GIVEN** no probe authorization, verified price, required execution limit, or cooldown eligibility is available
+- **WHEN** the operator views or requests capacity evidence
+- **THEN** the system shows the precise missing condition and when a probe can next be requested, performs no provider call, and leaves no stage invocation claim
+
+#### Scenario: Expired evidence can be renewed only by an operator action
+- **GIVEN** an observation is older than 60 seconds and the provider/model scope is past the configured probe cooldown
+- **WHEN** the operator explicitly requests renewal
+- **THEN** Mini Me performs a budget-reserved bounded probe and replaces the expired evidence only after observing the provider result
+- **AND** no scheduler tick launches a paid probe automatically
+
+#### Scenario: Failed probe preserves an actionable state
+- **GIVEN** an authorized bounded probe returns a provider error, timeout, or ambiguous result
+- **WHEN** the observation is persisted
+- **THEN** the scope remains ineligible, the result and next eligible probe time are shown, and no project-stage attempt is left `STARTED` or silently paused by the probe
 
 ### Requirement: Verified capacity reset probing
 The system SHALL treat `capacity_reset_at` strictly as a scheduling eligibility hint and SHALL NOT mark a provider `available` upon window expiration without verified positive evidence from an availability probe. Availability probing SHALL be governed by deterministic, configurable cooldown and backoff so that an unavailable provider is never probed once per scheduler tick, and unknown reset timing SHALL NOT imply immediate or continuous probing.
@@ -93,7 +116,7 @@ The system SHALL treat `capacity_reset_at` strictly as a scheduling eligibility 
 - **THEN** the system SHALL reset the probe backoff state so a subsequent exhaustion episode starts from the base interval.
 
 ### Requirement: Non-inference readiness checks and expensive probe governance
-The system SHALL distinguish provider local readiness (executable present) and authentication readiness from provider inference capacity, and SHALL NOT use an inference-consuming operation as a frequent availability heartbeat. Any probe that can consume provider/model quota SHALL be explicitly classified as expensive, SHALL require an explicit budget reservation and authorization before execution, SHALL be rate-limited by the configured cooldown/backoff, SHALL never run once per scheduler tick, SHALL NOT consume implementation retry budget, and SHALL leave observable evidence.
+The system SHALL distinguish provider local readiness (executable present) and authentication readiness from provider inference capacity, and SHALL NOT use an inference-consuming operation as a frequent availability heartbeat. Any probe that can consume provider/model quota SHALL be explicitly classified as expensive, SHALL require an explicit budget reservation and authorization before execution, SHALL be rate-limited by the configured cooldown/backoff, SHALL never run once per scheduler tick, SHALL NOT consume implementation retry budget, and SHALL leave observable evidence. A cold-start or expired-evidence probe SHALL be an explicit operator action, SHALL use one bounded request with configured timeout and token/cost ceilings, and SHALL NOT require or claim the project-stage invocation it is intended to unblock.
 
 #### Scenario: Missing executable fails readiness without inference
 - **WHEN** a configured integration's CLI executable is not present or not resolvable
