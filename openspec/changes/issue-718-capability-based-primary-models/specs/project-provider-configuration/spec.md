@@ -17,3 +17,8 @@ The system SHALL accept a thinking or execution profile when its configured inte
 - **GIVEN** an existing Codex or Antigravity profile is authorized and verified for its configured stage
 - **WHEN** the profile is saved
 - **THEN** it remains valid with the same effective role and behavior
+
+#### Scenario: Second compatible model uses the same policy
+- **GIVEN** the same authorized integration exposes a second distinct model with verified capability for the configured stage
+- **WHEN** the operator configures and runs the model in an isolated candidate
+- **THEN** it is evaluated by the same eligibility policy and completes without a model-name exception or policy-code change

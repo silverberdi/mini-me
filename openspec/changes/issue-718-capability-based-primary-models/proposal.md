@@ -5,12 +5,14 @@ An authorized OpenCode profile using MiniMax M4 through OpenRouter can be saved,
 ## What Changes
 
 - Permit configured thinking and execution models from integrations that are authorized and verified for the requested stage; keep fallback as a separate role.
-- Apply the same fail-closed checks at profile save and immediately before stage claim/dispatch, including model availability, verified capability, provider health, bounded capacity, and authorized budget.
-- Preserve distinct identities for the execution harness, billing provider, and effective model. Unknown capacity or unverified usage must not be treated as unlimited or assigned invented cost.
+- Apply the same fail-closed checks at profile save and immediately before stage claim/dispatch, including model availability, verified capability, provider health, bounded capacity, a current evidence source, and an authorized per-stage/run budget.
+- Replace the current Codex/Antigravity-only capacity requirements. Preserve distinct identities for role, execution harness, billing provider, and canonical effective model; unknown or stale capacity and unverified usage must not be treated as unlimited or assigned invented cost.
+- Bound each paid invocation by a configured timeout, supported input/output token limits, concurrency ownership, verified model pricing, and an idempotent budget reservation. Reject the invocation before claim when any required bound cannot be enforced.
 - Complete the OpenCode native OpenSpec Apply path if required for the full Explore/planning/Apply/Verify journey; preserve worktree isolation and tool controls.
 - Record a traceable terminal result and release an invocation claim when post-claim eligibility or provider validation fails; never silently substitute a model or leave an orphaned started attempt.
 - Surface the effective model for each stage and invocation-attributable confirmed cost, or an explicit reason the cost is unavailable.
 - Preserve valid Codex and Antigravity behavior. Do not modify or resume the real #254 pilot, merge, or deploy.
+- Require evidence of a real M4 Explore-to-PR journey that leaves the PR open and unmerged, plus a controlled journey with a second compatible model using the same policy without a model-specific code exception.
 
 ## Capabilities
 
@@ -21,11 +23,12 @@ None.
 ### Modified Capabilities
 
 - `project-provider-configuration`: accept stage-compatible primaries without a fixed vendor list and reject incompatible role assignments.
-- `provider-capacity-tracking`: centralize fail-closed, bounded eligibility using verified capability, health, capacity, and authorized budget.
-- `primary-implementer-execution`: support a compatible OpenCode primary for native OpenSpec Apply while preserving isolation and tool controls.
+- `provider-capacity-tracking`: replace the Codex/Antigravity-only primary classification and persistence rules with role-aware tracking for configured primary integrations, and define the source, scope, and freshness of usable capacity evidence.
+- `primary-implementer-execution`: support a compatible OpenCode primary for native OpenSpec Apply while preserving isolation, tool controls, time, and output limits.
+- `openspec-native-apply-and-verify`: resolve a verified native Apply workflow for OpenCode when installed and compatible, preserving the existing Codex/Antigravity paths and refusing unverified execution.
 - `openspec-orchestration-continuity`: close post-claim failures traceably and release claims without orphaned attempts or project pauses.
 - `reviewer-execution-contract`: enforce reviewer independence by canonical model identity, including aliases, while allowing thinking and execution to share a model.
-- `durable-cost-settlement`: attribute confirmed usage to the invocation and retain explicit unknown/unavailable outcomes.
+- `durable-cost-settlement`: reserve an authorized per-invocation upper cost bound before paid primary dispatch, then attribute confirmed usage to the invocation and retain explicit unknown/unavailable outcomes.
 - `execution-operations-dashboard`: show each stage's effective model and confirmed cost or its unavailability reason.
 
 ## Impact

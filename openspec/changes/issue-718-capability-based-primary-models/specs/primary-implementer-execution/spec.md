@@ -17,3 +17,23 @@ The system SHALL dispatch native OpenSpec Apply through a configured execution i
 - **GIVEN** a stage-capable integration is configured but candidate isolation or tool controls cannot be verified
 - **WHEN** Apply is prepared
 - **THEN** the system refuses dispatch and preserves the candidate without invoking the agent
+
+### Requirement: Real primary-model journey evidence
+Completion of this change SHALL be supported by real provider-backed evidence from an isolated candidate for the complete authorized workflow, including Explore, planning, native Apply, Verify, required review, and an implementation PR that remains open and unmerged. A correct rejection is negative coverage only and SHALL NOT substitute for the positive journey. The evidence SHALL identify the effective model at every stage, the candidate and PR head SHA, stage invocation/result/effects, and confirmed invocation cost or its explicit unavailability reason.
+
+#### Scenario: M4 completes the real workflow to an unmerged PR
+- **GIVEN** an authorized OpenCode/OpenRouter MiniMax M4 profile is configured for thinking and execution, a distinct authorized DeepSeek reviewer is configured, and fresh capacity plus budget controls are verified
+- **WHEN** an isolated authorized candidate completes Explore, planning, Apply, Verify, required review, and normal PR preparation
+- **THEN** an observable PR exists with an open, unmerged state and candidate SHA matching the recorded evidence
+- **AND** every stage records its effective model, invocation, result, and effects, plus confirmed cost or the reason it could not be confirmed
+- **AND** no evidence or state from the real #254 pilot is changed or reused
+
+#### Scenario: Second model completes through the same policy
+- **GIVEN** the same integration has a second compatible model with verified stage capability, fresh capacity, and authorized budget
+- **WHEN** it completes the isolated provider-backed workflow through review readiness
+- **THEN** it uses the same eligibility and evidence rules without a code or model-name exception
+
+#### Scenario: Rejection does not pass the positive journey criterion
+- **GIVEN** all negative eligibility tests pass but no real M4 provider-backed candidate reaches an open, unmerged PR
+- **WHEN** the change is assessed for completion
+- **THEN** the positive journey requirement remains incomplete and the missing invocation, result, or effect evidence is reported
