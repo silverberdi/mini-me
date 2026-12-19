@@ -49,6 +49,39 @@ def test_outcome_parser_quota_limit_and_reset_hints():
     assert result.capacity_reset_at > utc_now()
 
 
+def test_generic_primary_execution_updates_health_and_capacity_window(in_memory_uow):
+    service = ProviderHealthService(in_memory_uow)
+    service.record_outcome(
+        NormalizedProviderResult(
+            result_class=ProviderResultClass.QUOTA_LIMIT,
+            provider="openrouter",
+            role="execution",
+            model="vendor/model",
+            summary="simulated quota limit",
+        )
+    )
+
+    assert service.get_health("openrouter").status == ProviderHealthStatus.EXHAUSTED
+    assert in_memory_uow.capacity_windows.get_latest_for_provider("openrouter") is not None
+
+
+def test_fallback_outcome_does_not_change_primary_health(in_memory_uow):
+    service = ProviderHealthService(in_memory_uow)
+    before = service.get_health("openrouter")
+    service.record_outcome(
+        NormalizedProviderResult(
+            result_class=ProviderResultClass.QUOTA_LIMIT,
+            provider="openrouter",
+            role="fallback",
+            model="vendor/model",
+            summary="fallback must not alter primary state",
+        )
+    )
+
+    assert service.get_health("openrouter").status == before.status
+    assert in_memory_uow.capacity_windows.get_latest_for_provider("openrouter") is None
+
+
 def test_outcome_parser_rate_limit_and_header_retry_after():
     """Verify rate limit detection and header Retry-After parsing."""
     output = "HTTP 429 Too Many Requests\nRetry-After: 60"

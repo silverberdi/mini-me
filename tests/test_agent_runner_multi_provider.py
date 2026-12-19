@@ -3,11 +3,11 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from minime.config import CliInvocationProfile
+from minime.config import CliInvocationProfile, ProviderConfig
 from minime.services.agent_runner import CapacityExhaustedError, CliAgentRunner, ResolvedWorkflow
 
 
@@ -47,9 +47,21 @@ def test_resolve_workflow_supports_antigravity(tmp_path: Path):
     assert wf.dispatch_command == "/opsx-verify test-change"
 
 
+@pytest.mark.parametrize(
+    "route_provider,route_model,route_base_url,expected_key_env",
+    [
+        (
+            "openrouter",
+            "openrouter/vendor/test-model",
+            "http://127.0.0.1:39001/v1",
+            "OPENROUTER_API_KEY",
+        ),
+        ("deepseek", "deepseek/deepseek-flash", "http://127.0.0.1:39002/v1", "DEEPSEEK_API_KEY"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_inflight_apply_uses_configured_fallback_profile_and_native_workflow(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, route_provider, route_model, route_base_url, expected_key_env
 ):
     skill = tmp_path / ".agents" / "skills" / "openspec-apply-change" / "SKILL.md"
     skill.parent.mkdir(parents=True)
@@ -73,13 +85,14 @@ async def test_inflight_apply_uses_configured_fallback_profile_and_native_workfl
         executable="opencode",
         args=(),
         prompt_transport="stdin",
-        model="openrouter/deepseek/deepseek-chat",
-        canonical_provider_id="openrouter",
+        model=route_model,
+        canonical_provider_id=route_provider,
         harness_id="opencode",
     )
     from minime.config import AppConfig, OpenCodeCapabilityConfig, ProjectConfig
 
     app_config = AppConfig(
+        providers={route_provider: ProviderConfig(base_url=route_base_url)},
         projects={
             "p1": ProjectConfig(
                 repository="org/repo",
@@ -91,16 +104,14 @@ async def test_inflight_apply_uses_configured_fallback_profile_and_native_workfl
                     roles=["execution"],
                 ),
             )
-        }
+        },
     )
     monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
     runner = CliAgentRunner(
         capacity_service=Capacity(),
         profiles={("fallback", "opencode"): fallback},
     )
-    primary_workflow = runner.resolve_workflow(
-        tmp_path, "codex", "apply", "change-1"
-    )
+    primary_workflow = runner.resolve_workflow(tmp_path, "codex", "apply", "change-1")
 
     class FakeConfinement:
         def __init__(self, allowed_worktree_path=None):
@@ -108,8 +119,12 @@ async def test_inflight_apply_uses_configured_fallback_profile_and_native_workfl
 
         def validate_command_preflight(self, cwd=None):
             from minime.services.agent_confinement import ExternalActionResult, ExternalOutcome
+
             return ExternalActionResult(
-                source_adapter="confinement", action="preflight", outcome=ExternalOutcome.SUCCESS, payload=True
+                source_adapter="confinement",
+                action="preflight",
+                outcome=ExternalOutcome.SUCCESS,
+                payload=True,
             )
 
         def is_local_environment_preflight_error(self, err):
@@ -122,8 +137,9 @@ async def test_inflight_apply_uses_configured_fallback_profile_and_native_workfl
         async def dispatch(self, request):
             assert request.operation == "apply"
             assert request.role == "execution"
-            assert self.config.provider == "openrouter"
-            assert self.config.model == "openrouter/deepseek/deepseek-chat"
+            assert self.config.provider == route_provider
+            assert self.config.model == route_model
+            assert self.config.api_key_env == expected_key_env
             return SimpleNamespace(
                 accepted=True,
                 evidence=SimpleNamespace(
@@ -151,9 +167,9 @@ async def test_inflight_apply_uses_configured_fallback_profile_and_native_workfl
 
     assert result.exit_code == 0
     assert result.workflow.provider == "opencode"
-    assert result.provider_used == "openrouter"
+    assert result.provider_used == route_provider
     assert result.profile_used == "fallback"
-    assert result.model_used == "openrouter/deepseek/deepseek-chat"
+    assert result.model_used == route_model
 
 
 def test_inflight_fallback_is_never_used_for_independent_review():
@@ -184,9 +200,7 @@ def test_inflight_fallback_is_never_used_for_independent_review():
     )
 
     with pytest.raises(CapacityExhaustedError):
-        runner.check_capacity_preflight(
-            "p1", "codex", "reviewer", run_id="r1", workflow=workflow
-        )
+        runner.check_capacity_preflight("p1", "codex", "reviewer", run_id="r1", workflow=workflow)
     assert capacity.fallback_calls == 0
 
 
@@ -199,9 +213,7 @@ async def test_antigravity_does_not_inject_codex_output_flags(tmp_path: Path):
         args=["--print", "{prompt}"],
         prompt_transport="argument",
     )
-    runner = CliAgentRunner(
-        profiles={("execution", "antigravity"): profile}
-    )
+    runner = CliAgentRunner(profiles={("execution", "antigravity"): profile})
 
     schema = {"type": "object", "properties": {"status": {"type": "string"}}}
     response_file = tmp_path / "last-message.json"
@@ -214,7 +226,13 @@ async def test_antigravity_does_not_inject_codex_output_flags(tmp_path: Path):
 
         def validate_command_preflight(self, cwd=None):
             from minime.services.agent_confinement import ExternalActionResult, ExternalOutcome
-            return ExternalActionResult(source_adapter="confinement", action="preflight", outcome=ExternalOutcome.SUCCESS, payload=True)
+
+            return ExternalActionResult(
+                source_adapter="confinement",
+                action="preflight",
+                outcome=ExternalOutcome.SUCCESS,
+                payload=True,
+            )
 
         def is_local_environment_preflight_error(self, err):
             return False
@@ -225,6 +243,7 @@ async def test_antigravity_does_not_inject_codex_output_flags(tmp_path: Path):
         async def run_confined_async_subprocess(self, cmd, **kwargs):
             captured_cmds.append(list(cmd))
             from unittest.mock import MagicMock
+
             mock_proc = MagicMock()
             mock_proc.returncode = 0
             mock_proc.timed_out = False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -337,6 +338,10 @@ class OpenCodeCapabilityConfig(BaseModel):
     roles: list[str] = Field(default_factory=list)
     args: list[str] = Field(default_factory=list)
     timeout_seconds: float = Field(default=900.0, gt=0)
+    stage_max_cost_usd: Decimal | None = Field(default=None, gt=0)
+    stage_max_requests: int | None = Field(default=None, gt=0)
+    stage_max_input_tokens: int | None = Field(default=None, gt=0)
+    stage_max_output_tokens: int | None = Field(default=None, gt=0)
 
     @field_validator("roles")
     @classmethod

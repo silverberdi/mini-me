@@ -15,6 +15,7 @@ from minime.adapters.provider_adapter import CapacityObservation, get_provider_a
 from minime.config import ProbeConfig, load_config, probe_configs_from_app_config
 from minime.domain.enums import (
     PRIMARY_PROVIDERS,
+    READ_ONLY_REVIEW_PROVIDERS,
     CapacitySignalSource,
     EventType,
     ProviderHealthStatus,
@@ -228,6 +229,7 @@ class ProviderHealthService:
         *,
         acquisition_id: str | None,
         selected_model: str | None = None,
+        project_id: str | None = None,
     ) -> bool:
         """Persist evidence only after this service acquired it from the registered adapter."""
         self._validate_primary(provider)
@@ -330,7 +332,7 @@ class ProviderHealthService:
             health.last_error_summary = "Capacity refresh is currently unobservable."
             health.updated_at = now
             health.last_probe_at = now
-        if state == "EXHAUSTED" and provider in PRIMARY_PROVIDERS:
+        if state == "EXHAUSTED":
             assert observation is not None
             self.uow.capacity_windows.save(
                 CapacityWindow(
@@ -373,6 +375,9 @@ class ProviderHealthService:
             "ordinary_usage_allowed": observation.ordinary_usage_allowed
             if valid and observation
             else None,
+            "available_budget_usd": str(observation.available_budget_usd)
+            if valid and observation and observation.available_budget_usd is not None
+            else None,
             "state": state,
         }
         if valid and observation and observation.source_invocation_id:
@@ -382,6 +387,7 @@ class ProviderHealthService:
         self.uow.events.save(
             Event(
                 event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                project_id=project_id,
                 payload=payload,
                 timestamp=observation.observed_at if valid and observation else now,
             )
@@ -390,7 +396,7 @@ class ProviderHealthService:
         return state == "AVAILABLE"
 
     async def refresh_capacity_from_read_only_source(
-        self, provider: str, model: str | None = None
+        self, provider: str, model: str | None = None, project_id: str | None = None
     ) -> bool:
         """Refresh capacity only from an adapter's explicit non-inference source."""
         self._validate_primary(provider)
@@ -416,24 +422,24 @@ class ProviderHealthService:
             observation,
             acquisition_id=str(uuid4()) if observation is not None else None,
             selected_model=model,
+            project_id=project_id,
         )
 
     def list_existing_health(self) -> list[ProviderHealth]:
-        """Pure query: List health for all tracked providers without inserting missing DB rows."""
-        results = []
-        for prov in sorted(PRIMARY_PROVIDERS):
-            self._validate_primary(prov)
-            existing = self.uow.provider_health.get_by_provider(prov)
-            if not existing:
-                existing = ProviderHealth(
-                    health_id=f"ph-{prov}",
-                    provider=prov,
+        """Purely list observed providers, retaining defaults for legacy primary adapters."""
+        observed = {item.provider: item for item in self.uow.provider_health.list_all()}
+        for provider in PRIMARY_PROVIDERS:
+            observed.setdefault(
+                provider,
+                ProviderHealth(
+                    health_id=f"ph-{provider}",
+                    provider=provider,
                     status=ProviderHealthStatus.UNKNOWN,
                     consecutive_failures=0,
                     updated_at=utc_now(),
-                )
-            results.append(existing)
-        return results
+                ),
+            )
+        return [observed[provider] for provider in sorted(observed)]
 
     def list_all_health(self) -> list[ProviderHealth]:
         """List health for all tracked providers without side effects."""
@@ -482,6 +488,15 @@ class ProviderHealthService:
     ) -> ProviderHealth:
         """Record an operation outcome and update health/capacity states accordingly."""
         self._validate_primary(outcome.provider)
+        role = outcome.role.strip().lower()
+        is_primary_stage = role in {
+            "thinking", "thinker", "execution", "implementer", "reviewer", "independent_review"
+        } and outcome.provider not in READ_ONLY_REVIEW_PROVIDERS
+        if role in {"fallback", "backup", "secondary"} or (
+            not is_primary_stage and outcome.provider not in READ_ONLY_REVIEW_PROVIDERS
+        ):
+            # Fallback and auxiliary roles must not manufacture primary capacity evidence.
+            return self.get_health(outcome.provider)
         current = self.get_health(outcome.provider)
         now = observed_at or utc_now()
         prev_status = current.status
@@ -496,10 +511,14 @@ class ProviderHealthService:
                 consecutive_failures=0,
                 observation_timestamp=now,
             )
-            if prev_status != ProviderHealthStatus.AVAILABLE:
+            if prev_status != ProviderHealthStatus.AVAILABLE and is_primary_stage:
                 self.uow.events.save(
                     Event(
-                        event_type=EventType.PRIMARY_CAPACITY_RECOVERED,
+                        event_type=(
+                            EventType.PRIMARY_CAPACITY_RECOVERED
+                            if outcome.provider in PRIMARY_PROVIDERS
+                            else EventType.PROVIDER_HEALTH_UPDATED
+                        ),
                         payload={
                             "provider": outcome.provider,
                             "role": outcome.role,
@@ -509,8 +528,9 @@ class ProviderHealthService:
                         timestamp=now,
                     )
                 )
-            self.uow.events.save(
-                Event(
+            if is_primary_stage:
+                self.uow.events.save(
+                    Event(
                     event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
                     payload={
                         "provider": outcome.provider,
@@ -523,8 +543,8 @@ class ProviderHealthService:
                         "state": "AVAILABLE",
                     },
                     timestamp=now,
+                    )
                 )
-            )
             self.uow.commit()
             return new_health
 
@@ -561,7 +581,7 @@ class ProviderHealthService:
             elif outcome.capacity_reset_at:
                 signal_source = CapacitySignalSource.RESPONSE_BODY_TIMESTAMP
 
-            if outcome.provider in PRIMARY_PROVIDERS:
+            if is_primary_stage:
                 window = CapacityWindow(
                     provider=outcome.provider,
                     model=outcome.model,

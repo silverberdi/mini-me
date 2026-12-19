@@ -2,6 +2,7 @@ import hashlib
 import json
 import sys
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,153 @@ from minime.adapters.provider_adapter import (
 from minime.domain.enums import CapacitySignalSource, EventType, ProviderHealthStatus
 from minime.domain.models import Event, utc_now
 from minime.services.provider_health_service import ProviderHealthService
+
+
+@pytest.mark.asyncio
+async def test_openrouter_capacity_uses_key_budget_and_exact_catalog_model(monkeypatch):
+    import hashlib
+
+    from minime.adapters import provider_adapter
+    from minime.adapters.provider_adapter import OpenRouterProviderAdapter
+    from minime.domain.enums import CapacitySignalSource
+
+    key = "test-openrouter-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", key)
+    requested = []
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, path, headers):
+            requested.append((path, headers["Authorization"]))
+            if path == "/key":
+                return Response({"data": {"effective_budget": {"remaining_usd": 0.12}}})
+            return Response({"data": [{"id": "mistralai/mistral-nemo"}]})
+
+    monkeypatch.setattr(provider_adapter.httpx, "AsyncClient", Client)
+    adapter = OpenRouterProviderAdapter()
+    observation = await adapter.read_capacity_observation(
+        selected_model="mistralai/mistral-nemo"
+    )
+    assert [path for path, _ in requested] == ["/key", "/models"]
+    assert all(auth == f"Bearer {key}" for _, auth in requested)
+    assert observation.ordinary_usage_allowed is True
+    assert observation.available_budget_usd == Decimal("0.12")
+    assert observation.model == "mistralai/mistral-nemo"
+    assert observation.account_id == hashlib.sha256(key.encode()).hexdigest()
+    assert observation.quota_scope == "openrouter_api_key_effective_budget"
+    assert observation.source_signal == CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY
+    assert (observation.expires_at - observation.observed_at).total_seconds() == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_payload,catalog_payload",
+    [
+        ({"data": {"limit_remaining": None}}, {"data": [{"id": "model"}]}),
+        ({"data": {"effective_budget": {"remaining_usd": None}}}, {"data": [{"id": "model"}]}),
+        ({"data": {"effective_budget": {"remaining_usd": 5}}}, {"data": [{"id": "other"}]}),
+    ],
+)
+async def test_openrouter_capacity_fails_closed_without_finite_budget_or_exact_model(
+    monkeypatch, key_payload, catalog_payload
+):
+    from minime.adapters import provider_adapter
+    from minime.adapters.provider_adapter import OpenRouterProviderAdapter
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, path, headers):
+            del headers
+            return Response(key_payload if path == "/key" else catalog_payload)
+
+    monkeypatch.setattr(provider_adapter.httpx, "AsyncClient", Client)
+    observation = await OpenRouterProviderAdapter().read_capacity_observation(
+        selected_model="model"
+    )
+    assert observation.ordinary_usage_allowed is None
+    assert observation.expires_at == observation.observed_at
+
+
+@pytest.mark.asyncio
+async def test_openrouter_capacity_refresh_persists_budget_for_exact_project(
+    in_memory_uow, monkeypatch
+):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from minime.adapters.provider_adapter import OpenRouterProviderAdapter
+
+    adapter = OpenRouterProviderAdapter()
+    observation_time = datetime.now(UTC)
+
+    async def read_capacity_observation(timeout_seconds=10.0, selected_model=None):
+        del timeout_seconds
+        return CapacityObservation(
+            provider="openrouter",
+            ordinary_usage_allowed=True,
+            observed_at=observation_time,
+            expires_at=observation_time + timedelta(seconds=60),
+            source_signal=CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY,
+            account_id="a" * 64,
+            model=selected_model,
+            quota_scope="openrouter_api_key_effective_budget",
+            available_budget_usd=Decimal("0.25"),
+        )
+
+    async def yes(*_args, **_kwargs):
+        return True
+
+    adapter.read_capacity_observation = read_capacity_observation
+    adapter.check_cli_present = yes
+    adapter.check_auth_ready = yes
+    monkeypatch.setattr(
+        "minime.services.provider_health_service.get_provider_adapter",
+        lambda _provider: adapter,
+    )
+    service = ProviderHealthService(in_memory_uow)
+    assert await service.refresh_capacity_from_read_only_source(
+        "openrouter", model="mistralai/mistral-nemo", project_id="isolated-project"
+    )
+    events = in_memory_uow.events.list_events(project_id="isolated-project")
+    assert len(events) == 1
+    assert events[0].payload["available_budget_usd"] == "0.25"
+    assert events[0].payload["model"] == "mistralai/mistral-nemo"
 
 
 def _codex_result(allowed=True, account_id="test-account"):

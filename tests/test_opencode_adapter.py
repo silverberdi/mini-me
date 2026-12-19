@@ -6,8 +6,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,8 +28,76 @@ from minime.services.opencode_adapter import (
     _review_permission_config,
     extract_execution_usage,
 )
+from minime.services.opencode_budget import OpenCodeStageBudget
+from minime.services.stage_eligibility import StageEligibilityResult, StageExecutionIdentity
 
 TRUE_BIN = shutil.which("true") or "true"
+_budget_state_lock = Lock()
+_budget_state = {"requests": 0, "input": 0, "output": 0, "cost": Decimal("0")}
+
+
+def _reserve_test_budget_request(*, input_tokens, output_tokens, amount_usd):
+    with _budget_state_lock:
+        _budget_state["requests"] += 1
+        _budget_state["input"] += input_tokens
+        _budget_state["output"] += output_tokens
+        _budget_state["cost"] += amount_usd
+        return (
+            True,
+            "RESERVED_BEFORE_SEND",
+            _budget_state["requests"],
+            _budget_state["input"],
+            _budget_state["output"],
+            _budget_state["cost"],
+        )
+
+
+def _budget_request(*args, **kwargs):
+    role = kwargs.get("role", args[1] if len(args) > 1 else "execution")
+    identity = StageExecutionIdentity(
+        role=role,
+        harness="opencode",
+        billing_provider="openrouter",
+        billing_account="test-account",
+        canonical_model="test-model",
+        quota_scope="test-account:test-model",
+    )
+    budget = OpenCodeStageBudget(
+        reservation_id="unit-test-stage-reservation",
+        canonical_model=identity.canonical_model,
+        max_requests=20,
+        max_input_tokens=1_000_000,
+        max_output_tokens=16_384,
+        max_cost_usd=Decimal("100"),
+        prompt_price_per_token=Decimal("0.000001"),
+        output_price_per_token=Decimal("0.000002"),
+        wire_model="test-model",
+    )
+    kwargs.setdefault("stage_budget", budget)
+    kwargs.setdefault(
+        "stage_eligibility",
+        StageEligibilityResult(
+            eligible=True,
+            reason=None,
+            identity=identity,
+            capacity_observed_at=datetime.now(UTC),
+            budget_reservation_id=budget.reservation_id,
+        ),
+    )
+    kwargs.setdefault("provider_base_url", "https://provider.example/v1")
+    kwargs.setdefault("durable_budget_reserver", _reserve_test_budget_request)
+    return OpenCodeRequest(*args, **kwargs)
+
+
+def _runner_budget_context(role: str) -> dict[str, object]:
+    request = _budget_request(project_id="p", role=role, operation="apply", worktree_path=Path("."), candidate_sha="test")
+    return {
+        "stage_budget": request.stage_budget,
+        "stage_eligibility": request.stage_eligibility,
+        "provider_base_url": "http://127.0.0.1:1/v1",
+        "allow_insecure_local_provider": True,
+        "durable_budget_reserver": request.durable_budget_reserver,
+    }
 
 
 def _expected_review_permission_policy():
@@ -114,6 +185,7 @@ def _git_worktree(path: Path) -> str:
 
 class FakeConfinement:
     calls = []
+    confinement_mechanism = "bubblewrap"
 
     def __init__(self, *, allowed_worktree_path):
         self.allowed_worktree_path = allowed_worktree_path
@@ -137,11 +209,64 @@ async def test_disabled_capability_refuses_before_cli_lookup(tmp_path, monkeypat
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: pytest.fail("not called"))
     adapter = OpenCodeAdapter(OpenCodeCapabilityConfig(), project_id="p", managed_worktree_path="/tmp", recorder=recorder)
     outcome = await adapter.dispatch(
-        OpenCodeRequest("p", "execution", "apply", tmp_path, "0" * 40)
+        _budget_request("p", "execution", "apply", tmp_path, "0" * 40)
     )
     assert not outcome.accepted
     assert outcome.evidence.failure_reason == "OPENCODE_NOT_AUTHORIZED"
     assert len(recorder.items) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_durable_stage_budget_refuses_before_cli_lookup(tmp_path, monkeypatch):
+    sha = _git_worktree(tmp_path)
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter.shutil.which",
+        lambda _: pytest.fail("must refuse before resolving OpenCode without an authorized budget"),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(enabled=True, roles=["execution"]),
+        project_id="p",
+        managed_worktree_path=tmp_path,
+    )
+
+    outcome = await adapter.dispatch(
+        OpenCodeRequest("p", "execution", "apply", tmp_path, sha)
+    )
+
+    assert not outcome.accepted
+    assert outcome.evidence.failure_reason == "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE"
+
+
+def test_opencode_operator_budget_limits_are_optional_and_independent():
+    from decimal import Decimal
+
+    defaults = OpenCodeCapabilityConfig(
+        enabled=True, provider="openrouter", model="vendor/test-model"
+    )
+    assert defaults.stage_max_cost_usd is None
+    assert defaults.stage_max_requests is None
+    assert defaults.stage_max_input_tokens is None
+    assert defaults.stage_max_output_tokens is None
+
+    partial = OpenCodeCapabilityConfig(
+        enabled=True,
+        provider="openrouter",
+        model="vendor/test-model",
+        stage_max_cost_usd=Decimal("1.00"),
+    )
+    assert partial.stage_max_cost_usd == Decimal("1.00")
+    assert partial.stage_max_requests is None
+
+    config = OpenCodeCapabilityConfig(
+        enabled=True,
+        provider="openrouter",
+        model="vendor/test-model",
+        stage_max_cost_usd=Decimal("1.00"),
+        stage_max_requests=4,
+        stage_max_input_tokens=50_000,
+        stage_max_output_tokens=8_000,
+    )
+    assert config.stage_max_requests == 4
 
 
 @pytest.mark.asyncio
@@ -151,7 +276,7 @@ async def test_binding_mismatch_has_no_filesystem_effect(tmp_path):
     adapter = OpenCodeAdapter(
         OpenCodeCapabilityConfig(enabled=True, roles=["execution"]), project_id="project-a", managed_worktree_path=tmp_path
     )
-    outcome = await adapter.dispatch(OpenCodeRequest("project-b", "execution", "apply", tmp_path, sha))
+    outcome = await adapter.dispatch(_budget_request("project-b", "execution", "apply", tmp_path, sha))
     assert not outcome.accepted
     assert outcome.evidence.failure_reason == "PROJECT_BINDING_MISMATCH"
     assert not target.exists()
@@ -168,7 +293,7 @@ async def test_execution_is_confined_and_attributed(tmp_path, monkeypatch):
         OpenCodeCapabilityConfig(enabled=True, roles=["execution"], args=["--stdio"]),
         project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement, preflight=preflight,
     )
-    outcome = await adapter.dispatch(OpenCodeRequest("p", "execution", "apply", tmp_path, sha, prompt="go"))
+    outcome = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, sha, prompt="go"))
     assert outcome.accepted
     assert outcome.evidence.candidate_sha == sha
     assert FakeConfinement.calls[0][1]["cwd"] == str(tmp_path)
@@ -206,7 +331,7 @@ async def test_dispatch_exposes_observed_usage_from_provider_event(tmp_path, mon
     )
 
     outcome = await adapter.dispatch(
-        OpenCodeRequest("p", "execution", "apply", tmp_path, sha, run_id="run-1")
+        _budget_request("p", "execution", "apply", tmp_path, sha, run_id="run-1")
     )
 
     assert outcome.accepted
@@ -227,16 +352,16 @@ async def test_independent_review_is_read_only_and_cannot_self_review(tmp_path, 
     )
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
     self_review = await adapter.dispatch(
-        OpenCodeRequest("p", "independent_review", "apply", tmp_path, sha, "agent", "agent")
+        _budget_request("p", "independent_review", "apply", tmp_path, sha, "agent", "agent")
     )
     assert not self_review.accepted
     assert self_review.evidence.failure_reason == "REVIEWER_NOT_INDEPENDENT"
-    outcome = await adapter.dispatch(OpenCodeRequest("p", "independent_review", "apply", tmp_path, sha, "agent", "reviewer"))
+    outcome = await adapter.dispatch(_budget_request("p", "independent_review", "apply", tmp_path, sha, "agent", "reviewer"))
     assert outcome.accepted
     assert VersionedFakeConfinement.calls[-1][1]["read_only_worktree"] is True
     assert json.loads(
         VersionedFakeConfinement.calls[-1][1]["extra_env"]["OPENCODE_CONFIG_CONTENT"]
-    ) == _expected_review_permission_policy()
+    )["permission"] == _expected_review_permission_policy()["permission"]
     assert outcome.evidence.lifecycle_authority is False
 
 
@@ -259,7 +384,7 @@ async def test_review_fails_closed_when_external_directory_policy_is_unavailable
     )
 
     outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             "p", "independent_review", "apply", tmp_path, sha,
             candidate_author="implementer", reviewer_identity="reviewer",
         )
@@ -312,7 +437,7 @@ async def test_independent_review_preflight_uses_verified_policy_environment(tmp
     )
 
     outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             "p", "independent_review", "apply", tmp_path, sha,
             candidate_author="implementer", reviewer_identity="reviewer",
         )
@@ -322,8 +447,8 @@ async def test_independent_review_preflight_uses_verified_policy_environment(tmp
     assert len(VersionedConfinement.calls) == 3
     preflight_kwargs = VersionedConfinement.calls[1][1]
     assert preflight_kwargs["read_only_worktree"] is True
-    assert json.loads(preflight_kwargs["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == (
-        _expected_review_permission_policy()
+    assert json.loads(preflight_kwargs["extra_env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == (
+        _expected_review_permission_policy()["permission"]
     )
 
 
@@ -444,7 +569,7 @@ async def test_live_opencode_review_denies_external_directory_read(tmp_path, mon
         managed_worktree_path=worktree,
     )
     outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             "issue-672-live-proof",
             "independent_review",
             "verify",
@@ -561,7 +686,7 @@ async def test_large_review_prompt_uses_file_attachment_instead_of_argv(tmp_path
         return await original_run(self, command, **kwargs)
     monkeypatch.setattr(VersionedFakeConfinement, "run_confined_async_subprocess", capture_attachment)
     prompt = "complete candidate diff\n" + ("authored source line\n" * 100)
-    outcome = await adapter.dispatch(OpenCodeRequest(
+    outcome = await adapter.dispatch(_budget_request(
         "p", "independent_review", "apply", tmp_path, sha,
         candidate_author="implementer", reviewer_identity="reviewer", prompt=prompt,
     ))
@@ -584,9 +709,9 @@ async def test_missing_cli_and_candidate_mismatch_fail_closed(tmp_path, monkeypa
     )
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: None)
     (tmp_path / ".agents/skills/openspec-apply-change/SKILL.md").exists()
-    missing = await adapter.dispatch(OpenCodeRequest("p", "execution", "apply", tmp_path, sha))
+    missing = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, sha))
     assert not missing.accepted and missing.evidence.failure_reason == "EXECUTABLE_MISSING"
-    mismatch = await adapter.dispatch(OpenCodeRequest("p", "execution", "apply", tmp_path, "f" * 40))
+    mismatch = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, "f" * 40))
     assert not mismatch.accepted and mismatch.evidence.failure_reason == "CANDIDATE_SHA_MISMATCH"
 
 
@@ -605,7 +730,7 @@ async def test_ambiguous_output_and_external_actions_are_non_authoritative(tmp_p
         confinement_factory=Ambiguous,
     )
     ambiguous = await adapter.dispatch(
-        OpenCodeRequest("p", "execution", "apply", tmp_path, sha, prompt="implement")
+        _budget_request("p", "execution", "apply", tmp_path, sha, prompt="implement")
     )
     assert not ambiguous.accepted
     assert ambiguous.evidence.failure_reason == "NON_AUTHORITATIVE_PROCESS_RESULT"
@@ -696,7 +821,7 @@ async def test_provider_failures_are_recorded_without_retry_or_fallback(
         managed_worktree_path=tmp_path,
         confinement_factory=FailedProvider,
     )
-    outcome = await adapter.dispatch(OpenCodeRequest("p", "execution", "apply", tmp_path, sha))
+    outcome = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, sha))
     assert not outcome.accepted
     assert outcome.evidence.failure_reason == expected
     assert outcome.evidence.authoritative is False
@@ -713,7 +838,7 @@ async def test_provider_configuration_and_credentials_fail_closed_before_dispatc
         ),
         project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement,
     )
-    outcome = await adapter.dispatch(OpenCodeRequest("p", "execution", "apply", tmp_path, sha))
+    outcome = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, sha))
     assert not outcome.accepted
     assert outcome.evidence.failure_reason == "PROVIDER_CREDENTIAL_MISSING"
 
@@ -722,6 +847,8 @@ async def test_provider_configuration_and_credentials_fail_closed_before_dispatc
 @pytest.mark.asyncio
 async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
     """Task 4.2: Real confinement with Bubblewrap verifying file mutation in execution and EROFS in review."""
+    if sys.platform != "linux" or not _can_bwrap_create_namespaces():
+        pytest.skip("real Bubblewrap confinement E2E requires Linux namespaces")
     sha = _git_worktree(tmp_path)
     script = tmp_path / "run_agent.sh"
     script.write_text("#!/bin/sh\nset -e\nif [ \"$1\" = \"--version\" ]; then echo 'opencode 1.19.5'; exit 0; fi\necho 'mutation' >> mutated.txt\necho COMPLETE\n")
@@ -753,7 +880,11 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
                 stderr=stderr,
             )
 
-    factory = AgentProcessConfinement if _can_bwrap_create_namespaces() else EmulatedConfinement
+    factory = (
+        AgentProcessConfinement
+        if sys.platform == "linux" and _can_bwrap_create_namespaces()
+        else EmulatedConfinement
+    )
     adapter = OpenCodeAdapter(
         OpenCodeCapabilityConfig(
             enabled=True,
@@ -767,7 +898,7 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
 
     # 1. Implementer execution: allowed to modify worktree
     exec_outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             project_id="test-proj",
             role="execution",
             operation="apply",
@@ -788,7 +919,7 @@ async def test_real_confinement_e2e_implementer_and_read_only_review(tmp_path):
 
     # 2. Independent review: read-only worktree cannot mutate
     review_outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             project_id="test-proj",
             role="independent_review",
             operation="apply",
@@ -849,7 +980,7 @@ async def test_prompt_and_diff_phrases_do_not_trigger_false_positive_refusal(
         confinement_factory=CapturingConfinement,
     )
     outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             "p",
             role,
             operation,
@@ -869,8 +1000,8 @@ async def test_prompt_and_diff_phrases_do_not_trigger_false_positive_refusal(
     dispatch_call = CapturingConfinement.calls[-1][1]
     assert dispatch_call["read_only_worktree"] is expected_read_only
     if role == "independent_review":
-        assert json.loads(dispatch_call["extra_env"]["OPENCODE_CONFIG_CONTENT"]) == (
-            _expected_review_permission_policy()
+        assert json.loads(dispatch_call["extra_env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == (
+            _expected_review_permission_policy()["permission"]
         )
 
 
@@ -900,6 +1031,13 @@ async def test_confined_subprocess_strips_external_and_minime_secrets_for_all_ro
         return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
 
     monkeypatch.setattr(AgentProcessConfinement, "run_confined_async_subprocess", spy_run)
+    # This test inspects environment construction and never launches a process;
+    # simulate the Linux capability probe so the macOS unit suite can cover it.
+    monkeypatch.setattr(
+        AgentProcessConfinement,
+        "_detect_confinement_mechanism",
+        staticmethod(lambda: "bubblewrap"),
+    )
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
     adapter = OpenCodeAdapter(
         OpenCodeCapabilityConfig(
@@ -919,7 +1057,7 @@ async def test_confined_subprocess_strips_external_and_minime_secrets_for_all_ro
     )
     operation = "propose" if role == "thinking" else ("apply" if role == "execution" else "verify")
     outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             "p",
             role,
             operation,
@@ -937,7 +1075,7 @@ async def test_confined_subprocess_strips_external_and_minime_secrets_for_all_ro
     assert "GITHUB_TOKEN" not in env
     assert "MINIME_DATABASE_URL" not in env
     assert "DEPLOY_SECRET" not in env
-    assert env.get("OPENAI_API_KEY") == "sk-model-only"
+    assert "OPENAI_API_KEY" not in env
 
 
 @pytest.mark.asyncio
@@ -958,7 +1096,7 @@ async def test_real_confinement_e2e_negative_cases(tmp_path):
 
     for bad_op in ("deploy", "close_ticket", "merge_pr"):
         refused = await adapter.dispatch(
-            OpenCodeRequest(
+            _budget_request(
                 project_id="test-proj",
                 role="execution",
                 operation=bad_op,
@@ -972,7 +1110,7 @@ async def test_real_confinement_e2e_negative_cases(tmp_path):
 
     # Negative case: reviewer cannot approve self
     self_review = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             project_id="test-proj",
             role="independent_review",
             operation="apply",
@@ -1026,7 +1164,7 @@ async def test_live_opencode_provider_e2e(tmp_path, monkeypatch):
         )
 
         outcome = await adapter.dispatch(
-            OpenCodeRequest(
+            _budget_request(
                 project_id="live-proj",
                 role="execution",
                 operation="apply",
@@ -1055,7 +1193,7 @@ async def test_live_opencode_provider_e2e(tmp_path, monkeypatch):
             confinement_factory=FakeConfinement,
         )
         outcome = await adapter.dispatch(
-            OpenCodeRequest(
+            _budget_request(
                 project_id="live-proj",
                 role="execution",
                 operation="apply",
@@ -1082,7 +1220,7 @@ async def test_unbound_arbitrary_worktree_refused_without_mutation(tmp_path):
         managed_worktree_path=authorized_root,
     )
     outcome = await adapter.dispatch(
-        OpenCodeRequest("test-proj", "execution", "apply", arbitrary_root, sha)
+        _budget_request("test-proj", "execution", "apply", arbitrary_root, sha)
     )
     assert not outcome.accepted
     assert outcome.evidence.failure_reason == "WORKTREE_BINDING_MISMATCH"
@@ -1114,7 +1252,7 @@ async def test_workflow_command_enforced_across_all_operations(tmp_path, monkeyp
             managed_worktree_path=tmp_path,
             confinement_factory=FakeConfinement,
         )
-        res = await adapter.dispatch(OpenCodeRequest("p", "execution", op, tmp_path, sha, prompt="run"))
+        res = await adapter.dispatch(_budget_request("p", "execution", op, tmp_path, sha, prompt="run"))
         assert res.accepted
         expected_rel_path = f".agents/skills/{skill_folder}/SKILL.md"
         assert res.evidence.workflow_path == expected_rel_path
@@ -1169,6 +1307,7 @@ async def test_agent_runner_dispatches_opencode_adapter(tmp_path, monkeypatch):
         project_id="test-proj",
         provider="opencode",
         role="implementer",
+        **_runner_budget_context("execution"),
     )
     assert res_auth.exit_code == 0
     assert res_auth.preflight_error is None
@@ -1196,7 +1335,7 @@ async def test_reproducible_non_paid_opencode_e2e(tmp_path, monkeypatch):
         confinement_factory=FakeConfinement,
     )
     outcome = await adapter.dispatch(
-        OpenCodeRequest(
+        _budget_request(
             project_id="test-proj",
             role="execution",
             operation="apply",
@@ -1252,6 +1391,7 @@ async def test_agent_runner_dispatches_opencode_independent_review_authorized(tm
         role="reviewer",
         candidate_author="author@minime.test",
         reviewer_identity="reviewer-model@provider.test",
+        **_runner_budget_context("independent_review"),
     )
     assert res_auth.exit_code == 0
     assert res_auth.preflight_error is None
@@ -1307,6 +1447,7 @@ async def test_agent_runner_dispatches_opencode_thinking_authorized(tmp_path, mo
         project_id="test-proj",
         provider="opencode",
         role="thinking",
+        **_runner_budget_context("thinking"),
     )
     assert res.exit_code == 0
     assert res.preflight_error is None

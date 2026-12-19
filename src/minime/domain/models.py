@@ -23,8 +23,6 @@ from pydantic import (
 )
 
 from minime.domain.enums import (
-    PRIMARY_PROVIDERS,
-    READ_ONLY_REVIEW_PROVIDERS,
     ActionRiskLevel,
     AttemptProductivityClass,
     AuditFindingSeverity,
@@ -833,6 +831,13 @@ class BudgetReservation(BaseModel):
     billing_origin: str = "openrouter"
     authorization_id: str | None = None
     idempotency_key: str | None = None
+    max_requests: int | None = None
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+    consumed_requests: int = 0
+    consumed_input_tokens: int = 0
+    consumed_output_tokens: int = 0
+    consumed_amount_usd: Decimal = Decimal("0")
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -893,9 +898,9 @@ class ProviderHealth(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     def validate_primary(self) -> None:
-        """Enforce that only primary providers (Codex, Antigravity) are tracked."""
-        if self.provider not in PRIMARY_PROVIDERS | READ_ONLY_REVIEW_PROVIDERS:
-            raise ValueError(f"Invalid provider '{self.provider}' for bounded capacity tracking.")
+        """Validate the provider identity without hard-coding today's adapters."""
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError("Provider identity is required for bounded capacity tracking.")
 
 
 class CapacityWindow(BaseModel):
@@ -911,12 +916,9 @@ class CapacityWindow(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
     def validate_primary(self) -> None:
-        """Enforce that only primary providers (Codex, Antigravity) are tracked."""
-        if self.provider not in PRIMARY_PROVIDERS:
-            raise ValueError(
-                f"Invalid primary provider '{self.provider}'. "
-                f"005 capacity windows are restricted strictly to {PRIMARY_PROVIDERS}."
-            )
+        """Validate the provider identity without hard-coding today's adapters."""
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError("Provider identity is required for capacity windows.")
 
 
 class SchedulerStatus(BaseModel):

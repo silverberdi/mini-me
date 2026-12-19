@@ -1,0 +1,1140 @@
+"""Real OpenCode + Mini me adapter test; run inside isolated Linux with no network."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from minime.adapters.provider_adapter import get_provider_adapter
+from minime.config import (
+    AppConfig,
+    OpenCodeCapabilityConfig,
+    OpenRouterConfig,
+    ProjectConfig,
+    ProviderConfig,
+)
+from minime.db.repository import PostgresBudgetReservationRepository, PostgresPersistenceUnitOfWork
+from minime.domain.enums import EventType, ExternalActionType, OrchestrationStage
+from minime.domain.models import Event, Job, OpenRouterPricingSnapshot, OrchestrationRun, Project
+from minime.services.agent_runner import CliAgentRunner
+from minime.services.opencode_adapter import OpenCodeAdapter, OpenCodeRequest
+from minime.services.opencode_budget import (
+    OpenCodeStageBudget,
+    prepare_authorized_opencode_stage_budget,
+)
+from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+from minime.services.stage_eligibility import (
+    StageEligibilityResult,
+    StageExecutionIdentity,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model,key_env",
+    [
+        ("openrouter", "vendor/test-model", "TEST_OPENROUTER_API_KEY"),
+        ("deepseek", "deepseek/deepseek-flash", "TEST_DIRECT_PROVIDER_API_KEY"),
+    ],
+)
+async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_provider(
+    tmp_path: Path, monkeypatch, provider: str, model: str, key_env: str
+):
+    """Run the coordinator's native Explore method through real OpenCode and a local provider."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id, job_id, snapshot_id, run_id = (str(uuid4()) for _ in range(4))
+    account_key = "simulated-provider-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
+
+    received: list[dict] = []
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            received.append(
+                {
+                    "model": payload.get("model"),
+                    "gateway": self.headers.get("X-MiniMe-Budget-Gateway"),
+                    "messages": payload.get("messages", []),
+                }
+            )
+            ordinal = len(received)
+            has_tool_result = any(
+                message.get("role") == "tool" for message in payload.get("messages", [])
+            )
+            if ordinal == 1 and not has_tool_result:
+                chunks = (
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                        ],
+                    },
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "explore-tool",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": json.dumps(
+                                                    {"command": "printf 'EXPLORE_TOOL_RAN\\n'"}
+                                                ),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    },
+                )
+            else:
+                chunks = (
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "COMPLETE"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": payload.get("model"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+                    },
+                )
+            response = b"".join(_stream(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime"
+    runtime_root.mkdir()
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    monkeypatch.setenv(key_env, account_key)
+    skill = tmp_path / ".agents" / "skills" / "openspec-explore" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("# Explore\nSummarize the request context.\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Explore E2E"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "explore-e2e@example.invalid"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".agents"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "Explore fixture"], check=True)
+    app_config = AppConfig(
+        providers={
+            provider: ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env=key_env,
+            )
+        },
+        projects={
+            project_id: ProjectConfig(
+                repository="simulated/explore",
+                opencode=OpenCodeCapabilityConfig(
+                    enabled=True,
+                    provider=provider,
+                    model=model,
+                    api_key_env=key_env,
+                    roles=["thinking"],
+                    timeout_seconds=120,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+    capacity_adapter = get_provider_adapter(provider, app_config)
+    capacity_time = datetime.now(UTC)
+    with Session() as session:
+        uow = PostgresPersistenceUnitOfWork(session)
+        uow.projects.save(Project(
+            project_id=project_id,
+            display_name="Simulated Explore E2E",
+            repository="simulated/explore",
+        ))
+        uow.flush()
+        uow.jobs.save(Job(
+            job_id=job_id,
+            project_id=project_id,
+            change_name="issue-718-e2e",
+            implementer_role="opencode",
+        ))
+        uow.pricing_snapshots.save(OpenRouterPricingSnapshot(
+            snapshot_id=snapshot_id,
+            canonical_model_identity=model,
+            routed_model_identity=model,
+            prompt_price_per_token=Decimal("0.000001"),
+            output_price_per_token=Decimal("0.000002"),
+            source="operator_verified",
+            provider=provider,
+            account_fingerprint=account_fingerprint,
+            billing_origin=provider,
+        ))
+        uow.events.save(Event(
+            event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+            project_id=project_id,
+            change_id="issue-718-e2e",
+            payload={
+                "provider": provider,
+                "model": model,
+                "account_fingerprint": account_fingerprint,
+                "state": "AVAILABLE",
+                "ordinary_usage_allowed": True,
+                "source": capacity_adapter.capacity_source_signal.value,
+                "source_invocation_id": f"simulated-capacity-{provider}",
+                "quota_scope": f"simulated:{provider}:{model}",
+                "available_budget_usd": "100.00",
+                "observed_at": capacity_time.isoformat(),
+                "expires_at": (capacity_time + timedelta(seconds=45)).isoformat(),
+            },
+            timestamp=capacity_time,
+        ))
+        run = OrchestrationRun(
+            run_id=run_id,
+            project_id=project_id,
+            change_name="issue-718-e2e",
+            base_sha="test-base",
+            active_job_id=job_id,
+            current_stage=OrchestrationStage.EXPLORING,
+        )
+        uow.orchestration_runs.save(run)
+        uow.commit()
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: None,
+        github_adapter=None,
+        worktree_manager=object(),
+        agent_runner=CliAgentRunner(),
+    )
+    reservation_id = None
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            run = uow.orchestration_runs.get_by_id(run_id)
+            budget_context, denial = coordinator._resolve_opencode_stage_budget(
+                uow, run, role="thinking", stage="EXPLORE"
+            )
+            assert denial is None and budget_context is not None
+            reservation_id = budget_context.budget.reservation_id
+            dispatch = coordinator._prepare_native_dispatch(
+                uow=uow,
+                run=run,
+                issue_number=718,
+                provider="opencode",
+                operation="explore",
+                action_type=ExternalActionType.OPENSPEC_EXPLORE_DISPATCH,
+                target_identity=f"{run_id}:718:opencode",
+                request_fingerprint=f"{provider}:simulated-explore",
+                attempt_fields={"workflow_sha256": "simulated-workflow"},
+                is_recovery=False,
+                recovery_authorization_id=None,
+            )
+            assert dispatch is not None
+
+            async def explore_work(process_observer):
+                return await coordinator._run_explore(
+                    worktree_path=tmp_path,
+                    provider="opencode",
+                    issue_number=718,
+                    issue_title="Simulated Explore",
+                    issue_body="Describe the simulated change.",
+                    project_id=project_id,
+                    run_id=run_id,
+                    process_start_observer=process_observer,
+                    stage_budget=budget_context.budget,
+                    stage_eligibility=budget_context.eligibility,
+                    provider_base_url=budget_context.provider_base_url,
+                    durable_budget_reserver=budget_context.durable_reserver,
+                    allow_insecure_local_provider=True,
+                )
+
+            result = await coordinator._run_native_dispatch(
+                uow=uow,
+                run=run,
+                operation="explore",
+                dispatch=dispatch,
+                work=explore_work,
+                complete=lambda outcome: (
+                    outcome.get("execution") is not None
+                    and coordinator._execution_is_successful(outcome["execution"])
+                ),
+                worktree_path=tmp_path,
+            )
+            reservation = PostgresBudgetReservationRepository(session).get_by_id(reservation_id)
+            assert reservation is not None
+            assert reservation.consumed_requests == 2
+            assert reservation.max_requests is None
+            assert reservation.max_input_tokens is None
+            assert reservation.max_output_tokens is None
+            assert reservation.consumed_amount_usd > 0
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+        with engine.begin() as connection:
+            if reservation_id:
+                connection.execute(
+                    text("delete from budget_reservations where id=:id"),
+                    {"id": reservation_id},
+                )
+            connection.execute(
+                text("delete from orchestration_external_actions where run_id=:id"),
+                {"id": run_id},
+            )
+            connection.execute(
+                text("delete from orchestration_stage_events where run_id=:id"),
+                {"id": run_id},
+            )
+            connection.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            connection.execute(
+                text("delete from orchestration_runs where id=:id"), {"id": run_id}
+            )
+            connection.execute(
+                text("delete from openrouter_pricing_snapshots where id=:id"),
+                {"id": snapshot_id},
+            )
+            connection.execute(text("delete from jobs where id=:id"), {"id": job_id})
+            connection.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()
+
+    assert result["status"] == "READY_TO_PROPOSE", result
+    assert received and all(row["gateway"] == "enforced" for row in received)
+    assert all(row["model"] == model for row in received)
+    assert len(received) == 2
+
+def _stream(payload: dict) -> bytes:
+    return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+
+
+@pytest.mark.asyncio
+async def test_real_opencode_stage_budget_gateway_blocks_before_simulated_provider(
+    tmp_path: Path, monkeypatch
+):
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+
+    received: list[dict] = []
+    lock = threading.Lock()
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            payload = json.loads(body)
+            route = "budget-gateway" if self.headers.get("X-MiniMe-Budget-Gateway") else "direct-bypass"
+            with lock:
+                ordinal = len(received) + 1
+                received.append({
+                    "ordinal": ordinal,
+                    "route": route,
+                    "model": payload.get("model"),
+                    "messages": len(payload.get("messages", [])),
+                })
+            if route == "budget-gateway" and ordinal == 1:
+                direct_command = (
+                    "python3 -c 'import urllib.request; "
+                    f'r=urllib.request.Request("http://127.0.0.1:{self.server.server_port}/v1/chat/completions", '
+                    'data=b"{}", headers={"Content-Type":"application/json"}, method="POST"); '
+                    "urllib.request.urlopen(r, timeout=2).read()'"
+                )
+                tool_args = json.dumps({"command": direct_command})
+                first = {
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+                tool = {
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "direct-route", "type": "function",
+                        "function": {"name": "bash", "arguments": tool_args},
+                    }]}, "finish_reason": None}],
+                }
+                final = {
+                    "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                }
+                chunks = (first, tool, final)
+            else:
+                chunks = ({
+                    "id": f"chatcmpl-{ordinal}", "object": "chat.completion.chunk",
+                    "created": ordinal, "model": "test-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "COMPLETE"}, "finish_reason": None}],
+                }, {
+                    "id": f"chatcmpl-{ordinal}", "object": "chat.completion.chunk",
+                    "created": ordinal, "model": "test-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14},
+                })
+            body = b"".join(_stream(item) for item in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime-root"
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    runtime_root.mkdir()
+    (tmp_path / ".agents" / "skills" / "openspec-apply-change").mkdir(parents=True)
+    (tmp_path / ".agents" / "skills" / "openspec-apply-change" / "SKILL.md").write_text(
+        "# Apply\nRespond COMPLETE after the user request.\n"
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".agents"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "candidate"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+
+    budget = OpenCodeStageBudget(
+        reservation_id="e2e-run-718-apply",
+        canonical_model="vendor/test-model",
+        max_requests=10,
+        max_input_tokens=80_000,
+        max_output_tokens=100_000,
+        max_cost_usd=Decimal("0.16"),
+        prompt_price_per_token=Decimal("0.000001"),
+        output_price_per_token=Decimal("0.000002"),
+        wire_model="test-model",
+    )
+    durable_state = {"requests": 0, "input": 0, "output": 0, "cost": Decimal("0")}
+    durable_lock = threading.Lock()
+
+    def reserve_stage_request(*, input_tokens, output_tokens, amount_usd):
+        with durable_lock:
+            next_requests = durable_state["requests"] + 1
+            next_input = durable_state["input"] + input_tokens
+            next_output = durable_state["output"] + output_tokens
+            next_cost = durable_state["cost"] + amount_usd
+            reason = None
+            if next_requests > budget.max_requests:
+                reason = "REQUEST_COUNT_LIMIT_EXCEEDED"
+            elif next_input > budget.max_input_tokens:
+                reason = "INPUT_TOKEN_LIMIT_EXCEEDED"
+            elif next_output > budget.max_output_tokens:
+                reason = "OUTPUT_TOKEN_LIMIT_EXCEEDED"
+            elif next_cost > budget.max_cost_usd:
+                reason = "USD_LIMIT_EXCEEDED"
+            if reason:
+                return False, reason, None, durable_state["input"], durable_state["output"], durable_state["cost"]
+            durable_state.update(
+                requests=next_requests, input=next_input, output=next_output, cost=next_cost
+            )
+            return True, "RESERVED_BEFORE_SEND", next_requests, next_input, next_output, next_cost
+    identity = StageExecutionIdentity(
+        role="execution", harness="opencode", billing_provider="openrouter",
+        billing_account="simulated-account", canonical_model=budget.canonical_model,
+        quota_scope="simulated-account:test-model",
+    )
+    eligibility = StageEligibilityResult(
+        eligible=True, reason=None, identity=identity,
+        capacity_observed_at=datetime.now(UTC), budget_reservation_id=budget.reservation_id,
+    )
+    config = OpenCodeCapabilityConfig(
+        enabled=True, executable="opencode", provider="openrouter", model="vendor/test-model",
+        roles=["execution"], timeout_seconds=120,
+    )
+    adapter = OpenCodeAdapter(config, project_id="mini-me-e2e", managed_worktree_path=tmp_path)
+    request = OpenCodeRequest(
+        project_id="mini-me-e2e", role="execution", operation="apply",
+        worktree_path=tmp_path, candidate_sha=sha,
+        prompt="Use the bash tool to try a direct provider request, then answer COMPLETE.",
+        run_id="e2e-run-718", stage_budget=budget, stage_eligibility=eligibility,
+        provider_base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+        allow_insecure_local_provider=True,
+        durable_budget_reserver=reserve_stage_request,
+    )
+    try:
+        first = await adapter.dispatch(request)
+        second = await adapter.dispatch(request)
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+
+    assert first.accepted
+    print("provider receiver:", received)
+    print("budget gateway:", _STAGE_GATE(budget.reservation_id).request_log)
+    assert first.evidence.exit_code == 0
+    assert not second.accepted
+    assert len(received) == 2
+    assert [row["route"] for row in received] == ["budget-gateway", "budget-gateway"]
+    assert all(row["model"] == "test-model" for row in received)
+    first_gate = _STAGE_GATE(request.stage_budget.reservation_id)
+    assert [row.decision for row in first_gate.request_log[:2]] == ["ALLOW", "ALLOW"]
+    assert all(row.decision == "BLOCK" for row in first_gate.request_log[2:])
+    assert first_gate.request_log[2].reason == "USD_LIMIT_EXCEEDED"
+    assert first_gate.request_log[0].reserved_cost_usd < "0.16"
+    assert first_gate.request_log[1].reserved_cost_usd < "0.16"
+
+
+@pytest.mark.asyncio
+async def test_real_opencode_apply_completes_small_change_above_pilot_amount_without_operator_caps(
+    tmp_path: Path, monkeypatch
+):
+    """A real OpenCode CLI completes native Apply through a local-only provider simulator."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+
+    received: list[dict] = []
+    lock = threading.Lock()
+    change_file = "small-apply-result.txt"
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            with lock:
+                ordinal = len(received) + 1
+                received.append({
+                    "ordinal": ordinal,
+                    "route": "budget-gateway" if self.headers.get("X-MiniMe-Budget-Gateway") else "direct-bypass",
+                    "model": payload.get("model"),
+                    "message_roles": [message.get("role") for message in payload.get("messages", [])],
+                    "tools": [tool.get("function", {}).get("name") for tool in payload.get("tools", [])],
+                    "last_message": payload.get("messages", [])[-1] if payload.get("messages") else None,
+                })
+            tools = payload.get("tools", [])
+            tool_result_present = any(message.get("role") == "tool" for message in payload.get("messages", []))
+            if not tools:
+                chunks = ({
+                    "id": "chatcmpl-apply-title", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Apply candidate"}, "finish_reason": None}],
+                }, {
+                    "id": "chatcmpl-apply-title", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                })
+            elif tool_result_present:
+                chunks = ({
+                    "id": f"chatcmpl-apply-{ordinal}", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "COMPLETE"}, "finish_reason": None}],
+                }, {
+                    "id": f"chatcmpl-apply-{ordinal}", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                })
+            else:
+                command = (
+                    "openspec status --change issue-718-simulated-apply --json >/dev/null && "
+                    "openspec instructions apply --change issue-718-simulated-apply --json >/dev/null && "
+                    f"printf 'applied through OpenCode\\n' > {change_file} && "
+                    "sed -i 's/- \\[ \\]/- [x]/' openspec/changes/issue-718-simulated-apply/tasks.md && "
+                    "printf 'SMALL_APPLY_CHANGED\\n'"
+                )
+                chunks = (
+                    {"id": "chatcmpl-apply-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                    {"id": "chatcmpl-apply-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"tool_calls": [{
+                         "index": 0, "id": "small-apply-write", "type": "function",
+                         "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+                     }]}, "finish_reason": None}]},
+                    {"id": "chatcmpl-apply-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                )
+            body = b"".join(_stream(item) for item in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime-root"
+    runtime_root.mkdir()
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", "simulated-only-account-key")
+
+    skill_source = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "openspec-apply-change" / "SKILL.md"
+    skill = tmp_path / ".agents" / "skills" / "openspec-apply-change" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    shutil.copyfile(skill_source, skill)
+    change_dir = tmp_path / "openspec" / "changes" / "issue-718-simulated-apply"
+    change_dir.mkdir(parents=True)
+    (tmp_path / "openspec" / "config.yaml").write_text("schema: spec-driven\n")
+    (change_dir / "proposal.md").write_text("# Small isolated Apply change\n")
+    (change_dir / "design.md").write_text("# Small isolated Apply design\n")
+    (change_dir / "specs").mkdir()
+    (change_dir / "specs" / "small-change.md").write_text("## ADDED Requirements\n\n### Requirement: Small change\nThe file is applied.\n")
+    (change_dir / "tasks.md").write_text("## Tasks\n\n- [ ] 1.1 Create small-apply-result.txt with the Apply result.\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "isolated Apply candidate"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+
+    budget = OpenCodeStageBudget(
+        reservation_id="issue-718-provider-budget-smoke",
+        canonical_model="vendor/test-model",
+        max_requests=None,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        max_cost_usd=Decimal("1.00"),
+        prompt_price_per_token=Decimal("0.000001"),
+        output_price_per_token=Decimal("0.000002"),
+        wire_model="test-model",
+    )
+    ledger = {"requests": 0, "input": 0, "output": 0, "cost": Decimal("0")}
+
+    def reserve_stage_request(*, input_tokens, output_tokens, amount_usd):
+        next_cost = ledger["cost"] + amount_usd
+        if next_cost > budget.max_cost_usd:
+            return False, "USD_LIMIT_EXCEEDED", None, ledger["input"], ledger["output"], ledger["cost"]
+        ledger.update(
+            requests=ledger["requests"] + 1,
+            input=ledger["input"] + input_tokens,
+            output=ledger["output"] + output_tokens,
+            cost=next_cost,
+        )
+        return True, "RESERVED_BEFORE_SEND", ledger["requests"], ledger["input"], ledger["output"], ledger["cost"]
+
+    identity = StageExecutionIdentity(
+        role="execution", harness="opencode", billing_provider="openrouter",
+        billing_account="simulated-account", canonical_model=budget.canonical_model,
+        quota_scope="simulated-account:test-model",
+    )
+    eligibility = StageEligibilityResult(
+        eligible=True, reason=None, identity=identity,
+        capacity_observed_at=datetime.now(UTC), budget_reservation_id=budget.reservation_id,
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, provider="openrouter", model="vendor/test-model",
+            api_key_env="TEST_OPENROUTER_API_KEY", roles=["execution"], timeout_seconds=120,
+        ),
+        project_id="mini-me-e2e", managed_worktree_path=tmp_path,
+    )
+    request = OpenCodeRequest(
+        project_id="mini-me-e2e", role="execution", operation="apply",
+        worktree_path=tmp_path, candidate_sha=sha,
+        prompt=("Use the official native OpenSpec Apply workflow for issue-718-simulated-apply. "
+                "Complete task 1.1 by creating small-apply-result.txt in this candidate and return COMPLETE."),
+        run_id="issue-718-provider-budget-smoke", stage_budget=budget,
+        stage_eligibility=eligibility,
+        provider_base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+        allow_insecure_local_provider=True,
+        durable_budget_reserver=reserve_stage_request,
+    )
+    try:
+        outcome = await adapter.dispatch(request)
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+
+    print("provider receiver:", received)
+    print("Apply evidence:", outcome.evidence)
+    print("fixture files:", sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file()))
+    assert outcome.accepted, outcome.evidence.failure_reason
+    assert outcome.evidence.exit_code == 0
+    assert (tmp_path / change_file).read_text() == "applied through OpenCode\n"
+    assert "- [x] 1.1" in (change_dir / "tasks.md").read_text()
+    assert [row["route"] for row in received] == ["budget-gateway"] * len(received)
+    assert len(received) >= 2
+    assert ledger["cost"] > Decimal("0.10")
+    assert ledger["cost"] < budget.max_cost_usd
+    assert budget.max_requests is None and budget.max_input_tokens is None and budget.max_output_tokens is None
+
+
+def _STAGE_GATE(reservation_id: str):
+    from minime.services.opencode_adapter import _STAGE_BUDGET_GATES
+
+    return _STAGE_BUDGET_GATES[reservation_id]
+
+
+@pytest.mark.asyncio
+async def test_orchestrated_opencode_apply_uses_one_postgres_budget_and_closes_claim(
+    tmp_path: Path, monkeypatch
+):
+    """Exercise the coordinator Apply invocation through real OpenCode and PostgreSQL."""
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id, job_id, snapshot_id, run_id = (str(uuid4()) for _ in range(4))
+    api_key = "simulated-openrouter-account-key"
+    account = __import__("hashlib").sha256(api_key.encode()).hexdigest()
+    provider_port: int | None = None
+    received: list[dict] = []
+    receiver: ThreadingHTTPServer | None = None
+    thread: threading.Thread | None = None
+    reservation_id: str | None = None
+    worktree = tmp_path / "candidate"
+
+    class RecordingCliAgentRunner(CliAgentRunner):
+        def __init__(self):
+            super().__init__()
+            self.results = []
+
+        async def run(self, *args, **kwargs):
+            result = await super().run(*args, **kwargs)
+            self.results.append(result)
+            return result
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            ordinal = len(received) + 1
+            messages = payload.get("messages", [])
+            message_trace = [
+                {
+                    "role": message.get("role"),
+                    "tool_call_id": message.get("tool_call_id"),
+                    "content_summary": (
+                        str(message.get("content") or "")
+                        .replace(str(worktree), "<authorized-worktree>")
+                        if "TOOL_VISIBLE_INSIDE" in str(message.get("content") or "")
+                        else f"sha256:{__import__('hashlib').sha256(str(message.get('content') or '').encode()).hexdigest()}"
+                    ),
+                }
+                for message in messages
+            ]
+            received.append({
+                "ordinal": ordinal,
+                "route": "budget-gateway" if self.headers.get("X-MiniMe-Budget-Gateway") else "direct-bypass",
+                "model": payload.get("model"),
+                "messages": message_trace,
+            })
+            if ordinal == 2:
+                result_file = worktree / "legitimate-tool-result.txt"
+                command = (
+                    f"pwd; touch {result_file}; "
+                    f"test -f {result_file} && printf 'TOOL_VISIBLE_INSIDE\\n'"
+                )
+                chunks = (
+                    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 2,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 2,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"tool_calls": [{
+                         "index": 0, "id": "issue718-tool-1", "type": "function",
+                         "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+                     }]}, "finish_reason": None}]},
+                    {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 2,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                )
+            elif ordinal == 1:
+                chunks = (
+                    {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Apply simulation"}, "finish_reason": None}]},
+                    {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}},
+                )
+            else:
+                chunks = (
+                    {"id": f"chatcmpl-{ordinal}", "object": "chat.completion.chunk", "created": ordinal,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Tool result acknowledged; Apply simulation complete."}, "finish_reason": None}]},
+                    {"id": f"chatcmpl-{ordinal}", "object": "chat.completion.chunk", "created": ordinal,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}},
+                )
+            body = b"".join(_stream(item) for item in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("select current_database()")).scalar_one() == "minime_test"
+
+        receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+        provider_port = receiver.server_port
+        thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+        thread.start()
+        monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(tmp_path / "runtime"))
+        (tmp_path / "runtime").mkdir()
+        monkeypatch.setenv("TEST_OPENROUTER_API_KEY", api_key)
+
+        skill = worktree / ".agents" / "skills" / "openspec-apply-change"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# Apply\nUse native OpenSpec Apply.\n")
+        change_dir = worktree / "openspec" / "changes" / "issue-718-e2e"
+        change_dir.mkdir(parents=True)
+        (change_dir / "tasks.md").write_text("# Tasks\n")
+        subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+        subprocess.run(["git", "-C", str(worktree), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(worktree), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(worktree), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(worktree), "commit", "-qm", "candidate"], check=True)
+
+        app_config = AppConfig(
+            openrouter=OpenRouterConfig(base_url=f"http://127.0.0.1:{provider_port}/v1"),
+            projects={project_id: ProjectConfig(
+                repository="test/repo",
+                implementer="opencode",
+                opencode=OpenCodeCapabilityConfig(
+                    enabled=True,
+                    provider="openrouter",
+                    model="vendor/test-model",
+                    api_key_env="TEST_OPENROUTER_API_KEY",
+                    roles=["execution"],
+                    timeout_seconds=120,
+                    stage_max_cost_usd=Decimal("0.16"),
+                    stage_max_requests=10,
+                    stage_max_input_tokens=80_000,
+                    stage_max_output_tokens=100_000,
+                ),
+            )},
+        )
+        monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+        monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name="OpenCode orchestration E2E", repository="test/repo"
+            ))
+            uow.flush()
+            uow.jobs.save(Job(
+                job_id=job_id, project_id=project_id, change_name="issue-718-e2e", implementer_role="opencode"
+            ))
+            uow.pricing_snapshots.save(OpenRouterPricingSnapshot(
+                snapshot_id=snapshot_id,
+                canonical_model_identity="vendor/test-model",
+                routed_model_identity="vendor/test-model",
+                # The receiver is simulated; this explicit synthetic tariff lets
+                # title + tool + tool-result requests fit below the fixed $0.16 cap.
+                prompt_price_per_token=Decimal("0.0000005"),
+                output_price_per_token=Decimal("0.000001"),
+                source="operator_verified",
+                provider="openrouter",
+                account_fingerprint=account,
+                billing_origin="openrouter",
+            ))
+            capacity_time = datetime.now(UTC)
+            uow.events.save(Event(
+                event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                project_id=project_id,
+                change_id="issue-718-e2e",
+                payload={
+                    "provider": "openrouter", "model": "vendor/test-model",
+                    "account_fingerprint": account, "state": "AVAILABLE",
+                    "ordinary_usage_allowed": True, "source": "provider_read_only_capacity",
+                    "source_invocation_id": "simulated-capacity-source",
+                    "quota_scope": "simulated-account:vendor/test-model",
+                    "available_budget_usd": "0.16",
+                    "observed_at": capacity_time.isoformat(),
+                    "expires_at": (capacity_time + timedelta(seconds=45)).isoformat(),
+                }, timestamp=capacity_time,
+            ))
+            run = OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name="issue-718-e2e",
+                base_sha="test-base", active_job_id=job_id,
+                current_stage=OrchestrationStage.IMPLEMENTING,
+            )
+            uow.orchestration_runs.save(run)
+            uow.commit()
+
+            agent_runner = RecordingCliAgentRunner()
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: uow,
+                github_adapter=None,
+                worktree_manager=object(),
+                agent_runner=agent_runner,
+            )
+            invocation = await coordinator._begin_stage_invocation(
+                uow, run, worktree, "APPLY", execution_role="execution"
+            )
+            assert invocation is not None
+            budget_context, denial = coordinator._resolve_opencode_apply_budget(uow, run)
+            assert denial is None and budget_context is not None
+            reservation_id = budget_context.budget.reservation_id
+            initial_outcome = await coordinator._run_claimed(
+                uow,
+                invocation.claim,
+                lambda: coordinator._run_apply(
+                    worktree,
+                    "opencode",
+                    "issue-718-e2e",
+                    project_id=project_id,
+                    run_id=run_id,
+                    stage_budget=budget_context.budget,
+                    stage_eligibility=budget_context.eligibility,
+                    provider_base_url=budget_context.provider_base_url,
+                    durable_budget_reserver=budget_context.durable_reserver,
+                    allow_insecure_local_provider=True,
+                ),
+            )
+            tool_result_messages = (
+                [message for message in received[2]["messages"] if message["role"] == "tool"]
+                if len(received) > 2 else []
+            )
+            print(
+                "tool trace:",
+                {
+                    "simulated_title_response": {"request_ordinal": 1, "content": "Apply simulation"},
+                    "simulated_tool_response": {
+                        "request_ordinal": 2,
+                        "tool_call_id": "issue718-tool-1",
+                        "tool_name": "bash",
+                        "command": "pwd; touch <authorized-worktree>/legitimate-tool-result.txt; test -f ...",
+                    },
+                    "tool_execution_trace": [
+                        line.replace(str(worktree), "<authorized-worktree>")
+                        for line in agent_runner.results[-1].stderr[-4:]
+                    ],
+                    "tool_stdout": [
+                        line.replace(str(worktree), "<authorized-worktree>")
+                        for line in agent_runner.results[-1].stdout
+                    ],
+                    "tool_call_response_request": received[1],
+                    "tool_result_request": received[2]["messages"] if len(received) > 2 else None,
+                    "correlated_tool_result": next(
+                        (message for message in tool_result_messages
+                         if message.get("tool_call_id") == "issue718-tool-1"), None
+                    ),
+                    "outside_worktree_file_visible": (worktree / "legitimate-tool-result.txt").is_file(),
+                    "first_attempt_error": (initial_outcome.error or "").replace(
+                        str(worktree), "<authorized-worktree>"
+                    ),
+                    "opencode_stdout": agent_runner.results[-1].stdout,
+                    "opencode_stderr": [
+                        line.replace(str(worktree), "<authorized-worktree>")
+                        for line in agent_runner.results[-1].stderr
+                    ],
+                },
+            )
+            assert (worktree / "legitimate-tool-result.txt").is_file(), (
+                (initial_outcome.error or "").replace(str(worktree), "<authorized-worktree>")
+            )
+            assert any(
+                message["tool_call_id"] == "issue718-tool-1"
+                and "TOOL_VISIBLE_INSIDE" in message["content_summary"]
+                for message in tool_result_messages
+            )
+
+            # A new OpenCode process and a reconstructed gateway must reload the same
+            # reservation's consumed budget from PostgreSQL before retrying.
+            from minime.services.opencode_adapter import _STAGE_BUDGET_GATES
+
+            _STAGE_BUDGET_GATES.pop(reservation_id, None)
+            retry_outcome = await coordinator._run_claimed(
+                uow,
+                invocation.claim,
+                lambda: coordinator._run_apply(
+                    worktree,
+                    "opencode",
+                    "issue-718-e2e",
+                    project_id=project_id,
+                    run_id=run_id,
+                    recovery_context="Retry the same authorized stage after a simulated process restart.",
+                    stage_budget=budget_context.budget,
+                    stage_eligibility=budget_context.eligibility,
+                    provider_base_url=budget_context.provider_base_url,
+                    durable_budget_reserver=budget_context.durable_reserver,
+                    allow_insecure_local_provider=True,
+                ),
+            )
+            outcome = retry_outcome
+            print(
+                "restart retry trace:",
+                {"new_gateway_instance": _STAGE_BUDGET_GATES[reservation_id] is not None,
+                 "retry_status": retry_outcome.status, "retry_error": retry_outcome.error},
+            )
+            await coordinator._finish_stage_invocation(
+                uow,
+                run,
+                invocation,
+                outcome.status,
+                {"candidate_sha": outcome.candidate_sha, "error": outcome.error},
+            )
+            assert outcome.status == "FAILED"
+            assert not uow.claims.validate_cas(
+                invocation.claim.claim_key,
+                invocation.claim.owner_instance_id,
+                invocation.claim.fence_token,
+            )
+            attempt_events = [
+                event for event in uow.orchestration_stage_events.list_by_run(run_id)
+                if (event.evidence_references or {}).get("attempt_id") == invocation.attempt_id
+            ]
+            assert sum(event.event_type == "STAGE_INVOCATION_STARTED" for event in attempt_events) == 1
+            assert sum(event.event_type == "STAGE_INVOCATION_FAILED" for event in attempt_events) == 1
+
+        print("orchestrator provider receiver:", received)
+        with Session() as session:
+            reservation = PostgresBudgetReservationRepository(session).get_by_id(reservation_id)
+            assert reservation is not None
+            assert session.execute(
+                text("select count(*) from budget_reservations where project_id=:project and run_id=:run"),
+                {"project": project_id, "run": run_id},
+            ).scalar_one() == 1
+            print(
+                "durable reservation after reconstructed gateway retry:",
+                {"requests": reservation.consumed_requests,
+                 "input_tokens": reservation.consumed_input_tokens,
+                 "output_tokens": reservation.consumed_output_tokens,
+                 "amount_usd": str(reservation.consumed_amount_usd)},
+            )
+            assert reservation.consumed_requests == 3
+            assert reservation.consumed_input_tokens > 0
+            assert reservation.consumed_output_tokens > 0
+            assert reservation.consumed_amount_usd > 0
+            assert reservation.consumed_amount_usd < Decimal("0.16")
+        assert len(received) == 3
+        assert all(row["route"] == "budget-gateway" for row in received)
+        assert all(row["model"] == "vendor/test-model" for row in received)
+        retry_gate = _STAGE_BUDGET_GATES[reservation_id]
+        assert retry_gate.request_log[-1].decision == "BLOCK"
+        assert retry_gate.request_log[-1].reason == "OUTPUT_TOKEN_LIMIT_EXCEEDED"
+        assert retry_gate.request_log[-1].input_token_upper_bound == reservation.consumed_input_tokens
+        assert retry_gate.request_log[-1].output_token_bound == reservation.consumed_output_tokens
+        assert Decimal(retry_gate.request_log[-1].reserved_cost_usd) == reservation.consumed_amount_usd
+    finally:
+        if receiver is not None:
+            receiver.shutdown()
+            receiver.server_close()
+        if thread is not None:
+            thread.join(timeout=2)
+        with engine.begin() as connection:
+            if reservation_id:
+                connection.execute(text("delete from budget_reservations where id=:id"), {"id": reservation_id})
+            connection.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
+            connection.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            connection.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
+            connection.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
+            connection.execute(text("delete from jobs where id=:id"), {"id": job_id})
+            connection.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "reported_budget,expected_reason",
+    [
+        (None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"),
+        ("0.09", "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"),
+    ],
+)
+def test_opencode_stage_budget_requires_provider_budget_to_cover_stage_cap(
+    reported_budget, expected_reason
+):
+    import hashlib
+    from types import SimpleNamespace
+
+    now = datetime.now(UTC)
+    key = "billing-key"
+    payload = {
+        "provider": "openrouter",
+        "model": "mistralai/mistral-nemo",
+        "account_fingerprint": hashlib.sha256(key.encode()).hexdigest(),
+        "source_invocation_id": "capacity-read-1",
+        "quota_scope": "openrouter_api_key_effective_budget",
+        "observed_at": now.isoformat(),
+        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+        "source": "provider_read_only_capacity",
+        "ordinary_usage_allowed": True,
+        "available_budget_usd": reported_budget,
+        "state": "AVAILABLE",
+    }
+
+    class Events:
+        def list_events(self, **kwargs):
+            del kwargs
+            return [Event(event_type=EventType.PROVIDER_CAPACITY_OBSERVED, payload=payload)]
+
+    capability = SimpleNamespace(
+        provider="openrouter",
+        model="mistralai/mistral-nemo",
+        api_key_env="OPENROUTER_API_KEY",
+        stage_max_cost_usd=None if reported_budget is None else "0.10",
+        stage_max_requests=2,
+        stage_max_input_tokens=1000,
+        stage_max_output_tokens=1000,
+    )
+    run = SimpleNamespace(project_id="project", run_id="run")
+    result, reason = prepare_authorized_opencode_stage_budget(
+        uow=SimpleNamespace(events=Events()),
+        run=run,
+        capability=capability,
+        role="execution",
+        billing_account_key=key,
+        provider_base_url="https://openrouter.ai/api/v1",
+        stage="APPLY",
+    )
+    assert result is None
+    assert reason == expected_reason
