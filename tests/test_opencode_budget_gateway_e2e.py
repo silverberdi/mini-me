@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -18,7 +19,13 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from minime.config import AppConfig, OpenCodeCapabilityConfig, OpenRouterConfig, ProjectConfig
+from minime.config import (
+    AppConfig,
+    OpenCodeCapabilityConfig,
+    OpenRouterConfig,
+    ProjectConfig,
+    ProviderConfig,
+)
 from minime.db.repository import PostgresBudgetReservationRepository, PostgresPersistenceUnitOfWork
 from minime.domain.enums import EventType, OrchestrationStage
 from minime.domain.models import Event, Job, OpenRouterPricingSnapshot, OrchestrationRun, Project
@@ -34,6 +41,296 @@ from minime.services.stage_eligibility import (
     StageExecutionIdentity,
 )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model,key_env",
+    [
+        ("openrouter", "vendor/test-model", "TEST_OPENROUTER_API_KEY"),
+        ("deepseek", "deepseek/deepseek-flash", "TEST_DIRECT_PROVIDER_API_KEY"),
+    ],
+)
+async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_provider(
+    tmp_path: Path, monkeypatch, provider: str, model: str, key_env: str
+):
+    """Run the coordinator's native Explore method through real OpenCode and a local provider."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+
+    received: list[dict] = []
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            received.append(
+                {
+                    "model": payload.get("model"),
+                    "gateway": self.headers.get("X-MiniMe-Budget-Gateway"),
+                    "messages": payload.get("messages", []),
+                }
+            )
+            ordinal = len(received)
+            has_tool_result = any(
+                message.get("role") == "tool" for message in payload.get("messages", [])
+            )
+            if ordinal == 1 and not has_tool_result:
+                chunks = (
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                        ],
+                    },
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "explore-tool",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": json.dumps(
+                                                    {"command": "printf 'EXPLORE_TOOL_RAN\\n'"}
+                                                ),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    },
+                )
+            else:
+                chunks = (
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "COMPLETE"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "explore-simulated",
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": payload.get("model"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+                    },
+                )
+            response = b"".join(_stream(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime"
+    runtime_root.mkdir()
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    monkeypatch.setenv(key_env, "simulated-provider-key")
+    skill = tmp_path / ".agents" / "skills" / "openspec-explore" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("# Explore\nSummarize the request context.\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Explore E2E"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "explore-e2e@example.invalid"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".agents"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "Explore fixture"], check=True)
+    app_config = AppConfig(
+        providers={
+            provider: ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env=key_env,
+            )
+        },
+        projects={
+            "explore-e2e": ProjectConfig(
+                repository="simulated/explore",
+                opencode=OpenCodeCapabilityConfig(
+                    enabled=True,
+                    provider=provider,
+                    model=model,
+                    api_key_env=key_env,
+                    roles=["thinking"],
+                    timeout_seconds=120,
+                ),
+            )
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+
+    budget = OpenCodeStageBudget(
+        reservation_id=f"explore-{provider}",
+        canonical_model=model,
+        max_requests=5,
+        max_input_tokens=1_000_000,
+        max_output_tokens=1_000_000,
+        max_cost_usd=Decimal("100.00"),
+        prompt_price_per_token=Decimal("0.000001"),
+        output_price_per_token=Decimal("0.000002"),
+        wire_model=model,
+    )
+    budget_db = runtime_root / f"{provider}-explore-budget.sqlite3"
+    with sqlite3.connect(budget_db) as connection:
+        connection.execute(
+            "create table stage_budget (id text primary key, requests integer, input_tokens integer, "
+            "output_tokens integer, amount_usd text)"
+        )
+        connection.execute(
+            "insert into stage_budget values (?, 0, 0, 0, '0')", (budget.reservation_id,)
+        )
+
+    def durable_reserver(*, input_tokens, output_tokens, amount_usd):
+        with sqlite3.connect(budget_db, timeout=5) as connection:
+            connection.execute("begin immediate")
+            requests, total_input, total_output, total_cost_text = connection.execute(
+                "select requests, input_tokens, output_tokens, amount_usd "
+                "from stage_budget where id=?",
+                (budget.reservation_id,),
+            ).fetchone()
+            total_cost = Decimal(total_cost_text)
+            if requests + 1 > budget.max_requests:
+                reason = "REQUEST_COUNT_LIMIT_EXCEEDED"
+            elif total_input + input_tokens > budget.max_input_tokens:
+                reason = "INPUT_TOKEN_LIMIT_EXCEEDED"
+            elif total_output + output_tokens > budget.max_output_tokens:
+                reason = "OUTPUT_TOKEN_LIMIT_EXCEEDED"
+            elif total_cost + amount_usd > budget.max_cost_usd:
+                reason = "USD_LIMIT_EXCEEDED"
+            else:
+                reason = None
+            if reason:
+                connection.rollback()
+                return False, reason, None, total_input, total_output, total_cost
+            requests += 1
+            total_input += input_tokens
+            total_output += output_tokens
+            total_cost += amount_usd
+            connection.execute(
+                "update stage_budget set requests=?, input_tokens=?, output_tokens=?, amount_usd=? where id=?",
+                (requests, total_input, total_output, str(total_cost), budget.reservation_id),
+            )
+            connection.commit()
+            return True, "RESERVED_BEFORE_SEND", requests, total_input, total_output, total_cost
+
+    identity = StageExecutionIdentity(
+        role="thinking",
+        harness="opencode",
+        billing_provider=provider,
+        billing_account="simulated-account",
+        canonical_model=model,
+        quota_scope=f"simulated:{provider}:{model}",
+    )
+    eligibility = StageEligibilityResult(
+        eligible=True,
+        reason=None,
+        identity=identity,
+        capacity_observed_at=datetime.now(UTC),
+        budget_reservation_id=budget.reservation_id,
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: None,
+        github_adapter=None,
+        worktree_manager=object(),
+        agent_runner=CliAgentRunner(),
+    )
+
+    async def begin_stage(*_args, **_kwargs):
+        return type("Invocation", (), {"claim": object(), "attempt_id": "explore-attempt"})()
+
+    async def run_claimed(_uow, _claim, work):
+        return await work()
+
+    async def finish_stage(*_args, **_kwargs):
+        return None
+
+    coordinator._begin_stage_invocation = begin_stage
+    coordinator._run_claimed = run_claimed
+    coordinator._finish_stage_invocation = finish_stage
+    coordinator._finish_native_dispatch = lambda *_args, **_kwargs: None
+    coordinator._observe_stage_process = lambda *_args, **_kwargs: None
+    coordinator._persist_agent_output_logs = lambda *_args, **_kwargs: None
+
+    async def explore_work(_observer):
+        return await coordinator._run_explore(
+            worktree_path=tmp_path,
+            provider="opencode",
+            issue_number=718,
+            issue_title="Simulated Explore",
+            issue_body="Describe the simulated change.",
+            project_id="explore-e2e",
+            run_id=f"run-{provider}",
+            stage_budget=budget,
+            stage_eligibility=eligibility,
+            provider_base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+            durable_budget_reserver=durable_reserver,
+            allow_insecure_local_provider=True,
+        )
+
+    try:
+        result = await coordinator._run_native_dispatch(
+            uow=None,
+            run=type("Run", (), {"run_id": f"run-{provider}", "project_id": "explore-e2e"})(),
+            operation="explore",
+            dispatch=("attempt", "action", None),
+            work=explore_work,
+            complete=lambda outcome: (
+                outcome.get("execution") is not None
+                and coordinator._execution_is_successful(outcome["execution"])
+            ),
+            worktree_path=tmp_path,
+        )
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+
+    assert result["status"] == "READY_TO_PROPOSE", result
+    assert received and all(row["gateway"] == "enforced" for row in received)
+    assert all(row["model"] == model for row in received)
+    with sqlite3.connect(budget_db) as connection:
+        requests, total_cost = connection.execute(
+            "select requests, amount_usd from stage_budget where id=?",
+            (budget.reservation_id,),
+        ).fetchone()
+    assert len(received) == requests == 2
+    assert Decimal(total_cost) > 0
 
 def _stream(payload: dict) -> bytes:
     return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"

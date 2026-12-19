@@ -220,6 +220,16 @@ class ProviderAdapterInterface(ABC):
     def requires_account_identity_for_capacity(self) -> bool:
         return False
 
+    @property
+    def api_base_url(self) -> str | None:
+        """Return the configured API endpoint when this adapter owns one."""
+        return None
+
+    @property
+    def api_key_env(self) -> str | None:
+        """Return the credential environment variable used by this adapter."""
+        return None
+
     def extract_capacity_signal(self, raw_output: str, exit_code: int = 0) -> CapacitySignal | None:
         """Extract capacity/quota signal from raw output or error if supported."""
         return None
@@ -1462,6 +1472,14 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
         self._base_url = base_url
         self._api_key_env = api_key_env
 
+    @property
+    def api_base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def api_key_env(self) -> str:
+        return self._api_key_env
+
     async def check_auth_ready(self, timeout_seconds: float = 10.0) -> bool:
         del timeout_seconds
         return bool(os.environ.get(self._api_key_env, "").strip())
@@ -1539,10 +1557,14 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
         key = os.environ.get(self._api_key_env, "").strip()
         parsed = urlparse(self._base_url)
         if (
-            not key or not model or parsed.scheme != "https"
-            or parsed.hostname != "openrouter.ai" or parsed.port not in (None, 443)
+            not key
+            or not model
+            or parsed.scheme != "https"
+            or parsed.hostname != "openrouter.ai"
+            or parsed.port not in (None, 443)
             or parsed.path not in ("", "/api/v1")
-            or parsed.username is not None or parsed.password is not None
+            or parsed.username is not None
+            or parsed.password is not None
         ):
             return unknown
         try:
@@ -1573,7 +1595,8 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
                 # is supplied; null/invalid values remain unknown.
                 effective = key_data.get("effective_budget")
                 raw_remaining = (
-                    effective.get("remaining_usd") if isinstance(effective, dict)
+                    effective.get("remaining_usd")
+                    if isinstance(effective, dict)
                     else key_data.get("limit_remaining")
                 )
                 try:
@@ -1607,6 +1630,17 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
     ):
         self._base_url = base_url
         self._api_key_env = api_key_env
+
+    @property
+    def api_base_url(self) -> str:
+        endpoint = self._base_url.rstrip("/")
+        if urlparse(endpoint).path.rstrip("/").endswith("/v1"):
+            return endpoint
+        return f"{endpoint}/v1"
+
+    @property
+    def api_key_env(self) -> str:
+        return self._api_key_env
 
     async def check_auth_ready(self, timeout_seconds: float = 10.0) -> bool:
         del timeout_seconds
@@ -1792,6 +1826,17 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
                         return unknown
                 except (KeyError, InvalidOperation, ValueError):
                     return unknown
+            usd_balances = [
+                row for row in balances if isinstance(row, dict) and row.get("currency") == "USD"
+            ]
+            available_usd = None
+            if len(usd_balances) == 1:
+                try:
+                    available_usd = Decimal(str(usd_balances[0]["total_balance"]))
+                except (KeyError, InvalidOperation, ValueError):
+                    return unknown
+                if not available_usd.is_finite() or available_usd < 0:
+                    return unknown
             return CapacityObservation(
                 provider=self.provider_name,
                 ordinary_usage_allowed=payload["is_available"],
@@ -1801,6 +1846,7 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
                 account_id=self.account_fingerprint,
                 model=model,
                 quota_scope="deepseek_direct_account_balance",
+                available_budget_usd=available_usd,
             )
         except (httpx.HTTPError, ValueError, TypeError):
             return unknown
@@ -1941,7 +1987,9 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
                     pass
 
         config_paths = [
-            Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "opencode" / "opencode.json",
+            Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+            / "opencode"
+            / "opencode.json",
             home / ".config" / "opencode" / "opencode.json",
         ]
         for cp in config_paths:
@@ -2070,10 +2118,20 @@ def get_provider_adapter(
         adapter = AntigravityProviderAdapter(executable=cmd)
     elif provider == "openrouter":
         url = (
-            p_config.base_url if p_config and p_config.base_url else "https://openrouter.ai/api/v1"
+            p_config.base_url
+            if p_config and p_config.base_url
+            else (
+                getattr(getattr(app_config, "openrouter", None), "base_url", None)
+                or "https://openrouter.ai/api/v1"
+            )
         )
         key_env = (
-            p_config.api_key_env if p_config and p_config.api_key_env else "OPENROUTER_API_KEY"
+            p_config.api_key_env
+            if p_config and p_config.api_key_env
+            else (
+                getattr(getattr(app_config, "openrouter", None), "api_key_env", None)
+                or "OPENROUTER_API_KEY"
+            )
         )
         adapter = OpenRouterProviderAdapter(base_url=url, api_key_env=key_env)
     elif provider == "deepseek":

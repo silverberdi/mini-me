@@ -120,10 +120,7 @@ class OpenCodeBudgetGate:
                     payload,
                 )
             request_number = self._requests + 1
-            if (
-                self.budget.max_requests is not None
-                and request_number > self.budget.max_requests
-            ):
+            if self.budget.max_requests is not None and request_number > self.budget.max_requests:
                 return BudgetGateDecision(False, "REQUEST_COUNT_LIMIT_EXCEEDED"), None
             if (
                 self.budget.max_input_tokens is not None
@@ -167,9 +164,14 @@ class OpenCodeBudgetGate:
             async with asyncio.timeout(self.budget.timeout_seconds):
                 response = await sender(payload)
         except TimeoutError:
-            return BudgetGateDecision(False, "PROVIDER_REQUEST_TIMEOUT", decision.request_number,
-                                      decision.reserved_input_tokens, decision.reserved_output_tokens,
-                                      decision.reserved_cost_usd), None
+            return BudgetGateDecision(
+                False,
+                "PROVIDER_REQUEST_TIMEOUT",
+                decision.request_number,
+                decision.reserved_input_tokens,
+                decision.reserved_output_tokens,
+                decision.reserved_cost_usd,
+            ), None
         return decision, response
 
     @staticmethod
@@ -208,6 +210,7 @@ def prepare_authorized_opencode_stage_budget(
     role: str,
     billing_account_key: str | None,
     provider_base_url: str,
+    stage: str,
 ) -> tuple[AuthorizedStageBudgetContext | None, str | None]:
     """Open or reuse one durable, exact-identity budget for a normal Run stage.
 
@@ -217,6 +220,7 @@ def prepare_authorized_opencode_stage_budget(
     any model request and its per-request callback uses independent PostgreSQL
     sessions so gateway/process reconstruction retains the same counters.
     """
+    from minime.adapters.provider_adapter import get_provider_adapter
     from minime.domain.models import BudgetReservation
     from minime.services.stage_eligibility import (
         StageExecutionIdentity,
@@ -230,7 +234,7 @@ def prepare_authorized_opencode_stage_budget(
     max_requests = getattr(capability, "stage_max_requests", None)
     max_input = getattr(capability, "stage_max_input_tokens", None)
     max_output = getattr(capability, "stage_max_output_tokens", None)
-    if provider != "openrouter" or not canonical_model or not api_key_env:
+    if not provider or not canonical_model:
         return None, "OPENCODE_PRIMARY_PROVIDER_CONFIGURATION_UNAVAILABLE"
     if any(
         value is not None and (type(value) is not int or value <= 0)
@@ -240,46 +244,81 @@ def prepare_authorized_opencode_stage_budget(
     if not billing_account_key:
         return None, "OPENCODE_BILLING_CREDENTIAL_MISSING"
 
+    try:
+        provider_adapter = get_provider_adapter(provider)
+    except ValueError:
+        return None, "OPENCODE_PRIMARY_PROVIDER_ADAPTER_UNAVAILABLE"
+    valid_capacity_sources = {
+        signal.value
+        for signal in getattr(
+            provider_adapter,
+            "valid_capacity_source_signals",
+            {getattr(provider_adapter, "capacity_source_signal", None)},
+        )
+        if signal is not None
+    }
+    if not getattr(provider_adapter, "supports_read_only_capacity_observation", False):
+        return None, "OPENCODE_PRIMARY_PROVIDER_CAPACITY_SOURCE_UNAVAILABLE"
+    api_key_env = api_key_env or str(getattr(provider_adapter, "api_key_env", "") or "").strip()
+    if not api_key_env:
+        return None, "OPENCODE_PRIMARY_PROVIDER_CONFIGURATION_UNAVAILABLE"
+
     account_fingerprint = hashlib.sha256(billing_account_key.encode()).hexdigest()
     now = datetime.now(UTC)
     events = getattr(uow, "events").list_events(project_id=run.project_id, limit=1000)
-    capacity = next((
-        event for event in events
-        if event.event_type.value == "PROVIDER_CAPACITY_OBSERVED"
-        and event.payload.get("provider") == provider
-        and isinstance(event.payload.get("model"), str)
-        and event.payload["model"].strip().lower() == canonical_model.lower()
-        and event.payload.get("account_fingerprint") == account_fingerprint
-        and event.payload.get("state") == "AVAILABLE"
-        and event.payload.get("ordinary_usage_allowed") is True
-        and event.payload.get("source") == "provider_read_only_capacity"
-        and event.payload.get("source_invocation_id")
-        and event.payload.get("quota_scope")
-        and _fresh_capacity_event(event.payload, now)
-    ), None)
+    capacity = next(
+        (
+            event
+            for event in events
+            if event.event_type.value == "PROVIDER_CAPACITY_OBSERVED"
+            and event.payload.get("provider") == provider
+            and isinstance(event.payload.get("model"), str)
+            and event.payload["model"].strip().lower() == canonical_model.lower()
+            and event.payload.get("account_fingerprint") == account_fingerprint
+            and event.payload.get("state") == "AVAILABLE"
+            and event.payload.get("ordinary_usage_allowed") is True
+            and event.payload.get("source") in valid_capacity_sources
+            and event.payload.get("source_invocation_id")
+            and event.payload.get("quota_scope")
+            and _fresh_capacity_event(event.payload, now)
+        ),
+        None,
+    )
     if capacity is None:
         return None, "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
     available_budget = parse_decimal(capacity.payload.get("available_budget_usd"))
-    if available_budget is None or available_budget <= 0:
-        return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
-    max_cost = configured_max_cost if configured_max_cost is not None else available_budget
+    if available_budget is None:
+        if configured_max_cost is None:
+            return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
+        max_cost = configured_max_cost
+    else:
+        if available_budget <= 0:
+            return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
+        max_cost = configured_max_cost if configured_max_cost is not None else available_budget
     if max_cost <= 0:
         return None, "OPENCODE_STAGE_BUDGET_LIMITS_INVALID"
-    if available_budget < max_cost:
+    if available_budget is not None and available_budget < max_cost:
         return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"
 
     snapshots = getattr(uow, "pricing_snapshots").list_by_model(capacity.payload["model"])
-    snapshot = next((item for item in snapshots if (
-        item.is_verified
-        and item.provider == provider
-        and item.account_fingerprint == account_fingerprint
-        and item.billing_origin == "openrouter"
-        and item.canonical_model_identity == canonical_model
-        and item.currency == "USD"
-        and item.observed_at.tzinfo is not None
-        and item.observed_at <= now
-        and (now - item.observed_at).total_seconds() <= 30 * 86400
-    )), None)
+    snapshot = next(
+        (
+            item
+            for item in snapshots
+            if (
+                item.is_verified
+                and item.provider == provider
+                and item.account_fingerprint == account_fingerprint
+                and item.billing_origin == provider
+                and item.canonical_model_identity == canonical_model
+                and item.currency == "USD"
+                and item.observed_at.tzinfo is not None
+                and item.observed_at <= now
+                and (now - item.observed_at).total_seconds() <= 30 * 86400
+            )
+        ),
+        None,
+    )
     if snapshot is None:
         return None, "OPENCODE_VERIFIED_MODEL_PRICE_MISSING_OR_MISMATCHED"
 
@@ -290,12 +329,14 @@ def prepare_authorized_opencode_stage_budget(
     job_id = getattr(run, "active_job_id", None)
     if not job_id:
         return None, "OPENCODE_STAGE_RUN_JOB_BINDING_MISSING"
-    stage = "APPLY" if role == "execution" else role.upper()
+    normalized_stage = stage.strip().upper()
+    if not normalized_stage:
+        return None, "OPENCODE_STAGE_IDENTITY_MISSING"
     authorization_id = hashlib.sha256(
-        f"{run.project_id}:{run.run_id}:{stage}:{role}:{provider}:{account_fingerprint}:"
+        f"{run.project_id}:{run.run_id}:{normalized_stage}:{role}:{provider}:{account_fingerprint}:"
         f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}".encode()
     ).hexdigest()
-    idempotency_key = f"opencode-stage:{run.run_id}:{stage}:{role}"
+    idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}"
     reservation_repo = getattr(uow, "budget_reservations")
     reservation = reservation_repo.get_by_idempotency_key(idempotency_key)
     if reservation is None:
@@ -312,8 +353,8 @@ def prepare_authorized_opencode_stage_budget(
             correlation_id=idempotency_key,
             provider=provider,
             account_fingerprint=account_fingerprint,
-            stage=stage,
-            billing_origin="openrouter",
+            stage=normalized_stage,
+            billing_origin=provider,
             authorization_id=authorization_id,
             idempotency_key=idempotency_key,
             max_requests=max_requests,
@@ -334,7 +375,7 @@ def prepare_authorized_opencode_stage_budget(
         and reservation.canonical_model_identity == canonical_model
         and reservation.pricing_snapshot_id == snapshot.snapshot_id
         and reservation.authorization_id == authorization_id
-        and reservation.stage == stage
+        and reservation.stage == normalized_stage
         and reservation.max_requests == max_requests
         and reservation.max_input_tokens == max_input
         and reservation.max_output_tokens == max_output
@@ -353,8 +394,8 @@ def prepare_authorized_opencode_stage_budget(
     observed_at = datetime.fromisoformat(capacity.payload["observed_at"])
     eligibility = evaluate_stage_eligibility(
         identity=identity,
-        supported_stages=frozenset({stage}),
-        stage=stage,
+        supported_stages=frozenset({normalized_stage}),
+        stage=normalized_stage,
         authorized=bool(getattr(capability, "enabled", False)),
         provider_healthy=True,
         capacity_identity=identity,

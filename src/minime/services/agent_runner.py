@@ -19,8 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from minime.config import (
-    OPENCODE_DEEPSEEK_MODEL_ALIASES,
-    OPENCODE_DEEPSEEK_MODELS,
     AppConfig,
     CliInvocationProfile,
     load_config,
@@ -768,11 +766,13 @@ class CliAgentRunner:
             invocation_profile.model if selected_profile_name and invocation_profile else None
         )
         if execution_identity_observer is not None:
-            execution_identity_observer({
-                "provider_id": provider_evidence,
-                "model_id": model_evidence,
-                "profile_used": selected_profile_name,
-            })
+            execution_identity_observer(
+                {
+                    "provider_id": provider_evidence,
+                    "model_id": model_evidence,
+                    "profile_used": selected_profile_name,
+                }
+            )
         if selected_profile_name == "fallback" and workflow is not None:
             workflow = self.resolve_workflow(
                 worktree_path=worktree_path,
@@ -872,23 +872,32 @@ class CliAgentRunner:
                     # Canonical OpenCode model identity, e.g. deepseek/deepseek-v4-pro
                     # or openrouter/deepseek/...; legacy bare ids are normalized below.
                     model_val = p.model or "deepseek/deepseek-flash"
-                    model_val = OPENCODE_DEEPSEEK_MODEL_ALIASES.get(model_val, model_val)
-                    # Route by transport prefix, not by the mere presence of a "/":
-                    # deepseek/* is the direct DeepSeek API, openrouter/* is OpenRouter.
-                    canonical_provider = (p.canonical_provider_id or "").strip().lower()
-                    is_openrouter = (
-                        canonical_provider == "openrouter"
-                        or model_val.lower().startswith("openrouter/")
-                    )
-                    if not is_openrouter and model_val not in OPENCODE_DEEPSEEK_MODELS:
-                        # Fail closed instead of dispatching an invalid --model.
+                    canonical_provider = (p.canonical_provider_id or "").strip()
+                    if not canonical_provider:
+                        canonical_provider = model_val.split("/", 1)[0]
+                    try:
+                        from minime.adapters.provider_adapter import get_provider_adapter
+
+                        route_adapter = get_provider_adapter(canonical_provider, app_cfg)
+                    except ValueError:
                         return AgentExecutionResult(
                             exit_code=-2,
                             timed_out=False,
                             stdout=[],
                             stderr=[
-                                f"OpenCode does not expose model '{model_val}'; "
-                                f"available: {', '.join(sorted(OPENCODE_DEEPSEEK_MODELS))}."
+                                f"No registered OpenCode route for provider '{canonical_provider}'."
+                            ],
+                            duration_ms=0,
+                            environment_error=True,
+                            workflow=workflow,
+                        )
+                    if not getattr(route_adapter, "api_base_url", None):
+                        return AgentExecutionResult(
+                            exit_code=-2,
+                            timed_out=False,
+                            stdout=[],
+                            stderr=[
+                                f"Provider '{canonical_provider}' has no configured OpenCode API endpoint."
                             ],
                             duration_ms=0,
                             environment_error=True,
@@ -897,9 +906,9 @@ class CliAgentRunner:
                     opencode_cfg = OpenCodeCapabilityConfig(
                         enabled=True,
                         executable=p.executable or opencode_cfg.executable or "opencode",
-                        provider="openrouter" if is_openrouter else "deepseek",
+                        provider=canonical_provider,
                         model=model_val,
-                        api_key_env="OPENROUTER_API_KEY" if is_openrouter else "DEEPSEEK_API_KEY",
+                        api_key_env=getattr(route_adapter, "api_key_env", None),
                         roles=(
                             opencode_cfg.roles
                             if opencode_cfg.enabled
@@ -949,18 +958,14 @@ class CliAgentRunner:
                 managed_worktree_path=worktree_path,
             )
             if provider_base_url is None:
-                billing_provider = (opencode_cfg.provider or "").strip().lower()
-                if billing_provider == "openrouter":
-                    provider_base_url = getattr(
-                        getattr(app_cfg, "openrouter", None),
-                        "base_url",
-                        "https://openrouter.ai/api/v1",
-                    )
-                elif billing_provider == "deepseek":
-                    provider_settings = getattr(app_cfg, "providers", {}).get("deepseek")
-                    provider_base_url = getattr(provider_settings, "base_url", None) or (
-                        "https://api.deepseek.com/v1"
-                    )
+                from minime.adapters.provider_adapter import get_provider_adapter
+
+                try:
+                    provider_base_url = get_provider_adapter(
+                        opencode_cfg.provider or "", app_cfg
+                    ).api_base_url
+                except ValueError:
+                    provider_base_url = None
             request = OpenCodeRequest(
                 project_id=proj_id,
                 role=opencode_role,
@@ -1402,7 +1407,11 @@ class CliAgentRunner:
             return None
         access_token = tokens.get("access_token")
         refresh_token = tokens.get("refresh_token")
-        if not isinstance(access_token, str) or not isinstance(refresh_token, str) or not refresh_token:
+        if (
+            not isinstance(access_token, str)
+            or not isinstance(refresh_token, str)
+            or not refresh_token
+        ):
             return None
         jwt_payload = cls._decode_jwt_payload(access_token)
         exp = jwt_payload.get("exp")

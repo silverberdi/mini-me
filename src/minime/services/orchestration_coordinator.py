@@ -351,28 +351,49 @@ class NativeOrchestrationCoordinator:
         return MCPConnectionService(session).resolved_capabilities(project_id)
 
     @staticmethod
-    def _resolve_opencode_apply_budget(uow: Any, run: OrchestrationRun):
-        """Build the normal Apply stage's durable provider context or a refusal reason."""
+    def _resolve_opencode_stage_budget(
+        uow: Any, run: OrchestrationRun, *, role: str, stage: str
+    ):
+        """Build a native OpenCode stage's durable provider context or refusal reason."""
+        from minime.adapters.provider_adapter import get_provider_adapter
         from minime.config import load_config
         from minime.services.opencode_budget import prepare_authorized_opencode_stage_budget
 
         runtime_config = load_config()
         project_config = runtime_config.projects.get(run.project_id)
         capability = getattr(project_config, "opencode", None)
-        api_key = (
-            os.environ.get(capability.api_key_env, "").strip()
-            if capability and capability.api_key_env
-            else None
-        )
         if capability is None:
             return None, "OPENCODE_PRIMARY_CAPABILITY_UNAVAILABLE"
+        provider = (capability.provider or "").strip()
+        if not provider:
+            return None, "OPENCODE_PRIMARY_PROVIDER_CONFIGURATION_UNAVAILABLE"
+        try:
+            provider_adapter = get_provider_adapter(provider, runtime_config)
+        except ValueError:
+            return None, "OPENCODE_PRIMARY_PROVIDER_ADAPTER_UNAVAILABLE"
+        provider_config = runtime_config.providers.get(provider)
+        api_key_env = capability.api_key_env or getattr(provider_adapter, "api_key_env", None)
+        api_key = os.environ.get(api_key_env, "").strip() if api_key_env else None
+        provider_base_url = getattr(provider_config, "base_url", None) or getattr(
+            provider_adapter, "api_base_url", None
+        )
+        if not provider_base_url:
+            return None, "OPENCODE_PRIMARY_PROVIDER_ENDPOINT_UNAVAILABLE"
         return prepare_authorized_opencode_stage_budget(
             uow=uow,
             run=run,
             capability=capability,
-            role="execution",
+            role=role,
             billing_account_key=api_key,
-            provider_base_url=runtime_config.openrouter.base_url,
+            provider_base_url=provider_base_url,
+            stage=stage,
+        )
+
+    @staticmethod
+    def _resolve_opencode_apply_budget(uow: Any, run: OrchestrationRun):
+        """Build the normal Apply stage's durable provider context or a refusal reason."""
+        return NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+            uow, run, role="execution", stage="APPLY"
         )
 
     @staticmethod
@@ -4469,6 +4490,35 @@ class NativeOrchestrationCoordinator:
                     "human_payload": self._safe_human_payload(stored_explore.get("human_payload")),
                 }
             else:
+                explore_budget_context = None
+                explore_budget_error = None
+                if thinker_provider.strip().lower() == "opencode":
+                    try:
+                        from minime.config import load_config
+                        from minime.services.provider_health_service import ProviderHealthService
+
+                        project_config = load_config().projects.get(active_run.project_id)
+                        capability = getattr(project_config, "opencode", None)
+                        billing_provider = (getattr(capability, "provider", None) or "").strip()
+                        if capability is not None and billing_provider:
+                            await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
+                                billing_provider,
+                                model=capability.model,
+                                project_id=active_run.project_id,
+                            )
+                        explore_budget_context, explore_budget_error = self._resolve_opencode_stage_budget(
+                            uow, active_run, role="thinking", stage="EXPLORE"
+                        )
+                    except Exception:
+                        logger.warning("OpenCode Explore budget preflight failed", exc_info=True)
+                        explore_budget_error = "OPENCODE_STAGE_BUDGET_PREFLIGHT_FAILED"
+                if explore_budget_error:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.EXPLORING,
+                        message=explore_budget_error,
+                    )
                 dispatch = self._prepare_native_dispatch(
                     uow=uow,
                     run=active_run,
@@ -4510,6 +4560,11 @@ class NativeOrchestrationCoordinator:
                         operator_clarification=operator_clarification,
                         project_id=project_id,
                         process_start_observer=process_observer,
+                        run_id=active_run.run_id,
+                        stage_budget=(explore_budget_context.budget if explore_budget_context else None),
+                        stage_eligibility=(explore_budget_context.eligibility if explore_budget_context else None),
+                        provider_base_url=(explore_budget_context.provider_base_url if explore_budget_context else None),
+                        durable_budget_reserver=(explore_budget_context.durable_reserver if explore_budget_context else None),
                     ),
                     lambda result: (
                         result.get("execution") is not None
@@ -8731,6 +8786,12 @@ class NativeOrchestrationCoordinator:
         operator_clarification: str | None = None,
         project_id: str | None = None,
         process_start_observer: Any = None,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> dict[str, Any]:
         """Execute official OpenSpec Explore workflow with configured thinking agent."""
         wf = self.agent_runner.resolve_workflow(
@@ -8779,6 +8840,12 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
         )
 
         if not self._execution_is_successful(res):
