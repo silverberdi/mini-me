@@ -353,6 +353,7 @@ async def test_openrouter_readonly_refresh_reconciles_catalog_and_pricing_for_db
     )
     monkeypatch.setattr("minime.config.load_config", lambda: app_config)
     monkeypatch.setattr("minime.services.provider_health_service.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
 
     saved_events: list[Event] = []
     saved_snapshots: list[OpenRouterPricingSnapshot] = []
