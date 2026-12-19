@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Awaitable, Callable
+
+from sqlalchemy.orm import sessionmaker
 
 
 @dataclass(frozen=True)
@@ -174,3 +178,227 @@ def parse_decimal(value: Decimal | str | int | float) -> Decimal | None:
     except (InvalidOperation, ValueError, TypeError):
         return None
     return result if result.is_finite() and result >= 0 else None
+
+
+@dataclass(frozen=True)
+class AuthorizedStageBudgetContext:
+    budget: OpenCodeStageBudget
+    eligibility: object
+    provider_base_url: str
+    durable_reserver: Callable[..., tuple[bool, str, int | None, int, int, Decimal] | None]
+
+
+def prepare_authorized_opencode_stage_budget(
+    *,
+    uow: object,
+    run: object,
+    capability: object,
+    role: str,
+    billing_account_key: str | None,
+    provider_base_url: str,
+) -> tuple[AuthorizedStageBudgetContext | None, str | None]:
+    """Open or reuse one durable, exact-identity budget for a normal Run stage.
+
+    Owner configuration supplies every ceiling. Capacity must come from a fresh,
+    adapter-issued model/account observation. The budget row is committed before
+    any model request and its per-request callback uses independent PostgreSQL
+    sessions so gateway/process reconstruction retains the same counters.
+    """
+    from minime.domain.models import BudgetReservation
+    from minime.services.stage_eligibility import (
+        StageExecutionIdentity,
+        evaluate_stage_eligibility,
+    )
+
+    provider = str(getattr(capability, "provider", "") or "").strip().lower()
+    canonical_model = str(getattr(capability, "model", "") or "").strip()
+    api_key_env = str(getattr(capability, "api_key_env", "") or "").strip()
+    max_cost = parse_decimal(getattr(capability, "stage_max_cost_usd", None))
+    max_requests = getattr(capability, "stage_max_requests", None)
+    max_input = getattr(capability, "stage_max_input_tokens", None)
+    max_output = getattr(capability, "stage_max_output_tokens", None)
+    if provider != "openrouter" or not canonical_model or not api_key_env:
+        return None, "OPENCODE_PRIMARY_PROVIDER_CONFIGURATION_UNAVAILABLE"
+    if (
+        max_cost is None or max_cost <= 0
+        or type(max_requests) is not int or max_requests <= 0
+        or type(max_input) is not int or max_input <= 0
+        or type(max_output) is not int or max_output <= 0
+    ):
+        return None, "OPENCODE_STAGE_BUDGET_LIMITS_UNAUTHORIZED"
+    if not billing_account_key:
+        return None, "OPENCODE_BILLING_CREDENTIAL_MISSING"
+
+    account_fingerprint = hashlib.sha256(billing_account_key.encode()).hexdigest()
+    now = datetime.now(UTC)
+    events = getattr(uow, "events").list_events(project_id=run.project_id, limit=1000)
+    capacity = next((
+        event for event in events
+        if event.event_type.value == "PROVIDER_CAPACITY_OBSERVED"
+        and event.payload.get("provider") == provider
+        and isinstance(event.payload.get("model"), str)
+        and event.payload["model"].strip().lower() == canonical_model.lower()
+        and event.payload.get("account_fingerprint") == account_fingerprint
+        and event.payload.get("state") == "AVAILABLE"
+        and event.payload.get("ordinary_usage_allowed") is True
+        and event.payload.get("source") == "provider_read_only_capacity"
+        and event.payload.get("source_invocation_id")
+        and event.payload.get("quota_scope")
+        and _fresh_capacity_event(event.payload, now)
+    ), None)
+    if capacity is None:
+        return None, "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
+
+    snapshots = getattr(uow, "pricing_snapshots").list_by_model(capacity.payload["model"])
+    snapshot = next((item for item in snapshots if (
+        item.is_verified
+        and item.provider == provider
+        and item.account_fingerprint == account_fingerprint
+        and item.billing_origin == "openrouter"
+        and item.canonical_model_identity == canonical_model
+        and item.currency == "USD"
+        and item.observed_at.tzinfo is not None
+        and item.observed_at <= now
+        and (now - item.observed_at).total_seconds() <= 30 * 86400
+    )), None)
+    if snapshot is None:
+        return None, "OPENCODE_VERIFIED_MODEL_PRICE_MISSING_OR_MISMATCHED"
+
+    bind = getattr(getattr(uow, "session", None), "get_bind", lambda: None)()
+    if bind is None:
+        return None, "OPENCODE_DURABLE_BUDGET_DATABASE_UNAVAILABLE"
+
+    job_id = getattr(run, "active_job_id", None)
+    if not job_id:
+        return None, "OPENCODE_STAGE_RUN_JOB_BINDING_MISSING"
+    stage = "APPLY" if role == "execution" else role.upper()
+    authorization_id = hashlib.sha256(
+        f"{run.project_id}:{run.run_id}:{stage}:{role}:{provider}:{account_fingerprint}:"
+        f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}".encode()
+    ).hexdigest()
+    idempotency_key = f"opencode-stage:{run.run_id}:{stage}:{role}"
+    reservation_repo = getattr(uow, "budget_reservations")
+    reservation = reservation_repo.get_by_idempotency_key(idempotency_key)
+    if reservation is None:
+        reservation = BudgetReservation(
+            project_id=run.project_id,
+            job_id=job_id,
+            run_id=run.run_id,
+            change_id=run.change_name,
+            role=role,
+            canonical_model_identity=canonical_model,
+            reserved_amount_usd=max_cost,
+            status="RESERVED",
+            pricing_snapshot_id=snapshot.snapshot_id,
+            correlation_id=idempotency_key,
+            provider=provider,
+            account_fingerprint=account_fingerprint,
+            stage=stage,
+            billing_origin="openrouter",
+            authorization_id=authorization_id,
+            idempotency_key=idempotency_key,
+            max_requests=max_requests,
+            max_input_tokens=max_input,
+            max_output_tokens=max_output,
+        )
+        reservation_repo.save(reservation)
+        uow.commit()
+    elif not (
+        reservation.status == "RESERVED"
+        and reservation.project_id == run.project_id
+        and reservation.job_id == job_id
+        and reservation.run_id == run.run_id
+        and reservation.change_id == run.change_name
+        and reservation.role == role
+        and reservation.provider == provider
+        and reservation.account_fingerprint == account_fingerprint
+        and reservation.canonical_model_identity == canonical_model
+        and reservation.pricing_snapshot_id == snapshot.snapshot_id
+        and reservation.authorization_id == authorization_id
+        and reservation.stage == stage
+        and reservation.max_requests == max_requests
+        and reservation.max_input_tokens == max_input
+        and reservation.max_output_tokens == max_output
+        and reservation.reserved_amount_usd == max_cost
+    ):
+        return None, "OPENCODE_STAGE_BUDGET_RESERVATION_CONFLICT"
+
+    identity = StageExecutionIdentity(
+        role=role,
+        harness="opencode",
+        billing_provider=provider,
+        billing_account=account_fingerprint,
+        canonical_model=canonical_model,
+        quota_scope=str(capacity.payload["quota_scope"]),
+    )
+    observed_at = datetime.fromisoformat(capacity.payload["observed_at"])
+    eligibility = evaluate_stage_eligibility(
+        identity=identity,
+        supported_stages=frozenset({stage}),
+        stage=stage,
+        authorized=bool(getattr(capability, "enabled", False)),
+        provider_healthy=True,
+        capacity_identity=identity,
+        capacity_observed_at=observed_at,
+        budget_authorized=True,
+        budget_reservation_id=reservation.reservation_id,
+        now=now,
+    )
+    if not eligibility.eligible:
+        return None, eligibility.reason or "OPENCODE_STAGE_INELIGIBLE"
+
+    session_factory = sessionmaker(bind=bind, expire_on_commit=False)
+
+    def reserve_request(*, input_tokens: int, output_tokens: int, amount_usd: Decimal):
+        from minime.db.repository import PostgresBudgetReservationRepository
+
+        with session_factory() as session:
+            result = PostgresBudgetReservationRepository(session).reserve_stage_request(
+                reservation_id=reservation.reservation_id,
+                project_id=run.project_id,
+                run_id=run.run_id,
+                model=canonical_model,
+                provider=provider,
+                account_fingerprint=account_fingerprint,
+                authorization_id=authorization_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                amount_usd=amount_usd,
+            )
+            session.commit()
+            return result
+
+    return AuthorizedStageBudgetContext(
+        budget=OpenCodeStageBudget(
+            reservation_id=reservation.reservation_id,
+            canonical_model=canonical_model,
+            max_requests=max_requests,
+            max_input_tokens=max_input,
+            max_output_tokens=max_output,
+            max_cost_usd=max_cost,
+            prompt_price_per_token=snapshot.prompt_price_per_token,
+            output_price_per_token=snapshot.output_price_per_token,
+            wire_model=snapshot.routed_model_identity,
+            additional_cost_per_request=snapshot.additional_cost_per_request,
+            timeout_seconds=float(getattr(capability, "timeout_seconds", 120)),
+        ),
+        eligibility=eligibility,
+        provider_base_url=provider_base_url,
+        durable_reserver=reserve_request,
+    ), None
+
+
+def _fresh_capacity_event(payload: dict[str, object], now: datetime) -> bool:
+    try:
+        observed = datetime.fromisoformat(str(payload["observed_at"]))
+        expires = datetime.fromisoformat(str(payload["expires_at"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (
+        observed.tzinfo is not None
+        and expires.tzinfo is not None
+        and observed <= now
+        and now - observed <= timedelta(seconds=60)
+        and expires > now
+        and expires - observed <= timedelta(seconds=60)
+    )

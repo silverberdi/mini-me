@@ -351,6 +351,31 @@ class NativeOrchestrationCoordinator:
         return MCPConnectionService(session).resolved_capabilities(project_id)
 
     @staticmethod
+    def _resolve_opencode_apply_budget(uow: Any, run: OrchestrationRun):
+        """Build the normal Apply stage's durable provider context or a refusal reason."""
+        from minime.config import load_config
+        from minime.services.opencode_budget import prepare_authorized_opencode_stage_budget
+
+        runtime_config = load_config()
+        project_config = runtime_config.projects.get(run.project_id)
+        capability = getattr(project_config, "opencode", None)
+        api_key = (
+            os.environ.get(capability.api_key_env, "").strip()
+            if capability and capability.api_key_env
+            else None
+        )
+        if capability is None:
+            return None, "OPENCODE_PRIMARY_CAPABILITY_UNAVAILABLE"
+        return prepare_authorized_opencode_stage_budget(
+            uow=uow,
+            run=run,
+            capability=capability,
+            role="execution",
+            billing_account_key=api_key,
+            provider_base_url=runtime_config.openrouter.base_url,
+        )
+
+    @staticmethod
     def _safe_human_payload(payload: Any) -> dict[str, Any]:
         """Redact agent text once before it becomes durable or operator-visible."""
         clean = redact_secrets(payload)
@@ -5489,27 +5514,58 @@ class NativeOrchestrationCoordinator:
                         message="Apply invocation is already active or recovery evidence is ambiguous. Worktree preserved.",
                     )
                 try:
-                    outcome = await self._run_claimed(
-                        uow,
-                        invocation.claim,
-                        lambda: self._run_apply(
-                            worktree_path,
-                            implementer_provider,
-                            change_name,
-                            project_id=project_id,
-                            corrections=pending_corrections,
-                            recovery_context=recovery_context,
-                            run_id=active_run.run_id,
-                            base_branch=base_branch,
-                            operator_response=operator_clarification,
-                            process_start_observer=self._observe_stage_process(
-                                uow, active_run, invocation
+                    stage_budget_context = None
+                    stage_budget_error = None
+                    if implementer_provider.strip().lower() == "opencode":
+                        try:
+                            stage_budget_context, stage_budget_error = (
+                                self._resolve_opencode_apply_budget(uow, active_run)
+                            )
+                        except Exception:
+                            logger.warning("OpenCode Apply budget preflight failed", exc_info=True)
+                            stage_budget_context = None
+                            stage_budget_error = "OPENCODE_STAGE_BUDGET_PREFLIGHT_FAILED"
+                    if stage_budget_error:
+                        outcome = ApplyOutcome(
+                            "FAILED", (), (), None, (), None, None, "",
+                            error=stage_budget_error,
+                        )
+                    else:
+                        outcome = await self._run_claimed(
+                            uow,
+                            invocation.claim,
+                            lambda: self._run_apply(
+                                worktree_path,
+                                implementer_provider,
+                                change_name,
+                                project_id=project_id,
+                                corrections=pending_corrections,
+                                recovery_context=recovery_context,
+                                run_id=active_run.run_id,
+                                base_branch=base_branch,
+                                operator_response=operator_clarification,
+                                process_start_observer=self._observe_stage_process(
+                                    uow, active_run, invocation
+                                ),
+                                execution_identity_observer=self._observe_stage_execution_identity(
+                                    uow, active_run, invocation
+                                ),
+                                stage_budget=(
+                                    stage_budget_context.budget if stage_budget_context else None
+                                ),
+                                stage_eligibility=(
+                                    stage_budget_context.eligibility if stage_budget_context else None
+                                ),
+                                provider_base_url=(
+                                    stage_budget_context.provider_base_url
+                                    if stage_budget_context else None
+                                ),
+                                durable_budget_reserver=(
+                                    stage_budget_context.durable_reserver
+                                    if stage_budget_context else None
+                                ),
                             ),
-                            execution_identity_observer=self._observe_stage_execution_identity(
-                                uow, active_run, invocation
-                            ),
-                        ),
-                    )
+                        )
                     if isinstance(outcome, bool):
                         outcome = ApplyOutcome(
                             "COMPLETE" if outcome else "FAILED",

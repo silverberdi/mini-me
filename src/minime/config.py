@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 PLAYWRIGHT_BROWSERS_PATH = "/opt/minime/runtime/playwright-browsers"
 
@@ -337,6 +338,26 @@ class OpenCodeCapabilityConfig(BaseModel):
     roles: list[str] = Field(default_factory=list)
     args: list[str] = Field(default_factory=list)
     timeout_seconds: float = Field(default=900.0, gt=0)
+    stage_max_cost_usd: Decimal | None = Field(default=None, gt=0)
+    stage_max_requests: int | None = Field(default=None, gt=0)
+    stage_max_input_tokens: int | None = Field(default=None, gt=0)
+    stage_max_output_tokens: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _all_stage_budget_bounds_required_together(self):
+        # Partial ceilings are unsafe: an unset dimension could permit an
+        # unbounded retry loop or provider response.
+        bounds = (
+            self.stage_max_cost_usd,
+            self.stage_max_requests,
+            self.stage_max_input_tokens,
+            self.stage_max_output_tokens,
+        )
+        if any(bound is not None for bound in bounds) and any(
+            bound is None for bound in bounds
+        ):
+            raise ValueError("OpenCode stage budget requires USD, request, input, and output limits together")
+        return self
 
     @field_validator("roles")
     @classmethod
