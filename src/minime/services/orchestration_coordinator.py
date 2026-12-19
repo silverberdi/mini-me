@@ -350,6 +350,66 @@ class NativeOrchestrationCoordinator:
 
         return MCPConnectionService(session).resolved_capabilities(project_id)
 
+    @classmethod
+    def _resolve_opencode_capability(
+        cls,
+        uow: Any,
+        project_id: str,
+        *,
+        role: str,
+        runtime_config: Any = None,
+    ):
+        """Resolve effective OpenCode capability from YAML override or PostgreSQL project profile."""
+        from minime.adapters.provider_adapter import get_provider_adapter
+        from minime.config import OpenCodeCapabilityConfig, load_config
+
+        cfg = runtime_config or load_config()
+        project_config = cfg.projects.get(project_id) if hasattr(cfg, "projects") else None
+        yaml_capability = getattr(project_config, "opencode", None)
+        if yaml_capability is not None:
+            return yaml_capability
+
+        project = uow.projects.get_by_id(project_id) if hasattr(uow, "projects") else None
+        profiles = getattr(project, "agent_profiles", None) if project is not None else None
+        if not isinstance(profiles, dict):
+            return None
+        raw = profiles.get(_ROLE_TO_PROFILE_KEY.get(role, role))
+        if hasattr(raw, "model_dump"):
+            raw = raw.model_dump()
+        if not isinstance(raw, dict):
+            return None
+        agent_id = str(raw.get("agent_id") or raw.get("harness_id") or "").strip().lower()
+        if agent_id != "opencode":
+            return None
+
+        canonical_model = str(raw.get("model_id") or "").strip()
+        provider = str(raw.get("provider_id") or "").strip().lower()
+        if not provider and "/" in canonical_model:
+            provider = canonical_model.split("/", 1)[0].strip().lower()
+
+        providers_cfg = getattr(cfg, "providers", {}) or {}
+        opencode_global = providers_cfg.get("opencode")
+        enabled = True if opencode_global is None else bool(getattr(opencode_global, "enabled", True))
+        executable = str(getattr(opencode_global, "command", None) or "opencode").strip() or "opencode"
+
+        provider_config = providers_cfg.get(provider) if provider else None
+        api_key_env = getattr(provider_config, "api_key_env", None)
+        if not api_key_env and provider:
+            try:
+                adapter = get_provider_adapter(provider, cfg)
+                api_key_env = getattr(adapter, "api_key_env", None)
+            except ValueError:
+                api_key_env = None
+
+        return OpenCodeCapabilityConfig(
+            enabled=enabled,
+            executable=executable,
+            provider=provider or None,
+            model=canonical_model or None,
+            api_key_env=api_key_env,
+            roles=["thinking", "execution", "independent_review"],
+        )
+
     @staticmethod
     def _resolve_opencode_stage_budget(
         uow: Any, run: OrchestrationRun, *, role: str, stage: str
@@ -360,8 +420,9 @@ class NativeOrchestrationCoordinator:
         from minime.services.opencode_budget import prepare_authorized_opencode_stage_budget
 
         runtime_config = load_config()
-        project_config = runtime_config.projects.get(run.project_id)
-        capability = getattr(project_config, "opencode", None)
+        capability = NativeOrchestrationCoordinator._resolve_opencode_capability(
+            uow, run.project_id, role=role, runtime_config=runtime_config
+        )
         if capability is None:
             return None, "OPENCODE_PRIMARY_CAPABILITY_UNAVAILABLE"
         provider = (capability.provider or "").strip()
@@ -4494,11 +4555,11 @@ class NativeOrchestrationCoordinator:
                 explore_budget_error = None
                 if thinker_provider.strip().lower() == "opencode":
                     try:
-                        from minime.config import load_config
                         from minime.services.provider_health_service import ProviderHealthService
 
-                        project_config = load_config().projects.get(active_run.project_id)
-                        capability = getattr(project_config, "opencode", None)
+                        capability = self._resolve_opencode_capability(
+                            uow, active_run.project_id, role="thinking"
+                        )
                         billing_provider = (getattr(capability, "provider", None) or "").strip()
                         if capability is not None and billing_provider:
                             await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
@@ -5573,16 +5634,17 @@ class NativeOrchestrationCoordinator:
                     stage_budget_error = None
                     if implementer_provider.strip().lower() == "opencode":
                         try:
-                            from minime.config import load_config
                             from minime.services.provider_health_service import (
                                 ProviderHealthService,
                             )
 
-                            project_config = load_config().projects.get(active_run.project_id)
-                            capability = getattr(project_config, "opencode", None)
-                            if capability is not None and capability.provider == "openrouter":
+                            capability = self._resolve_opencode_capability(
+                                uow, active_run.project_id, role="execution"
+                            )
+                            billing_provider = (getattr(capability, "provider", None) or "").strip()
+                            if capability is not None and billing_provider:
                                 await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
-                                    capability.provider,
+                                    billing_provider,
                                     model=capability.model,
                                     project_id=active_run.project_id,
                                 )
