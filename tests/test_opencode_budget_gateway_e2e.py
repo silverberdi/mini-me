@@ -45,14 +45,15 @@ from minime.services.stage_eligibility import (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "provider,model,key_env",
+    "provider,model,key_env,use_yaml_project",
     [
-        ("openrouter", "vendor/test-model", "TEST_OPENROUTER_API_KEY"),
-        ("deepseek", "deepseek/deepseek-flash", "TEST_DIRECT_PROVIDER_API_KEY"),
+        ("openrouter", "vendor/test-model", "TEST_OPENROUTER_API_KEY", True),
+        ("deepseek", "deepseek/deepseek-flash", "TEST_DIRECT_PROVIDER_API_KEY", True),
+        ("openrouter", "openrouter/minimax/minimax-m4", "TEST_OPENROUTER_API_KEY", False),
     ],
 )
 async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_provider(
-    tmp_path: Path, monkeypatch, provider: str, model: str, key_env: str
+    tmp_path: Path, monkeypatch, provider: str, model: str, key_env: str, use_yaml_project: bool
 ):
     """Run the coordinator's native Explore method through real OpenCode and a local provider."""
     if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
@@ -181,14 +182,8 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
     )
     subprocess.run(["git", "-C", str(tmp_path), "add", ".agents"], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "Explore fixture"], check=True)
-    app_config = AppConfig(
-        providers={
-            provider: ProviderConfig(
-                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
-                api_key_env=key_env,
-            )
-        },
-        projects={
+    projects_cfg = (
+        {
             project_id: ProjectConfig(
                 repository="simulated/explore",
                 opencode=OpenCodeCapabilityConfig(
@@ -200,18 +195,46 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                     timeout_seconds=120,
                 ),
             )
+        }
+        if use_yaml_project
+        else {}
+    )
+    app_config = AppConfig(
+        providers={
+            provider: ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env=key_env,
+            )
         },
+        projects=projects_cfg,
     )
     monkeypatch.setattr("minime.config.load_config", lambda: app_config)
     monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
     capacity_adapter = get_provider_adapter(provider, app_config)
     capacity_time = datetime.now(UTC)
+    agent_profiles = (
+        {}
+        if use_yaml_project
+        else {
+            "thinking": {
+                "agent_id": "opencode",
+                "model_id": model,
+                "provider_id": provider,
+                "harness_id": "opencode",
+                "route": provider,
+                "effort": "medium",
+                "workflows": ["$openspec-explore", "$openspec-propose"],
+                "skills": ["openspec-explore", "openspec-propose"],
+            }
+        }
+    )
     with Session() as session:
         uow = PostgresPersistenceUnitOfWork(session)
         uow.projects.save(Project(
             project_id=project_id,
             display_name="Simulated Explore E2E",
             repository="simulated/explore",
+            agent_profiles=agent_profiles,
         ))
         uow.flush()
         uow.jobs.save(Job(
@@ -357,9 +380,12 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             connection.execute(text("delete from projects where id=:id"), {"id": project_id})
         engine.dispose()
 
+    expected_wire_models = {model}
+    if "/" in model and model.startswith(f"{provider}/"):
+        expected_wire_models.add(model.split("/", 1)[1])
     assert result["status"] == "READY_TO_PROPOSE", result
     assert received and all(row["gateway"] == "enforced" for row in received)
-    assert all(row["model"] == model for row in received)
+    assert all(row["model"] in expected_wire_models for row in received)
     assert len(received) == 2
 
 def _stream(payload: dict) -> bytes:
