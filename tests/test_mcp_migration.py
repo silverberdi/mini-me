@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 from alembic.config import Config
+
 from minime.db.models import Base
 
 
@@ -23,7 +24,23 @@ def test_mcp_migration_upgrade_and_rollback_against_disposable_postgres():
     env.pop("DATABASE_URL", None)
     upgrade = subprocess.run(["alembic", "upgrade", "req552_global_mcp_connections"], env=env, text=True, capture_output=True, check=False)
     assert upgrade.returncode == 0, upgrade.stderr
-    downgrade = subprocess.run(["alembic", "downgrade", "req537_mcp_connections"], env=env, text=True, capture_output=True, check=False)
-    assert downgrade.returncode == 0, downgrade.stderr
-    restore = subprocess.run(["alembic", "upgrade", "req552_global_mcp_connections"], env=env, text=True, capture_output=True, check=False)
+    try:
+        downgrade = subprocess.run(
+            ["alembic", "downgrade", "req537_mcp_connections"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert downgrade.returncode == 0, downgrade.stderr
+    finally:
+        # This database is shared by PostgreSQL tests in CI. Restore the entire
+        # current schema after exercising this historical migration pair.
+        restore = subprocess.run(
+            ["alembic", "upgrade", "head"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
     assert restore.returncode == 0, restore.stderr
