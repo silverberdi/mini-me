@@ -868,13 +868,25 @@ class CliAgentRunner:
                         profile_used=selected_profile_name,
                         model_used=model_evidence,
                     )
-                if p:
-                    # Canonical OpenCode model identity, e.g. deepseek/deepseek-v4-pro
-                    # or openrouter/deepseek/...; legacy bare ids are normalized below.
-                    model_val = p.model or "deepseek/deepseek-flash"
-                    canonical_provider = (p.canonical_provider_id or "").strip()
-                    if not canonical_provider:
-                        canonical_provider = model_val.split("/", 1)[0]
+                eligibility_identity = getattr(stage_eligibility, "identity", None)
+                if p or (
+                    selected_profile_name != "fallback"
+                    and eligibility_identity is not None
+                    and getattr(eligibility_identity, "canonical_model", None)
+                    and getattr(eligibility_identity, "billing_provider", None)
+                ):
+                    if p:
+                        # Canonical OpenCode model identity, e.g. deepseek/deepseek-v4-pro
+                        # or openrouter/deepseek/...; legacy bare ids are normalized below.
+                        model_val = p.model or "deepseek/deepseek-flash"
+                        canonical_provider = (p.canonical_provider_id or "").strip()
+                        if not canonical_provider:
+                            canonical_provider = model_val.split("/", 1)[0]
+                        executable_val = p.executable or opencode_cfg.executable or "opencode"
+                    else:
+                        model_val = str(eligibility_identity.canonical_model).strip()
+                        canonical_provider = str(eligibility_identity.billing_provider).strip()
+                        executable_val = opencode_cfg.executable or "opencode"
                     try:
                         from minime.adapters.provider_adapter import get_provider_adapter
 
@@ -905,7 +917,7 @@ class CliAgentRunner:
                         )
                     opencode_cfg = OpenCodeCapabilityConfig(
                         enabled=True,
-                        executable=p.executable or opencode_cfg.executable or "opencode",
+                        executable=executable_val,
                         provider=canonical_provider,
                         model=model_val,
                         api_key_env=getattr(route_adapter, "api_key_env", None),
