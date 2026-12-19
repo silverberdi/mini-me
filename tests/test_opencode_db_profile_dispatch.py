@@ -216,8 +216,11 @@ async def test_explore_resolves_db_profile_without_yaml_and_dispatches_via_gatew
                 await gw.close()
         assert resp.status_code == 200
         assert len(received) == 1
-        assert received[0]["body"]["model"] == chosen_model
+        assert received[0]["body"]["model"] == (
+            budget_context.budget.upstream_model or chosen_model
+        )
         assert gw.request_log and gw.request_log[0].decision == "ALLOW"
+        assert gw.request_log[0].model == chosen_model
     finally:
         server.shutdown()
 
@@ -480,9 +483,63 @@ async def test_openrouter_readonly_refresh_reconciles_catalog_and_pricing_for_db
     )
     assert denial is None and budget_context is not None
     assert budget_context.budget.canonical_model == "openrouter/minimax/minimax-m4"
+    assert budget_context.budget.wire_model == "openrouter/minimax/minimax-m4"
+    assert budget_context.budget.upstream_model == "minimax/minimax-m4"
     assert budget_context.budget.max_cost_usd == Decimal("1.6221446709999991")
     assert budget_context.budget.prompt_price_per_token == Decimal("0.0000008")
     assert budget_context.budget.output_price_per_token == Decimal("0.0000031")
+
+    # Restore real httpx.AsyncClient while exercising OpenCodeBudgetGateway -> local HTTP server.
+    monkeypatch.setattr("minime.adapters.provider_adapter.httpx.AsyncClient", real_async_client)
+
+    # Verify gateway validates profile identity (openrouter/minimax/minimax-m4),
+    # rejects mismatched models, and forwards native id (minimax/minimax-m4) upstream.
+    upstream_server, upstream_received = _start_simulated_provider()
+    try:
+        upstream_url = f"http://127.0.0.1:{upstream_server.server_address[1]}/v1"
+        gate = OpenCodeBudgetGate(budget_context.budget)
+        gw = OpenCodeBudgetGateway(
+            gate=gate,
+            upstream_base_url=upstream_url,
+            api_key=api_key,
+            allow_insecure_local_upstream=True,
+        )
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc-gw-native-") as sock_dir:
+            socket_path = os.path.join(sock_dir, "gw.sock")
+            await gw.start(socket_path)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=socket_path)
+                ) as client:
+                    ok_resp = await client.post(
+                        "http://opencode-gateway/chat/completions",
+                        json={
+                            "model": budget_context.budget.wire_model,
+                            "messages": [{"role": "user", "content": "explore"}],
+                            "max_tokens": 16,
+                        },
+                    )
+                    bad_resp = await client.post(
+                        "http://opencode-gateway/chat/completions",
+                        json={
+                            "model": "openrouter/other/model",
+                            "messages": [{"role": "user", "content": "explore"}],
+                            "max_tokens": 16,
+                        },
+                    )
+            finally:
+                await gw.close()
+        assert ok_resp.status_code == 200
+        assert len(upstream_received) == 1
+        assert upstream_received[0]["body"]["model"] == "minimax/minimax-m4"
+        assert bad_resp.status_code == 402
+        assert bad_resp.json()["error"]["message"] == "MODEL_IDENTITY_MISMATCH"
+        assert gw.request_log[0].decision == "ALLOW"
+        assert gw.request_log[0].model == "openrouter/minimax/minimax-m4"
+        assert gw.request_log[1].decision == "BLOCK"
+    finally:
+        upstream_server.shutdown()
+        monkeypatch.setattr("minime.adapters.provider_adapter.httpx.AsyncClient", _mock_client_factory)
 
     # Fail-closed when catalog lacks valid pricing for the selected model.
     saved_events.clear()

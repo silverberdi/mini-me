@@ -380,12 +380,10 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             connection.execute(text("delete from projects where id=:id"), {"id": project_id})
         engine.dispose()
 
-    expected_wire_models = {model}
-    if "/" in model and model.startswith(f"{provider}/"):
-        expected_wire_models.add(model.split("/", 1)[1])
+    expected_wire_model = model.split("/", 1)[1] if provider == "openrouter" and model.startswith("openrouter/") else model
     assert result["status"] == "READY_TO_PROPOSE", result
     assert received and all(row["gateway"] == "enforced" for row in received)
-    assert all(row["model"] in expected_wire_models for row in received)
+    assert all(row["model"] == expected_wire_model for row in received)
     assert len(received) == 2
 
 def _stream(payload: dict) -> bytes:
