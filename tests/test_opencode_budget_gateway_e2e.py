@@ -1121,7 +1121,7 @@ def test_opencode_stage_budget_requires_provider_budget_to_cover_stage_cap(
         provider="openrouter",
         model="mistralai/mistral-nemo",
         api_key_env="OPENROUTER_API_KEY",
-        stage_max_cost_usd="0.10",
+        stage_max_cost_usd=None if reported_budget is None else "0.10",
         stage_max_requests=2,
         stage_max_input_tokens=1000,
         stage_max_output_tokens=1000,
@@ -1134,6 +1134,7 @@ def test_opencode_stage_budget_requires_provider_budget_to_cover_stage_cap(
         role="execution",
         billing_account_key=key,
         provider_base_url="https://openrouter.ai/api/v1",
+        stage="APPLY",
     )
     assert result is None
     assert reason == expected_reason
