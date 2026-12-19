@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -19,6 +19,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from minime.adapters.provider_adapter import get_provider_adapter
 from minime.config import (
     AppConfig,
     OpenCodeCapabilityConfig,
@@ -27,7 +28,7 @@ from minime.config import (
     ProviderConfig,
 )
 from minime.db.repository import PostgresBudgetReservationRepository, PostgresPersistenceUnitOfWork
-from minime.domain.enums import EventType, OrchestrationStage
+from minime.domain.enums import EventType, ExternalActionType, OrchestrationStage
 from minime.domain.models import Event, Job, OpenRouterPricingSnapshot, OrchestrationRun, Project
 from minime.services.agent_runner import CliAgentRunner
 from minime.services.opencode_adapter import OpenCodeAdapter, OpenCodeRequest
@@ -56,6 +57,15 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
     """Run the coordinator's native Explore method through real OpenCode and a local provider."""
     if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
         pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id, job_id, snapshot_id, run_id = (str(uuid4()) for _ in range(4))
+    account_key = "simulated-provider-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
 
     received: list[dict] = []
 
@@ -159,7 +169,7 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
     runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime"
     runtime_root.mkdir()
     monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
-    monkeypatch.setenv(key_env, "simulated-provider-key")
+    monkeypatch.setenv(key_env, account_key)
     skill = tmp_path / ".agents" / "skills" / "openspec-explore" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("# Explore\nSummarize the request context.\n")
@@ -179,7 +189,7 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             )
         },
         projects={
-            "explore-e2e": ProjectConfig(
+            project_id: ProjectConfig(
                 repository="simulated/explore",
                 opencode=OpenCodeCapabilityConfig(
                     enabled=True,
@@ -194,143 +204,163 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
     )
     monkeypatch.setattr("minime.config.load_config", lambda: app_config)
     monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
-
-    budget = OpenCodeStageBudget(
-        reservation_id=f"explore-{provider}",
-        canonical_model=model,
-        max_requests=5,
-        max_input_tokens=1_000_000,
-        max_output_tokens=1_000_000,
-        max_cost_usd=Decimal("100.00"),
-        prompt_price_per_token=Decimal("0.000001"),
-        output_price_per_token=Decimal("0.000002"),
-        wire_model=model,
-    )
-    budget_db = runtime_root / f"{provider}-explore-budget.sqlite3"
-    with sqlite3.connect(budget_db) as connection:
-        connection.execute(
-            "create table stage_budget (id text primary key, requests integer, input_tokens integer, "
-            "output_tokens integer, amount_usd text)"
+    capacity_adapter = get_provider_adapter(provider, app_config)
+    capacity_time = datetime.now(UTC)
+    with Session() as session:
+        uow = PostgresPersistenceUnitOfWork(session)
+        uow.projects.save(Project(
+            project_id=project_id,
+            display_name="Simulated Explore E2E",
+            repository="simulated/explore",
+        ))
+        uow.flush()
+        uow.jobs.save(Job(
+            job_id=job_id,
+            project_id=project_id,
+            change_name="issue-718-e2e",
+            implementer_role="opencode",
+        ))
+        uow.pricing_snapshots.save(OpenRouterPricingSnapshot(
+            snapshot_id=snapshot_id,
+            canonical_model_identity=model,
+            routed_model_identity=model,
+            prompt_price_per_token=Decimal("0.000001"),
+            output_price_per_token=Decimal("0.000002"),
+            source="operator_verified",
+            provider=provider,
+            account_fingerprint=account_fingerprint,
+            billing_origin=provider,
+        ))
+        uow.events.save(Event(
+            event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+            project_id=project_id,
+            change_id="issue-718-e2e",
+            payload={
+                "provider": provider,
+                "model": model,
+                "account_fingerprint": account_fingerprint,
+                "state": "AVAILABLE",
+                "ordinary_usage_allowed": True,
+                "source": capacity_adapter.capacity_source_signal.value,
+                "source_invocation_id": f"simulated-capacity-{provider}",
+                "quota_scope": f"simulated:{provider}:{model}",
+                "available_budget_usd": "100.00",
+                "observed_at": capacity_time.isoformat(),
+                "expires_at": (capacity_time + timedelta(seconds=45)).isoformat(),
+            },
+            timestamp=capacity_time,
+        ))
+        run = OrchestrationRun(
+            run_id=run_id,
+            project_id=project_id,
+            change_name="issue-718-e2e",
+            base_sha="test-base",
+            active_job_id=job_id,
+            current_stage=OrchestrationStage.EXPLORING,
         )
-        connection.execute(
-            "insert into stage_budget values (?, 0, 0, 0, '0')", (budget.reservation_id,)
-        )
-
-    def durable_reserver(*, input_tokens, output_tokens, amount_usd):
-        with sqlite3.connect(budget_db, timeout=5) as connection:
-            connection.execute("begin immediate")
-            requests, total_input, total_output, total_cost_text = connection.execute(
-                "select requests, input_tokens, output_tokens, amount_usd "
-                "from stage_budget where id=?",
-                (budget.reservation_id,),
-            ).fetchone()
-            total_cost = Decimal(total_cost_text)
-            if requests + 1 > budget.max_requests:
-                reason = "REQUEST_COUNT_LIMIT_EXCEEDED"
-            elif total_input + input_tokens > budget.max_input_tokens:
-                reason = "INPUT_TOKEN_LIMIT_EXCEEDED"
-            elif total_output + output_tokens > budget.max_output_tokens:
-                reason = "OUTPUT_TOKEN_LIMIT_EXCEEDED"
-            elif total_cost + amount_usd > budget.max_cost_usd:
-                reason = "USD_LIMIT_EXCEEDED"
-            else:
-                reason = None
-            if reason:
-                connection.rollback()
-                return False, reason, None, total_input, total_output, total_cost
-            requests += 1
-            total_input += input_tokens
-            total_output += output_tokens
-            total_cost += amount_usd
-            connection.execute(
-                "update stage_budget set requests=?, input_tokens=?, output_tokens=?, amount_usd=? where id=?",
-                (requests, total_input, total_output, str(total_cost), budget.reservation_id),
-            )
-            connection.commit()
-            return True, "RESERVED_BEFORE_SEND", requests, total_input, total_output, total_cost
-
-    identity = StageExecutionIdentity(
-        role="thinking",
-        harness="opencode",
-        billing_provider=provider,
-        billing_account="simulated-account",
-        canonical_model=model,
-        quota_scope=f"simulated:{provider}:{model}",
-    )
-    eligibility = StageEligibilityResult(
-        eligible=True,
-        reason=None,
-        identity=identity,
-        capacity_observed_at=datetime.now(UTC),
-        budget_reservation_id=budget.reservation_id,
-    )
+        uow.orchestration_runs.save(run)
+        uow.commit()
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: None,
         github_adapter=None,
         worktree_manager=object(),
         agent_runner=CliAgentRunner(),
     )
-
-    async def begin_stage(*_args, **_kwargs):
-        return type("Invocation", (), {"claim": object(), "attempt_id": "explore-attempt"})()
-
-    async def run_claimed(_uow, _claim, work):
-        return await work()
-
-    async def finish_stage(*_args, **_kwargs):
-        return None
-
-    coordinator._begin_stage_invocation = begin_stage
-    coordinator._run_claimed = run_claimed
-    coordinator._finish_stage_invocation = finish_stage
-    coordinator._finish_native_dispatch = lambda *_args, **_kwargs: None
-    coordinator._observe_stage_process = lambda *_args, **_kwargs: None
-    coordinator._persist_agent_output_logs = lambda *_args, **_kwargs: None
-
-    async def explore_work(_observer):
-        return await coordinator._run_explore(
-            worktree_path=tmp_path,
-            provider="opencode",
-            issue_number=718,
-            issue_title="Simulated Explore",
-            issue_body="Describe the simulated change.",
-            project_id="explore-e2e",
-            run_id=f"run-{provider}",
-            stage_budget=budget,
-            stage_eligibility=eligibility,
-            provider_base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
-            durable_budget_reserver=durable_reserver,
-            allow_insecure_local_provider=True,
-        )
-
+    reservation_id = None
     try:
-        result = await coordinator._run_native_dispatch(
-            uow=None,
-            run=type("Run", (), {"run_id": f"run-{provider}", "project_id": "explore-e2e"})(),
-            operation="explore",
-            dispatch=("attempt", "action", None),
-            work=explore_work,
-            complete=lambda outcome: (
-                outcome.get("execution") is not None
-                and coordinator._execution_is_successful(outcome["execution"])
-            ),
-            worktree_path=tmp_path,
-        )
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            run = uow.orchestration_runs.get_by_id(run_id)
+            budget_context, denial = coordinator._resolve_opencode_stage_budget(
+                uow, run, role="thinking", stage="EXPLORE"
+            )
+            assert denial is None and budget_context is not None
+            reservation_id = budget_context.budget.reservation_id
+            dispatch = coordinator._prepare_native_dispatch(
+                uow=uow,
+                run=run,
+                issue_number=718,
+                provider="opencode",
+                operation="explore",
+                action_type=ExternalActionType.OPENSPEC_EXPLORE_DISPATCH,
+                target_identity=f"{run_id}:718:opencode",
+                request_fingerprint=f"{provider}:simulated-explore",
+                attempt_fields={"workflow_sha256": "simulated-workflow"},
+                is_recovery=False,
+                recovery_authorization_id=None,
+            )
+            assert dispatch is not None
+
+            async def explore_work(process_observer):
+                return await coordinator._run_explore(
+                    worktree_path=tmp_path,
+                    provider="opencode",
+                    issue_number=718,
+                    issue_title="Simulated Explore",
+                    issue_body="Describe the simulated change.",
+                    project_id=project_id,
+                    run_id=run_id,
+                    process_start_observer=process_observer,
+                    stage_budget=budget_context.budget,
+                    stage_eligibility=budget_context.eligibility,
+                    provider_base_url=budget_context.provider_base_url,
+                    durable_budget_reserver=budget_context.durable_reserver,
+                    allow_insecure_local_provider=True,
+                )
+
+            result = await coordinator._run_native_dispatch(
+                uow=uow,
+                run=run,
+                operation="explore",
+                dispatch=dispatch,
+                work=explore_work,
+                complete=lambda outcome: (
+                    outcome.get("execution") is not None
+                    and coordinator._execution_is_successful(outcome["execution"])
+                ),
+                worktree_path=tmp_path,
+            )
+            reservation = PostgresBudgetReservationRepository(session).get_by_id(reservation_id)
+            assert reservation is not None
+            assert reservation.consumed_requests == 2
+            assert reservation.max_requests is None
+            assert reservation.max_input_tokens is None
+            assert reservation.max_output_tokens is None
+            assert reservation.consumed_amount_usd > 0
     finally:
         receiver.shutdown()
         receiver.server_close()
         thread.join(timeout=2)
+        with engine.begin() as connection:
+            if reservation_id:
+                connection.execute(
+                    text("delete from budget_reservations where id=:id"),
+                    {"id": reservation_id},
+                )
+            connection.execute(
+                text("delete from orchestration_external_actions where run_id=:id"),
+                {"id": run_id},
+            )
+            connection.execute(
+                text("delete from orchestration_stage_events where run_id=:id"),
+                {"id": run_id},
+            )
+            connection.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            connection.execute(
+                text("delete from orchestration_runs where id=:id"), {"id": run_id}
+            )
+            connection.execute(
+                text("delete from openrouter_pricing_snapshots where id=:id"),
+                {"id": snapshot_id},
+            )
+            connection.execute(text("delete from jobs where id=:id"), {"id": job_id})
+            connection.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()
 
     assert result["status"] == "READY_TO_PROPOSE", result
     assert received and all(row["gateway"] == "enforced" for row in received)
     assert all(row["model"] == model for row in received)
-    with sqlite3.connect(budget_db) as connection:
-        requests, total_cost = connection.execute(
-            "select requests, amount_usd from stage_budget where id=?",
-            (budget.reservation_id,),
-        ).fetchone()
-    assert len(received) == requests == 2
-    assert Decimal(total_cost) > 0
+    assert len(received) == 2
 
 def _stream(payload: dict) -> bytes:
     return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
