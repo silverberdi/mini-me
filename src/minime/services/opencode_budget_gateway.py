@@ -139,10 +139,16 @@ class OpenCodeBudgetGateway:
             return 404, b'{"error":"unknown model route"}', "application/json"
         url = self.upstream_base_url + normalized_path
         auth = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        upstream_model = getattr(self.gate.budget, "upstream_model", None)
+        forward_payload = (
+            {**payload, "model": upstream_model}
+            if upstream_model and payload.get("model") != upstream_model
+            else payload
+        )
         async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
             response = await client.post(
                 url,
-                content=json.dumps(payload, separators=(",", ":")).encode(),
+                content=json.dumps(forward_payload, separators=(",", ":")).encode(),
                 headers={
                     "Content-Type": "application/json",
                     "X-MiniMe-Budget-Gateway": "enforced",

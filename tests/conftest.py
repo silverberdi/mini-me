@@ -3115,3 +3115,15 @@ def _clear_project_catalog_cache():
     ProjectCatalogService.clear_cache()
     yield
     ProjectCatalogService.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_provider_adapter_registry():
+    from minime.adapters import provider_adapter
+
+    prior = dict(provider_adapter._ADAPTER_REGISTRY)
+    try:
+        yield
+    finally:
+        provider_adapter._ADAPTER_REGISTRY.clear()
+        provider_adapter._ADAPTER_REGISTRY.update(prior)

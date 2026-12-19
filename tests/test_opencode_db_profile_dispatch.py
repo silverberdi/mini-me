@@ -19,10 +19,11 @@ import pytest
 from minime.adapters.provider_adapter import get_provider_adapter
 from minime.config import AppConfig, ProviderConfig
 from minime.domain.enums import EventType, OrchestrationStage
-from minime.domain.models import Event, OpenRouterPricingSnapshot, OrchestrationRun
+from minime.domain.models import Event, OpenRouterPricingSnapshot, OrchestrationRun, ProviderHealth
 from minime.services.opencode_budget import OpenCodeBudgetGate
 from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+from minime.services.provider_health_service import ProviderHealthService
 
 
 def _make_uow(
@@ -215,8 +216,11 @@ async def test_explore_resolves_db_profile_without_yaml_and_dispatches_via_gatew
                 await gw.close()
         assert resp.status_code == 200
         assert len(received) == 1
-        assert received[0]["body"]["model"] == chosen_model
+        assert received[0]["body"]["model"] == (
+            budget_context.budget.upstream_model or chosen_model
+        )
         assert gw.request_log and gw.request_log[0].decision == "ALLOW"
+        assert gw.request_log[0].model == chosen_model
     finally:
         server.shutdown()
 
@@ -325,3 +329,247 @@ def test_resolve_opencode_stage_budget_fails_closed_on_missing_permissions_or_da
         uow_valid, run, role="thinking", stage="EXPLORE"
     )
     assert ctx is None and err == "STAGE_AUTHORIZATION_MISSING"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_readonly_refresh_reconciles_catalog_and_pricing_for_db_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_key = "simulated-openrouter-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.provider_health_service.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    saved_events: list[Event] = []
+    saved_snapshots: list[OpenRouterPricingSnapshot] = []
+    saved_health: dict[str, ProviderHealth] = {}
+    saved_reservations: dict[str, object] = {}
+
+    class ReservationsRepo:
+        def get_by_idempotency_key(self, key: str):
+            return saved_reservations.get(key)
+
+        def save(self, reservation):
+            saved_reservations[reservation.idempotency_key] = reservation
+
+    project = SimpleNamespace(
+        project_id="multiplo",
+        agent_profiles={
+            "thinking": {
+                "agent_id": "opencode",
+                "provider_id": "openrouter",
+                "model_id": "openrouter/minimax/minimax-m4",
+            }
+        },
+    )
+    uow = SimpleNamespace(
+        projects=SimpleNamespace(get_by_id=lambda pid: project if pid == "multiplo" else None),
+        events=SimpleNamespace(
+            save=lambda ev: saved_events.append(ev),
+            list_events=lambda **_kw: list(saved_events),
+        ),
+        pricing_snapshots=SimpleNamespace(
+            save=lambda snap: saved_snapshots.append(snap),
+            list_by_model=lambda m: [s for s in saved_snapshots if s.routed_model_identity == m],
+        ),
+        provider_health=SimpleNamespace(
+            get_by_provider=lambda p: saved_health.get(p),
+            save=lambda h: saved_health.__setitem__(h.provider, h),
+            list_all=lambda: list(saved_health.values()),
+        ),
+        capacity_windows=SimpleNamespace(save=MagicMock()),
+        budget_reservations=ReservationsRepo(),
+        session=SimpleNamespace(get_bind=lambda: object()),
+        commit=MagicMock(),
+    )
+
+    catalog_payload = {
+        "data": [
+            {
+                "id": "minimax/minimax-m4",
+                "pricing": {
+                    "prompt": "0.0000008",
+                    "completion": "0.0000031",
+                    "input_cache_read": "0.00000005",
+                },
+            }
+        ]
+    }
+    key_payload = {
+        "data": {
+            "limit": 15,
+            "limit_remaining": 1.6221446709999991,
+            "usage": 13.377855329,
+            "effective_budget": {
+                "scope": "key_limit",
+                "limit_usd": 15,
+                "spend_usd": 13.377855329,
+                "remaining_usd": 1.6221446709999991,
+            },
+        }
+    }
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_client_factory(**kwargs):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/key"):
+                return httpx.Response(200, json=key_payload)
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json=catalog_payload)
+            return httpx.Response(404)
+
+        return real_async_client(
+            base_url=kwargs.get("base_url", "https://openrouter.ai/api/v1"),
+            transport=httpx.MockTransport(handler),
+        )
+
+    monkeypatch.setattr("minime.adapters.provider_adapter.httpx.AsyncClient", _mock_client_factory)
+
+    health_svc = ProviderHealthService(uow)
+    ok = await health_svc.refresh_capacity_from_read_only_source(
+        "openrouter",
+        model="openrouter/minimax/minimax-m4",
+        project_id="multiplo",
+    )
+    assert ok is True
+    assert len(saved_events) == 1
+    assert saved_events[0].payload["state"] == "AVAILABLE"
+    assert saved_events[0].payload["model"] == "openrouter/minimax/minimax-m4"
+    assert saved_events[0].payload["available_budget_usd"] == "1.6221446709999991"
+
+    assert len(saved_snapshots) == 1
+    snap = saved_snapshots[0]
+    assert snap.is_verified is True
+    assert snap.canonical_model_identity == "openrouter/minimax/minimax-m4"
+    assert snap.routed_model_identity == "openrouter/minimax/minimax-m4"
+    assert snap.prompt_price_per_token == Decimal("0.0000008")
+    assert snap.output_price_per_token == Decimal("0.0000031")
+    assert snap.source == "openrouter_catalog_api"
+
+    # Second refresh with same price must not duplicate snapshots.
+    ok_again = await health_svc.refresh_capacity_from_read_only_source(
+        "openrouter",
+        model="openrouter/minimax/minimax-m4",
+        project_id="multiplo",
+    )
+    assert ok_again is True
+    assert len(saved_snapshots) == 1
+
+    run = OrchestrationRun(
+        run_id="run-254",
+        project_id="multiplo",
+        change_name="req-254",
+        base_sha="base-sha",
+        active_job_id="job-254",
+        current_stage=OrchestrationStage.EXPLORING,
+    )
+    budget_context, denial = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+        uow, run, role="thinking", stage="EXPLORE"
+    )
+    assert denial is None and budget_context is not None
+    assert budget_context.budget.canonical_model == "openrouter/minimax/minimax-m4"
+    assert budget_context.budget.wire_model == "openrouter/minimax/minimax-m4"
+    assert budget_context.budget.upstream_model == "minimax/minimax-m4"
+    assert budget_context.budget.max_cost_usd == Decimal("1.6221446709999991")
+    assert budget_context.budget.prompt_price_per_token == Decimal("0.0000008")
+    assert budget_context.budget.output_price_per_token == Decimal("0.0000031")
+
+    # Restore real httpx.AsyncClient while exercising OpenCodeBudgetGateway -> local HTTP server.
+    monkeypatch.setattr("minime.adapters.provider_adapter.httpx.AsyncClient", real_async_client)
+
+    # Verify gateway validates profile identity (openrouter/minimax/minimax-m4),
+    # rejects mismatched models, and forwards native id (minimax/minimax-m4) upstream.
+    upstream_server, upstream_received = _start_simulated_provider()
+    try:
+        upstream_url = f"http://127.0.0.1:{upstream_server.server_address[1]}/v1"
+        gate = OpenCodeBudgetGate(budget_context.budget)
+        gw = OpenCodeBudgetGateway(
+            gate=gate,
+            upstream_base_url=upstream_url,
+            api_key=api_key,
+            allow_insecure_local_upstream=True,
+        )
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc-gw-native-") as sock_dir:
+            socket_path = os.path.join(sock_dir, "gw.sock")
+            await gw.start(socket_path)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=socket_path)
+                ) as client:
+                    ok_resp = await client.post(
+                        "http://opencode-gateway/chat/completions",
+                        json={
+                            "model": budget_context.budget.wire_model,
+                            "messages": [{"role": "user", "content": "explore"}],
+                            "max_tokens": 16,
+                        },
+                    )
+                    bad_resp = await client.post(
+                        "http://opencode-gateway/chat/completions",
+                        json={
+                            "model": "openrouter/other/model",
+                            "messages": [{"role": "user", "content": "explore"}],
+                            "max_tokens": 16,
+                        },
+                    )
+            finally:
+                await gw.close()
+        assert ok_resp.status_code == 200
+        assert len(upstream_received) == 1
+        assert upstream_received[0]["body"]["model"] == "minimax/minimax-m4"
+        assert bad_resp.status_code == 402
+        assert bad_resp.json()["error"]["message"] == "MODEL_IDENTITY_MISMATCH"
+        assert gw.request_log[0].decision == "ALLOW"
+        assert gw.request_log[0].model == "openrouter/minimax/minimax-m4"
+        assert gw.request_log[1].decision == "BLOCK"
+    finally:
+        upstream_server.shutdown()
+        monkeypatch.setattr("minime.adapters.provider_adapter.httpx.AsyncClient", _mock_client_factory)
+
+    # Fail-closed when catalog lacks valid pricing for the selected model.
+    saved_events.clear()
+    saved_snapshots.clear()
+    catalog_payload["data"] = [{"id": "minimax/minimax-m4", "pricing": {}}]
+    ok_no_price = await health_svc.refresh_capacity_from_read_only_source(
+        "openrouter",
+        model="openrouter/minimax/minimax-m4",
+        project_id="multiplo",
+    )
+    assert ok_no_price is True
+    assert saved_snapshots == []
+    ctx_no_price, err_no_price = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+        uow, run, role="thinking", stage="EXPLORE"
+    )
+    assert ctx_no_price is None
+    assert err_no_price == "OPENCODE_VERIFIED_MODEL_PRICE_MISSING_OR_MISMATCHED"
+
+    # Fail-closed when catalog does not match the selected model id.
+    saved_events.clear()
+    catalog_payload["data"] = [{"id": "minimax/other-model", "pricing": {"prompt": "0.1", "completion": "0.1"}}]
+    ok_missing = await health_svc.refresh_capacity_from_read_only_source(
+        "openrouter",
+        model="openrouter/minimax/minimax-m4",
+        project_id="multiplo",
+    )
+    assert ok_missing is False
+    ctx_missing, err_missing = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+        uow, run, role="thinking", stage="EXPLORE"
+    )
+    assert ctx_missing is None
+    assert err_missing == "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"

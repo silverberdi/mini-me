@@ -24,6 +24,7 @@ class OpenCodeStageBudget:
     prompt_price_per_token: Decimal
     output_price_per_token: Decimal
     wire_model: str | None = None
+    upstream_model: str | None = None
     additional_cost_per_request: Decimal = Decimal("0")
     timeout_seconds: float = 120
 
@@ -428,6 +429,11 @@ def prepare_authorized_opencode_stage_budget(
             session.commit()
             return result
 
+    upstream_model = (
+        provider_adapter._catalog_model_id(canonical_model)
+        if hasattr(provider_adapter, "_catalog_model_id")
+        else None
+    )
     return AuthorizedStageBudgetContext(
         budget=OpenCodeStageBudget(
             reservation_id=reservation.reservation_id,
@@ -439,6 +445,7 @@ def prepare_authorized_opencode_stage_budget(
             prompt_price_per_token=snapshot.prompt_price_per_token,
             output_price_per_token=snapshot.output_price_per_token,
             wire_model=snapshot.routed_model_identity,
+            upstream_model=upstream_model,
             additional_cost_per_request=snapshot.additional_cost_per_request,
             timeout_seconds=float(getattr(capability, "timeout_seconds", 120)),
         ),
