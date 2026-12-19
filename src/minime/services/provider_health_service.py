@@ -229,6 +229,7 @@ class ProviderHealthService:
         *,
         acquisition_id: str | None,
         selected_model: str | None = None,
+        project_id: str | None = None,
     ) -> bool:
         """Persist evidence only after this service acquired it from the registered adapter."""
         self._validate_primary(provider)
@@ -386,6 +387,7 @@ class ProviderHealthService:
         self.uow.events.save(
             Event(
                 event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                project_id=project_id,
                 payload=payload,
                 timestamp=observation.observed_at if valid and observation else now,
             )
@@ -394,7 +396,7 @@ class ProviderHealthService:
         return state == "AVAILABLE"
 
     async def refresh_capacity_from_read_only_source(
-        self, provider: str, model: str | None = None
+        self, provider: str, model: str | None = None, project_id: str | None = None
     ) -> bool:
         """Refresh capacity only from an adapter's explicit non-inference source."""
         self._validate_primary(provider)
@@ -420,6 +422,7 @@ class ProviderHealthService:
             observation,
             acquisition_id=str(uuid4()) if observation is not None else None,
             selected_model=model,
+            project_id=project_id,
         )
 
     def list_existing_health(self) -> list[ProviderHealth]:

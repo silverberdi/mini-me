@@ -5518,8 +5518,21 @@ class NativeOrchestrationCoordinator:
                     stage_budget_error = None
                     if implementer_provider.strip().lower() == "opencode":
                         try:
-                            stage_budget_context, stage_budget_error = (
-                                self._resolve_opencode_apply_budget(uow, active_run)
+                            from minime.config import load_config
+                            from minime.services.provider_health_service import (
+                                ProviderHealthService,
+                            )
+
+                            project_config = load_config().projects.get(active_run.project_id)
+                            capability = getattr(project_config, "opencode", None)
+                            if capability is not None and capability.provider == "openrouter":
+                                await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
+                                    capability.provider,
+                                    model=capability.model,
+                                    project_id=active_run.project_id,
+                                )
+                            stage_budget_context, stage_budget_error = self._resolve_opencode_apply_budget(
+                                uow, active_run
                             )
                         except Exception:
                             logger.warning("OpenCode Apply budget preflight failed", exc_info=True)

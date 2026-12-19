@@ -394,6 +394,7 @@ async def test_orchestrated_opencode_apply_uses_one_postgres_budget_and_closes_c
                     "ordinary_usage_allowed": True, "source": "provider_read_only_capacity",
                     "source_invocation_id": "simulated-capacity-source",
                     "quota_scope": "simulated-account:vendor/test-model",
+                    "available_budget_usd": "0.16",
                     "observed_at": capacity_time.isoformat(),
                     "expires_at": (capacity_time + timedelta(seconds=45)).isoformat(),
                 }, timestamp=capacity_time,

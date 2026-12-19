@@ -72,6 +72,7 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
                         "source": "provider_read_only_capacity",
                         "source_invocation_id": "isolated-test-capacity-probe",
                         "quota_scope": "simulated-account:vendor/test-model",
+                        "available_budget_usd": "1.00",
                         "observed_at": capacity_time.isoformat(),
                         "expires_at": (capacity_time + timedelta(seconds=45)).isoformat(),
                     },

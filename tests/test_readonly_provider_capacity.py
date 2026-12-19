@@ -122,6 +122,52 @@ async def test_openrouter_capacity_fails_closed_without_finite_budget_or_exact_m
     assert observation.expires_at == observation.observed_at
 
 
+@pytest.mark.asyncio
+async def test_openrouter_capacity_refresh_persists_budget_for_exact_project(
+    in_memory_uow, monkeypatch
+):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from minime.adapters.provider_adapter import OpenRouterProviderAdapter
+
+    adapter = OpenRouterProviderAdapter()
+    observation_time = datetime.now(UTC)
+
+    async def read_capacity_observation(timeout_seconds=10.0, selected_model=None):
+        del timeout_seconds
+        return CapacityObservation(
+            provider="openrouter",
+            ordinary_usage_allowed=True,
+            observed_at=observation_time,
+            expires_at=observation_time + timedelta(seconds=60),
+            source_signal=CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY,
+            account_id="a" * 64,
+            model=selected_model,
+            quota_scope="openrouter_api_key_effective_budget",
+            available_budget_usd=Decimal("0.25"),
+        )
+
+    async def yes(*_args, **_kwargs):
+        return True
+
+    adapter.read_capacity_observation = read_capacity_observation
+    adapter.check_cli_present = yes
+    adapter.check_auth_ready = yes
+    monkeypatch.setattr(
+        "minime.services.provider_health_service.get_provider_adapter",
+        lambda _provider: adapter,
+    )
+    service = ProviderHealthService(in_memory_uow)
+    assert await service.refresh_capacity_from_read_only_source(
+        "openrouter", model="mistralai/mistral-nemo", project_id="isolated-project"
+    )
+    events = in_memory_uow.events.list_events(project_id="isolated-project")
+    assert len(events) == 1
+    assert events[0].payload["available_budget_usd"] == "0.25"
+    assert events[0].payload["model"] == "mistralai/mistral-nemo"
+
+
 def _codex_result(allowed=True, account_id="test-account"):
     return {
         "accountId": account_id,
