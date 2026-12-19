@@ -22,9 +22,15 @@ def test_mcp_migration_upgrade_and_rollback_against_disposable_postgres():
     env = os.environ.copy()
     env["MINIME_DATABASE_URL"] = env["MINIME_TEST_DATABASE_URL"]
     env.pop("DATABASE_URL", None)
-    upgrade = subprocess.run(["alembic", "upgrade", "req552_global_mcp_connections"], env=env, text=True, capture_output=True, check=False)
-    assert upgrade.returncode == 0, upgrade.stderr
     try:
+        upgrade = subprocess.run(
+            ["alembic", "upgrade", "req552_global_mcp_connections"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert upgrade.returncode == 0, upgrade.stderr
         downgrade = subprocess.run(
             ["alembic", "downgrade", "req537_mcp_connections"],
             env=env,
