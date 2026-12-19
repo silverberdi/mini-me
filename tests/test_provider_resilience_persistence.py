@@ -13,8 +13,8 @@ from minime.domain.enums import (
 from minime.domain.models import CapacityWindow, Job, ProviderHealth, utc_now
 
 
-def test_provider_health_primary_validation():
-    """Verify that ProviderHealth only accepts primary providers (codex, antigravity)."""
+def test_provider_health_provider_identity_validation():
+    """Accept generic provider identities while rejecting empty identities."""
     valid_codex = ProviderHealth(
         provider="codex",
         status=ProviderHealthStatus.AVAILABLE,
@@ -33,27 +33,39 @@ def test_provider_health_primary_validation():
     )
     valid_deepseek.validate_primary()
 
-    invalid_openrouter = ProviderHealth(
+    valid_openrouter = ProviderHealth(
         provider="openrouter",
         status=ProviderHealthStatus.AVAILABLE,
     )
-    with pytest.raises(ValueError, match="Invalid provider 'openrouter'"):
-        invalid_openrouter.validate_primary()
+    valid_openrouter.validate_primary()
+
+    invalid_provider = ProviderHealth(
+        provider=" ",
+        status=ProviderHealthStatus.AVAILABLE,
+    )
+    with pytest.raises(ValueError, match="Provider identity is required"):
+        invalid_provider.validate_primary()
 
 
-def test_capacity_window_primary_validation():
-    """Verify that CapacityWindow only accepts primary providers."""
+def test_capacity_window_provider_identity_validation():
+    """Accept generic provider identities while rejecting empty identities."""
     valid_window = CapacityWindow(
         provider="codex",
         source_signal=CapacitySignalSource.HEADER_RETRY_AFTER,
     )
     valid_window.validate_primary()
 
-    invalid_window = CapacityWindow(
+    valid_deepseek_window = CapacityWindow(
         provider="deepseek",
         source_signal=CapacitySignalSource.UNKNOWN,
     )
-    with pytest.raises(ValueError, match="Invalid primary provider 'deepseek'"):
+    valid_deepseek_window.validate_primary()
+
+    invalid_window = CapacityWindow(
+        provider="",
+        source_signal=CapacitySignalSource.UNKNOWN,
+    )
+    with pytest.raises(ValueError, match="Provider identity is required"):
         invalid_window.validate_primary()
 
 
@@ -87,9 +99,8 @@ def test_provider_health_repository_operations(in_memory_uow):
     assert updated.consecutive_failures == 0
     assert updated.last_success_at is not None
 
-    # 4. Reject non-tracked provider query
-    with pytest.raises(ValueError, match="Invalid provider 'openrouter'"):
-        in_memory_uow.provider_health.get_by_provider("openrouter")
+    # 4. Generic provider queries remain valid without an observation.
+    assert in_memory_uow.provider_health.get_by_provider("openrouter") is None
 
 
 def test_capacity_window_repository_operations(in_memory_uow):
@@ -112,9 +123,8 @@ def test_capacity_window_repository_operations(in_memory_uow):
     assert latest.retry_after_seconds == 3600
     assert latest.capacity_reset_at == reset_time
 
-    # Reject non-primary query
-    with pytest.raises(ValueError, match="Invalid primary provider 'deepseek'"):
-        in_memory_uow.capacity_windows.get_latest_for_provider("deepseek")
+    # Generic provider queries remain valid without a capacity window.
+    assert in_memory_uow.capacity_windows.get_latest_for_provider("deepseek") is None
 
 
 def test_job_waiting_capacity_and_recovery_blocked_transitions(in_memory_uow):

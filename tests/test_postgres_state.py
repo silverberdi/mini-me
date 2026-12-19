@@ -70,6 +70,8 @@ def test_alembic_offline_postgres_migration():
     assert "CREATE TABLE changes" in sql
     assert "CREATE TABLE events" in sql
     assert "CREATE TABLE metric_facts" in sql
+    assert "ALTER TABLE budget_reservations ADD COLUMN max_requests INTEGER" in sql
+    assert "ALTER TABLE budget_reservations ADD COLUMN consumed_requests INTEGER DEFAULT '0' NOT NULL" in sql
     assert "CREATE TABLE jobs" in sql
     assert "CREATE TABLE job_logs" in sql
     assert "CREATE TABLE check_results" in sql
@@ -149,8 +151,9 @@ def test_restart_persistence_simulation(in_memory_uow):
 
 def test_verify_physical_schema_invariants_valid():
     """Verify that physical schema matches canonical metadata and expected Alembic head."""
-    from minime.db.session import verify_physical_schema_invariants, EXPECTED_ALEMBIC_HEAD
     from sqlalchemy import create_engine, text
+
+    from minime.db.session import EXPECTED_ALEMBIC_HEAD, verify_physical_schema_invariants
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -169,8 +172,9 @@ def test_verify_physical_schema_invariants_valid():
 
 def test_verify_physical_schema_invariants_mismatch():
     """Verify schema preflight failure when revision is behind expected head."""
-    from minime.db.session import verify_physical_schema_invariants, EXPECTED_ALEMBIC_HEAD
     from sqlalchemy import create_engine, text
+
+    from minime.db.session import EXPECTED_ALEMBIC_HEAD, verify_physical_schema_invariants
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
