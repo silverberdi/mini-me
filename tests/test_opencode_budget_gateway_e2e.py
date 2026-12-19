@@ -24,7 +24,10 @@ from minime.domain.enums import EventType, OrchestrationStage
 from minime.domain.models import Event, Job, OpenRouterPricingSnapshot, OrchestrationRun, Project
 from minime.services.agent_runner import CliAgentRunner
 from minime.services.opencode_adapter import OpenCodeAdapter, OpenCodeRequest
-from minime.services.opencode_budget import OpenCodeStageBudget
+from minime.services.opencode_budget import (
+    OpenCodeStageBudget,
+    prepare_authorized_opencode_stage_budget,
+)
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.stage_eligibility import (
     StageEligibilityResult,
@@ -574,3 +577,59 @@ async def test_orchestrated_opencode_apply_uses_one_postgres_budget_and_closes_c
             connection.execute(text("delete from jobs where id=:id"), {"id": job_id})
             connection.execute(text("delete from projects where id=:id"), {"id": project_id})
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "reported_budget,expected_reason",
+    [
+        (None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"),
+        ("0.09", "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"),
+    ],
+)
+def test_opencode_stage_budget_requires_provider_budget_to_cover_stage_cap(
+    reported_budget, expected_reason
+):
+    import hashlib
+    from types import SimpleNamespace
+
+    now = datetime.now(UTC)
+    key = "billing-key"
+    payload = {
+        "provider": "openrouter",
+        "model": "mistralai/mistral-nemo",
+        "account_fingerprint": hashlib.sha256(key.encode()).hexdigest(),
+        "source_invocation_id": "capacity-read-1",
+        "quota_scope": "openrouter_api_key_effective_budget",
+        "observed_at": now.isoformat(),
+        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+        "source": "provider_read_only_capacity",
+        "ordinary_usage_allowed": True,
+        "available_budget_usd": reported_budget,
+        "state": "AVAILABLE",
+    }
+
+    class Events:
+        def list_events(self, **kwargs):
+            del kwargs
+            return [Event(event_type=EventType.PROVIDER_CAPACITY_OBSERVED, payload=payload)]
+
+    capability = SimpleNamespace(
+        provider="openrouter",
+        model="mistralai/mistral-nemo",
+        api_key_env="OPENROUTER_API_KEY",
+        stage_max_cost_usd="0.10",
+        stage_max_requests=2,
+        stage_max_input_tokens=1000,
+        stage_max_output_tokens=1000,
+    )
+    run = SimpleNamespace(project_id="project", run_id="run")
+    result, reason = prepare_authorized_opencode_stage_budget(
+        uow=SimpleNamespace(events=Events()),
+        run=run,
+        capability=capability,
+        role="execution",
+        billing_account_key=key,
+        provider_base_url="https://openrouter.ai/api/v1",
+    )
+    assert result is None
+    assert reason == expected_reason

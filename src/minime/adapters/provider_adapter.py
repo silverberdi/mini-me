@@ -16,6 +16,7 @@ import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -56,6 +57,7 @@ class CapacityObservation:
     # Assigned by ProviderHealthService after a bounded registered-adapter read.
     source_invocation_id: str | None = None
     quota_scope: str | None = None
+    available_budget_usd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -1476,6 +1478,23 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
         return "openrouter"
 
     @property
+    def supports_read_only_capacity_observation(self) -> bool:
+        return True
+
+    @property
+    def capacity_source_signal(self) -> CapacitySignalSource:
+        return CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY
+
+    @property
+    def requires_account_identity_for_capacity(self) -> bool:
+        return True
+
+    @property
+    def account_fingerprint(self) -> str | None:
+        key = os.environ.get(self._api_key_env, "").strip()
+        return hashlib.sha256(key.encode()).hexdigest() if key else None
+
+    @property
     def supported_roles(self) -> set[str]:
         return {"implementer", "reviewer"}
 
@@ -1495,6 +1514,87 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
         except Exception as exc:
             logger.debug(f"OpenRouter availability probe failed: {exc}")
             return False
+
+    async def read_capacity_observation(
+        self, timeout_seconds: float = 10.0, selected_model: str | None = None
+    ) -> CapacityObservation:
+        """Read key budget and model catalog without making an inference request.
+
+        Budget metadata establishes only that the key reports spendable budget for
+        ordinary requests. It does not establish that inference will succeed.
+        """
+        observed_at = datetime.now(UTC)
+        model = selected_model.strip().lower() if selected_model else None
+        account = self.account_fingerprint
+        unknown = CapacityObservation(
+            provider=self.provider_name,
+            ordinary_usage_allowed=None,
+            observed_at=observed_at,
+            expires_at=observed_at,
+            source_signal=self.capacity_source_signal,
+            account_id=account,
+            model=model,
+            quota_scope="openrouter_api_key_effective_budget",
+        )
+        key = os.environ.get(self._api_key_env, "").strip()
+        parsed = urlparse(self._base_url)
+        if (
+            not key or not model or parsed.scheme != "https"
+            or parsed.hostname != "openrouter.ai" or parsed.port not in (None, 443)
+            or parsed.path not in ("", "/api/v1")
+            or parsed.username is not None or parsed.password is not None
+        ):
+            return unknown
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url, timeout=timeout_seconds, follow_redirects=False
+            ) as client:
+                headers = {"Authorization": f"Bearer {key}"}
+                key_response = await client.get("/key", headers=headers)
+                if key_response.status_code != 200:
+                    return unknown
+                key_data = key_response.json().get("data")
+                if not isinstance(key_data, dict):
+                    return unknown
+                catalog_response = await client.get("/models", headers=headers)
+                if catalog_response.status_code != 200:
+                    return unknown
+                rows = catalog_response.json().get("data")
+                if not isinstance(rows, list) or not any(
+                    isinstance(row, dict)
+                    and isinstance(row.get("id"), str)
+                    and row["id"].strip().lower() == model
+                    for row in rows
+                ):
+                    return unknown
+
+                # Prefer the server-computed effective budget. A per-key numeric
+                # limit_remaining is accepted only when no effective budget object
+                # is supplied; null/invalid values remain unknown.
+                effective = key_data.get("effective_budget")
+                raw_remaining = (
+                    effective.get("remaining_usd") if isinstance(effective, dict)
+                    else key_data.get("limit_remaining")
+                )
+                try:
+                    remaining = Decimal(str(raw_remaining))
+                except (InvalidOperation, ValueError, TypeError):
+                    return unknown
+                if not remaining.is_finite() or remaining < 0:
+                    return unknown
+                return CapacityObservation(
+                    provider=self.provider_name,
+                    ordinary_usage_allowed=remaining > 0,
+                    observed_at=observed_at,
+                    expires_at=observed_at + timedelta(seconds=60),
+                    source_signal=self.capacity_source_signal,
+                    account_id=account,
+                    model=model,
+                    quota_scope="openrouter_api_key_effective_budget",
+                    available_budget_usd=remaining,
+                )
+        except (httpx.HTTPError, ValueError, TypeError):
+            return unknown
 
 
 class DeepSeekProviderAdapter(ProviderAdapterInterface):

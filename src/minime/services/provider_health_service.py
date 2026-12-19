@@ -374,6 +374,9 @@ class ProviderHealthService:
             "ordinary_usage_allowed": observation.ordinary_usage_allowed
             if valid and observation
             else None,
+            "available_budget_usd": str(observation.available_budget_usd)
+            if valid and observation and observation.available_budget_usd is not None
+            else None,
             "state": state,
         }
         if valid and observation and observation.source_invocation_id:

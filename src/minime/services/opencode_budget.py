@@ -248,6 +248,11 @@ def prepare_authorized_opencode_stage_budget(
     ), None)
     if capacity is None:
         return None, "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
+    available_budget = parse_decimal(capacity.payload.get("available_budget_usd"))
+    if available_budget is None:
+        return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
+    if available_budget < max_cost:
+        return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"
 
     snapshots = getattr(uow, "pricing_snapshots").list_by_model(capacity.payload["model"])
     snapshot = next((item for item in snapshots if (
