@@ -462,12 +462,19 @@ async def test_orchestrated_opencode_apply_uses_one_postgres_budget_and_closes_c
                          if message.get("tool_call_id") == "issue718-tool-1"), None
                     ),
                     "outside_worktree_file_visible": (worktree / "legitimate-tool-result.txt").is_file(),
-                    "first_attempt_error": initial_outcome.error,
+                    "first_attempt_error": (initial_outcome.error or "").replace(
+                        str(worktree), "<authorized-worktree>"
+                    ),
                     "opencode_stdout": agent_runner.results[-1].stdout,
-                    "opencode_stderr": agent_runner.results[-1].stderr,
+                    "opencode_stderr": [
+                        line.replace(str(worktree), "<authorized-worktree>")
+                        for line in agent_runner.results[-1].stderr
+                    ],
                 },
             )
-            assert (worktree / "legitimate-tool-result.txt").is_file(), initial_outcome.error
+            assert (worktree / "legitimate-tool-result.txt").is_file(), (
+                (initial_outcome.error or "").replace(str(worktree), "<authorized-worktree>")
+            )
             assert any(
                 message["tool_call_id"] == "issue718-tool-1"
                 and "TOOL_VISIBLE_INSIDE" in message["content_summary"]
