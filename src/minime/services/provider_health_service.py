@@ -8,6 +8,7 @@ import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from minime.domain.models import (
     CapacityWindow,
     Event,
     NormalizedProviderResult,
+    OpenRouterPricingSnapshot,
     ProviderHealth,
     utc_now,
 )
@@ -392,6 +394,56 @@ class ProviderHealthService:
                 timestamp=observation.observed_at if valid and observation else now,
             )
         )
+        pricing_repo = getattr(self.uow, "pricing_snapshots", None)
+        if (
+            state == "AVAILABLE"
+            and valid
+            and observation is not None
+            and account_fingerprint
+            and observation.model
+            and observation.prompt_price_per_token is not None
+            and observation.output_price_per_token is not None
+            and pricing_repo is not None
+        ):
+            request_price = (
+                observation.additional_cost_per_request
+                if observation.additional_cost_per_request is not None
+                else Decimal("0")
+            )
+            pricing_source = observation.pricing_source or "openrouter_catalog_api"
+            existing = pricing_repo.list_by_model(observation.model)
+            has_recent_same_price = any(
+                item.is_verified
+                and item.provider == provider
+                and item.account_fingerprint == account_fingerprint
+                and item.billing_origin == provider
+                and item.canonical_model_identity == observation.model
+                and item.currency == "USD"
+                and item.source == pricing_source
+                and item.prompt_price_per_token == observation.prompt_price_per_token
+                and item.output_price_per_token == observation.output_price_per_token
+                and item.additional_cost_per_request == request_price
+                and item.observed_at.tzinfo is not None
+                and (now - item.observed_at).total_seconds() <= 86400
+                for item in existing
+            )
+            if not has_recent_same_price:
+                pricing_repo.save(
+                    OpenRouterPricingSnapshot(
+                        snapshot_id=str(uuid4()),
+                        canonical_model_identity=observation.model,
+                        routed_model_identity=observation.model,
+                        prompt_price_per_token=observation.prompt_price_per_token,
+                        output_price_per_token=observation.output_price_per_token,
+                        additional_cost_per_request=request_price,
+                        currency="USD",
+                        source=pricing_source,
+                        provider=provider,
+                        account_fingerprint=account_fingerprint,
+                        billing_origin=provider,
+                        observed_at=observation.observed_at,
+                    )
+                )
         self.uow.commit()
         return state == "AVAILABLE"
 

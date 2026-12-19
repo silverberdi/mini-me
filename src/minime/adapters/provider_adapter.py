@@ -58,6 +58,10 @@ class CapacityObservation:
     source_invocation_id: str | None = None
     quota_scope: str | None = None
     available_budget_usd: Decimal | None = None
+    prompt_price_per_token: Decimal | None = None
+    output_price_per_token: Decimal | None = None
+    additional_cost_per_request: Decimal | None = None
+    pricing_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1533,6 +1537,33 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
             logger.debug(f"OpenRouter availability probe failed: {exc}")
             return False
 
+    @staticmethod
+    def _catalog_model_id(selected_model: str) -> str:
+        """Normalize a canonical OpenCode model id to OpenRouter's native catalog id."""
+        normalized = selected_model.strip().lower()
+        return normalized[len("openrouter/") :] if normalized.startswith("openrouter/") else normalized
+
+    @staticmethod
+    def _parse_catalog_pricing(row: dict[str, Any]) -> tuple[Decimal, Decimal, Decimal] | None:
+        """Extract verified prompt, completion, and per-request USD prices from a catalog row."""
+        pricing = row.get("pricing")
+        if not isinstance(pricing, dict):
+            return None
+        raw_prompt = pricing.get("prompt")
+        raw_completion = pricing.get("completion")
+        raw_request = pricing.get("request", "0")
+        if raw_prompt is None or raw_completion is None:
+            return None
+        try:
+            prompt_price = Decimal(str(raw_prompt))
+            output_price = Decimal(str(raw_completion))
+            request_price = Decimal(str(raw_request if raw_request is not None else "0"))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        if any(not val.is_finite() or val < 0 for val in (prompt_price, output_price, request_price)):
+            return None
+        return prompt_price, output_price, request_price
+
     async def read_capacity_observation(
         self, timeout_seconds: float = 10.0, selected_model: str | None = None
     ) -> CapacityObservation:
@@ -1543,6 +1574,7 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
         """
         observed_at = datetime.now(UTC)
         model = selected_model.strip().lower() if selected_model else None
+        catalog_model = self._catalog_model_id(model) if model else None
         account = self.account_fingerprint
         unknown = CapacityObservation(
             provider=self.provider_name,
@@ -1559,6 +1591,7 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
         if (
             not key
             or not model
+            or not catalog_model
             or parsed.scheme != "https"
             or parsed.hostname != "openrouter.ai"
             or parsed.port not in (None, 443)
@@ -1582,12 +1615,19 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
                 if catalog_response.status_code != 200:
                     return unknown
                 rows = catalog_response.json().get("data")
-                if not isinstance(rows, list) or not any(
-                    isinstance(row, dict)
-                    and isinstance(row.get("id"), str)
-                    and row["id"].strip().lower() == model
-                    for row in rows
-                ):
+                if not isinstance(rows, list):
+                    return unknown
+                matched_row = next(
+                    (
+                        row
+                        for row in rows
+                        if isinstance(row, dict)
+                        and isinstance(row.get("id"), str)
+                        and row["id"].strip().lower() == catalog_model
+                    ),
+                    None,
+                )
+                if matched_row is None:
                     return unknown
 
                 # Prefer the server-computed effective budget. A per-key numeric
@@ -1605,6 +1645,7 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
                     return unknown
                 if not remaining.is_finite() or remaining < 0:
                     return unknown
+                parsed_pricing = self._parse_catalog_pricing(matched_row)
                 return CapacityObservation(
                     provider=self.provider_name,
                     ordinary_usage_allowed=remaining > 0,
@@ -1615,6 +1656,10 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
                     model=model,
                     quota_scope="openrouter_api_key_effective_budget",
                     available_budget_usd=remaining,
+                    prompt_price_per_token=parsed_pricing[0] if parsed_pricing else None,
+                    output_price_per_token=parsed_pricing[1] if parsed_pricing else None,
+                    additional_cost_per_request=parsed_pricing[2] if parsed_pricing else None,
+                    pricing_source="openrouter_catalog_api" if parsed_pricing else None,
                 )
         except (httpx.HTTPError, ValueError, TypeError):
             return unknown
