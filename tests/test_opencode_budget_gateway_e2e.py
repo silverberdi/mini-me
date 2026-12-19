@@ -209,6 +209,182 @@ async def test_real_opencode_stage_budget_gateway_blocks_before_simulated_provid
     assert first_gate.request_log[1].reserved_cost_usd < "0.16"
 
 
+@pytest.mark.asyncio
+async def test_real_opencode_apply_completes_small_change_above_pilot_amount_without_operator_caps(
+    tmp_path: Path, monkeypatch
+):
+    """A real OpenCode CLI completes native Apply through a local-only provider simulator."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+
+    received: list[dict] = []
+    lock = threading.Lock()
+    change_file = "small-apply-result.txt"
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            with lock:
+                ordinal = len(received) + 1
+                received.append({
+                    "ordinal": ordinal,
+                    "route": "budget-gateway" if self.headers.get("X-MiniMe-Budget-Gateway") else "direct-bypass",
+                    "model": payload.get("model"),
+                    "message_roles": [message.get("role") for message in payload.get("messages", [])],
+                    "tools": [tool.get("function", {}).get("name") for tool in payload.get("tools", [])],
+                    "last_message": payload.get("messages", [])[-1] if payload.get("messages") else None,
+                })
+            tools = payload.get("tools", [])
+            tool_result_present = any(message.get("role") == "tool" for message in payload.get("messages", []))
+            if not tools:
+                chunks = ({
+                    "id": "chatcmpl-apply-title", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Apply candidate"}, "finish_reason": None}],
+                }, {
+                    "id": "chatcmpl-apply-title", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                })
+            elif tool_result_present:
+                chunks = ({
+                    "id": f"chatcmpl-apply-{ordinal}", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "COMPLETE"}, "finish_reason": None}],
+                }, {
+                    "id": f"chatcmpl-apply-{ordinal}", "object": "chat.completion.chunk", "created": ordinal,
+                    "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+                })
+            else:
+                command = (
+                    "openspec status --change issue-718-simulated-apply --json >/dev/null && "
+                    "openspec instructions apply --change issue-718-simulated-apply --json >/dev/null && "
+                    f"printf 'applied through OpenCode\\n' > {change_file} && "
+                    "sed -i 's/- \\[ \\]/- [x]/' openspec/changes/issue-718-simulated-apply/tasks.md && "
+                    "printf 'SMALL_APPLY_CHANGED\\n'"
+                )
+                chunks = (
+                    {"id": "chatcmpl-apply-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                    {"id": "chatcmpl-apply-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {"tool_calls": [{
+                         "index": 0, "id": "small-apply-write", "type": "function",
+                         "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+                     }]}, "finish_reason": None}]},
+                    {"id": "chatcmpl-apply-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "vendor/test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                )
+            body = b"".join(_stream(item) for item in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime-root"
+    runtime_root.mkdir()
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", "simulated-only-account-key")
+
+    skill_source = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "openspec-apply-change" / "SKILL.md"
+    skill = tmp_path / ".agents" / "skills" / "openspec-apply-change" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    shutil.copyfile(skill_source, skill)
+    change_dir = tmp_path / "openspec" / "changes" / "issue-718-simulated-apply"
+    change_dir.mkdir(parents=True)
+    (tmp_path / "openspec" / "config.yaml").write_text("schema: spec-driven\n")
+    (change_dir / "proposal.md").write_text("# Small isolated Apply change\n")
+    (change_dir / "design.md").write_text("# Small isolated Apply design\n")
+    (change_dir / "specs").mkdir()
+    (change_dir / "specs" / "small-change.md").write_text("## ADDED Requirements\n\n### Requirement: Small change\nThe file is applied.\n")
+    (change_dir / "tasks.md").write_text("## Tasks\n\n- [ ] 1.1 Create small-apply-result.txt with the Apply result.\n")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "isolated Apply candidate"], check=True)
+    sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+
+    budget = OpenCodeStageBudget(
+        reservation_id="issue-718-provider-budget-smoke",
+        canonical_model="vendor/test-model",
+        max_requests=None,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        max_cost_usd=Decimal("1.00"),
+        prompt_price_per_token=Decimal("0.000001"),
+        output_price_per_token=Decimal("0.000002"),
+        wire_model="test-model",
+    )
+    ledger = {"requests": 0, "input": 0, "output": 0, "cost": Decimal("0")}
+
+    def reserve_stage_request(*, input_tokens, output_tokens, amount_usd):
+        next_cost = ledger["cost"] + amount_usd
+        if next_cost > budget.max_cost_usd:
+            return False, "USD_LIMIT_EXCEEDED", None, ledger["input"], ledger["output"], ledger["cost"]
+        ledger.update(
+            requests=ledger["requests"] + 1,
+            input=ledger["input"] + input_tokens,
+            output=ledger["output"] + output_tokens,
+            cost=next_cost,
+        )
+        return True, "RESERVED_BEFORE_SEND", ledger["requests"], ledger["input"], ledger["output"], ledger["cost"]
+
+    identity = StageExecutionIdentity(
+        role="execution", harness="opencode", billing_provider="openrouter",
+        billing_account="simulated-account", canonical_model=budget.canonical_model,
+        quota_scope="simulated-account:test-model",
+    )
+    eligibility = StageEligibilityResult(
+        eligible=True, reason=None, identity=identity,
+        capacity_observed_at=datetime.now(UTC), budget_reservation_id=budget.reservation_id,
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, provider="openrouter", model="vendor/test-model",
+            api_key_env="TEST_OPENROUTER_API_KEY", roles=["execution"], timeout_seconds=120,
+        ),
+        project_id="mini-me-e2e", managed_worktree_path=tmp_path,
+    )
+    request = OpenCodeRequest(
+        project_id="mini-me-e2e", role="execution", operation="apply",
+        worktree_path=tmp_path, candidate_sha=sha,
+        prompt=("Use the official native OpenSpec Apply workflow for issue-718-simulated-apply. "
+                "Complete task 1.1 by creating small-apply-result.txt in this candidate and return COMPLETE."),
+        run_id="issue-718-provider-budget-smoke", stage_budget=budget,
+        stage_eligibility=eligibility,
+        provider_base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+        allow_insecure_local_provider=True,
+        durable_budget_reserver=reserve_stage_request,
+    )
+    try:
+        outcome = await adapter.dispatch(request)
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+
+    print("provider receiver:", received)
+    print("Apply evidence:", outcome.evidence)
+    print("fixture files:", sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file()))
+    assert outcome.accepted, outcome.evidence.failure_reason
+    assert outcome.evidence.exit_code == 0
+    assert (tmp_path / change_file).read_text() == "applied through OpenCode\n"
+    assert "- [x] 1.1" in (change_dir / "tasks.md").read_text()
+    assert [row["route"] for row in received] == ["budget-gateway"] * len(received)
+    assert len(received) >= 2
+    assert ledger["cost"] > Decimal("0.10")
+    assert ledger["cost"] < budget.max_cost_usd
+    assert budget.max_requests is None and budget.max_input_tokens is None and budget.max_output_tokens is None
+
+
 def _STAGE_GATE(reservation_id: str):
     from minime.services.opencode_adapter import _STAGE_BUDGET_GATES
 

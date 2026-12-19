@@ -5,9 +5,9 @@ An authorized OpenCode profile using MiniMax M4 through OpenRouter can be saved,
 ## What Changes
 
 - Permit configured thinking and execution models from integrations that are authorized and verified for the requested stage; keep fallback as a separate role.
-- Apply the same fail-closed checks at profile save and immediately before stage claim/dispatch, including model availability, verified capability, provider health, bounded capacity, a current evidence source, and an authorized per-stage/run budget.
+- Apply the same fail-closed checks at profile save and immediately before stage claim/dispatch, including model availability, verified capability, provider health, bounded capacity, a current evidence source, and a durable budget reservation.
 - Replace the current Codex/Antigravity-only capacity requirements. Preserve distinct identities for role, execution harness, billing provider, and canonical effective model; unknown or stale capacity and unverified usage must not be treated as unlimited or assigned invented cost.
-- Bound each paid invocation by a configured timeout, supported input/output token limits, concurrency ownership, verified model pricing, and an idempotent budget reservation. Reject the invocation before claim when any required bound cannot be enforced.
+- Bound each paid invocation by a configured timeout, verified model pricing, provider-reported remaining budget, concurrency ownership, and an idempotent reservation. Explicit operator limits apply when configured; when absent, the exact provider-scoped available budget supplies the monetary ceiling. Do not introduce pilot defaults for cost, requests, or tokens.
 - Complete the OpenCode native OpenSpec Apply path if required for the full Explore/planning/Apply/Verify journey; preserve worktree isolation and tool controls.
 - Record a traceable terminal result and release an invocation claim when post-claim eligibility or provider validation fails; never silently substitute a model or leave an orphaned started attempt.
 - Surface the effective model for each stage and invocation-attributable confirmed cost, or an explicit reason the cost is unavailable.

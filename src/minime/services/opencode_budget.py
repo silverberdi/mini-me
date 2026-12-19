@@ -17,9 +17,9 @@ from sqlalchemy.orm import sessionmaker
 class OpenCodeStageBudget:
     reservation_id: str
     canonical_model: str
-    max_requests: int
-    max_input_tokens: int
-    max_output_tokens: int
+    max_requests: int | None
+    max_input_tokens: int | None
+    max_output_tokens: int | None
     max_cost_usd: Decimal
     prompt_price_per_token: Decimal
     output_price_per_token: Decimal
@@ -77,7 +77,10 @@ class OpenCodeBudgetGate:
         output_tokens = payload.get("max_completion_tokens", payload.get("max_tokens"))
         if type(output_tokens) is not int or output_tokens <= 0:
             return BudgetGateDecision(False, "OUTPUT_TOKEN_BOUND_MISSING"), None
-        if output_tokens > self.budget.max_output_tokens:
+        if (
+            self.budget.max_output_tokens is not None
+            and output_tokens > self.budget.max_output_tokens
+        ):
             return BudgetGateDecision(False, "OUTPUT_TOKEN_BOUND_EXCEEDED"), None
         input_tokens = len(body)
         request_cost = (
@@ -117,11 +120,20 @@ class OpenCodeBudgetGate:
                     payload,
                 )
             request_number = self._requests + 1
-            if request_number > self.budget.max_requests:
+            if (
+                self.budget.max_requests is not None
+                and request_number > self.budget.max_requests
+            ):
                 return BudgetGateDecision(False, "REQUEST_COUNT_LIMIT_EXCEEDED"), None
-            if self._input_tokens + input_tokens > self.budget.max_input_tokens:
+            if (
+                self.budget.max_input_tokens is not None
+                and self._input_tokens + input_tokens > self.budget.max_input_tokens
+            ):
                 return BudgetGateDecision(False, "INPUT_TOKEN_LIMIT_EXCEEDED"), None
-            if self._output_tokens + output_tokens > self.budget.max_output_tokens:
+            if (
+                self.budget.max_output_tokens is not None
+                and self._output_tokens + output_tokens > self.budget.max_output_tokens
+            ):
                 return BudgetGateDecision(False, "OUTPUT_TOKEN_LIMIT_EXCEEDED"), None
             if self._cost + request_cost > self.budget.max_cost_usd:
                 return BudgetGateDecision(False, "USD_LIMIT_EXCEEDED"), None
@@ -199,8 +211,9 @@ def prepare_authorized_opencode_stage_budget(
 ) -> tuple[AuthorizedStageBudgetContext | None, str | None]:
     """Open or reuse one durable, exact-identity budget for a normal Run stage.
 
-    Owner configuration supplies every ceiling. Capacity must come from a fresh,
-    adapter-issued model/account observation. The budget row is committed before
+    Explicit operator ceilings apply when configured. Without an operator cost
+    ceiling, fresh provider-reported spendable budget supplies the monetary cap.
+    Capacity must come from a fresh, adapter-issued model/account observation. The budget row is committed before
     any model request and its per-request callback uses independent PostgreSQL
     sessions so gateway/process reconstruction retains the same counters.
     """
@@ -213,19 +226,17 @@ def prepare_authorized_opencode_stage_budget(
     provider = str(getattr(capability, "provider", "") or "").strip().lower()
     canonical_model = str(getattr(capability, "model", "") or "").strip()
     api_key_env = str(getattr(capability, "api_key_env", "") or "").strip()
-    max_cost = parse_decimal(getattr(capability, "stage_max_cost_usd", None))
+    configured_max_cost = parse_decimal(getattr(capability, "stage_max_cost_usd", None))
     max_requests = getattr(capability, "stage_max_requests", None)
     max_input = getattr(capability, "stage_max_input_tokens", None)
     max_output = getattr(capability, "stage_max_output_tokens", None)
     if provider != "openrouter" or not canonical_model or not api_key_env:
         return None, "OPENCODE_PRIMARY_PROVIDER_CONFIGURATION_UNAVAILABLE"
-    if (
-        max_cost is None or max_cost <= 0
-        or type(max_requests) is not int or max_requests <= 0
-        or type(max_input) is not int or max_input <= 0
-        or type(max_output) is not int or max_output <= 0
+    if any(
+        value is not None and (type(value) is not int or value <= 0)
+        for value in (max_requests, max_input, max_output)
     ):
-        return None, "OPENCODE_STAGE_BUDGET_LIMITS_UNAUTHORIZED"
+        return None, "OPENCODE_STAGE_BUDGET_LIMITS_INVALID"
     if not billing_account_key:
         return None, "OPENCODE_BILLING_CREDENTIAL_MISSING"
 
@@ -249,8 +260,11 @@ def prepare_authorized_opencode_stage_budget(
     if capacity is None:
         return None, "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
     available_budget = parse_decimal(capacity.payload.get("available_budget_usd"))
-    if available_budget is None:
+    if available_budget is None or available_budget <= 0:
         return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
+    max_cost = configured_max_cost if configured_max_cost is not None else available_budget
+    if max_cost <= 0:
+        return None, "OPENCODE_STAGE_BUDGET_LIMITS_INVALID"
     if available_budget < max_cost:
         return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"
 

@@ -94,10 +94,6 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
                             model="vendor/test-model",
                             api_key_env="TEST_OPENROUTER_API_KEY",
                             roles=["execution"],
-                            stage_max_cost_usd=Decimal("0.001"),
-                            stage_max_requests=4,
-                            stage_max_input_tokens=500,
-                            stage_max_output_tokens=100,
                         ),
                     )
                 },
@@ -119,10 +115,14 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
             assert reason is None
             assert context is not None
             reservation_id = context.budget.reservation_id
+            assert context.budget.max_cost_usd == Decimal("1.00")
+            assert context.budget.max_requests is None
+            assert context.budget.max_input_tokens is None
+            assert context.budget.max_output_tokens is None
             first = context.durable_reserver(
-                input_tokens=100,
-                output_tokens=20,
-                amount_usd=Decimal("0.0003"),
+                input_tokens=100_000,
+                output_tokens=50_000,
+                amount_usd=Decimal("0.11"),
             )
             assert first is not None and first[0] is True and first[2] == 1
 
@@ -135,19 +135,27 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
             )
             assert reason is None and restarted is not None
             assert restarted.budget.reservation_id == reservation_id
-            blocked = restarted.durable_reserver(
-                input_tokens=100,
-                output_tokens=20,
-                amount_usd=Decimal("0.0008"),
+            allowed = restarted.durable_reserver(
+                input_tokens=100_000,
+                output_tokens=50_000,
+                amount_usd=Decimal("0.80"),
             )
-            assert blocked is not None
-            assert blocked[:2] == (False, "USD_LIMIT_EXCEEDED")
+            assert allowed is not None and allowed[0] is True and allowed[2] == 2
+            blocked = restarted.durable_reserver(
+                input_tokens=100_000,
+                output_tokens=50_000,
+                amount_usd=Decimal("0.10"),
+            )
+            assert blocked is not None and blocked[:2] == (False, "USD_LIMIT_EXCEEDED")
 
         with Session() as session:
             persisted = PostgresBudgetReservationRepository(session).get_by_id(reservation_id)
             assert persisted is not None
-            assert persisted.consumed_requests == 1
-            assert persisted.consumed_amount_usd == Decimal("0.0003")
+            assert persisted.max_requests is None
+            assert persisted.max_input_tokens is None
+            assert persisted.max_output_tokens is None
+            assert persisted.consumed_requests == 2
+            assert persisted.consumed_amount_usd == Decimal("0.91")
     finally:
         with engine.begin() as connection:
             connection.execute(

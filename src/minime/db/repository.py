@@ -2487,9 +2487,6 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
             and reservation.account_fingerprint == account_fingerprint
             and reservation.canonical_model_identity == model
             and reservation.authorization_id == authorization_id
-            and reservation.max_requests is not None
-            and reservation.max_input_tokens is not None
-            and reservation.max_output_tokens is not None
         )
         if not exact:
             return False, "STAGE_BUDGET_IDENTITY_OR_AUTHORIZATION_MISMATCH", None, 0, 0, Decimal("0")
@@ -2498,11 +2495,11 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
         next_output = reservation.consumed_output_tokens + output_tokens
         next_amount = _to_decimal(reservation.consumed_amount_usd) + amount_usd
         reason = None
-        if request_number > reservation.max_requests:
+        if reservation.max_requests is not None and request_number > reservation.max_requests:
             reason = "REQUEST_COUNT_LIMIT_EXCEEDED"
-        elif next_input > reservation.max_input_tokens:
+        elif reservation.max_input_tokens is not None and next_input > reservation.max_input_tokens:
             reason = "INPUT_TOKEN_LIMIT_EXCEEDED"
-        elif next_output > reservation.max_output_tokens:
+        elif reservation.max_output_tokens is not None and next_output > reservation.max_output_tokens:
             reason = "OUTPUT_TOKEN_LIMIT_EXCEEDED"
         elif next_amount > _to_decimal(reservation.reserved_amount_usd):
             reason = "USD_LIMIT_EXCEEDED"

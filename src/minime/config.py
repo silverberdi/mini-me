@@ -343,22 +343,6 @@ class OpenCodeCapabilityConfig(BaseModel):
     stage_max_input_tokens: int | None = Field(default=None, gt=0)
     stage_max_output_tokens: int | None = Field(default=None, gt=0)
 
-    @model_validator(mode="after")
-    def _all_stage_budget_bounds_required_together(self):
-        # Partial ceilings are unsafe: an unset dimension could permit an
-        # unbounded retry loop or provider response.
-        bounds = (
-            self.stage_max_cost_usd,
-            self.stage_max_requests,
-            self.stage_max_input_tokens,
-            self.stage_max_output_tokens,
-        )
-        if any(bound is not None for bound in bounds) and any(
-            bound is None for bound in bounds
-        ):
-            raise ValueError("OpenCode stage budget requires USD, request, input, and output limits together")
-        return self
-
     @field_validator("roles")
     @classmethod
     def _supported_roles(cls, value: list[str]) -> list[str]:

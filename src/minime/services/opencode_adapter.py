@@ -638,6 +638,14 @@ class OpenCodeAdapter:
             if permission_config is None:
                 return self._refuse(request, "REVIEW_PERMISSION_POLICY_UNAVAILABLE")
         try:
+            model_limits = {}
+            if request.stage_budget.max_input_tokens is not None:
+                model_limits["context"] = request.stage_budget.max_input_tokens
+            if request.stage_budget.max_output_tokens is not None:
+                model_limits["output"] = request.stage_budget.max_output_tokens
+            model_configuration = {"name": wire_model, "tool_call": True}
+            if model_limits:
+                model_configuration["limit"] = model_limits
             provider_config = {
                 "autoupdate": False,
                 "share": "disabled",
@@ -652,14 +660,7 @@ class OpenCodeAdapter:
                             "apiKey": "minime-gateway-local-only",
                         },
                         "models": {
-                            wire_model: {
-                                "name": wire_model,
-                                "tool_call": True,
-                                "limit": {
-                                    "context": max(request.stage_budget.max_input_tokens, 1),
-                                    "output": request.stage_budget.max_output_tokens,
-                                },
-                            }
+                            wire_model: model_configuration
                         },
                     }
                 },

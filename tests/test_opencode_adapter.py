@@ -237,16 +237,25 @@ async def test_missing_durable_stage_budget_refuses_before_cli_lookup(tmp_path, 
     assert outcome.evidence.failure_reason == "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE"
 
 
-def test_opencode_budget_limits_must_be_complete_and_explicit():
+def test_opencode_operator_budget_limits_are_optional_and_independent():
     from decimal import Decimal
 
-    with pytest.raises(ValueError, match="requires USD, request, input, and output limits"):
-        OpenCodeCapabilityConfig(
-            enabled=True,
-            provider="openrouter",
-            model="vendor/test-model",
-            stage_max_cost_usd=Decimal("1.00"),
-        )
+    defaults = OpenCodeCapabilityConfig(
+        enabled=True, provider="openrouter", model="vendor/test-model"
+    )
+    assert defaults.stage_max_cost_usd is None
+    assert defaults.stage_max_requests is None
+    assert defaults.stage_max_input_tokens is None
+    assert defaults.stage_max_output_tokens is None
+
+    partial = OpenCodeCapabilityConfig(
+        enabled=True,
+        provider="openrouter",
+        model="vendor/test-model",
+        stage_max_cost_usd=Decimal("1.00"),
+    )
+    assert partial.stage_max_cost_usd == Decimal("1.00")
+    assert partial.stage_max_requests is None
 
     config = OpenCodeCapabilityConfig(
         enabled=True,

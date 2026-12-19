@@ -86,3 +86,49 @@ async def test_concurrent_requests_cannot_overreserve_request_limit():
 
     assert sum(decision.allowed for decision, _ in results) == 1
     assert sent == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_budget_allows_over_pilot_amount_without_operator_caps():
+    gate = make_gate(
+        max_requests=None, max_input=None, max_output=None, max_cost="1.00"
+    )
+    sent = []
+
+    async def sender(payload):
+        sent.append(payload)
+        return b"ok"
+
+    body = json.dumps({
+        "model": "vendor/model",
+        "messages": [{"role": "user", "content": "x"}],
+        "max_tokens": 50_000,
+    }).encode()
+    decision, _ = await gate.forward(body, sender)
+
+    assert decision.allowed is True
+    assert decision.reserved_cost_usd > Decimal("0.10")
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_operator_cost_limit_still_blocks_before_send():
+    gate = make_gate(
+        max_requests=None, max_input=None, max_output=None, max_cost="0.10"
+    )
+    sent = []
+
+    async def sender(payload):
+        sent.append(payload)
+        return b"ok"
+
+    body = json.dumps({
+        "model": "vendor/model",
+        "messages": [{"role": "user", "content": "x"}],
+        "max_tokens": 50_000,
+    }).encode()
+    decision, _ = await gate.forward(body, sender)
+
+    assert decision.allowed is False
+    assert decision.reason == "USD_LIMIT_EXCEEDED"
+    assert sent == []

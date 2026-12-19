@@ -1,15 +1,15 @@
 ## ADDED Requirements
 
 ### Requirement: Authorized primary invocation budget reservation
-Before claiming a billable primary-stage invocation, the system SHALL require an explicit authorized per-stage or per-run spend limit, a verified USD price snapshot for the exact billing provider, account, and canonical model, and enforceable cumulative input-token, output-token, request-count, timeout, and concurrency bounds covering every provider request in that stage, including tool follow-ups and retries. It SHALL reserve an idempotent conservative upper cost bound for the entire stage before dispatch and account for each outbound model request against that shared bound before sending it. If the next request would exceed the remaining authorized stage budget, the system SHALL block that request and terminate or pause the stage with an actionable budget reason. It SHALL settle against authoritative observed usage and release or reconcile the reservation on terminal failure. Missing price, authorization, a supported cumulative execution bound, or remaining budget SHALL block dispatch before claim. Provider credit balance or catalog listing alone SHALL NOT substitute for a Mini Me authorization or capacity observation.
+Before claiming a billable primary-stage invocation, the system SHALL require a verified USD price snapshot for the exact billing provider, account, and canonical model, fresh provider-scoped available-budget evidence, a configured timeout, and single-invocation ownership. A configured operator spend limit SHALL cap the stage when present; otherwise the provider-reported available budget for the observed account/quota scope SHALL supply the monetary ceiling. Operator-configured request or token ceilings SHALL be enforced when present; the system SHALL NOT inject synthetic pilot ceilings or defaults for cost, requests, or tokens. It SHALL reserve an idempotent conservative upper cost bound before dispatch and account for every outbound model request, including tool follow-ups and retries, against the same reservation before sending it. Each request SHALL provide a verifiable output bound for cost reservation; provider/model execution limits remain applicable. If the next request would exceed the available monetary ceiling or a configured operator limit, the system SHALL block it before provider dispatch and return an actionable budget reason. It SHALL retain observed usage and reconcile the reservation at terminal completion. Missing price, fresh provider budget evidence, timeout, invocation ownership, or remaining monetary budget SHALL block dispatch before claim. Catalog listing alone SHALL NOT substitute for capacity evidence.
 
 #### Scenario: Authorized primary invocation is reserved
-- **GIVEN** a primary model has a verified pricing snapshot, explicit stage/run authorization, supported token and timeout bounds, and sufficient remaining budget
+- **GIVEN** a primary model has a verified pricing snapshot, fresh provider-scoped available-budget evidence, a configured timeout, and sufficient remaining budget
 - **WHEN** the stage is prepared
 - **THEN** Mini Me reserves the conservative upper cost for the exact run, stage, billing account, and canonical model before dispatch
 
-#### Scenario: Missing pricing or authorization blocks dispatch
-- **GIVEN** the model price snapshot is missing, stale, mismatched, or no explicit authorized spend limit applies
+#### Scenario: Missing pricing or provider budget evidence blocks dispatch
+- **GIVEN** the model price snapshot or fresh provider-scoped budget evidence is missing, stale, or mismatched
 - **WHEN** a billable primary stage is prepared
 - **THEN** the stage is rejected before claim without dispatch or an invented cost estimate
 
@@ -18,19 +18,29 @@ Before claiming a billable primary-stage invocation, the system SHALL require an
 - **WHEN** dispatch preparation is retried for that same identity
 - **THEN** the existing reservation is reused only if all run, stage, provider, model, account, authorization, and amount-bound identities match
 
+#### Scenario: Configured operator limits remain effective
+- **GIVEN** the operator explicitly configures one or more stage cost, request, or token ceilings
+- **WHEN** the stage is prepared and model requests are sent
+- **THEN** each configured ceiling is enforced cumulatively, and a request that would exceed one is blocked before dispatch
+
+#### Scenario: Provider budget replaces absent pilot limits
+- **GIVEN** no operator cost, request, or token ceiling is configured and a fresh provider-scoped available budget exceeds USD 0.10
+- **WHEN** an authorized isolated Apply makes requests whose cumulative conservative cost exceeds USD 0.10 but remains below the provider-reported budget
+- **THEN** the stage proceeds without a synthetic USD 0.10, request-count, or token ceiling, while recording all requests and costs against the provider budget
+
 #### Scenario: Provider execution bound is unavailable
-- **GIVEN** the configured harness cannot enforce the authorized cumulative request, token, or timeout bound across all model requests in the stage
+- **GIVEN** the configured harness cannot route every model request through the budget gateway, or a request has no verifiable output bound
 - **WHEN** the profile is validated or the stage is prepared
 - **THEN** the stage is rejected with the missing enforceable bound identified
 
 #### Scenario: Multiple model requests share one cumulative stage budget
 - **GIVEN** OpenCode makes multiple model requests during one stage, including requests after tool calls and retries
-- **WHEN** the next request's conservative cost would exceed the remaining reserved stage budget
+- **WHEN** the next request's conservative cost would exceed the remaining provider budget or configured operator ceiling
 - **THEN** that request is blocked before provider dispatch, prior confirmed usage remains recorded, and the stage reports the exhausted authorized limit
 
 #### Scenario: Repeated tool follow-ups cannot reset the budget
 - **GIVEN** a tool call completes and the harness prepares another model request under the same stage invocation
-- **WHEN** the request-count, cumulative token, or cumulative USD bound would be exceeded
+- **WHEN** a configured request/token ceiling or the cumulative USD ceiling would be exceeded
 - **THEN** the call is blocked before dispatch and no new per-request allowance is created by the tool transition or retry
 
 ### Requirement: Invocation-attributable confirmed cost
