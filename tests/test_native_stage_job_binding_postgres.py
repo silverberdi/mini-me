@@ -52,6 +52,10 @@ def _cleanup_postgres_rows(engine, *, project_id: str, run_id: str, snapshot_id:
             {"project_id": project_id},
         )
         connection.execute(
+            text("delete from operator_action_records where project_id = :project_id"),
+            {"project_id": project_id},
+        )
+        connection.execute(
             text("delete from orchestration_external_actions where run_id = :run_id"),
             {"run_id": run_id},
         )
@@ -91,8 +95,7 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
 ) -> None:
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     project_id = f"multiplo-{uuid4().hex[:8]}"
-    snapshot_id = str(uuid4())
-    run_id = str(uuid4())
+    snapshot_id, run_id, prior_attempt_id = (str(uuid4()) for _ in range(3))
     api_key = "simulated-openrouter-key"
     account = hashlib.sha256(api_key.encode()).hexdigest()
     monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
@@ -196,8 +199,8 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
                     project_id=project_id,
                     change_name="request-254-footer-svg",
                     base_sha="main",
-                    current_stage=OrchestrationStage.PREPARING_EXECUTION,
-                    resumable_stage=OrchestrationStage.PREPARING_EXECUTION,
+                    current_stage=OrchestrationStage.EXPLORING,
+                    resumable_stage=OrchestrationStage.EXPLORING,
                     active_job_id=None,
                     is_active=True,
                     stop_details={
@@ -206,6 +209,18 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
                         "request_normalization": {
                             "normalized": True,
                             "normalized_body": "Normalized issue body",
+                        },
+                        "explore_attempt": {
+                            "attempt_id": prior_attempt_id,
+                            "status": "AMBIGUOUS",
+                            "provider": "opencode",
+                            "issue_number": 254,
+                            "action_key": f"explore:{run_id}:{prior_attempt_id}",
+                        },
+                        "recovery_hold": {
+                            "stage": "explore",
+                            "reason": "Prior Explore evidence is incomplete.",
+                            "attempt_id": prior_attempt_id,
                         },
                     },
                 )
@@ -259,10 +274,10 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
         async def _simulated_agent_run(worktree_path, prompt_context, **kwargs):
             dispatched_budgets.append(kwargs.get("stage_budget"))
             return AgentExecutionResult(
-                exit_code=1,
+                exit_code=0,
                 timed_out=False,
-                stdout=[],
-                stderr=["simulated incomplete explore"],
+                stdout=["READY_TO_PROPOSE"],
+                stderr=[],
                 duration_ms=5,
             )
 
@@ -284,14 +299,43 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
                 worktree_manager=wt_manager,
                 agent_runner=agent_runner,
             )
+            coordinator._run_propose = AsyncMock(
+                return_value={"status": "PAUSED", "message": "stop_after_explore"}
+            )
 
-            first_result = await coordinator.execute_project_request(
+            # 1. Without recovery authorization, must pause with 0 provider calls, 0 Jobs, 0 reservations.
+            unauth_result = await coordinator.execute_project_request(
                 project_id,
                 thinker_provider="opencode",
                 implementer_provider="opencode",
                 reviewer_provider="deepseek",
             )
-            assert first_result.status == "PAUSED"
+            assert unauth_result.status == "PAUSED"
+            assert len(dispatched_budgets) == 0
+            assert len(coord_uow.jobs.list_by_project(project_id)) == 0
+
+            # 2. Authorize recovery via supported mechanism and dispatch Explore to READY_TO_PROPOSE.
+            recovery_auth_id = str(uuid4())
+            accepted = coordinator.register_recovery_authorization(
+                project_id=project_id,
+                run_id=run_id,
+                authorization_reference=recovery_auth_id,
+                actor_identity="operator@example.com",
+                source_interface="api",
+                issue_number=254,
+                provider="opencode",
+                prior_attempt_id=prior_attempt_id,
+                stage="explore",
+            )
+            assert accepted is True
+
+            first_result = await coordinator.execute_project_request(
+                project_id,
+                explore_recovery_authorization_id=recovery_auth_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
             assert first_result.message != "OPENCODE_STAGE_RUN_JOB_BINDING_MISSING"
             assert len(dispatched_budgets) == 1, f"paused early: {first_result}"
             assert dispatched_budgets[0] is not None
@@ -303,6 +347,10 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
             persisted_run = verify_uow.orchestration_runs.get_by_id(run_id)
             assert persisted_run is not None
             assert persisted_run.active_job_id is not None
+            assert persisted_run.current_stage == OrchestrationStage.PROPOSING
+            assert (persisted_run.stop_details or {}).get("explore_attempt", {}).get(
+                "status"
+            ) == "COMPLETE"
             bound_job_id = persisted_run.active_job_id
             jobs = verify_uow.jobs.list_by_project(project_id)
             assert len(jobs) == 1
@@ -314,7 +362,7 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
             assert reservation.job_id == bound_job_id
             reservation_id = reservation.reservation_id
 
-        # Retry without recovery authorization must reuse the same binding,
+        # 3. Repeating without a new authorization must reuse the same binding,
         # must not duplicate Job or BudgetReservation, and must not re-run OpenCode.
         with Session() as retry_session:
             retry_uow = PostgresPersistenceUnitOfWork(retry_session)
@@ -334,14 +382,16 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
                 worktree_manager=wt_manager_retry,
                 agent_runner=agent_runner_retry,
             )
+            retry_coordinator._run_propose = AsyncMock(
+                return_value={"status": "PAUSED", "message": "stop_after_explore"}
+            )
 
-            retry_result = await retry_coordinator.execute_project_request(
+            await retry_coordinator.execute_project_request(
                 project_id,
                 thinker_provider="opencode",
                 implementer_provider="opencode",
                 reviewer_provider="deepseek",
             )
-            assert retry_result.status == "PAUSED"
             assert len(dispatched_budgets) == 1, f"paused early: {first_result}"
 
         with Session() as final_session:
@@ -365,8 +415,7 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
 ) -> None:
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     project_id = f"multiplo-{uuid4().hex[:8]}"
-    snapshot_id = str(uuid4())
-    run_id = str(uuid4())
+    snapshot_id, run_id, prior_attempt_id = (str(uuid4()) for _ in range(3))
     api_key = "simulated-openrouter-key"
     account = hashlib.sha256(api_key.encode()).hexdigest()
     monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
