@@ -493,7 +493,7 @@ async def test_real_opencode_explore_recovery_from_exploring_without_job_reaches
                         "choices": [
                             {
                                 "index": 0,
-                                "delta": {"role": "assistant", "content": "READY_TO_PROPOSE"},
+                                "delta": {"role": "assistant", "content": "COMPLETE"},
                                 "finish_reason": None,
                             }
                         ],
@@ -713,6 +713,13 @@ async def test_real_opencode_explore_recovery_from_exploring_without_job_reaches
             coordinator._run_propose = AsyncMock(
                 return_value={"status": "PAUSED", "message": "stop_after_explore"}
             )
+            real_run_explore = coordinator._run_explore
+
+            async def _local_run_explore(*args, **kwargs):
+                kwargs["allow_insecure_local_provider"] = True
+                return await real_run_explore(*args, **kwargs)
+
+            coordinator._run_explore = _local_run_explore
 
             # 1. Without recovery authorization, must pause without invoking provider or creating Job/reservation.
             unauth = await coordinator.execute_project_request(
@@ -746,7 +753,7 @@ async def test_real_opencode_explore_recovery_from_exploring_without_job_reaches
             )
             assert accepted is True
 
-            await coordinator.execute_project_request(
+            resumed = await coordinator.execute_project_request(
                 project_id,
                 explore_recovery_authorization_id=recovery_auth_id,
                 thinker_provider="opencode",
@@ -756,7 +763,9 @@ async def test_real_opencode_explore_recovery_from_exploring_without_job_reaches
             persisted_run = uow.orchestration_runs.get_by_id(run_id)
             assert persisted_run is not None
             assert persisted_run.active_job_id is not None
-            assert persisted_run.current_stage == OrchestrationStage.PROPOSING
+            assert persisted_run.current_stage == OrchestrationStage.PROPOSING, (
+                f"resumed={resumed}, received={received}"
+            )
             assert (persisted_run.stop_details or {}).get("explore_attempt", {}).get(
                 "status"
             ) == "COMPLETE"
