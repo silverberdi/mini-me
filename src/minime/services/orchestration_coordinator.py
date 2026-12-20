@@ -4476,7 +4476,7 @@ class NativeOrchestrationCoordinator:
         if (
             gate_pending
             and isinstance(pending_gate, dict)
-            and pending_gate.get("gate") == "watchdog_escalation"
+            and pending_gate.get("gate") in {"watchdog_escalation", "structural_improvement_required"}
             and entry_stage == OrchestrationStage.EXPLORING
             and (explore_recovery_authorization_id or operator_action_id)
         ):

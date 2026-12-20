@@ -19,9 +19,11 @@ from minime.domain.enums import (
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 
 
+@pytest.mark.parametrize("gate_name", ["watchdog_escalation", "structural_improvement_required"])
 @pytest.mark.asyncio
 async def test_explore_recovery_authorization_clears_watchdog_escalation_gate(
     tmp_path: Path,
+    gate_name: str,
 ) -> None:
     run = SimpleNamespace(
         run_id="run-745",
@@ -46,7 +48,7 @@ async def test_explore_recovery_authorization_clears_watchdog_escalation_gate(
                 "already_normalized": True,
             },
             "human_payload": {
-                "gate": "watchdog_escalation",
+                "gate": gate_name,
                 "gate_id": "wd-1",
                 "question": "Autorizar repetir Explore",
             },
