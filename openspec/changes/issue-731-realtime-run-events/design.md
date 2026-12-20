@@ -5,7 +5,7 @@ See `proposal.md` and the application-wide requirement in `specs/pwa-app-shell-a
 ## Goals / Non-Goals
 
 **Goals:**
-- Make every user-visible authoritative projection update on the event or successful response that changes it, across all PWA views and writer processes.
+- Make every user-visible authoritative projection update on the event or successful response that changes it, across all PWA views and writer processes; no projection may depend solely on scheduler cadence.
 - Notify only for committed, material changes and refresh only affected projections.
 - Reuse the API's one PostgreSQL listener and authenticated SSE broker.
 - Refresh the selected project's affected projections, including the reservation projection from `/budget/usage` in Trabajo actual.
@@ -19,7 +19,7 @@ See `proposal.md` and the application-wide requirement in `specs/pwa-app-shell-a
 
 ## Decisions
 
-1. **Inventory visible projections and their authoritative writers.** Map Dashboard, Trabajo, Trabajo actual, Proyectos, and Backlog data to API, scheduler, and other persistence writers. Use synchronous mutation responses for the initiating client and scoped events for cross-process changes. This makes the contract about all user-visible state rather than a scheduler-only stream.
+1. **Inventory visible projections and their authoritative writers.** Map Dashboard graphs and API/provider/model consumption, Trabajo, Trabajo actual, Proyectos, Backlog, and Mejora Continua to API, scheduler, provider-observation, and other persistence writers. Use synchronous mutation responses for the initiating client and scoped events for cross-process changes. Provider usage discovery must have an independent refresh source, so it cannot wait for the orchestration scheduler.
 
 2. **Use transaction-bound notifications for committed backend changes.** Compare persisted material fields on create/update and queue a bounded PostgreSQL notification in the same transaction. PostgreSQL delivers it only after commit; rollback naturally suppresses it. Treat identical saves as no-ops. Route every writer for a projection through one notification boundary; do not add a database trigger or parallel event store.
 
@@ -29,7 +29,7 @@ See `proposal.md` and the application-wide requirement in `specs/pwa-app-shell-a
 
 5. **Keep bounded delivery and form stability.** Extend the existing per-subscriber reconnect-required behavior to every event family whose loss could stale a projection. Reconnect only affected subscribers so their EventSource `onopen` reconciliation reloads current state; keep other subscribers connected. Scoped events must not reset unrelated forms or views. Do not retry or persist notifications in a new queue.
 
-6. **Use isolated real-process tests across the view map.** Add focused tests for event mapping, commit/rollback boundaries, and listener validation. Extend real PostgreSQL/API/Playwright E2E coverage with separate writer processes for the existing state families and affected PWA views. Assert automatic visible updates without reload, listener/reconnect reconciliation, isolation of unrelated forms/views, and truthful recorded budget values.
+6. **Use isolated real-process tests across the view map.** Add focused tests for event mapping, commit/rollback boundaries, and listener validation. Extend real PostgreSQL/API/Playwright E2E coverage with separate writer processes for the existing state families and affected PWA views, including Dashboard metrics, project state, and Mejora Continua. Assert automatic visible updates without reload or a scheduler tick, listener/reconnect reconciliation, isolation of unrelated forms/views, and truthful recorded usage.
 
 ## Risks / Trade-offs
 
