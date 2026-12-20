@@ -2470,6 +2470,36 @@ async def cancel_orchestration_run(
     return result
 
 
+@app.post("/api/v1/projects/{project_id}/runs/{run_id}/reconcile-orphan", tags=["orchestration"])
+async def reconcile_orphaned_run_stage(
+    project_id: str,
+    run_id: str,
+    payload: RunCancellationPayload,
+    operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Reconcile an orphaned stage invocation (dead process, expired claim, stale job) under lock."""
+    try:
+        result = RunCancellationService(uow).reconcile_orphaned_stage_invocation(
+            project_id=project_id,
+            run_id=run_id,
+            reason=payload.reason,
+            actor_identity=operator.email,
+            source_interface="api",
+            idempotency_key=payload.idempotency_key,
+        )
+    except RunCancellationError as exc:
+        message = str(exc)
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if message.startswith("Run not found")
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(status_code=code, detail=message) from exc
+    await event_broker.publish("run.reconciled", result)
+    return result
+
+
 def _load_version_metadata() -> dict[str, Any]:
     """Load the shipped version.json so /health, SSE and the frontend report the same artifact."""
     version_file = STATIC_DIR / "version.json"

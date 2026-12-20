@@ -4968,6 +4968,22 @@ class PostgresRecoveryClaimRepository(RecoveryClaimRepositoryInterface):
             fence_token=fence_token or 0,
         )
 
+    def release_expired_claim(self, claim_key: str, *, expected_fence_token: int) -> bool:
+        """Release an expired, unreleased recovery claim only after process absence is proven."""
+        now = utc_now()
+        stmt = (
+            update(RecoveryClaimModel)
+            .where(
+                RecoveryClaimModel.claim_key == claim_key,
+                RecoveryClaimModel.fence_token == expected_fence_token,
+                RecoveryClaimModel.released_at.is_(None),
+                RecoveryClaimModel.lease_expires_at <= now,
+            )
+            .values(released_at=now)
+        )
+        res = self.session.execute(stmt)
+        return res.rowcount > 0
+
     def get_by_key(self, claim_key: str) -> RecoveryClaim | None:
         model = self.session.get(RecoveryClaimModel, claim_key)
         return recovery_claim_model_to_domain(model) if model else None
