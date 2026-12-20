@@ -868,11 +868,8 @@ class OpenCodeAdapter:
         stdout = tuple(redact_secrets(line) for line in process.stdout.decode(errors="replace").splitlines())
         stderr = tuple(redact_secrets(line) for line in process.stderr.decode(errors="replace").splitlines())
         gateway_usage_lines = gateway.observed_usage_lines()
-        usage_source_lines = (
-            gateway_usage_lines if (gateway_usage_lines or gateway.request_log) else stdout
-        )
         usage = extract_execution_usage(
-            usage_source_lines,
+            gateway_usage_lines,
             provider=self.config.provider or "opencode",
             model=self.config.model,
             identity_parts=(request.project_id, request.role, request.operation, request.candidate_sha, request.run_id or "", request.attempt_id or ""),

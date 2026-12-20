@@ -335,11 +335,11 @@ async def test_dispatch_exposes_observed_usage_from_provider_event(tmp_path, mon
     )
 
     assert outcome.accepted
-    assert outcome.evidence.input_tokens == 8
-    assert outcome.evidence.output_tokens == 2
-    assert outcome.evidence.total_tokens == 10
-    assert outcome.evidence.observed_cost_usd == Decimal("0.0003")
-    assert outcome.evidence.usage_identity
+    assert outcome.evidence.input_tokens is None
+    assert outcome.evidence.output_tokens is None
+    assert outcome.evidence.total_tokens is None
+    assert outcome.evidence.observed_cost_usd is None
+    assert outcome.evidence.usage_identity is None
 
 
 @pytest.mark.asyncio
@@ -1929,3 +1929,52 @@ async def test_gateway_200_without_usage_mixed_with_cost_and_stdout_cost_never_f
     assert outcome.accepted is True
     assert outcome.evidence.observed_cost_usd is None
     assert outcome.evidence.usage_identity is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_empty_200_alongside_cost_prevents_partial_settlement(tmp_path):
+    """Empty HTTP 200 must record usage_missing so a second 200 with cost cannot settle partially."""
+    from minime.services.opencode_adapter import extract_execution_usage
+    from minime.services.opencode_budget import OpenCodeBudgetGate, OpenCodeStageBudget
+    from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+
+    gate = OpenCodeBudgetGate(
+        OpenCodeStageBudget(
+            reservation_id="res-empty-200",
+            canonical_model="openrouter/minimax/minimax-m4",
+            max_requests=None,
+            max_input_tokens=None,
+            max_output_tokens=None,
+            max_cost_usd=None,
+            prompt_price_per_token=Decimal("0.0000008"),
+            output_price_per_token=Decimal("0.0000031"),
+            wire_model="openrouter/minimax/minimax-m4",
+            upstream_model="minimax/minimax-m4",
+        )
+    )
+    gw = OpenCodeBudgetGateway(
+        gate,
+        upstream_base_url="http://127.0.0.1:9999",
+        api_key=None,
+        allow_insecure_local_upstream=True,
+    )
+    gw._record_provider_usage(
+        json.dumps(
+            {
+                "id": "gen-cost",
+                "model": "minimax/minimax-m4",
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.0035},
+            }
+        ).encode("utf-8")
+    )
+    gw._record_provider_usage(b"")
+    usage = extract_execution_usage(
+        gw.observed_usage_lines(),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=("multiplo", "thinking", "explore", "sha", "run-1", "att-empty-200"),
+    )
+    assert usage["input_tokens"] == 100
+    assert usage["output_tokens"] == 20
+    assert usage["observed_cost_usd"] is None
+    assert usage["usage_identity"] is None

@@ -126,17 +126,18 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                         ],
                     },
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": 1,
                         "model": payload.get("model"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16, "cost": 0.0010},
                     },
                 )
             else:
                 chunks = (
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": ordinal,
                         "model": payload.get("model"),
@@ -149,12 +150,12 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                         ],
                     },
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": ordinal,
                         "model": payload.get("model"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32, "cost": 0.0011},
                     },
                 )
             response = b"".join(_stream(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
@@ -350,11 +351,28 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             assert reservation.max_input_tokens is None
             assert reservation.max_output_tokens is None
             assert reservation.consumed_amount_usd > 0
+            # Normal coordinator settlement -> budget API/chart query -> repeat terminal settlement is idempotent.
+            from minime.api.app import get_budget_usage
+
+            first_settlement = coordinator._settle_stage_cost(uow, run, "EXPLORE", result)
+            assert first_settlement["status"] == "SETTLED"
+            uow.commit()
+            second_settlement = coordinator._settle_stage_cost(uow, run, "EXPLORE", result)
+            assert second_settlement["status"] == "SETTLED"
+            assert second_settlement["entry_id"] == first_settlement["entry_id"]
+            uow.commit()
+            budget_payload = get_budget_usage(uow, project_id)
+            assert len(budget_payload["ledger"]) == 1
+            by_model = budget_payload["token_usage_by_model"]
+            assert sum(row["call_count"] for row in by_model.values()) == 1
+            assert sum(row["amount_usd"] for row in by_model.values()) == Decimal("0.002100")
+            assert sum(row["total_tokens"] for row in by_model.values()) == 48
     finally:
         receiver.shutdown()
         receiver.server_close()
         thread.join(timeout=2)
         with engine.begin() as connection:
+            connection.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
             if reservation_id:
                 connection.execute(
                     text("delete from budget_reservations where id=:id"),

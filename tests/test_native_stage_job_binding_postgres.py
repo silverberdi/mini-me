@@ -1357,16 +1357,192 @@ async def test_postgres_doc_closing_budget_preflight_failure_leaves_no_orphan_cl
 
 
 @pytest.mark.skipif(not DATABASE_URL, reason="MINIME_TEST_DATABASE_URL is not configured")
-def test_postgres_idempotent_usage_settlement_and_chart_breakdown() -> None:
-    """Real Postgres 17: idempotent budget_ledger settlement deduplicates usage_identity and projects to chart."""
-    from minime.domain.models import BudgetLedgerEntry, Job
-    from minime.services.budget_service import BudgetService
+@pytest.mark.asyncio
+async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Real Postgres 17: simulated provider -> gateway -> adapter -> coordinator settlement -> budget API (idempotent)."""
+    import json
+    import shutil
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    import httpx
+
+    from minime.api.app import get_budget_usage
+    from minime.services.agent_confinement import AgentProcessResult
+    from minime.services.opencode_adapter import OpenCodeAdapter, OpenCodeRequest
+    from minime.services.opencode_budget import OpenCodeStageBudget
+    from minime.services.stage_eligibility import StageEligibilityResult, StageExecutionIdentity
+
+    class _SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = json.dumps(
+                {
+                    "id": "gen-pg-settlement-1",
+                    "model": "minimax/minimax-m4",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "COMPLETE"}}],
+                    "usage": {
+                        "prompt_tokens": 300,
+                        "completion_tokens": 70,
+                        "total_tokens": 370,
+                        "cost": 0.0035,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SimulatedProvider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    skill_dir = repo / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Explore\n")
+
+    true_bin = shutil.which("true") or "/usr/bin/true"
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: true_bin)
+
+    class _GatewayDispatchConfinement:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            gw_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="mm-gw-"))
+            runtime_state = SimpleNamespace(
+                host_root=gw_dir,
+                sandbox_root=str(gw_dir),
+                environment={},
+            )
+            cb = kwargs.get("runtime_state_callback")
+            cleanup = await cb(runtime_state)
+            try:
+                socket_path = gw_dir / "budget-gateway.sock"
+                transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
+                async with httpx.AsyncClient(transport=transport) as client:
+                    resp = await client.post(
+                        "http://localhost/v1/chat/completions",
+                        json={"model": "openrouter/minimax/minimax-m4", "max_tokens": 100, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    assert resp.status_code == 200, resp.text
+            finally:
+                await cleanup()
+                shutil.rmtree(gw_dir, ignore_errors=True)
+            return AgentProcessResult(returncode=0, stdout=b"COMPLETE\n", stderr=b"")
 
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     project_id = f"multiplo-{uuid4().hex[:8]}"
     snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
     Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     try:
+        adapter = OpenCodeAdapter(
+            OpenCodeCapabilityConfig(
+                enabled=True,
+                executable=true_bin,
+                provider="openrouter",
+                model="openrouter/minimax/minimax-m4",
+                roles=["thinking"],
+            ),
+            project_id=project_id,
+            managed_worktree_path=repo,
+            confinement_factory=_GatewayDispatchConfinement,
+        )
+        stage_budget = OpenCodeStageBudget(
+            reservation_id=f"res-{run_id}",
+            canonical_model="openrouter/minimax/minimax-m4",
+            max_requests=None,
+            max_input_tokens=None,
+            max_output_tokens=None,
+            max_cost_usd=None,
+            prompt_price_per_token=Decimal("0.0000008"),
+            output_price_per_token=Decimal("0.0000031"),
+            wire_model="openrouter/minimax/minimax-m4",
+            upstream_model="minimax/minimax-m4",
+        )
+        identity = StageExecutionIdentity(
+            role="thinking",
+            harness="opencode",
+            billing_provider="openrouter",
+            billing_account="test-account",
+            canonical_model="openrouter/minimax/minimax-m4",
+            quota_scope="test-account:openrouter/minimax/minimax-m4",
+        )
+
+        def _reserve_request(*, input_tokens: int, output_tokens: int, amount_usd: Decimal):
+            return (True, "RESERVED_BEFORE_SEND", 1, input_tokens, output_tokens, amount_usd)
+
+        outcome = await adapter.dispatch(
+            OpenCodeRequest(
+                project_id=project_id,
+                role="thinking",
+                operation="explore",
+                worktree_path=repo,
+                candidate_sha=sha,
+                prompt="explore",
+                run_id=run_id,
+                attempt_id="att-pg-1",
+                provider_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                allow_insecure_local_provider=True,
+                stage_budget=stage_budget,
+                stage_eligibility=StageEligibilityResult(
+                    eligible=True,
+                    reason=None,
+                    identity=identity,
+                    capacity_observed_at=datetime.now(UTC),
+                    budget_reservation_id=stage_budget.reservation_id,
+                ),
+                durable_budget_reserver=_reserve_request,
+            )
+        )
+        assert outcome.accepted is True, outcome.evidence.failure_reason
+        assert outcome.evidence.observed_cost_usd == Decimal("0.0035")
+
+        execution_result = AgentExecutionResult(
+            exit_code=0,
+            timed_out=False,
+            stdout=list(outcome.evidence.stdout),
+            stderr=list(outcome.evidence.stderr),
+            duration_ms=10,
+            provider_used="openrouter",
+            model_used="openrouter/minimax/minimax-m4",
+            observed_cost_usd=outcome.evidence.observed_cost_usd,
+            usage_identity=outcome.evidence.usage_identity,
+            observed_at=outcome.evidence.observed_at,
+            cost_source=outcome.evidence.cost_source,
+            cost_model=outcome.evidence.cost_model,
+            cost_provider=outcome.evidence.cost_provider,
+            prompt_tokens=outcome.evidence.input_tokens,
+            completion_tokens=outcome.evidence.output_tokens,
+            total_tokens=outcome.evidence.total_tokens,
+        )
+
+        coordinator = NativeOrchestrationCoordinator(
+            uow_factory=MagicMock(),
+            github_adapter=MagicMock(),
+            worktree_manager=MagicMock(spec=WorktreeManager),
+            agent_runner=MagicMock(spec=CliAgentRunner),
+        )
         with Session() as session:
             uow = PostgresPersistenceUnitOfWork(session)
             uow.projects.save(
@@ -1385,41 +1561,43 @@ def test_postgres_idempotent_usage_settlement_and_chart_breakdown() -> None:
                     implementer_role="thinking",
                 )
             )
-            uow.flush()
-            entry = BudgetLedgerEntry(
-                entry_type="SETTLEMENT",
-                project_id=project_id,
-                job_id=job_id,
+            run = OrchestrationRun(
                 run_id=run_id,
-                change_id="req-254-footer-svg",
-                role="thinking",
-                canonical_model_identity="openrouter/minimax/minimax-m4",
-                amount_usd=Decimal("0.003500"),
-                prompt_tokens=300,
-                completion_tokens=70,
-                total_tokens=370,
-                usage_identity=f"usage:test-{run_id}",
-                provider="openrouter",
+                project_id=project_id,
+                issue_number=254,
+                change_name="req-254-footer-svg",
+                base_sha=sha,
+                active_job_id=job_id,
+                current_stage=OrchestrationStage.EXPLORING,
             )
-            if uow.budget_ledger.get_by_usage_identity(entry.usage_identity) is None:
-                uow.budget_ledger.save(entry)
-                uow.flush()
-            # Repeat check with same usage_identity must not insert a duplicate row.
-            if uow.budget_ledger.get_by_usage_identity(entry.usage_identity) is None:
-                uow.budget_ledger.save(entry)
+            uow.orchestration_runs.save(run)
+            uow.flush()
+
+            first = coordinator._settle_stage_cost(uow, run, "EXPLORE", {"execution": execution_result})
+            assert first["status"] == "SETTLED"
             uow.commit()
+
+        with Session() as retry_session:
+            retry_uow = PostgresPersistenceUnitOfWork(retry_session)
+            second = coordinator._settle_stage_cost(retry_uow, run, "EXPLORE", {"execution": execution_result})
+            assert second["status"] == "SETTLED"
+            assert second["entry_id"] == first["entry_id"]
+            retry_uow.commit()
 
         with Session() as read_session:
             read_uow = PostgresPersistenceUnitOfWork(read_session)
-            breakdown = BudgetService(read_uow).get_token_usage_breakdown(project_id)
-            assert "openrouter/minimax/minimax-m4" in breakdown
-            model_row = breakdown["openrouter/minimax/minimax-m4"]
-            assert model_row["prompt_tokens"] == 300
-            assert model_row["completion_tokens"] == 70
-            assert model_row["total_tokens"] == 370
-            assert model_row["amount_usd"] == Decimal("0.003500")
-            assert model_row["call_count"] == 1
+            payload = get_budget_usage(read_uow, project_id)
+            assert len(payload["ledger"]) == 1
+            by_model = payload["token_usage_by_model"]
+            assert sum(row["prompt_tokens"] for row in by_model.values()) == 300
+            assert sum(row["completion_tokens"] for row in by_model.values()) == 70
+            assert sum(row["total_tokens"] for row in by_model.values()) == 370
+            assert sum(row["amount_usd"] for row in by_model.values()) == Decimal("0.003500")
+            assert sum(row["call_count"] for row in by_model.values()) == 1
     finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
         with engine.begin() as conn:
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
         _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)

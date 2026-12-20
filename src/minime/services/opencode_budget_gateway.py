@@ -169,8 +169,6 @@ class OpenCodeBudgetGateway:
     def _record_provider_usage(self, body: bytes) -> None:
         """Capture minimal provider-reported usage/cost metadata without storing full bodies."""
         text = body.decode("utf-8", errors="replace").strip()
-        if not text:
-            return
         candidates: list[dict[str, Any]] = []
         if text.startswith("{"):
             try:
