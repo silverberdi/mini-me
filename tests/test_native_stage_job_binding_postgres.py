@@ -2298,22 +2298,28 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
                 )
 
             runner.run = AsyncMock(side_effect=_fake_update_handoff)
-            handoff_ok = await coordinator._run_native_boolean_stage(
-                uow,
-                run,
-                tmp_path,
-                "UPDATE",
-                lambda obs: coordinator._run_propose_correction(
-                    tmp_path,
-                    "opencode",
-                    "req-254-footer-svg",
-                    "err",
-                    project_id=project_id,
-                    process_start_observer=obs,
-                    run_id=run_id,
-                ),
+            handoff_res = await coordinator._route_proposal_changes_required(
+                uow=uow,
+                project_id=project_id,
+                run=run,
+                result={
+                    "findings": [
+                        {
+                            "severity": "MAJOR",
+                            "location": "proposal.md",
+                            "violated_requirement": "logo clarity",
+                            "expected_correction": "clarify svg",
+                        }
+                    ],
+                    "artifact_hashes": {"proposal.md": "old"},
+                },
+                worktree_path=tmp_path,
+                thinker_provider="opencode",
+                change_name="req-254-footer-svg",
             )
-            assert handoff_ok is False
+            assert handoff_res.status == "HUMAN_REQUIRED"
+            assert handoff_res.human_payload["gate"] == "native_update_human_required"
+            assert handoff_res.human_payload["question"] == "Clarify target logo asset"
             reloaded_after_handoff = uow.orchestration_runs.get_by_id(run_id)
             assert reloaded_after_handoff.stop_details["human_payload"]["question"] == "Clarify target logo asset"
             human_events = [

@@ -3250,8 +3250,16 @@ class NativeOrchestrationCoordinator:
                     uow.orchestration_runs.save(run)
                 if callable(getattr(uow, "commit", None)):
                     uow.commit()
-                return False
+                raise NativeStageHumanRequired(
+                    stage.lower(),
+                    handoff.summary,
+                    list(getattr(handoff, "pending", ())),
+                    question_es=getattr(handoff, "summary_es", None),
+                    options_es=list(getattr(handoff, "pending_es", ())),
+                )
             return complete
+        except NativeStageHumanRequired:
+            raise
         except Exception:
             uow.claims.release_claim(invocation.claim)
             uow.commit()
@@ -5188,31 +5196,41 @@ class NativeOrchestrationCoordinator:
                         current_stage=OrchestrationStage.VALIDATING,
                         message=update_budget_err,
                     )
-                correction_ok = await self._run_native_boolean_stage(
-                    uow,
-                    active_run,
-                    worktree_path,
-                    "UPDATE",
-                    lambda observer: self._run_propose_correction(
+                try:
+                    correction_ok = await self._run_native_boolean_stage(
+                        uow,
+                        active_run,
                         worktree_path,
-                        thinker_provider,
-                        change_name,
-                        val_res.get("stderr", ""),
-                        project_id=project_id,
-                        process_start_observer=observer,
+                        "UPDATE",
+                        lambda observer: self._run_propose_correction(
+                            worktree_path,
+                            thinker_provider,
+                            change_name,
+                            val_res.get("stderr", ""),
+                            project_id=project_id,
+                            process_start_observer=observer,
+                            run_id=active_run.run_id,
+                            stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
+                            stage_eligibility=(
+                                update_budget_ctx.eligibility if update_budget_ctx else None
+                            ),
+                            provider_base_url=(
+                                update_budget_ctx.provider_base_url if update_budget_ctx else None
+                            ),
+                            durable_budget_reserver=(
+                                update_budget_ctx.durable_reserver if update_budget_ctx else None
+                            ),
+                        ),
+                        allow_human_resume=bool(operator_clarification),
+                    )
+                except NativeStageHumanRequired as handoff:
+                    return OrchestrationCoordinationResult(
+                        status="HUMAN_REQUIRED",
                         run_id=active_run.run_id,
-                        stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
-                        stage_eligibility=(
-                            update_budget_ctx.eligibility if update_budget_ctx else None
-                        ),
-                        provider_base_url=(
-                            update_budget_ctx.provider_base_url if update_budget_ctx else None
-                        ),
-                        durable_budget_reserver=(
-                            update_budget_ctx.durable_reserver if update_budget_ctx else None
-                        ),
-                    ),
-                )
+                        current_stage=OrchestrationStage.VALIDATING,
+                        message=handoff.question,
+                        human_payload=(active_run.stop_details or {}).get("human_payload"),
+                    )
                 if not correction_ok:
                     break
 
@@ -10592,30 +10610,41 @@ class NativeOrchestrationCoordinator:
         )
         if update_budget_err:
             raise RuntimeError(update_budget_err)
-        correction_ok = await self._run_native_boolean_stage(
-            uow,
-            run,
-            worktree_path,
-            "UPDATE",
-            lambda observer: self._run_propose_correction(
+        try:
+            correction_ok = await self._run_native_boolean_stage(
+                uow,
+                run,
                 worktree_path,
-                thinker_provider,
-                change_name,
-                json.dumps(findings, ensure_ascii=False),
-                project_id=project_id,
-                process_start_observer=observer,
+                "UPDATE",
+                lambda observer: self._run_propose_correction(
+                    worktree_path,
+                    thinker_provider,
+                    change_name,
+                    json.dumps(findings, ensure_ascii=False),
+                    project_id=project_id,
+                    process_start_observer=observer,
+                    run_id=run.run_id,
+                    stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
+                    stage_eligibility=(
+                        update_budget_ctx.eligibility if update_budget_ctx else None
+                    ),
+                    provider_base_url=(
+                        update_budget_ctx.provider_base_url if update_budget_ctx else None
+                    ),
+                    durable_budget_reserver=(
+                        update_budget_ctx.durable_reserver if update_budget_ctx else None
+                    ),
+                ),
+                allow_human_resume=True,
+            )
+        except NativeStageHumanRequired as handoff:
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
                 run_id=run.run_id,
-                stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
-                stage_eligibility=(update_budget_ctx.eligibility if update_budget_ctx else None),
-                provider_base_url=(
-                    update_budget_ctx.provider_base_url if update_budget_ctx else None
-                ),
-                durable_budget_reserver=(
-                    update_budget_ctx.durable_reserver if update_budget_ctx else None
-                ),
-            ),
-            allow_human_resume=True,
-        )
+                current_stage=OrchestrationStage.PROPOSAL_REVIEW,
+                message=handoff.question,
+                human_payload=(run.stop_details or {}).get("human_payload"),
+            )
         new_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
         old_hashes = result.get("artifact_hashes") or {}
         details = dict(run.stop_details or {})
