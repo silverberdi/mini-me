@@ -2223,3 +2223,441 @@ def test_scheduler_skips_paused_project_even_with_active_run():
     selected = _select_active_scheduler_projects([paused_proj, active_proj], runs_repo)
     assert [p.project_id for p in selected] == ["other"]
     assert _select_active_scheduler_projects([paused_proj], runs_repo) == []
+
+
+def _build_validating_recovery_harness(tmp_path, monkeypatch, *, preflight_ok: bool = False):
+    import subprocess
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from minime.domain.models import (
+        BudgetReservation,
+        OperatorActionStatus,
+        OrchestrationRun,
+        OrchestrationStage,
+        Project,
+    )
+    from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+    from minime.services.worktree_manager import WorktreeInfo
+
+    wt = tmp_path / "wt"
+    (wt / "openspec" / "changes" / "chg-254").mkdir(parents=True)
+    (wt / "openspec" / "changes" / "chg-254" / "proposal.md").write_text("# Proposal")
+    (wt / "openspec" / "changes" / "chg-254" / "tasks.md").write_text("- [ ] T1")
+    subprocess.run(["git", "init"], cwd=wt, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=wt, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=wt, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=wt, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=wt, check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+
+    project = Project(
+        project_id="multiplo",
+        display_name="Multiplo",
+        repository="Pilopia/multiplo",
+        agent_profiles={
+            "thinking": {"agent_id": "opencode", "model_id": "openrouter/minimax/minimax-m4"}
+        },
+    )
+    run = OrchestrationRun(
+        run_id="run-val-rec-1",
+        project_id="multiplo",
+        issue_number=254,
+        change_name="chg-254",
+        base_sha=sha,
+        current_candidate_sha=sha,
+        current_stage=OrchestrationStage.VALIDATING,
+        is_active=True,
+        stop_details={
+            "issue_number": 254,
+            "issue_title": "Logo",
+            "issue_body": "Change logo",
+            "request_normalization": {"normalized_body": "Change logo"},
+        },
+    )
+    context_hashes = NativeOrchestrationCoordinator._classification_context_hashes(
+        run, 254, "Logo", "Change logo"
+    )
+    run.stop_details["complexity_attempts"] = [
+        {
+            "attempt_id": "att-billed-1",
+            "status": "PREFLIGHT_FAILED",
+            "exit_code": 0,
+            "context_hashes": context_hashes,
+            "candidate_sha": sha,
+            "cost_evidence": {
+                "provider": "openrouter",
+                "amount_usd": "0.05",
+                "usage_identity": "usage:billed-1",
+                "observed_at": "2026-12-20T10:00:00+00:00",
+            },
+        }
+    ]
+    run.stop_details["complexity_assessment"] = dict(run.stop_details["complexity_attempts"][0])
+
+    reservation = BudgetReservation(
+        reservation_id="res-val-1",
+        project_id="multiplo",
+        job_id="job-val-1",
+        run_id="run-val-rec-1",
+        change_id="chg-254",
+        role="thinking",
+        canonical_model_identity="openrouter/minimax/minimax-m4",
+        reserved_amount_usd=Decimal("0"),
+        status="RESERVED",
+        pricing_snapshot_id="snap-1",
+        correlation_id="opencode-stage:run-val-rec-1:VALIDATE:thinking",
+        provider="openrouter",
+        account_fingerprint="acct-1",
+        stage="VALIDATE",
+        billing_origin="openrouter",
+        idempotency_key="opencode-stage:run-val-rec-1:VALIDATE:thinking",
+    )
+
+    actions_store: dict[str, object] = {}
+
+    class _OperatorActionsRepo:
+        def get_by_request_id(self, request_id: str):
+            return actions_store.get(request_id)
+
+        def save(self, record):
+            actions_store[record.action_request_id] = record
+            return record
+
+        def consume_single_use(self, request_id: str, *, run_id: str, action_type, expected_parameters):
+            rec = actions_store.get(request_id)
+            if (
+                rec is None
+                or rec.run_id != run_id
+                or rec.action_type != action_type
+                or rec.status != OperatorActionStatus.ACCEPTED
+            ):
+                return None
+            params = dict(rec.parameters_json or {})
+            if any(params.get(k) != v for k, v in expected_parameters.items()):
+                return None
+            rec.status = OperatorActionStatus.COMPLETED
+            rec.result_payload_json = {"consumed": True}
+            return rec
+
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = project
+    uow.project_managed_repository_bindings.get_by_project_id.return_value = MagicMock(
+        managed_repository_root=str(tmp_path),
+        canonical_repository_identity="github.com/Pilopia/multiplo",
+    )
+    uow.orchestration_runs.get_by_id.return_value = run
+    uow.orchestration_runs.get_for_update.return_value = run
+    uow.orchestration_runs.list_runs.return_value = [run]
+    uow.orchestration_runs.update_active_job.return_value = run
+    uow.jobs.get_by_id.return_value = SimpleNamespace(
+        job_id="job-val-1",
+        project_id="multiplo",
+        change_name="chg-254",
+        implementer_role="thinking",
+    )
+    uow.events.list_events.return_value = []
+    uow.operator_actions = _OperatorActionsRepo()
+    uow.budget_reservations.get_by_id.side_effect = (
+        lambda rid: reservation if rid == reservation.reservation_id else None
+    )
+    uow.budget_reservations.get_by_idempotency_key.side_effect = (
+        lambda key: reservation if key == reservation.idempotency_key else None
+    )
+    uow.budget_ledger.get_by_usage_identity.return_value = None
+
+    runner = MagicMock()
+    runner.run = AsyncMock(
+        return_value=SimpleNamespace(
+            preflight_error=None if preflight_ok else "agent preflight failed",
+            exit_code=0 if preflight_ok else 1,
+            timed_out=False,
+            full_output='{"complexity": "LOW", "evidence": "trivial", "feasibility_status": "FEASIBLE"}'
+            if preflight_ok
+            else "",
+            response_output='{"complexity": "LOW", "evidence": "trivial", "feasibility_status": "FEASIBLE"}'
+            if preflight_ok
+            else "",
+            diagnostic_output=[],
+            output_truncated=False,
+            structured_output_missing=False,
+            structured_output_too_large=False,
+            observed_cost_usd=None,
+            usage_identity=None,
+            observed_at=None,
+            cost_provider=None,
+            cost_model=None,
+            cost_source=None,
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+        )
+    )
+    wt_mgr = MagicMock()
+    wt_mgr.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(path=wt, branch_name="feat/254", base_sha=sha)
+    )
+    openspec = MagicMock()
+    openspec.planning_status.return_value = {"status": "PASS", "isPlanningComplete": True}
+    openspec.validate_change_strict.return_value = {"status": "PASS"}
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=wt_mgr,
+        agent_runner=runner,
+        openspec_adapter=openspec,
+    )
+    budget_ctx = SimpleNamespace(
+        budget=None,
+        eligibility=SimpleNamespace(budget_reservation_id=reservation.reservation_id),
+        provider_base_url=None,
+        durable_reserver=None,
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "_prepare_opencode_stage_budget_context",
+        AsyncMock(return_value=(run, budget_ctx, None)),
+    )
+    return coordinator, run, reservation, actions_store, runner, wt
+
+
+@pytest.mark.asyncio
+async def test_validating_recovery_requires_reservation_context_sha_and_is_single_use(
+    tmp_path, monkeypatch
+):
+    coordinator, run, reservation, actions_store, runner, wt = _build_validating_recovery_harness(
+        tmp_path, monkeypatch, preflight_ok=False
+    )
+
+    # 1. Unavailable by default without authorization
+    default_res = await coordinator._execute_project_request_once(
+        "multiplo",
+        target_run_id=run.run_id,
+        thinker_provider="opencode",
+        implementer_provider="opencode",
+    )
+    assert default_res.status == "PAUSED"
+    assert "already assessed" in default_res.message
+    assert runner.run.await_count == 0
+
+    # 2. Rejects registration when reservation is not RESERVED
+    reservation.status = "SETTLED"
+    assert (
+        coordinator.register_recovery_authorization(
+            project_id="multiplo",
+            run_id=run.run_id,
+            authorization_reference="auth-val-bad-res",
+            actor_identity="op@test.com",
+            source_interface="api",
+            issue_number=254,
+            provider="opencode",
+            prior_attempt_id="att-billed-1",
+            stage="validating",
+        )
+        is False
+    )
+    reservation.status = "RESERVED"
+
+    # 3. Registers one-shot authorization bound to run, context_hashes, candidate_sha, reservation
+    assert (
+        coordinator.register_recovery_authorization(
+            project_id="multiplo",
+            run_id=run.run_id,
+            authorization_reference="auth-val-1",
+            actor_identity="op@test.com",
+            source_interface="api",
+            issue_number=254,
+            provider="opencode",
+            prior_attempt_id="att-billed-1",
+            stage="validating",
+        )
+        is True
+    )
+    assert actions_store["auth-val-1"].parameters_json["reservation_id"] == "res-val-1"
+
+    # 4. Rejects execution if candidate_sha changed (without consuming or dispatching)
+    monkeypatch.setattr(coordinator, "_get_git_head_sha", AsyncMock(return_value="deadbeef"))
+    mismatch_res = await coordinator._execute_project_request_once(
+        "multiplo",
+        target_run_id=run.run_id,
+        validating_recovery_authorization_id="auth-val-1",
+        thinker_provider="opencode",
+        implementer_provider="opencode",
+    )
+    assert mismatch_res.status == "PAUSED"
+    assert "mismatched" in mismatch_res.message
+    assert runner.run.await_count == 0
+
+    # 5. Restores candidate_sha -> dispatches exactly once, even though attempt fails
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        coordinator,
+        "_prepare_opencode_stage_budget_context",
+        AsyncMock(
+            return_value=(
+                run,
+                type("Ctx", (), {"budget": None, "eligibility": type("E", (), {"budget_reservation_id": "res-val-1"})(), "provider_base_url": None, "durable_reserver": None})(),
+                None,
+            )
+        ),
+    )
+    once_res = await coordinator._execute_project_request_once(
+        "multiplo",
+        target_run_id=run.run_id,
+        validating_recovery_authorization_id="auth-val-1",
+        thinker_provider="opencode",
+        implementer_provider="opencode",
+    )
+    assert once_res.status == "PAUSED"
+    assert runner.run.await_count == 1
+    assert actions_store["auth-val-1"].status.value == "COMPLETED"
+
+    # 6. Replay with same authorization fails closed with zero second dispatch
+    replay_res = await coordinator._execute_project_request_once(
+        "multiplo",
+        target_run_id=run.run_id,
+        validating_recovery_authorization_id="auth-val-1",
+        thinker_provider="opencode",
+        implementer_provider="opencode",
+    )
+    assert replay_res.status == "PAUSED"
+    assert "already consumed" in replay_res.message
+    assert runner.run.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_validating_recovery_concurrency_dispatches_at_most_once(tmp_path, monkeypatch):
+    import asyncio
+
+    coordinator, run, _res, _store, runner, _wt = _build_validating_recovery_harness(
+        tmp_path, monkeypatch, preflight_ok=False
+    )
+    assert (
+        coordinator.register_recovery_authorization(
+            project_id="multiplo",
+            run_id=run.run_id,
+            authorization_reference="auth-val-concurrent",
+            actor_identity="op@test.com",
+            source_interface="api",
+            issue_number=254,
+            provider="opencode",
+            prior_attempt_id="att-billed-1",
+            stage="validating",
+        )
+        is True
+    )
+
+    r1, r2 = await asyncio.gather(
+        coordinator._execute_project_request_once(
+            "multiplo",
+            target_run_id=run.run_id,
+            validating_recovery_authorization_id="auth-val-concurrent",
+            thinker_provider="opencode",
+            implementer_provider="opencode",
+        ),
+        coordinator._execute_project_request_once(
+            "multiplo",
+            target_run_id=run.run_id,
+            validating_recovery_authorization_id="auth-val-concurrent",
+            thinker_provider="opencode",
+            implementer_provider="opencode",
+        ),
+    )
+    assert runner.run.await_count == 1
+    assert any("already consumed" in res.message for res in (r1, r2))
+
+
+def test_api_authorize_validating_recovery_endpoint(tmp_path):
+    from decimal import Decimal
+    from unittest.mock import MagicMock
+
+    from fastapi.testclient import TestClient
+
+    from minime.api.app import app, get_current_operator, get_uow
+    from minime.domain.models import (
+        BudgetReservation,
+        OrchestrationRun,
+        OrchestrationStage,
+        Project,
+    )
+
+    project = Project(
+        project_id="multiplo",
+        display_name="Multiplo",
+        repository="Pilopia/multiplo",
+        agent_profiles={"thinking": {"agent_id": "opencode", "model_id": "openrouter/minimax/minimax-m4"}},
+    )
+    run = OrchestrationRun(
+        run_id="run-api-val-1",
+        project_id="multiplo",
+        change_name="chg-254",
+        base_sha="abc123",
+        current_candidate_sha="abc123",
+        current_stage=OrchestrationStage.VALIDATING,
+        is_active=True,
+        stop_details={
+            "issue_number": 254,
+            "complexity_attempts": [
+                {
+                    "attempt_id": "att-1",
+                    "status": "PREFLIGHT_FAILED",
+                    "cost_evidence": {"amount_usd": "0.05"},
+                    "context_hashes": {"issue": "h1"},
+                    "candidate_sha": "abc123",
+                }
+            ],
+            "complexity_assessment": {
+                "attempt_id": "att-1",
+                "status": "PREFLIGHT_FAILED",
+                "context_hashes": {"issue": "h1"},
+                "candidate_sha": "abc123",
+            },
+        },
+    )
+
+    reservation = BudgetReservation(
+        reservation_id="res-api-1",
+        project_id="multiplo",
+        job_id="job-1",
+        run_id="run-api-val-1",
+        change_id="chg-254",
+        role="thinking",
+        canonical_model_identity="openrouter/minimax/minimax-m4",
+        reserved_amount_usd=Decimal("0"),
+        status="RESERVED",
+        pricing_snapshot_id="snap-1",
+        correlation_id="opencode-stage:run-api-val-1:VALIDATE:thinking",
+        provider="openrouter",
+        account_fingerprint="acct-1",
+        stage="VALIDATE",
+        billing_origin="openrouter",
+        idempotency_key="opencode-stage:run-api-val-1:VALIDATE:thinking",
+    )
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = project
+    uow.orchestration_runs.get_by_id.return_value = run
+    uow.orchestration_runs.get_for_update.return_value = run
+    uow.project_managed_repository_bindings.get_by_project_id.return_value = MagicMock(
+        managed_repository_root=str(tmp_path)
+    )
+    uow.operator_actions.get_by_request_id.return_value = None
+    uow.budget_reservations.get_by_idempotency_key.return_value = reservation
+
+    app.dependency_overrides[get_uow] = lambda: uow
+    app.dependency_overrides[get_current_operator] = lambda: MagicMock(email="op@test.com")
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/v1/projects/multiplo/runs/run-api-val-1/validating-recovery-authorizations",
+            json={"prior_attempt_id": "att-1", "action_request_id": "req-api-val-1"},
+        )
+        assert resp.status_code == 200, resp.json()
+        assert resp.json() == {
+            "action_request_id": "req-api-val-1",
+            "run_id": "run-api-val-1",
+            "status": "ACCEPTED",
+        }
+    finally:
+        app.dependency_overrides.clear()

@@ -1321,6 +1321,10 @@ def scheduler_run_cmd(
                                     accepted_recovery_action.action_request_id
                                     if recovery_stage == "propose" else None
                                 ),
+                                validating_recovery_authorization_id=(
+                                    accepted_recovery_action.action_request_id
+                                    if recovery_stage == "validating" else None
+                                ),
                                 proposal_review_recovery_authorization_id=(
                                     accepted_recovery_action.action_request_id
                                     if recovery_stage == "proposal_review" else None
