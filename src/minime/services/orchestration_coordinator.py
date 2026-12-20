@@ -13288,13 +13288,21 @@ class NativeOrchestrationCoordinator:
         untracked = await self._git_run(
             worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
         )
-        paths = sorted(
+        tracked_paths = sorted(
             {
                 path
-                for path in (*tracked.stdout.split("\0"), *untracked.stdout.split("\0"))
+                for path in tracked.stdout.split("\0")
                 if path and not path.endswith((".pyc",)) and "__pycache__/" not in path
             }
         )
+        untracked_paths = sorted(
+            {
+                path
+                for path in untracked.stdout.split("\0")
+                if path and not path.endswith((".pyc",)) and "__pycache__/" not in path
+            }
+        )
+        paths = sorted({*tracked_paths, *untracked_paths})
         unsafe_paths = [
             path
             for path in paths
@@ -13315,20 +13323,24 @@ class NativeOrchestrationCoordinator:
             )
         if not paths:
             return
-        try:
-            ignored_check = await self._git_run(
-                worktree_path, ["check-ignore", "--no-index", "--", *paths]
-            )
-        except GitOperationError:
-            ignored_check = None
-        if ignored_check is not None and ignored_check.stdout.strip():
-            ignored_set = {
-                line.strip() for line in ignored_check.stdout.splitlines() if line.strip()
-            }
-            paths = [p for p in paths if p not in ignored_set]
-        if not paths:
+        if untracked_paths:
+            try:
+                ignored_check = await self._git_run(
+                    worktree_path, ["check-ignore", "--", *untracked_paths]
+                )
+            except GitOperationError:
+                ignored_check = None
+            if ignored_check is not None and ignored_check.stdout.strip():
+                ignored_set = {
+                    line.strip() for line in ignored_check.stdout.splitlines() if line.strip()
+                }
+                untracked_paths = [p for p in untracked_paths if p not in ignored_set]
+        if not tracked_paths and not untracked_paths:
             return
-        await self._git_run(worktree_path, ["add", "-A", "--", *paths])
+        if tracked_paths:
+            await self._git_run(worktree_path, ["add", "-u", "--", *tracked_paths])
+        if untracked_paths:
+            await self._git_run(worktree_path, ["add", "-A", "--", *untracked_paths])
         staged = await self._git_run(worktree_path, ["diff", "--cached", "--name-only", "-z"])
         if not staged.stdout.strip():
             return
