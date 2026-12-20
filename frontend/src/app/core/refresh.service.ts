@@ -2,6 +2,7 @@ import { Injectable, signal, computed, OnDestroy } from "@angular/core";
 import { ApiService } from "./api.service";
 import { ApiResponse, DashboardCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
 import { InFlightGetRegistry } from "./in-flight-get-registry";
+import { Subject } from "rxjs";
 
 const SELECTED_PROJECT_STORAGE_KEY = 'minime_selected_project_id';
 
@@ -53,7 +54,8 @@ export class RefreshService implements OnDestroy {
   readonly requestObservationState = signal<Record<string, 'unknown' | 'loading' | 'available' | 'error'>>({});
   readonly quotas = signal<QuotaObservation[]>([]);
   readonly budgetUsage = signal<Record<string, unknown> | null>(null);
-  readonly improvementFeedRevision = signal(0);
+  private readonly improvementFeedChanged = new Subject<void>();
+  readonly improvementFeedChanges = this.improvementFeedChanged.asObservable();
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
   readonly telemetryWindowDays = signal<7 | 14 | 30 | 90>(30);
@@ -469,7 +471,7 @@ export class RefreshService implements OnDestroy {
           void this.refreshBudgetUsage();
           void this.refreshDashboard();
         }
-        if (data.projection === 'improvement') this.improvementFeedRevision.update(value => value + 1);
+        if (data.projection === 'improvement') this.improvementFeedChanged.next();
       } catch {
         // Ignore malformed browser events; reconnect will reconcile state.
       }

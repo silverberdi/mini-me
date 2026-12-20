@@ -12,11 +12,11 @@ test('application state projections reconcile after SSE reconnect and scoped inv
   }
   assert.match(refreshSource, /this\.events\.onopen\s*=\s*\(\)\s*=>\s*\{[\s\S]*?this\.read\(true\)/);
   assert.match(refreshSource, /data\.projection === 'budget'[\s\S]*?refreshBudgetUsage/);
-  assert.match(refreshSource, /data\.projection === 'improvement'[\s\S]*?improvementFeedRevision/);
+  assert.match(refreshSource, /data\.projection === 'improvement'[\s\S]*?improvementFeedChanged\.next\(\)/);
 });
 
 test('background invalidations update continuous improvement without replacing form/filter state', () => {
-  assert.match(continuousSource, /improvementFeedRevision\(\)[\s\S]*?void this\.load\(\)/);
+  assert.match(continuousSource, /improvementFeedChanges\.subscribe\(\(\) => void this\.load\(\)\)/);
   assert.match(continuousSource, /projectFilter = ''/);
   assert.match(continuousSource, /statusFilter: ''/);
 });

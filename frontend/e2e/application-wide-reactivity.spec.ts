@@ -62,7 +62,6 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     await page.goto('/mejora-continua');
     await waitForAppMounted(page);
     await expect.poll(() => diagnosisResponseStatuses.length).toBeGreaterThan(0);
-    await expect(page.getByTestId('improvement-feed-revision')).toHaveText('0');
     const diagnosesBeforeWriter = diagnosisResponseStatuses.length;
     await page.evaluate(() => {
       document.documentElement.dataset.projectionEvents = '[]';
@@ -76,7 +75,6 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     fixture('diagnosis-create', projectId, runId);
     await expect.poll(() => page!.evaluate(() => document.documentElement.dataset.projectionEvents || '[]'))
       .toContain('"projection":"improvement"');
-    await expect(page.getByTestId('improvement-feed-revision')).toHaveText('1');
     const observedProjection = await page.evaluate(() => JSON.parse(document.documentElement.dataset.projectionEvents || '[]'));
     expect(observedProjection).toContainEqual({ project_id: projectId, projection: 'improvement' });
     expect(await page.evaluate(() => localStorage.getItem('minime_selected_project_id'))).toBe(projectId);

@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, effect, signal } from '@angular/core';
+import { Component, OnDestroy, OnInit, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
 import { RefreshService } from '../../core/refresh.service';
@@ -32,7 +32,6 @@ interface WatchdogSuggestion {
         <h1 class="text-2xl font-bold">Mejora Continua</h1>
         <p class="mt-1 text-sm text-slate-400">Sugerencias observadas por Watchdog; no se crean Issues automáticamente.</p>
       </header>
-      <span class="hidden" data-testid="improvement-feed-revision">{{ refresh.improvementFeedRevision() }}</span>
       <div class="flex flex-wrap gap-3 rounded-xl border border-slate-700 bg-slate-800/40 p-4">
         <label class="text-sm text-slate-300">Proyecto
           <select [(ngModel)]="projectFilter" (change)="load()" class="ml-2 rounded border border-slate-600 bg-slate-900 px-2 py-1">
@@ -76,7 +75,7 @@ interface WatchdogSuggestion {
     </main>
   `
 })
-export class MejoraContinuaComponent implements OnInit {
+export class MejoraContinuaComponent implements OnInit, OnDestroy {
   readonly items = signal<WatchdogSuggestion[]>([]);
   readonly recurrences = signal<Record<string, number>>({});
   readonly message = signal('');
@@ -84,14 +83,16 @@ export class MejoraContinuaComponent implements OnInit {
   readonly loading = signal(false);
   projectFilter = '';
   statusFilter: '' | WatchdogSuggestion['suggestion_status'] = '';
+  private improvementFeedSubscription: { unsubscribe(): void } | null = null;
 
-  constructor(private readonly api: ApiService, public readonly refresh: RefreshService) {
-    effect(() => {
-      if (this.refresh.improvementFeedRevision() > 0) void this.load();
-    });
+  constructor(private readonly api: ApiService, public readonly refresh: RefreshService) {}
+
+  ngOnInit(): void {
+    this.improvementFeedSubscription = this.refresh.improvementFeedChanges.subscribe(() => void this.load());
+    void this.load();
   }
 
-  ngOnInit(): void { void this.load(); }
+  ngOnDestroy(): void { this.improvementFeedSubscription?.unsubscribe(); }
 
   async load(): Promise<void> {
     this.loading.set(true);
