@@ -356,6 +356,8 @@ async def test_postgres_listener_relays_committed_stage_and_projection_is_author
         # The listener's initial resync is emitted only after LISTEN is established.
         initial_resync = await asyncio.wait_for(anext(stream), timeout=5)
         assert initial_resync.startswith("event: run.resync\n")
+        state_resync = await asyncio.wait_for(anext(stream), timeout=5)
+        assert state_resync.startswith("event: state.resync\n")
 
         # A second database session simulates the independent scheduler process.
         writer = session_factory()

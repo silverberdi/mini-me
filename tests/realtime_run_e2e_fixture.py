@@ -14,13 +14,22 @@ from minime.db.models import (
     AuthorizedOperatorModel,
     AuthSessionModel,
     BudgetReservationModel,
+    JobModel,
+    OpenRouterPricingSnapshotModel,
     OrchestrationRunModel,
     ProjectModel,
     WatchdogDiagnosisModel,
 )
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome
-from minime.domain.models import AuthorizedOperator, BudgetReservation, OrchestrationRun, Project
+from minime.domain.models import (
+    AuthorizedOperator,
+    BudgetReservation,
+    Job,
+    OpenRouterPricingSnapshot,
+    OrchestrationRun,
+    Project,
+)
 from minime.services.auth_service import SessionManager
 
 
@@ -135,16 +144,32 @@ def main() -> None:
             )
             uow.commit()
         elif command == "budget-create":
+            job_id = f"{run_id}-job"
+            snapshot_id = f"{run_id}-snapshot"
+            uow.jobs.save(Job(
+                job_id=job_id,
+                project_id=project_id,
+                change_name="issue-731-e2e",
+                implementer_role="implementer",
+            ))
+            uow.pricing_snapshots.save(OpenRouterPricingSnapshot(
+                snapshot_id=snapshot_id,
+                canonical_model_identity="e2e-model",
+                routed_model_identity="e2e-model",
+                prompt_price_per_token="0.000001",
+                output_price_per_token="0.000001",
+            ))
+            session.flush()
             reservation = BudgetReservation(
                 project_id=project_id,
-                job_id="e2e-job",
+                job_id=job_id,
                 run_id=run_id,
                 change_id="issue-731-e2e",
                 role="implementer",
                 canonical_model_identity="e2e-model",
                 reserved_amount_usd="1.25",
                 status="reserved",
-                pricing_snapshot_id="e2e-snapshot",
+                pricing_snapshot_id=snapshot_id,
             )
             uow.budget_reservations.save(reservation)
             uow.commit()
@@ -198,6 +223,12 @@ def main() -> None:
             )
             session.execute(
                 delete(BudgetReservationModel).where(BudgetReservationModel.project_id == project_id)
+            )
+            session.execute(delete(JobModel).where(JobModel.project_id == project_id))
+            session.execute(
+                delete(OpenRouterPricingSnapshotModel).where(
+                    OpenRouterPricingSnapshotModel.id.like(f"{run_id}-%")
+                )
             )
             session.execute(
                 delete(WatchdogDiagnosisModel).where(WatchdogDiagnosisModel.project_id == project_id)
