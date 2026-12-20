@@ -90,7 +90,7 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             if ordinal == 1 and not has_tool_result:
                 chunks = (
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": 1,
                         "model": payload.get("model"),
@@ -99,7 +99,7 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                         ],
                     },
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": 1,
                         "model": payload.get("model"),
@@ -126,17 +126,18 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                         ],
                     },
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": 1,
                         "model": payload.get("model"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16, "cost": 0.0010},
                     },
                 )
             else:
                 chunks = (
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": ordinal,
                         "model": payload.get("model"),
@@ -149,12 +150,12 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                         ],
                     },
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": ordinal,
                         "model": payload.get("model"),
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32, "cost": 0.0011},
                     },
                 )
             response = b"".join(_stream(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
@@ -350,11 +351,39 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             assert reservation.max_input_tokens is None
             assert reservation.max_output_tokens is None
             assert reservation.consumed_amount_usd > 0
+            # Automatic settlement occurred inside _finish_stage_invocation during _run_native_dispatch:
+            # verify ledger & budget API BEFORE any manual _settle_stage_cost replay.
+            from minime.api.app import get_budget_usage
+
+            budget_payload = get_budget_usage(uow, project_id)
+            assert len(budget_payload["ledger"]) == 1
+            ledger_row = budget_payload["ledger"][0]
+            assert ledger_row["provider"] == provider
+            assert ledger_row["canonical_model_identity"] == model
+            assert ledger_row["role"] == "thinking"
+            assert ledger_row["change_id"] == "issue-718-e2e"
+            assert Decimal(str(ledger_row["amount_usd"])) == Decimal("0.002100")
+            assert ledger_row["total_tokens"] == 48
+            by_model = budget_payload["token_usage_by_model"]
+            assert model in by_model
+            assert by_model[model]["call_count"] == 1
+            assert by_model[model]["amount_usd"] == Decimal("0.002100")
+            assert by_model[model]["total_tokens"] == 48
+
+            # Repeating terminal settlement is idempotent and returns the same entry_id.
+            replay = coordinator._settle_stage_cost(uow, run, "EXPLORE", result, role="thinking")
+            assert replay["status"] == "SETTLED"
+            assert replay["entry_id"] == ledger_row["entry_id"]
+            uow.commit()
+            after_replay = get_budget_usage(uow, project_id)
+            assert len(after_replay["ledger"]) == 1
+            assert after_replay["token_usage_by_model"][model]["call_count"] == 1
     finally:
         receiver.shutdown()
         receiver.server_close()
         thread.join(timeout=2)
         with engine.begin() as connection:
+            connection.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
             if reservation_id:
                 connection.execute(
                     text("delete from budget_reservations where id=:id"),
@@ -1601,3 +1630,846 @@ def test_opencode_stage_budget_requires_provider_budget_to_cover_stage_cap(
     )
     assert result is None
     assert reason == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_normal_coordinator_verify_uses_budget_gateway_and_settles(tmp_path: Path, monkeypatch):
+    """Run coordinator's native _run_verify through real OpenCode + gateway + automatic settlement."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    from minime.api.app import get_budget_usage
+    from minime.services.orchestration_coordinator import RecoveryClaimContext, StageInvocation
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id, job_id, snapshot_id, run_id = (str(uuid4()) for _ in range(4))
+    account_key = "simulated-verify-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
+
+    class SimulatedVerifyProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            chunks = (
+                {
+                    "id": "verify-simulated-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": payload.get("model"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "content": '{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}',
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "verify-simulated-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": payload.get("model"),
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015},
+                },
+            )
+            body = b"".join(
+                f"data: {json.dumps(c)}\n\n".encode("utf-8") for c in chunks
+            ) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedVerifyProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", account_key)
+    app_config = AppConfig(
+        providers={
+            "openrouter": ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env="TEST_OPENROUTER_API_KEY",
+            )
+        }
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("verify\n")
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-verify-change"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# OpenSpec Verify\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+
+    capacity_adapter = get_provider_adapter("openrouter", app_config)
+    now = datetime.now(UTC)
+    model = "openrouter/minimax/minimax-m4"
+    reservation_id = None
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Simulated Verify E2E",
+                    repository="simulated/verify",
+                    agent_profiles={
+                        "execution": {
+                            "agent_id": "opencode",
+                            "model_id": model,
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                            "workflows": ["$openspec-verify"],
+                            "skills": ["openspec-verify"],
+                        }
+                    },
+                )
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="issue-718-verify-e2e",
+                    implementer_role="execution",
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity=model,
+                    routed_model_identity=model,
+                    prompt_price_per_token=Decimal("0.000001"),
+                    output_price_per_token=Decimal("0.000002"),
+                    source="operator_verified",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                )
+            )
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="issue-718-verify-e2e",
+                    payload={
+                        "provider": "openrouter",
+                        "model": model,
+                        "account_fingerprint": account_fingerprint,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": capacity_adapter.capacity_source_signal.value,
+                        "source_invocation_id": "simulated-cap-verify",
+                        "quota_scope": f"simulated:openrouter:{model}",
+                        "available_budget_usd": "100.00",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=45)).isoformat(),
+                    },
+                    timestamp=now,
+                )
+            )
+            uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    change_name="issue-718-verify-e2e",
+                    base_sha=sha,
+                    active_job_id=job_id,
+                    current_stage=OrchestrationStage.VERIFYING,
+                )
+            )
+            uow.commit()
+
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: PostgresPersistenceUnitOfWork(Session()),
+                github_adapter=object(),
+                worktree_manager=object(),
+                agent_runner=CliAgentRunner(),
+            )
+            run = uow.orchestration_runs.get_by_id(run_id)
+            run, verify_ctx, verify_err = await coordinator._prepare_opencode_stage_budget_context(
+                uow, run, provider="opencode", role="execution", stage="VERIFY"
+            )
+            assert verify_err is None and verify_ctx is not None
+            reservation_id = verify_ctx.budget.reservation_id
+            acquired = uow.claims.acquire_or_reacquire(
+                claim_key=f"stage-invocation:{run_id}:VERIFY:{sha}",
+                owner_instance_id="e2e-verify",
+                lease_seconds=60,
+            )
+            claim = RecoveryClaimContext(
+                claim_key=acquired.claim_key,
+                owner_instance_id=acquired.owner_instance_id,
+                fence_token=acquired.fence_token,
+                lease_expires_at=acquired.lease_expires_at,
+            )
+            invocation = StageInvocation(
+                attempt_id=f"att-ver-{uuid4().hex[:6]}",
+                claim=claim,
+                claim_key=claim.claim_key,
+                candidate={"sha": sha},
+                recovery_count=0,
+                started_monotonic=0.0,
+            )
+            coordinator._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {"attempt_id": invocation.attempt_id, "execution_role": "execution"},
+                commit=True,
+            )
+            verify_outcome = await coordinator._run_verify(
+                tmp_path,
+                "opencode",
+                "issue-718-verify-e2e",
+                project_id=project_id,
+                candidate_sha=sha,
+                attempt_id=invocation.attempt_id,
+                run_id=run_id,
+                stage_budget=verify_ctx.budget,
+                stage_eligibility=verify_ctx.eligibility,
+                provider_base_url=verify_ctx.provider_base_url,
+                durable_budget_reserver=verify_ctx.durable_reserver,
+                allow_insecure_local_provider=True,
+            )
+            assert verify_outcome.status == "COMPLETE"
+            await coordinator._finish_stage_invocation(
+                uow,
+                run,
+                invocation,
+                verify_outcome.status,
+                {"summary": verify_outcome.summary, "cost_evidence": verify_outcome.cost_evidence},
+            )
+            budget_payload = get_budget_usage(uow, project_id)
+            assert len(budget_payload["ledger"]) == 1
+            row = budget_payload["ledger"][0]
+            assert row["role"] == "execution"
+            assert row["canonical_model_identity"] == model
+            assert Decimal(str(row["amount_usd"])) == Decimal("0.001500")
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+        with engine.begin() as conn:
+            conn.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
+            if reservation_id:
+                conn.execute(text("delete from budget_reservations where id=:id"), {"id": reservation_id})
+            conn.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
+            conn.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
+            conn.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
+            conn.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
+    tmp_path: Path, monkeypatch
+):
+    """Real OpenCode + Postgres: VALIDATING -> APPLY -> VERIFY -> PR1, SVG candidate, ledger/API/UI chart reconciliation."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    from typing import Any
+    from unittest.mock import AsyncMock, MagicMock
+
+    from fastapi.testclient import TestClient
+
+    from minime.api.app import app, get_budget_usage, get_current_operator, get_uow
+    from minime.domain.enums import ExternalOutcome, OrchestrationStage
+    from minime.domain.models import (
+        AuthorizedOperator,
+        ExternalActionResult,
+        ProjectManagedRepositoryBinding,
+    )
+    from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    worktree = tmp_path / "wt"
+    subprocess.run(["git", "clone", "-q", str(bare), str(worktree)], check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=worktree, check=True)
+    (worktree / ".git" / "info" / "exclude").write_text(
+        ".minime/\n.pytest_cache/\n__pycache__/\n*.pyc\n", encoding="utf-8"
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for skill_name in (
+        "openspec-propose",
+        "openspec-apply-change",
+        "openspec-verify-change",
+        "minime-pr-preparer",
+    ):
+        src_skill = repo_root / ".agents" / "skills" / skill_name / "SKILL.md"
+        if not src_skill.is_file():
+            src_skill = repo_root / ".agent" / "skills" / skill_name / "SKILL.md"
+        dst_skill = worktree / ".agents" / "skills" / skill_name / "SKILL.md"
+        dst_skill.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_skill, dst_skill)
+    (worktree / "openspec" / "config.yaml").parent.mkdir(parents=True, exist_ok=True)
+    (worktree / "openspec" / "config.yaml").write_text("schema: spec-driven\n", encoding="utf-8")
+
+    change_name = "req-254-footer-svg"
+    change_dir = worktree / "openspec" / "changes" / change_name
+    (change_dir / "specs" / "footer-logo").mkdir(parents=True, exist_ok=True)
+    (change_dir / "proposal.md").write_text(
+        "## Why\nUpdate footer logo\n\n## What Changes\n- Add footer-logo.svg\n\n"
+        "## Capabilities\n\n### New Capabilities\n- `footer-logo`: Footer SVG asset\n\n## Impact\n- frontend\n",
+        encoding="utf-8",
+    )
+    (change_dir / "design.md").write_text(
+        "## Context\nFooter logo\n\n## Goals / Non-Goals\n- Goals: Add SVG\n\n"
+        "## Decisions\n- Decision: Inline SVG file\n",
+        encoding="utf-8",
+    )
+    (change_dir / "specs" / "footer-logo" / "spec.md").write_text(
+        "## ADDED Requirements\n\n### Requirement: Footer SVG\n"
+        "The footer SHALL render the SVG logo.\n\n#### Scenario: Logo rendered\n"
+        "- **WHEN** the footer loads\n- **THEN** `footer-logo.svg` is present\n",
+        encoding="utf-8",
+    )
+    (change_dir / "tasks.md").write_text(
+        "## 1. Implementation\n\n- [ ] 1.1 Add `footer-logo.svg`\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=worktree, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD:main"], cwd=worktree, check=True)
+    subprocess.run(["git", "branch", "-f", "main", "HEAD"], cwd=worktree, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "feat/254"], cwd=worktree, check=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
+
+    billed_generations: list[dict[str, Any]] = []
+    lock = threading.Lock()
+    counter = {"n": 0}
+
+    class SimulatedFullFlowProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            with lock:
+                counter["n"] += 1
+                ordinal = counter["n"]
+            tools = payload.get("tools", [])
+            messages = payload.get("messages", [])
+            tool_result_present = any(m.get("role") == "tool" for m in messages)
+            prompt_blob = "\n".join(
+                str(m.get("content", "")) for m in messages if m.get("role") in {"user", "system"}
+            )
+            model = payload.get("model")
+
+            if not tools:
+                gen_id = f"gen-title-{ordinal}"
+                usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": 0.0001}
+                billed_generations.append({"stage": "TITLE", "id": gen_id, **usage})
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Stage ok"}, "finish_reason": None}],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    },
+                )
+            elif "Assess this Request's implementation complexity" in prompt_blob:
+                gen_id = f"gen-validate-{ordinal}"
+                usage = {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0004}
+                billed_generations.append({"stage": "VALIDATE", "id": gen_id, **usage})
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": '{"complexity":"low","evidence":"single SVG asset"}\nCOMPLETE',
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    },
+                )
+            elif "READY_TO_MERGE|CHANGES_REQUIRED" in prompt_blob or "OpenSpec Verify" in prompt_blob:
+                gen_id = f"gen-verify-{ordinal}"
+                usage = {"prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180, "cost": 0.0014}
+                billed_generations.append({"stage": "VERIFY", "id": gen_id, **usage})
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": '{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}',
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    },
+                )
+            elif "minime-pr-preparer" in prompt_blob:
+                gen_id = f"gen-pr-{ordinal}"
+                usage = {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60, "cost": 0.0004}
+                billed_generations.append({"stage": "PR_PREPARE", "id": gen_id, **usage})
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": '{"title":"feat: footer logo","body":"Refs #254"}\nCOMPLETE',
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    },
+                )
+            elif tool_result_present:
+                gen_id = f"gen-apply-{ordinal}"
+                usage = {"prompt_tokens": 110, "completion_tokens": 30, "total_tokens": 140, "cost": 0.0010}
+                billed_generations.append({"stage": "APPLY", "id": gen_id, **usage})
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "COMPLETE"}, "finish_reason": None}],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    },
+                )
+            else:
+                gen_id = f"gen-apply-tool-{ordinal}"
+                usage = {"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100, "cost": 0.0009}
+                billed_generations.append({"stage": "APPLY_TOOL", "id": gen_id, **usage})
+                cmd = (
+                    "mkdir -p tests && "
+                    "cat <<'SVG' > footer-logo.svg\n"
+                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>\n'
+                    "SVG\n"
+                    "cat <<'PYTEST' > tests/test_footer_svg.py\n"
+                    "from pathlib import Path\n\n"
+                    "def test_footer_logo_svg():\n"
+                    "    svg = Path('footer-logo.svg').read_text(encoding='utf-8').strip()\n"
+                    "    assert svg == '<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\"/></svg>'\n"
+                    "PYTEST\n"
+                    f"sed -i 's/- \\[ \\]/- [x]/' openspec/changes/{change_name}/tasks.md && "
+                    f"git add footer-logo.svg tests/test_footer_svg.py openspec/changes/{change_name}/tasks.md && "
+                    "git commit -q -m 'feat: add footer-logo.svg'"
+                )
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "apply-svg-write",
+                                            "type": "function",
+                                            "function": {"name": "bash", "arguments": json.dumps({"command": cmd})},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        "usage": usage,
+                    },
+                )
+
+            body = b"".join(_stream(item) for item in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedFullFlowProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    account_key = "simulated-full-flow-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", account_key)
+
+    app_config = AppConfig(
+        providers={
+            "openrouter": ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env="TEST_OPENROUTER_API_KEY",
+            )
+        }
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = f"multiplo-e2e-{uuid4().hex[:8]}"
+    snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
+    model = "openrouter/minimax/minimax-m4"
+    capacity_adapter = get_provider_adapter("openrouter", app_config)
+    now = datetime.now(UTC)
+
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Real OpenCode E2E",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "model_id": model,
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                        },
+                        "execution": {
+                            "agent_id": "opencode",
+                            "model_id": model,
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                        },
+                    },
+                )
+            )
+            uow.flush()
+            uow.project_managed_repository_bindings.save(
+                ProjectManagedRepositoryBinding(
+                    project_id=project_id,
+                    canonical_repository_identity="github.com/pilopia/multiplo",
+                    managed_repository_root=str(worktree),
+                    worktree_parent_dir=str(tmp_path),
+                )
+            )
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name=change_name,
+                    implementer_role="execution",
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity=model,
+                    routed_model_identity=model,
+                    prompt_price_per_token=Decimal("0.0000008"),
+                    output_price_per_token=Decimal("0.0000031"),
+                    source="operator_verified",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                )
+            )
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id=change_name,
+                    payload={
+                        "provider": "openrouter",
+                        "model": model,
+                        "account_fingerprint": account_fingerprint,
+                        "source_invocation_id": "cap-e2e-full-1",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+                        "source": capacity_adapter.capacity_source_signal.value,
+                        "ordinary_usage_allowed": True,
+                        "available_budget_usd": "10.00",
+                        "state": "AVAILABLE",
+                    },
+                    timestamp=now,
+                )
+            )
+            uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    issue_number=254,
+                    change_name=change_name,
+                    base_sha=base_sha,
+                    active_job_id=job_id,
+                    branch_name="feat/254",
+                    worktree_path=str(worktree),
+                    current_stage=OrchestrationStage.VALIDATING,
+                    stop_details={
+                        "complexity": "low",
+                        "issue_number": 254,
+                        "issue_title": "Logo",
+                        "request_normalization": {"normalized_body": "Update footer logo"},
+                    },
+                )
+            )
+            uow.commit()
+
+        runner = CliAgentRunner()
+        orig_run = runner.run
+
+        async def _local_provider_run(**kwargs):
+            kwargs["allow_insecure_local_provider"] = True
+            return await orig_run(**kwargs)
+
+        runner.run = _local_provider_run  # type: ignore[method-assign]
+
+        github = MagicMock()
+        github.get_issue = AsyncMock(
+            return_value=ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github",
+                data={"number": 254, "title": "Logo", "body": "Update footer logo", "state": "open"},
+            )
+        )
+        github.get_default_branch = AsyncMock(return_value="main")
+        github.push_branch = MagicMock(
+            side_effect=lambda **kw: ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github",
+                data=kw["candidate_sha"],
+            )
+        )
+        github.create_pull_request = AsyncMock(
+            return_value=ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github",
+                data={
+                    "number": 99,
+                    "html_url": "https://github.com/Pilopia/multiplo/pull/99",
+                    "title": "feat: footer logo",
+                },
+            )
+        )
+        wt_mgr = MagicMock(spec=WorktreeManager)
+        wt_info = WorktreeInfo(path=worktree, branch_name="feat/254", base_sha=base_sha)
+        wt_mgr.ensure_worktree = AsyncMock(return_value=wt_info)
+        wt_mgr.create_request_worktree = AsyncMock(return_value=wt_info)
+
+        with Session() as coord_session:
+            coord_uow = PostgresPersistenceUnitOfWork(coord_session)
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: coord_uow,
+                github_adapter=github,
+                worktree_manager=wt_mgr,
+                agent_runner=runner,
+                semantic_pr_agent=True,
+            )
+
+            final_res = None
+            for _ in range(6):
+                final_res = await coordinator._execute_project_request_once(
+                    project_id,
+                    target_run_id=run_id,
+                    thinker_provider="opencode",
+                    implementer_provider="opencode",
+                )
+                if (
+                    final_res.current_stage == OrchestrationStage.PR1_PENDING
+                    and github.create_pull_request.await_count >= 1
+                ):
+                    break
+
+        assert final_res is not None
+        assert final_res.current_stage == OrchestrationStage.PR1_PENDING, (
+            f"final_res={final_res!r}, billed={billed_generations!r}"
+        )
+        assert github.create_pull_request.await_count == 1, (
+            f"final_res={final_res!r}, billed={billed_generations!r}"
+        )
+
+        # 1. Verify SVG exists in the committed candidate HEAD.
+        svg_in_head = subprocess.check_output(
+            ["git", "show", "HEAD:footer-logo.svg"], cwd=worktree, text=True
+        )
+        assert "<svg " in svg_in_head and 'viewBox="0 0 24 24"' in svg_in_head
+
+        # 2. Reconcile simulated HTTP provider responses -> Postgres ledger -> API -> UI chart overview.
+        simulated_total = sum(Decimal(str(g["cost"])) for g in billed_generations).quantize(
+            Decimal("0.000001")
+        )
+        assert simulated_total == Decimal("0.004500")
+        assert [g["stage"] for g in billed_generations if g["stage"] not in {"TITLE", "APPLY_TOOL"}] == [
+            "VALIDATE",
+            "APPLY",
+            "VERIFY",
+            "PR_PREPARE",
+        ]
+        expected_tokens = sum(int(g["total_tokens"]) for g in billed_generations)
+
+        with Session() as read_session:
+            read_uow = PostgresPersistenceUnitOfWork(read_session)
+            ledger_payload = get_budget_usage(read_uow, project_id)
+            assert len(ledger_payload["ledger"]) == 4
+            ledger_total = sum(
+                Decimal(str(row["amount_usd"])) for row in ledger_payload["ledger"]
+            ).quantize(Decimal("0.000001"))
+            assert ledger_total == simulated_total == Decimal("0.004500")
+
+            app.dependency_overrides[get_uow] = lambda: read_uow
+            app.dependency_overrides[get_current_operator] = lambda: AuthorizedOperator(
+                email="auditor@example.com",
+                display_name="Auditor",
+                is_active=True,
+            )
+            try:
+                client = TestClient(app)
+                api_usage = client.get(f"/budget/usage?project_id={project_id}")
+                assert api_usage.status_code == 200
+                api_model_row = api_usage.json()["token_usage_by_model"][model]
+                assert Decimal(str(api_model_row["amount_usd"])) == Decimal("0.004500")
+                assert api_model_row["total_tokens"] == expected_tokens
+
+                ui_overview = client.get(f"/api/v1/dashboard/overview?project_id={project_id}")
+                assert ui_overview.status_code == 200
+                cost_chart = ui_overview.json()["cost"]
+                assert cost_chart["status"] == "available"
+                assert cost_chart["providers"][0]["provider"] == "openrouter"
+                assert Decimal(cost_chart["providers"][0]["amount_usd"]) == Decimal("0.004500")
+                series_total = sum(
+                    Decimal(p["amount_usd"]) for p in cost_chart["series"]
+                ).quantize(Decimal("0.000001"))
+                assert series_total == Decimal("0.004500")
+
+                keep_trace_file = os.environ.get("MINIME_E2E_KEEP_TRACE_FILE")
+                if keep_trace_file:
+                    candidate_sha = subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+                    ).strip()
+                    Path(keep_trace_file).write_text(
+                        json.dumps(
+                            {
+                                "project_id": project_id,
+                                "run_id": run_id,
+                                "candidate_sha": candidate_sha,
+                                "svg_in_head": svg_in_head.strip(),
+                                "ledger_total_usd": str(ledger_total),
+                                "api_amount_usd": str(api_model_row["amount_usd"]),
+                                "ui_overview_amount_usd": str(cost_chart["providers"][0]["amount_usd"]),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+            finally:
+                app.dependency_overrides.clear()
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+        if not os.environ.get("MINIME_E2E_KEEP_TRACE_FILE"):
+            with engine.begin() as conn:
+                conn.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from budget_reservations where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
+                conn.execute(text("delete from events where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
+                conn.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
+                conn.execute(
+                    text("delete from project_managed_repository_bindings where project_id=:id"),
+                    {"id": project_id},
+                )
+                conn.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()

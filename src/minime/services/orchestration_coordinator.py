@@ -206,6 +206,7 @@ class ApplyOutcome:
     provider_used: str | None = None
     profile_used: str | None = None
     model_used: str | None = None
+    cost_evidence: dict[str, Any] | None = None
 
     def __bool__(self) -> bool:
         return self.status == "COMPLETE"
@@ -220,6 +221,7 @@ class VerifyOutcome:
     human_question_es: str | None = None
     human_options_es: tuple[str, ...] = ()
     findings: tuple[dict[str, Any], ...] = ()
+    cost_evidence: dict[str, Any] | None = None
 
     def __bool__(self) -> bool:
         return self.status == "COMPLETE"
@@ -273,6 +275,7 @@ class ComplexityAssessment:
     structured_output_missing: bool = False
     structured_output_too_large: bool = False
     feasibility_status: str | None = None
+    cost_evidence: dict[str, Any] | None = None
     task_feasibility: tuple[dict[str, Any], ...] = ()
     scenario_coverage: tuple[dict[str, Any], ...] = ()
     feasibility_blockers: tuple[str, ...] = ()
@@ -1322,8 +1325,31 @@ class NativeOrchestrationCoordinator:
             "total_tokens": getattr(execution, "total_tokens", None),
         }
 
+    @staticmethod
+    def _invocation_execution_role(
+        uow: Any, run: OrchestrationRun, invocation: StageInvocation
+    ) -> str | None:
+        """Read the execution_role already recorded on STAGE_INVOCATION_STARTED."""
+        repository = getattr(uow, "orchestration_stage_events", None)
+        if repository is None or not callable(getattr(repository, "list_by_run", None)):
+            return None
+        for event in reversed(repository.list_by_run(run.run_id)):
+            if event.event_type != "STAGE_INVOCATION_STARTED":
+                continue
+            refs = event.evidence_references or {}
+            if refs.get("attempt_id") == invocation.attempt_id:
+                role = refs.get("execution_role")
+                return str(role) if isinstance(role, str) and role.strip() else None
+        return None
+
     def _settle_stage_cost(
-        self, uow: Any, run: OrchestrationRun, stage: str, result: Any
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        stage: str,
+        result: Any,
+        *,
+        role: str | None = None,
     ) -> dict[str, Any]:
         evidence = self._execution_cost_evidence(result)
         if not evidence:
@@ -1331,12 +1357,18 @@ class NativeOrchestrationCoordinator:
         amount = evidence.get("amount_usd")
         identity = evidence.get("usage_identity")
         observed_at = evidence.get("observed_at")
+        if isinstance(observed_at, str):
+            try:
+                observed_at = datetime.fromisoformat(observed_at)
+            except ValueError:
+                observed_at = None
         if amount is None or not identity or not isinstance(observed_at, datetime):
             return {
                 "status": "UNSETTLED",
                 "reason": "provider_cost_evidence_incomplete",
                 "usage_identity": identity,
             }
+        settlement_role = str(role or evidence.get("role") or "execution")
         try:
             entry = ObservedCostSettlementService(uow).settle(
                 ObservedCost(
@@ -1349,7 +1381,7 @@ class NativeOrchestrationCoordinator:
                     usage_identity=str(identity),
                     observed_at=observed_at,
                     source=str(evidence.get("source") or "provider"),
-                    role="execution",
+                    role=settlement_role,
                     prompt_tokens=evidence.get("prompt_tokens"),
                     completion_tokens=evidence.get("completion_tokens"),
                     total_tokens=evidence.get("total_tokens"),
@@ -1370,6 +1402,55 @@ class NativeOrchestrationCoordinator:
             "provider": entry.provider,
             "stage": stage,
         }
+
+    def _settle_validate_cost_safely(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        attempt_id: str,
+        cost_evidence: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Settle VALIDATE cost without rolling back or repeating the complexity checkpoint."""
+        settlement = self._settle_stage_cost(
+            uow,
+            run,
+            "VALIDATE",
+            {"cost_evidence": cost_evidence},
+            role="thinking",
+        )
+        if settlement["status"] == "UNSETTLED" and settlement.get("reason") == "ledger_commit_required":
+            if callable(getattr(uow, "rollback", None)):
+                uow.rollback()
+        else:
+            try:
+                run.stop_details = dict(run.stop_details or {})
+                run.stop_details["complexity_cost_settlement"] = settlement
+                uow.orchestration_runs.save(run)
+                if callable(getattr(uow, "commit", None)):
+                    uow.commit()
+                return settlement
+            except Exception as exc:
+                if callable(getattr(uow, "rollback", None)):
+                    uow.rollback()
+                settlement = {
+                    "status": "UNSETTLED",
+                    "reason": "ledger_commit_failed",
+                    "error": redact_secrets(str(exc))[:500],
+                    "usage_identity": cost_evidence.get("usage_identity"),
+                }
+        run.stop_details = dict(run.stop_details or {})
+        run.stop_details["complexity_cost_settlement"] = settlement
+        uow.orchestration_runs.save(run)
+        self._save_stage_invocation_event(
+            uow,
+            run,
+            "STAGE_COST_SETTLEMENT_PENDING",
+            {"stage": "VALIDATE", "attempt_id": attempt_id, "settlement": settlement},
+            commit=False,
+        )
+        if callable(getattr(uow, "commit", None)):
+            uow.commit()
+        return settlement
 
     async def _recover_dirty_documentation_invocation(
         self, uow: Any, run: OrchestrationRun, worktree_path: Path, stage: str,
@@ -2880,65 +2961,68 @@ class NativeOrchestrationCoordinator:
             run,
             invocation.stage if hasattr(invocation, "stage") else run.current_stage,
             result,
+            role=self._invocation_execution_role(uow, run, invocation),
         )
-        settlement_failed = (
+        if (
             settlement["status"] == "UNSETTLED"
             and settlement.get("reason") == "ledger_commit_required"
-        )
-        if settlement_failed and callable(getattr(uow, "rollback", None)):
-            uow.rollback()
-            event_type = "STAGE_INVOCATION_FAILED"
-            status = "FAILED"
+        ):
+            if callable(getattr(uow, "rollback", None)):
+                uow.rollback()
+            if not uow.claims.validate_cas(
+                claim.claim_key, claim.owner_instance_id, claim.fence_token
+            ):
+                raise RuntimeError("Stage invocation result rejected by stale fence")
+        terminal_evidence = {
+            "attempt_id": invocation.attempt_id,
+            "claim_key": invocation.claim_key,
+            "fence_token": claim.fence_token,
+            "candidate": invocation.candidate,
+            "status": status,
+            "finished_at": utc_now().isoformat(),
+            "duration_ms": elapsed_ms,
+            "result": json.loads(json.dumps(redact_secrets(result), default=str)),
+            "settlement": settlement,
+        }
         self._save_stage_invocation_event(
             uow,
             run,
             event_type,
-            {
-                "attempt_id": invocation.attempt_id,
-                "claim_key": invocation.claim_key,
-                "fence_token": claim.fence_token,
-                "candidate": invocation.candidate,
-                "status": status,
-                "finished_at": utc_now().isoformat(),
-                "duration_ms": elapsed_ms,
-                "result": redact_secrets(result),
-                "settlement": settlement,
-            },
+            terminal_evidence,
             commit=False,
         )
         uow.claims.release_claim(claim)
         try:
             uow.commit()
         except Exception as exc:
-            # A transaction containing both the terminal event and settlement
-            # must fail closed. Roll back the ledger insert, then persist only
-            # an explicit unresolved terminal outcome for reconciliation.
+            # Separate real stage outcome from ledger settlement: if the ledger
+            # insert failed on commit, roll back and persist the real terminal
+            # outcome + release the claim with settlement=UNSETTLED so the model
+            # is never re-invoked. If persisting the outcome or validating the
+            # claim also fails, let the error propagate to preserve continuity.
             if callable(getattr(uow, "rollback", None)):
                 uow.rollback()
-            failed_evidence = {
-                "attempt_id": invocation.attempt_id,
-                "claim_key": invocation.claim_key,
-                "fence_token": claim.fence_token,
-                "candidate": invocation.candidate,
-                "status": "FAILED",
-                "finished_at": utc_now().isoformat(),
-                "duration_ms": elapsed_ms,
-                "result": redact_secrets(result),
-                "settlement": {
-                    "status": "UNSETTLED",
-                    "reason": "ledger_commit_failed",
-                    "error": redact_secrets(str(exc))[:500],
-                },
-            }
+            if not uow.claims.validate_cas(
+                claim.claim_key, claim.owner_instance_id, claim.fence_token
+            ):
+                raise RuntimeError("Stage invocation result rejected by stale fence") from exc
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_FAILED", failed_evidence, commit=False
+                uow,
+                run,
+                event_type,
+                {
+                    **terminal_evidence,
+                    "finished_at": utc_now().isoformat(),
+                    "settlement": {
+                        "status": "UNSETTLED",
+                        "reason": "ledger_commit_failed",
+                        "error": redact_secrets(str(exc))[:500],
+                    },
+                },
+                commit=False,
             )
+            uow.claims.release_claim(claim)
             uow.commit()
-            raise RuntimeError(
-                "Provider invocation completed but durable cost settlement failed"
-            ) from exc
-        if settlement_failed:
-            raise RuntimeError("Provider invocation completed but durable cost settlement failed")
 
     async def _close_preflight_failed_invocation(
         self,
@@ -3132,15 +3216,51 @@ class NativeOrchestrationCoordinator:
                 lambda: dispatch(self._observe_stage_process(uow, run, invocation)),
             )
             self._persist_agent_output_logs(uow, run, result)
-            complete = bool(result)
+            human_required = isinstance(result, dict) and bool(result.get("human_required"))
+            handoff = result.get("handoff") if isinstance(result, dict) else None
+            complete = (
+                False
+                if human_required
+                else bool(result.get("success") if isinstance(result, dict) else result)
+            )
+            invocation_status = (
+                "HUMAN_REQUIRED" if human_required else ("COMPLETE" if complete else "FAILED")
+            )
             await self._finish_stage_invocation(
                 uow,
                 run,
                 invocation,
-                "COMPLETE" if complete else "FAILED",
-                {"observed_success": complete},
+                invocation_status,
+                {
+                    "observed_success": complete,
+                    "human_question": getattr(handoff, "summary", None) if handoff else None,
+                    "cost_evidence": self._execution_cost_evidence(result),
+                },
             )
+            if human_required and handoff is not None:
+                self._record_current_human_gate(
+                    uow,
+                    run,
+                    gate=f"native_{stage.lower()}_human_required",
+                    question=handoff.summary,
+                    options=list(getattr(handoff, "pending", ())),
+                    question_es=getattr(handoff, "summary_es", None),
+                    options_es=list(getattr(handoff, "pending_es", ())),
+                )
+                if getattr(uow, "orchestration_runs", None) is not None:
+                    uow.orchestration_runs.save(run)
+                if callable(getattr(uow, "commit", None)):
+                    uow.commit()
+                raise NativeStageHumanRequired(
+                    stage.lower(),
+                    handoff.summary,
+                    list(getattr(handoff, "pending", ())),
+                    question_es=getattr(handoff, "summary_es", None),
+                    options_es=list(getattr(handoff, "pending_es", ())),
+                )
             return complete
+        except NativeStageHumanRequired:
+            raise
         except Exception:
             uow.claims.release_claim(invocation.claim)
             uow.commit()
@@ -5061,20 +5181,58 @@ class NativeOrchestrationCoordinator:
                 logger.info(
                     f"OpenSpec strict validation failed on attempt {attempt + 1}. Running correction pass..."
                 )
-                correction_ok = await self._run_native_boolean_stage(
-                    uow,
-                    active_run,
-                    worktree_path,
-                    "UPDATE",
-                    lambda observer: self._run_propose_correction(
-                        worktree_path,
-                        thinker_provider,
-                        change_name,
-                        val_res.get("stderr", ""),
-                        project_id=project_id,
-                        process_start_observer=observer,
-                    ),
+                active_run, update_budget_ctx, update_budget_err = (
+                    await self._prepare_opencode_stage_budget_context(
+                        uow,
+                        active_run,
+                        provider=thinker_provider,
+                        role="thinking",
+                        stage="UPDATE",
+                    )
                 )
+                if update_budget_err:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.VALIDATING,
+                        message=update_budget_err,
+                    )
+                try:
+                    correction_ok = await self._run_native_boolean_stage(
+                        uow,
+                        active_run,
+                        worktree_path,
+                        "UPDATE",
+                        lambda observer: self._run_propose_correction(
+                            worktree_path,
+                            thinker_provider,
+                            change_name,
+                            val_res.get("stderr", ""),
+                            project_id=project_id,
+                            process_start_observer=observer,
+                            run_id=active_run.run_id,
+                            stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
+                            stage_eligibility=(
+                                update_budget_ctx.eligibility if update_budget_ctx else None
+                            ),
+                            provider_base_url=(
+                                update_budget_ctx.provider_base_url if update_budget_ctx else None
+                            ),
+                            durable_budget_reserver=(
+                                update_budget_ctx.durable_reserver if update_budget_ctx else None
+                            ),
+                            operator_response=operator_clarification,
+                        ),
+                        allow_human_resume=bool(operator_clarification),
+                    )
+                except NativeStageHumanRequired as handoff:
+                    return OrchestrationCoordinationResult(
+                        status="HUMAN_REQUIRED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.VALIDATING,
+                        message=handoff.question,
+                        human_payload=(active_run.stop_details or {}).get("human_payload"),
+                    )
                 if not correction_ok:
                     break
 
@@ -5134,6 +5292,22 @@ class NativeOrchestrationCoordinator:
                 )
                 uow.orchestration_runs.save(active_run)
                 uow.commit()
+                active_run, validate_budget_ctx, validate_budget_err = (
+                    await self._prepare_opencode_stage_budget_context(
+                        uow,
+                        active_run,
+                        provider=thinker_provider,
+                        role="thinking",
+                        stage="VALIDATE",
+                    )
+                )
+                if validate_budget_err:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.VALIDATING,
+                        message=validate_budget_err,
+                    )
                 complexity_result = await self._assess_complexity(
                     worktree_path,
                     thinker_provider,
@@ -5142,6 +5316,17 @@ class NativeOrchestrationCoordinator:
                     project_id,
                     attempt_id,
                     change_name=change_name,
+                    run_id=active_run.run_id,
+                    stage_budget=(validate_budget_ctx.budget if validate_budget_ctx else None),
+                    stage_eligibility=(
+                        validate_budget_ctx.eligibility if validate_budget_ctx else None
+                    ),
+                    provider_base_url=(
+                        validate_budget_ctx.provider_base_url if validate_budget_ctx else None
+                    ),
+                    durable_budget_reserver=(
+                        validate_budget_ctx.durable_reserver if validate_budget_ctx else None
+                    ),
                 )
                 self._persist_complexity_assessment(
                     active_run,
@@ -5152,6 +5337,12 @@ class NativeOrchestrationCoordinator:
                     context_hashes=context_hashes,
                     candidate_sha=candidate_sha,
                 )
+                uow.orchestration_runs.save(active_run)
+                uow.commit()
+                if complexity_result.cost_evidence:
+                    self._settle_validate_cost_safely(
+                        uow, active_run, attempt_id, complexity_result.cost_evidence
+                    )
             if not complexity_result.is_valid:
                 if hasattr(uow, "orchestration_runs"):
                     uow.orchestration_runs.save(active_run)
@@ -5242,6 +5433,7 @@ class NativeOrchestrationCoordinator:
                         worktree_path=worktree_path,
                         thinker_provider=thinker_provider,
                         change_name=change_name,
+                        operator_clarification=operator_clarification,
                     )
                 return OrchestrationCoordinationResult(
                     status="PAUSED",
@@ -5448,6 +5640,7 @@ class NativeOrchestrationCoordinator:
                             worktree_path=worktree_path,
                             thinker_provider=thinker_provider,
                             change_name=change_name,
+                            operator_clarification=operator_clarification,
                         )
                     return OrchestrationCoordinationResult(
                         status="PAUSED",
@@ -5863,6 +6056,7 @@ class NativeOrchestrationCoordinator:
                             "provider_used": outcome.provider_used or implementer_provider,
                             "profile_used": outcome.profile_used,
                             "model_used": outcome.model_used,
+                            "cost_evidence": outcome.cost_evidence,
                         },
                     )
                 except Exception as exc:
@@ -6102,6 +6296,25 @@ class NativeOrchestrationCoordinator:
                 and not current_status.stdout.strip()
             )
             # Step 8: Verify Stage (Executed by implementer)
+            active_run, verify_budget_ctx, verify_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    active_run,
+                    provider=implementer_provider,
+                    role="execution",
+                    stage="VERIFY",
+                )
+            )
+            if verify_budget_err:
+                if watchdog_recovery_claim is not None and getattr(uow, "claims", None):
+                    uow.claims.release_claim(watchdog_recovery_claim)
+                    uow.commit()
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=active_run.run_id,
+                    current_stage=OrchestrationStage.VERIFYING,
+                    message=verify_budget_err,
+                )
             invocation = await self._begin_stage_invocation(
                 uow,
                 active_run,
@@ -6188,6 +6401,17 @@ class NativeOrchestrationCoordinator:
                         process_start_observer=self._observe_stage_process(
                             uow, active_run, invocation
                         ),
+                        run_id=active_run.run_id,
+                        stage_budget=(verify_budget_ctx.budget if verify_budget_ctx else None),
+                        stage_eligibility=(
+                            verify_budget_ctx.eligibility if verify_budget_ctx else None
+                        ),
+                        provider_base_url=(
+                            verify_budget_ctx.provider_base_url if verify_budget_ctx else None
+                        ),
+                        durable_budget_reserver=(
+                            verify_budget_ctx.durable_reserver if verify_budget_ctx else None
+                        ),
                     ),
                 )
                 await self._finish_stage_invocation(
@@ -6200,6 +6424,7 @@ class NativeOrchestrationCoordinator:
                         "human_question": verify_outcome.human_question,
                         "human_options": list(verify_outcome.human_options),
                         "findings": list(verify_outcome.findings),
+                        "cost_evidence": verify_outcome.cost_evidence,
                     },
                 )
             except Exception as exc:
@@ -6620,6 +6845,17 @@ class NativeOrchestrationCoordinator:
                 )
                 if self.semantic_pr_agent:
                     try:
+                        active_run, pr_budget_ctx, pr_budget_err = (
+                            await self._prepare_opencode_stage_budget_context(
+                                uow,
+                                active_run,
+                                provider=thinker_provider,
+                                role="thinking",
+                                stage="PR_PREPARE",
+                            )
+                        )
+                        if pr_budget_err:
+                            raise ValueError(pr_budget_err)
                         semantic_title, semantic_body = await self._prepare_semantic_pr_content(
                             worktree_path=worktree_path,
                             provider=thinker_provider,
@@ -6627,6 +6863,18 @@ class NativeOrchestrationCoordinator:
                             run_id=active_run.run_id,
                             pr_input=prep_input,
                             request_body=issue_body,
+                            uow=uow,
+                            run=active_run,
+                            stage_budget=(pr_budget_ctx.budget if pr_budget_ctx else None),
+                            stage_eligibility=(
+                                pr_budget_ctx.eligibility if pr_budget_ctx else None
+                            ),
+                            provider_base_url=(
+                                pr_budget_ctx.provider_base_url if pr_budget_ctx else None
+                            ),
+                            durable_budget_reserver=(
+                                pr_budget_ctx.durable_reserver if pr_budget_ctx else None
+                            ),
                         )
                     except (NativeOpenSpecWorkflowUnavailable, ValueError, OSError) as exc:
                         if "codex_auth_expired" in str(exc):
@@ -8759,6 +9007,13 @@ class NativeOrchestrationCoordinator:
         run_id: str,
         pr_input: PrPreparationInput,
         request_body: str,
+        uow: Any = None,
+        run: OrchestrationRun | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> tuple[str, str]:
         """Ask the configured agent for PR prose; never manufacture success prose."""
         workflow = self.agent_runner.resolve_workflow(
@@ -8780,6 +9035,12 @@ class NativeOrchestrationCoordinator:
             role="thinker",
             provider=provider,
             workflow=workflow,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
             output_schema={
                 "type": "object",
                 "properties": {
@@ -8791,6 +9052,49 @@ class NativeOrchestrationCoordinator:
             },
             output_last_message_path=response_path,
         )
+        cost_evidence = self._execution_cost_evidence(result)
+        if uow is not None and run is not None and cost_evidence:
+            settlement = self._settle_stage_cost(
+                uow,
+                run,
+                "PR_PREPARE",
+                {"cost_evidence": cost_evidence},
+                role="thinking",
+            )
+            if (
+                settlement["status"] == "UNSETTLED"
+                and settlement.get("reason") == "ledger_commit_required"
+            ):
+                if callable(getattr(uow, "rollback", None)):
+                    uow.rollback()
+                self._save_stage_invocation_event(
+                    uow,
+                    run,
+                    "STAGE_COST_SETTLEMENT_PENDING",
+                    {"stage": "PR_PREPARE", "settlement": settlement},
+                    commit=False,
+                )
+            if callable(getattr(uow, "commit", None)):
+                try:
+                    uow.commit()
+                except Exception as exc:
+                    if callable(getattr(uow, "rollback", None)):
+                        uow.rollback()
+                    self._save_stage_invocation_event(
+                        uow,
+                        run,
+                        "STAGE_COST_SETTLEMENT_PENDING",
+                        {
+                            "stage": "PR_PREPARE",
+                            "settlement": {
+                                "status": "UNSETTLED",
+                                "reason": "ledger_commit_failed",
+                                "error": redact_secrets(str(exc))[:500],
+                                "usage_identity": cost_evidence.get("usage_identity"),
+                            },
+                        },
+                        commit=True,
+                    )
         if (
             result.exit_code != 0
             or result.timed_out
@@ -8863,6 +9167,12 @@ class NativeOrchestrationCoordinator:
         attempt_id: str | None = None,
         *,
         change_name: str | None = None,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> ComplexityAssessment:
         wf = self.agent_runner.resolve_workflow(
             worktree_path=worktree_path,
@@ -8899,6 +9209,12 @@ class NativeOrchestrationCoordinator:
             workflow=wf,
             output_schema=structured_schema if response_path else None,
             output_last_message_path=response_path,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
         )
         output = redact_secrets(getattr(result, "full_output", ""))[:4000]
         structured_output_raw = getattr(result, "response_output", "")
@@ -8909,6 +9225,7 @@ class NativeOrchestrationCoordinator:
         output_truncated = bool(getattr(result, "output_truncated", False))
         structured_output_missing = bool(getattr(result, "structured_output_missing", False))
         structured_output_too_large = bool(getattr(result, "structured_output_too_large", False))
+        cost_evidence = self._execution_cost_evidence(result)
         if getattr(result, "preflight_error", None):
             return ComplexityAssessment(
                 status="PREFLIGHT_FAILED",
@@ -8921,6 +9238,7 @@ class NativeOrchestrationCoordinator:
                 diagnostic_output=diagnostic_output,
                 output_truncated=output_truncated,
                 structured_output_missing=structured_output_missing,
+                cost_evidence=cost_evidence,
             )
         if not self._execution_is_successful(result):
             return ComplexityAssessment(
@@ -8933,6 +9251,7 @@ class NativeOrchestrationCoordinator:
                 diagnostic_output=diagnostic_output,
                 output_truncated=output_truncated,
                 structured_output_missing=structured_output_missing,
+                cost_evidence=cost_evidence,
             )
         if structured_output_missing or structured_output_too_large:
             return ComplexityAssessment(
@@ -8948,6 +9267,7 @@ class NativeOrchestrationCoordinator:
                 diagnostic_output=diagnostic_output,
                 output_truncated=output_truncated,
                 structured_output_missing=structured_output_missing,
+                cost_evidence=cost_evidence,
             )
         payload = self._parse_json_object(structured_output_raw)
         if not payload or payload.get("complexity") not in {"low", "moderate", "high"}:
@@ -8958,6 +9278,7 @@ class NativeOrchestrationCoordinator:
                 output=output,
                 structured_output=structured_output,
                 diagnostic_output=diagnostic_output,
+                cost_evidence=cost_evidence,
             )
         if not isinstance(payload.get("evidence"), str) or not payload["evidence"].strip():
             return ComplexityAssessment(
@@ -8967,6 +9288,7 @@ class NativeOrchestrationCoordinator:
                 output=output,
                 structured_output=structured_output,
                 diagnostic_output=diagnostic_output,
+                cost_evidence=cost_evidence,
             )
         return ComplexityAssessment(
             status="VALID",
@@ -8976,6 +9298,7 @@ class NativeOrchestrationCoordinator:
             output=output,
             structured_output=structured_output,
             diagnostic_output=diagnostic_output,
+            cost_evidence=cost_evidence,
         )
 
     async def _run_explore(
@@ -10122,7 +10445,14 @@ class NativeOrchestrationCoordinator:
         error_output: str,
         project_id: str | None = None,
         process_start_observer: Any = None,
-    ) -> bool:
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
+        operator_response: str | None = None,
+    ) -> dict[str, Any]:
         """Run the native OpenSpec update workflow for review findings."""
         wf = self.agent_runner.resolve_workflow(
             worktree_path=worktree_path,
@@ -10137,6 +10467,11 @@ class NativeOrchestrationCoordinator:
             f"openspec/changes/{change_name}/. Preserve valid decisions and keep the change within "
             f"its authorized scope. Then ensure the planning artifacts validate cleanly."
         )
+        if operator_response and operator_response.strip():
+            prompt += (
+                "\n\nAccepted operator response for the current gate:\n"
+                + operator_response.strip()
+            )
         result = await self.agent_runner.run(
             worktree_path=worktree_path,
             prompt_context=prompt,
@@ -10145,8 +10480,31 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
         )
-        return self._execution_is_successful(result)
+        handoff = getattr(result, "workflow_handoff", None)
+        if (
+            getattr(result, "workflow_handoff_required", False)
+            and handoff is not None
+            and handoff.status == "HUMAN_REQUIRED"
+        ):
+            return {
+                "success": False,
+                "human_required": True,
+                "handoff": handoff,
+                "execution": result,
+                "cost_evidence": self._execution_cost_evidence(result),
+            }
+        return {
+            "success": self._execution_is_successful(result),
+            "execution": result,
+            "cost_evidence": self._execution_cost_evidence(result),
+        }
 
     async def _route_proposal_changes_required(
         self,
@@ -10158,8 +10516,22 @@ class NativeOrchestrationCoordinator:
         worktree_path: Path,
         thinker_provider: str,
         change_name: str,
+        operator_clarification: str | None = None,
     ) -> OrchestrationCoordinationResult:
         """Correct proposal findings once, then require a second independent review."""
+        existing_gate = (run.stop_details or {}).get("human_payload")
+        if (
+            not (operator_clarification and operator_clarification.strip())
+            and isinstance(existing_gate, dict)
+            and existing_gate.get("gate") == "native_update_human_required"
+        ):
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.PROPOSAL_REVIEW,
+                message=str(existing_gate.get("question") or "Operator input required."),
+                human_payload=existing_gate,
+            )
         findings = result.get("findings") or []
         substantive_findings = [
             finding
@@ -10247,21 +10619,53 @@ class NativeOrchestrationCoordinator:
             if hasattr(uow, "commit"):
                 uow.commit()
 
-        correction_ok = await self._run_native_boolean_stage(
-            uow,
-            run,
-            worktree_path,
-            "UPDATE",
-            lambda observer: self._run_propose_correction(
-                worktree_path,
-                thinker_provider,
-                change_name,
-                json.dumps(findings, ensure_ascii=False),
-                project_id=project_id,
-                process_start_observer=observer,
-            ),
-            allow_human_resume=True,
+        run, update_budget_ctx, update_budget_err = (
+            await self._prepare_opencode_stage_budget_context(
+                uow,
+                run,
+                provider=thinker_provider,
+                role="thinking",
+                stage="UPDATE",
+            )
         )
+        if update_budget_err:
+            raise RuntimeError(update_budget_err)
+        try:
+            correction_ok = await self._run_native_boolean_stage(
+                uow,
+                run,
+                worktree_path,
+                "UPDATE",
+                lambda observer: self._run_propose_correction(
+                    worktree_path,
+                    thinker_provider,
+                    change_name,
+                    json.dumps(findings, ensure_ascii=False),
+                    project_id=project_id,
+                    process_start_observer=observer,
+                    run_id=run.run_id,
+                    stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
+                    stage_eligibility=(
+                        update_budget_ctx.eligibility if update_budget_ctx else None
+                    ),
+                    provider_base_url=(
+                        update_budget_ctx.provider_base_url if update_budget_ctx else None
+                    ),
+                    durable_budget_reserver=(
+                        update_budget_ctx.durable_reserver if update_budget_ctx else None
+                    ),
+                    operator_response=operator_clarification,
+                ),
+                allow_human_resume=True,
+            )
+        except NativeStageHumanRequired as handoff:
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.PROPOSAL_REVIEW,
+                message=handoff.question,
+                human_payload=(run.stop_details or {}).get("human_payload"),
+            )
         new_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
         old_hashes = result.get("artifact_hashes") or {}
         details = dict(run.stop_details or {})
@@ -10773,10 +11177,20 @@ class NativeOrchestrationCoordinator:
             durable_budget_reserver=durable_budget_reserver,
             allow_insecure_local_provider=allow_insecure_local_provider,
         )
+        cost_evidence = self._execution_cost_evidence(result)
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
         if not tasks_path.is_file():
             return ApplyOutcome(
-                "FAILED", (), (), None, (), None, None, "", error="tasks.md missing"
+                "FAILED",
+                (),
+                (),
+                None,
+                (),
+                None,
+                None,
+                "",
+                error="tasks.md missing",
+                cost_evidence=cost_evidence,
             )
         tasks_text = (
             tasks_path.read_text(encoding="utf-8", errors="replace") if tasks_path.is_file() else ""
@@ -10793,7 +11207,16 @@ class NativeOrchestrationCoordinator:
             branch = await self._git_run(worktree_path, ["branch", "--show-current"])
         except GitOperationError as exc:
             return ApplyOutcome(
-                "FAILED", completed_ids, tuple(pending), None, (), None, None, "", error=str(exc)
+                "FAILED",
+                completed_ids,
+                tuple(pending),
+                None,
+                (),
+                None,
+                None,
+                "",
+                error=str(exc),
+                cost_evidence=cost_evidence,
             )
         sha_text = sha.stdout if hasattr(sha, "stdout") else str(sha)
         diff_text = diff.stdout if hasattr(diff, "stdout") else str(diff)
@@ -10819,6 +11242,7 @@ class NativeOrchestrationCoordinator:
                 branch=branch_text.strip(),
                 worktree=str(worktree_path),
                 run_id=run_id,
+                cost_evidence=cost_evidence,
             )
         changed_files = tuple(
             sorted({line[3:].strip() for line in paths_text.splitlines() if len(line) > 3})
@@ -10873,6 +11297,7 @@ class NativeOrchestrationCoordinator:
                 provider_used=getattr(result, "provider_used", None) or provider,
                 profile_used=getattr(result, "profile_used", None),
                 model_used=getattr(result, "model_used", None),
+                cost_evidence=cost_evidence,
             )
         successful = self._execution_is_successful(result)
         # Truth resides in deterministic evidence: if execution succeeded and
@@ -10898,6 +11323,7 @@ class NativeOrchestrationCoordinator:
             provider_used=getattr(result, "provider_used", None) or provider,
             profile_used=getattr(result, "profile_used", None),
             model_used=getattr(result, "model_used", None),
+            cost_evidence=cost_evidence,
         )
 
     async def _git_changed_paths_for_tests(
@@ -11357,6 +11783,12 @@ class NativeOrchestrationCoordinator:
         process_start_observer: Any = None,
         operator_response: str | None = None,
         attempt_id: str | None = None,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> VerifyOutcome:
         """Dispatch the SAME implementer agent to execute native OpenSpec Verify workflow."""
         wf = self.agent_runner.resolve_workflow(
@@ -11400,6 +11832,12 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            durable_budget_reserver=durable_budget_reserver,
+            allow_insecure_local_provider=allow_insecure_local_provider,
             output_schema={
                 "type": "object",
                 "properties": {
@@ -11433,6 +11871,7 @@ class NativeOrchestrationCoordinator:
             },
             output_last_message_path=response_path,
         )
+        cost_evidence = self._execution_cost_evidence(res)
         handoff = getattr(res, "workflow_handoff", None)
         if (
             getattr(res, "workflow_handoff_required", False)
@@ -11446,13 +11885,14 @@ class NativeOrchestrationCoordinator:
                 human_options=tuple(handoff.pending),
                 human_question_es=getattr(handoff, "summary_es", None),
                 human_options_es=tuple(getattr(handoff, "pending_es", ())),
+                cost_evidence=cost_evidence,
             )
         if not self._execution_is_successful(res):
-            return VerifyOutcome("FAILED", "Native Verify execution failed.")
+            return VerifyOutcome("FAILED", "Native Verify execution failed.", cost_evidence=cost_evidence)
         if getattr(res, "structured_output_missing", False) or getattr(
             res, "structured_output_too_large", False
         ):
-            return VerifyOutcome("FAILED", "Native Verify structured result is missing.")
+            return VerifyOutcome("FAILED", "Native Verify structured result is missing.", cost_evidence=cost_evidence)
         try:
             parsed = parse_review_verdict(res.response_output)
             actionable_findings = tuple(
@@ -11479,9 +11919,14 @@ class NativeOrchestrationCoordinator:
                 "COMPLETE" if is_complete else "FAILED",
                 parsed.summary,
                 findings=actionable_findings,
+                cost_evidence=cost_evidence,
             )
         except MalformedReviewOutputError:
-            return VerifyOutcome("FAILED", "Native Verify returned an invalid structured result.")
+            return VerifyOutcome(
+                "FAILED",
+                "Native Verify returned an invalid structured result.",
+                cost_evidence=cost_evidence,
+            )
 
     async def _code_review_input(
         self, worktree_path: Path, diff_range: str
@@ -11958,9 +12403,20 @@ class NativeOrchestrationCoordinator:
         ) -> Any:
             if uow is None or run is None:
                 raise RuntimeError("Durable stage invocation context is required for DOC_CLOSING")
+            doc_run, doc_budget_ctx, doc_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    run,
+                    provider=provider,
+                    role="thinking",
+                    stage=operation.upper(),
+                )
+            )
+            if doc_budget_err:
+                raise RuntimeError(doc_budget_err)
             invocation = await self._begin_stage_invocation(
                 uow,
-                run,
+                doc_run,
                 doc_path,
                 operation.upper(),
                 allow_human_resume=bool(operator_response),
@@ -11987,7 +12443,18 @@ class NativeOrchestrationCoordinator:
                         role="thinker",
                         provider=provider,
                         workflow=workflow,
-                        process_start_observer=self._observe_stage_process(uow, run, invocation),
+                        process_start_observer=self._observe_stage_process(uow, doc_run, invocation),
+                        run_id=doc_run.run_id,
+                        stage_budget=(doc_budget_ctx.budget if doc_budget_ctx else None),
+                        stage_eligibility=(
+                            doc_budget_ctx.eligibility if doc_budget_ctx else None
+                        ),
+                        provider_base_url=(
+                            doc_budget_ctx.provider_base_url if doc_budget_ctx else None
+                        ),
+                        durable_budget_reserver=(
+                            doc_budget_ctx.durable_reserver if doc_budget_ctx else None
+                        ),
                     ),
                 )
                 handoff = getattr(result, "workflow_handoff", None)

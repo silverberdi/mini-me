@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -48,6 +49,8 @@ class OpenCodeBudgetGateway:
         self.allow_insecure_local_upstream = allow_insecure_local_upstream
         self._server: asyncio.AbstractServer | None = None
         self.request_log = gate.request_log
+        self._observed_generations: dict[str, dict[str, Any]] = {}
+        self._unidentified_usage_seq: int = 0
 
     async def start(self, socket_path: str) -> None:
         self._server = await asyncio.start_unix_server(self._handle_client, path=socket_path)
@@ -155,11 +158,93 @@ class OpenCodeBudgetGateway:
                     **auth,
                 },
             )
+            if response.status_code == 200:
+                self._record_provider_usage(response.content)
             return (
                 response.status_code,
                 response.content,
                 response.headers.get("content-type", "application/json"),
             )
+
+    def _record_provider_usage(self, body: bytes) -> None:
+        """Capture minimal provider-reported usage/cost metadata without storing full bodies."""
+        text = body.decode("utf-8", errors="replace").strip()
+        candidates: list[dict[str, Any]] = []
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    candidates.append(parsed)
+            except ValueError:
+                pass
+        else:
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped.startswith("data:"):
+                    continue
+                raw_json = stripped[5:].strip()
+                if not raw_json or raw_json == "[DONE]":
+                    continue
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        candidates.append(parsed)
+                except ValueError:
+                    continue
+
+        if not candidates:
+            self._unidentified_usage_seq += 1
+            key = f"anon:{self._unidentified_usage_seq}"
+            self._observed_generations[key] = {
+                "generation_id": None,
+                "model": None,
+                "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "cost": None},
+                "usage_missing": True,
+            }
+            return
+
+        for payload in candidates:
+            usage = payload.get("usage")
+            gen_id = payload.get("id")
+            if isinstance(gen_id, str) and gen_id.strip():
+                key = gen_id.strip()
+            else:
+                self._unidentified_usage_seq += 1
+                key = f"anon:{self._unidentified_usage_seq}"
+            if not isinstance(usage, dict):
+                self._observed_generations[key] = {
+                    "generation_id": key if not key.startswith("anon:") else None,
+                    "model": payload.get("model"),
+                    "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "cost": None},
+                    "usage_missing": True,
+                }
+                continue
+            record: dict[str, Any] = {
+                "generation_id": key if not key.startswith("anon:") else None,
+                "model": payload.get("model"),
+                "usage": {
+                    "prompt_tokens": usage.get("prompt_tokens", usage.get("input_tokens")),
+                    "completion_tokens": usage.get("completion_tokens", usage.get("output_tokens")),
+                    "total_tokens": usage.get("total_tokens"),
+                    "cost": usage.get(
+                        "cost",
+                        usage.get(
+                            "cost_usd",
+                            usage.get("total_cost_usd", usage.get("observed_cost_usd")),
+                        ),
+                    ),
+                },
+            }
+            if payload.get("created") is not None:
+                record["timestamp"] = payload.get("created")
+            self._observed_generations[key] = record
+
+    def observed_usage_lines(self) -> tuple[str, ...]:
+        """Return minimal JSON-serialized provider usage records for extract_execution_usage."""
+        return tuple(
+            json.dumps(record, separators=(",", ":"), default=str)
+            for record in self._observed_generations.values()
+        )
 
     @staticmethod
     async def _respond(

@@ -335,11 +335,11 @@ async def test_dispatch_exposes_observed_usage_from_provider_event(tmp_path, mon
     )
 
     assert outcome.accepted
-    assert outcome.evidence.input_tokens == 8
-    assert outcome.evidence.output_tokens == 2
-    assert outcome.evidence.total_tokens == 10
-    assert outcome.evidence.observed_cost_usd == Decimal("0.0003")
-    assert outcome.evidence.usage_identity
+    assert outcome.evidence.input_tokens is None
+    assert outcome.evidence.output_tokens is None
+    assert outcome.evidence.total_tokens is None
+    assert outcome.evidence.observed_cost_usd is None
+    assert outcome.evidence.usage_identity is None
 
 
 @pytest.mark.asyncio
@@ -1702,3 +1702,337 @@ async def test_coordinator_run_explore_with_captured_e59c6686_output_returns_hum
     assert "Official OpenSpec Explore" in runner_calls[0] or "OpenSpec Explore" in runner_calls[0]
     assert res["status"] == "HUMAN_REQUIRED"
     assert "disabled/paused" in res["human_payload"]["question"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_usage_reconciles_distinct_generations_deduplicates_repeats_and_reports_absent_cost(
+    monkeypatch,
+):
+    """Gateway captures minimal provider usage: sums distinct generations, deduplicates repeated IDs, and reports honest absence without cost."""
+    from decimal import Decimal
+
+    import httpx
+
+    from minime.services.opencode_adapter import extract_execution_usage
+    from minime.services.opencode_budget import OpenCodeBudgetGate, OpenCodeStageBudget
+    from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+
+    budget = OpenCodeStageBudget(
+        reservation_id="res-gw-usage",
+        canonical_model="openrouter/minimax/minimax-m4",
+        max_requests=None,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        max_cost_usd=None,
+        prompt_price_per_token=Decimal("0.0000008"),
+        output_price_per_token=Decimal("0.0000031"),
+        wire_model="openrouter/minimax/minimax-m4",
+        upstream_model="minimax/minimax-m4",
+    )
+    gate = OpenCodeBudgetGate(budget)
+    responses = iter(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "id": "gen-1",
+                    "model": "minimax/minimax-m4",
+                    "choices": [{"message": {"content": "secret prompt echo"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.0012},
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "id": "gen-1",
+                    "model": "minimax/minimax-m4",
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.0012},
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "id": "gen-2",
+                    "model": "minimax/minimax-m4",
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250, "cost": 0.0023},
+                },
+            ),
+        ]
+    )
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, content, headers):
+            del url, content, headers
+            return next(responses)
+
+    monkeypatch.setattr("minime.services.opencode_budget_gateway.httpx.AsyncClient", _FakeClient)
+    gw = OpenCodeBudgetGateway(gate=gate, upstream_base_url="https://openrouter.ai/api/v1", api_key="secret-key")
+    for _ in range(3):
+        dec, fwd = await gate.reserve_before_send(
+            b'{"model":"openrouter/minimax/minimax-m4","messages":[{"role":"user","content":"hi"}],"max_tokens":100}'
+        )
+        assert dec.allowed and fwd is not None
+        await gw._forward("/chat/completions", fwd, dec)
+
+    lines = gw.observed_usage_lines()
+    assert len(lines) == 2  # gen-1 deduplicated, gen-2 distinct
+    assert all("secret-key" not in line and "secret prompt echo" not in line for line in lines)
+    usage = extract_execution_usage(
+        lines,
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=("p", "thinking", "explore", "sha", "run-1", "att-1"),
+    )
+    assert usage["input_tokens"] == 300
+    assert usage["output_tokens"] == 70
+    assert usage["total_tokens"] == 370
+    assert usage["observed_cost_usd"] == Decimal("0.0035")
+    assert usage["usage_identity"] is not None
+
+    # Response without verifiable cost -> honest absence (observed_cost_usd is None, usage_identity is None).
+    gate_nocost = OpenCodeBudgetGate(budget)
+    gw_nocost = OpenCodeBudgetGateway(gate=gate_nocost, upstream_base_url="https://openrouter.ai/api/v1", api_key="secret-key")
+
+    class _NoCostClient(_FakeClient):
+        async def post(self, url, content, headers):
+            del url, content, headers
+            return httpx.Response(
+                200,
+                json={"id": "gen-nocost", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 50, "completion_tokens": 10}},
+            )
+
+    monkeypatch.setattr("minime.services.opencode_budget_gateway.httpx.AsyncClient", _NoCostClient)
+    dec2, fwd2 = await gate_nocost.reserve_before_send(
+        b'{"model":"openrouter/minimax/minimax-m4","messages":[{"role":"user","content":"hi"}],"max_tokens":100}'
+    )
+    assert dec2.allowed and fwd2 is not None
+    await gw_nocost._forward("/chat/completions", fwd2, dec2)
+    nocost_usage = extract_execution_usage(
+        gw_nocost.observed_usage_lines(),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=("p", "thinking", "explore", "sha", "run-1", "att-2"),
+    )
+    assert nocost_usage["input_tokens"] == 50
+    assert nocost_usage["output_tokens"] == 10
+    assert nocost_usage["observed_cost_usd"] is None
+    assert nocost_usage["usage_identity"] is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_200_without_usage_mixed_with_cost_and_stdout_cost_never_forges_total(
+    tmp_path, monkeypatch
+):
+    """(1) A 200 without usage mixed with a 200 with cost yields no confirmed total; (2) stdout cost never overrides empty gateway cost."""
+    from decimal import Decimal
+
+    import httpx
+
+    from minime.services.opencode_adapter import extract_execution_usage
+    from minime.services.opencode_budget import OpenCodeBudgetGate, OpenCodeStageBudget
+    from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+
+    budget = OpenCodeStageBudget(
+        reservation_id="res-gw-mixed",
+        canonical_model="openrouter/minimax/minimax-m4",
+        max_requests=None,
+        max_input_tokens=None,
+        max_output_tokens=None,
+        max_cost_usd=None,
+        prompt_price_per_token=Decimal("0.0000008"),
+        output_price_per_token=Decimal("0.0000031"),
+        wire_model="openrouter/minimax/minimax-m4",
+        upstream_model="minimax/minimax-m4",
+    )
+    mixed_responses = iter(
+        [
+            httpx.Response(200, json={"id": "gen-ok", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.0012}}),
+            httpx.Response(200, json={"id": "gen-no-usage", "model": "minimax/minimax-m4", "choices": [{"message": {"content": "ok"}}]}),
+        ]
+    )
+
+    class _MixedClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, content, headers):
+            del url, content, headers
+            return next(mixed_responses)
+
+    monkeypatch.setattr("minime.services.opencode_budget_gateway.httpx.AsyncClient", _MixedClient)
+    gw = OpenCodeBudgetGateway(gate=OpenCodeBudgetGate(budget), upstream_base_url="https://openrouter.ai/api/v1", api_key="k")
+    for _ in range(2):
+        dec, fwd = await gw.gate.reserve_before_send(
+            b'{"model":"openrouter/minimax/minimax-m4","messages":[{"role":"user","content":"hi"}],"max_tokens":100}'
+        )
+        assert dec.allowed and fwd is not None
+        await gw._forward("/chat/completions", fwd, dec)
+
+    mixed_usage = extract_execution_usage(
+        gw.observed_usage_lines(),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=("p", "thinking", "explore", "sha", "run-1", "att-mixed"),
+    )
+    assert mixed_usage["input_tokens"] == 100
+    assert mixed_usage["output_tokens"] == 20
+    assert mixed_usage["observed_cost_usd"] is None
+    assert mixed_usage["usage_identity"] is None
+
+    # Paid dispatch where gateway handled a request without verifiable cost -> stdout 'cost' is NOT used.
+    sha = _git_worktree(tmp_path)
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Skill explore\n")
+
+    class _StdoutCostConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            cb = kwargs.get("runtime_state_callback")
+            if callable(cb):
+                gw = cb.__closure__[0].cell_contents if cb.__closure__ else None
+                if gw is not None:
+                    gw.request_log.append({"request_number": 1, "allowed": True})
+            return AgentProcessResult(
+                returncode=0,
+                stdout=b'{"type":"step_finish","part":{"tokens":{"input":99,"output":11},"cost":0.05}}\nCOMPLETE\n',
+                stderr=b"",
+            )
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["thinking"], provider="openrouter", model="openrouter/minimax/minimax-m4"
+        ),
+        project_id="multiplo",
+        managed_worktree_path=tmp_path,
+        confinement_factory=_StdoutCostConfinement,
+    )
+    req = _budget_request("multiplo", "thinking", "explore", tmp_path, sha)
+    outcome = await adapter.dispatch(req)
+    assert outcome.accepted is True
+    assert outcome.evidence.observed_cost_usd is None
+    assert outcome.evidence.usage_identity is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_empty_200_alongside_cost_prevents_partial_settlement(tmp_path):
+    """Empty HTTP 200 must record usage_missing so a second 200 with cost cannot settle partially."""
+    from minime.services.opencode_adapter import extract_execution_usage
+    from minime.services.opencode_budget import OpenCodeBudgetGate, OpenCodeStageBudget
+    from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+
+    gate = OpenCodeBudgetGate(
+        OpenCodeStageBudget(
+            reservation_id="res-empty-200",
+            canonical_model="openrouter/minimax/minimax-m4",
+            max_requests=None,
+            max_input_tokens=None,
+            max_output_tokens=None,
+            max_cost_usd=None,
+            prompt_price_per_token=Decimal("0.0000008"),
+            output_price_per_token=Decimal("0.0000031"),
+            wire_model="openrouter/minimax/minimax-m4",
+            upstream_model="minimax/minimax-m4",
+        )
+    )
+    gw = OpenCodeBudgetGateway(
+        gate,
+        upstream_base_url="http://127.0.0.1:9999",
+        api_key=None,
+        allow_insecure_local_upstream=True,
+    )
+    gw._record_provider_usage(
+        json.dumps(
+            {
+                "id": "gen-cost",
+                "model": "minimax/minimax-m4",
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.0035},
+            }
+        ).encode("utf-8")
+    )
+    gw._record_provider_usage(b"")
+    usage = extract_execution_usage(
+        gw.observed_usage_lines(),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=("multiplo", "thinking", "explore", "sha", "run-1", "att-empty-200"),
+    )
+    assert usage["input_tokens"] == 100
+    assert usage["output_tokens"] == 20
+    assert usage["observed_cost_usd"] is None
+    assert usage["usage_identity"] is None
+
+
+def test_distinct_provider_generations_produce_distinct_usage_identities_without_session_or_attempt():
+    """Two billed invocations on same operation/candidate/run without session/attempt must not collide."""
+    from minime.services.opencode_adapter import extract_execution_usage
+
+    parts = ("multiplo", "execution", "verify", "sha-same", "run-same", "")
+    first = extract_execution_usage(
+        (json.dumps({"generation_id": "gen-verify-1", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    second = extract_execution_usage(
+        (json.dumps({"generation_id": "gen-verify-2", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    replay_first = extract_execution_usage(
+        (json.dumps({"generation_id": "gen-verify-1", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    assert first["usage_identity"] != second["usage_identity"]
+    assert first["usage_identity"] == replay_first["usage_identity"]
+
+
+def test_cost_without_reliable_generation_or_session_id_is_not_attributable():
+    """A billed response lacking both generation_id and session_id cannot settle or sum as complete."""
+    from minime.services.opencode_adapter import extract_execution_usage
+
+    parts = ("multiplo", "execution", "verify", "sha-same", "run-same", "")
+    # Single unidentified billed response -> not attributable.
+    unidentified = extract_execution_usage(
+        (json.dumps({"generation_id": None, "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    assert unidentified["input_tokens"] == 40
+    assert unidentified["output_tokens"] == 10
+    assert unidentified["observed_cost_usd"] is None
+    assert unidentified["usage_identity"] is None
+
+    # Identified + unidentified billed responses -> refuses partial/unattributable total.
+    mixed = extract_execution_usage(
+        (
+            json.dumps({"generation_id": "gen-ok-1", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),
+            json.dumps({"generation_id": None, "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, "cost": 0.0005}}),
+        ),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    assert mixed["observed_cost_usd"] is None
+    assert mixed["usage_identity"] is None

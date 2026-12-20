@@ -10,8 +10,9 @@ import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -932,3 +933,295 @@ async def test_opencode_without_explicit_cap_allows_unknown_or_zero_informationa
     )
     assert status_code == 402
     assert b"Insufficient credits" in raw_body
+
+
+@pytest.mark.asyncio
+async def test_explore_terminal_human_authorization_json_pauses_without_propose(tmp_path: Path) -> None:
+    """Explore JSON with requires_human_authorization=true pauses in HUMAN_REQUIRED without Propose."""
+    explore_json = (
+        '{"question":"Issue #254 is paused. Lift pause?","question_es":"¿Levantar pausa?",'
+        '"options":[],"options_es":[],"recommended_answer":"Keep paused","recommended_answer_es":"Mantener en pausa",'
+        '"deterministic":false,"requires_human_authorization":true,"requires_free_text":true}'
+    )
+    output = f"## Explore findings\n\n```json\n{explore_json}\n```\n"
+    dispatched_ops: list[str] = []
+
+    class _FakeRunner:
+        def resolve_workflow(self, *, operation, **_kw):
+            dispatched_ops.append(operation)
+            return SimpleNamespace(
+                workflow_path=str(tmp_path / "SKILL.md"),
+                workflow_sha256="wf-sha",
+                dispatch_command=f"opencode run --{operation}",
+            )
+
+        async def run(self, **_kw):
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=output,
+                stderr="",
+                response_output=output,
+                final_response_status="COMPLETE",
+                final_response_source="stdout",
+                workflow=SimpleNamespace(workflow_sha256="wf-sha"),
+                duration_ms=50,
+                timed_out=False,
+                preflight_error=None,
+            )
+
+    coord = NativeOrchestrationCoordinator(
+        uow_factory=lambda: SimpleNamespace(),
+        github_adapter=None,
+        worktree_manager=SimpleNamespace(),
+        agent_runner=_FakeRunner(),
+    )
+    res = await coord._run_explore(
+        worktree_path=tmp_path,
+        provider="opencode",
+        issue_number=254,
+        issue_title="[Pilopia] SVG",
+        issue_body="**En pausa (`disabled`).**",
+        project_id="multiplo",
+    )
+    assert dispatched_ops == ["explore"]
+    assert res["status"] == "HUMAN_REQUIRED"
+    assert res["human_payload"]["question"] == "Issue #254 is paused. Lift pause?"
+
+
+@pytest.mark.asyncio
+async def test_all_opencode_thinker_stages_and_deepseek_reviewer_budget_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PROPOSE, VALIDATE, PR_PREPARE, DOC_ARCHIVE receive stage budget; deepseek reviewer skips OR budget."""
+    api_key = "simulated-openrouter-key"
+    account = hashlib.sha256(api_key.encode()).hexdigest()
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "simulated-deepseek-key")
+    monkeypatch.setattr(
+        "minime.config.load_config",
+        lambda: AppConfig(
+            projects={},
+            providers={
+                "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+                "openrouter": ProviderConfig(
+                    type="openai-compatible",
+                    enabled=False,
+                    base_url="https://openrouter.ai/api/v1",
+                    api_key_env="OPENROUTER_API_KEY",
+                    paid=True,
+                ),
+                "deepseek": ProviderConfig(
+                    type="openai-compatible",
+                    enabled=False,
+                    base_url="https://api.deepseek.com",
+                    api_key_env="DEEPSEEK_API_KEY",
+                    paid=True,
+                ),
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "minime.services.provider_health_service.ProviderHealthService.refresh_capacity_from_read_only_source",
+        AsyncMock(return_value=True),
+    )
+    now = datetime.now(UTC)
+    cap_event = SimpleNamespace(
+        event_type=SimpleNamespace(value="PROVIDER_CAPACITY_OBSERVED"),
+        payload={
+            "provider": "openrouter",
+            "model": "openrouter/minimax/minimax-m4",
+            "account_fingerprint": account,
+            "state": "AVAILABLE",
+            "ordinary_usage_allowed": True,
+            "source": "provider_read_only_capacity",
+            "source_invocation_id": "probe-1",
+            "quota_scope": "openrouter_account_credits",
+            "available_budget_usd": "16.58",
+            "observed_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=60)).isoformat(),
+        },
+    )
+    snapshot = SimpleNamespace(
+        snapshot_id="snap-all-stages",
+        is_verified=True,
+        provider="openrouter",
+        account_fingerprint=account,
+        billing_origin="openrouter",
+        canonical_model_identity="openrouter/minimax/minimax-m4",
+        routed_model_identity="openrouter/minimax/minimax-m4",
+        currency="USD",
+        observed_at=now,
+        prompt_price_per_token=Decimal("0.0000008"),
+        output_price_per_token=Decimal("0.0000031"),
+        additional_cost_per_request=Decimal("0"),
+    )
+    saved_reservations: dict[str, object] = {}
+
+    class _ReservationRepo:
+        def get_by_idempotency_key(self, key: str):
+            return saved_reservations.get(key)
+
+        def save(self, reservation):
+            saved_reservations[reservation.idempotency_key] = reservation
+
+    project = SimpleNamespace(
+        project_id="multiplo",
+        agent_profiles={
+            "thinking": {
+                "agent_id": "opencode",
+                "provider_id": "openrouter",
+                "model_id": "openrouter/minimax/minimax-m4",
+            },
+            "execution": {
+                "agent_id": "opencode",
+                "provider_id": "openrouter",
+                "model_id": "openrouter/minimax/minimax-m4",
+            },
+            "independent_review": {
+                "agent_id": "opencode",
+                "provider_id": "deepseek",
+                "model_id": "deepseek/deepseek-flash",
+            },
+        },
+    )
+    uow = SimpleNamespace(
+        projects=SimpleNamespace(get_by_id=lambda pid: project if pid == "multiplo" else None),
+        jobs=SimpleNamespace(
+            get_by_id=lambda jid: SimpleNamespace(
+                job_id=jid, project_id="multiplo", change_name="change-254"
+            ),
+            list_by_project=lambda pid: [],
+            save=lambda job: None,
+        ),
+        orchestration_runs=SimpleNamespace(save=lambda run: None),
+        events=SimpleNamespace(list_events=lambda **kwargs: [cap_event]),
+        pricing_snapshots=SimpleNamespace(list_by_model=lambda model: [snapshot]),
+        budget_reservations=_ReservationRepo(),
+        session=SimpleNamespace(get_bind=lambda: object()),
+        commit=lambda: None,
+    )
+    run = SimpleNamespace(
+        project_id="multiplo",
+        run_id="run-all-stages",
+        change_name="change-254",
+        active_job_id="job-all-stages",
+    )
+
+    seen_calls: list[dict[str, object]] = []
+
+    class _RecordingRunner:
+        def resolve_workflow(self, *, operation, **_kw):
+            return SimpleNamespace(
+                workflow_path=str(tmp_path / "SKILL.md"),
+                workflow_sha256="wf-sha",
+                dispatch_command=f"opencode run --{operation}",
+            )
+
+        async def run(self, **kwargs):
+            seen_calls.append(kwargs)
+            return SimpleNamespace(
+                exit_code=0,
+                stdout='{"complexity":"low","evidence":"ok","title":"feat: svg","body":"body"}',
+                stderr="",
+                response_output='{"complexity":"low","evidence":"ok","title":"feat: svg","body":"body"}',
+                final_response_status="COMPLETE",
+                final_response_source="stdout",
+                workflow=SimpleNamespace(workflow_sha256="wf-sha"),
+                duration_ms=20,
+                timed_out=False,
+                preflight_error=None,
+                structured_output_missing=False,
+                structured_output_too_large=False,
+            )
+
+    coord = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=SimpleNamespace(),
+        agent_runner=_RecordingRunner(),
+    )
+
+    for stage in ("PROPOSE", "VALIDATE", "UPDATE", "PR_PREPARE", "ARCHIVE"):
+        _, ctx, err = await coord._prepare_opencode_stage_budget_context(
+            uow, run, provider="opencode", role="thinking", stage=stage
+        )
+        assert err is None
+        assert ctx is not None
+        assert ctx.budget.max_cost_usd is None
+        assert ctx.durable_reserver is not None
+
+    # Reviewer configured with deepseek does not require OpenRouter capacity evidence when dispatched.
+    review_res = await coord.agent_runner.run(
+        worktree_path=tmp_path,
+        prompt_context="review proposal",
+        project_id="multiplo",
+        role="reviewer",
+        provider="opencode",
+    )
+    assert review_res.exit_code == 0
+
+    # Omitting/failing refresh without valid capacity evidence NEVER bypasses eligibility.
+    uow_missing_cap = SimpleNamespace(
+        projects=uow.projects,
+        jobs=uow.jobs,
+        orchestration_runs=uow.orchestration_runs,
+        events=SimpleNamespace(list_events=lambda **kwargs: []),
+        pricing_snapshots=uow.pricing_snapshots,
+        budget_reservations=uow.budget_reservations,
+        session=uow.session,
+        commit=uow.commit,
+    )
+    monkeypatch.setattr(
+        "minime.services.provider_health_service.ProviderHealthService.refresh_capacity_from_read_only_source",
+        AsyncMock(return_value=False),
+    )
+    _, missing_ctx, missing_err = await coord._prepare_opencode_stage_budget_context(
+        uow_missing_cap, run, provider="opencode", role="thinking", stage="VALIDATE"
+    )
+    assert missing_ctx is None
+    assert missing_err == "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
+
+    # Verify _assess_complexity and _prepare_semantic_pr_content forward budget context.
+    _, val_ctx, _ = await coord._prepare_opencode_stage_budget_context(
+        uow, run, provider="opencode", role="thinking", stage="VALIDATE"
+    )
+    assessment = await coord._assess_complexity(
+        tmp_path,
+        "opencode",
+        "title",
+        "body",
+        "multiplo",
+        run_id=run.run_id,
+        stage_budget=val_ctx.budget,
+        stage_eligibility=val_ctx.eligibility,
+        provider_base_url=val_ctx.provider_base_url,
+        durable_budget_reserver=val_ctx.durable_reserver,
+    )
+    assert assessment.complexity == "low"
+    assert seen_calls[-1]["stage_budget"] is val_ctx.budget
+    assert seen_calls[-1]["durable_budget_reserver"] is val_ctx.durable_reserver
+
+    _, pr_ctx, _ = await coord._prepare_opencode_stage_budget_context(
+        uow, run, provider="opencode", role="thinking", stage="PR_PREPARE"
+    )
+    pr_input = SimpleNamespace(
+        pr_type="pr1",
+        change_name="change-254",
+        issue_number=254,
+        candidate_sha="abc123",
+    )
+    title, body = await coord._prepare_semantic_pr_content(
+        worktree_path=tmp_path,
+        provider="opencode",
+        project_id="multiplo",
+        run_id=run.run_id,
+        pr_input=pr_input,
+        request_body="body",
+        stage_budget=pr_ctx.budget,
+        stage_eligibility=pr_ctx.eligibility,
+        provider_base_url=pr_ctx.provider_base_url,
+        durable_budget_reserver=pr_ctx.durable_reserver,
+    )
+    assert title == "feat: svg" and body == "body"
+    assert seen_calls[-1]["stage_budget"] is pr_ctx.budget
+    assert seen_calls[-1]["durable_budget_reserver"] is pr_ctx.durable_reserver
