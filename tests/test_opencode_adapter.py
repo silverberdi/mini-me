@@ -1628,6 +1628,7 @@ async def test_coordinator_run_explore_with_captured_e59c6686_output_returns_hum
     captured_stdout = (
         b"## Explore \xe2\x80\x94 Request #254 (solo lectura; sin artefactos ni cambios)\n\n"
         b"## HUMAN_REQUIRED \xe2\x80\x94 no procede Propose\n\n"
+        b"- Bullet explanation before the terminal JSON block.\n\n"
         b"```json\n"
         b'{"question":"Issue #254 is marked disabled/paused. Is explicit human authorization granted to lift the pause and proceed to Propose?","question_es":"\xc2\xbfSe concede autorizaci\xc3\xb3n humana expl\xc3\xadcita para levantar la pausa y pasar a Propose?","options":[],"options_es":[],"recommended_answer":"Keep #254 paused","recommended_answer_es":"Mantener #254 en pausa","deterministic":false,"requires_human_authorization":true,"requires_free_text":true}\n'
         b"```\n"

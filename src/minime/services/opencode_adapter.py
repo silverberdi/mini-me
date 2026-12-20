@@ -232,7 +232,7 @@ def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
 
     # 2. Check a terminal fenced JSON block at the very end of stdout.
     full_text = "\n".join(stdout).strip()
-    terminal_block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```\Z", full_text, re.DOTALL)
+    terminal_block = re.search(r"(?:^|\n)```(?:json)?\s*(\{.*?\})\s*```\Z", full_text, re.DOTALL)
     if terminal_block:
         try:
             payload = json.loads(terminal_block.group(1))
@@ -246,15 +246,7 @@ def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
                     and payload["question"].strip()
                     and payload.get("requires_human_authorization") is True
                 ):
-                    prefix_lines = [
-                        line.strip()
-                        for line in full_text[: terminal_block.start()].splitlines()
-                        if line.strip()
-                    ]
-                    if prefix_lines and not prefix_lines[-1].startswith(">"):
-                        last_heading = prefix_lines[-1].lstrip("#").strip().strip('`*._').upper()
-                        if heading_pattern.match(last_heading):
-                            return True
+                    return True
         except Exception:
             pass
 
