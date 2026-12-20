@@ -1,14 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { setupAuthSession, waitForAppMounted } from './helpers';
 
 const repositoryRoot = resolve(process.cwd(), '..');
 const fixtureScript = 'tests/realtime_run_e2e_fixture.py';
+const python = process.env['PYTHON'] || (existsSync(resolve(repositoryRoot, '.venv/bin/python'))
+  ? resolve(repositoryRoot, '.venv/bin/python')
+  : 'python3');
 
 function fixture(command: string, projectId: string, runId: string): string {
-  return execFileSync(process.env['PYTHON'] || 'python3', [fixtureScript, command, projectId, runId], {
+  return execFileSync(python, [fixtureScript, command, projectId, runId], {
     cwd: repositoryRoot,
     encoding: 'utf8',
     env: {
@@ -33,14 +37,22 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     await Promise.all([setupAuthSession(context, setup.token), selectProject(context, projectId)]);
     page = await context.newPage();
     let eventStreamConnected = false;
+    const budgetUsageStatuses: number[] = [];
+    const diagnosisResponseStatuses: number[] = [];
     page.on('response', (response) => {
       if (new URL(response.url()).pathname === '/api/v1/events' && response.ok()) eventStreamConnected = true;
+      if (new URL(response.url()).pathname === '/budget/usage') budgetUsageStatuses.push(response.status());
+      if (new URL(response.url()).pathname === '/api/v1/admin/watchdog/diagnoses') diagnosisResponseStatuses.push(response.status());
     });
 
     await page.goto(`/trabajo-actual?run=${encodeURIComponent(runId)}`);
     await waitForAppMounted(page);
     await expect.poll(() => eventStreamConnected).toBe(true);
+    await expect.poll(() => budgetUsageStatuses.length).toBeGreaterThan(0);
+    const readsBeforeReservation = budgetUsageStatuses.length;
     fixture('budget-create', projectId, runId);
+    await expect.poll(() => budgetUsageStatuses.length).toBeGreaterThan(readsBeforeReservation);
+    expect(budgetUsageStatuses.at(-1)).toBe(200);
     await expect(page.getByTestId('run-budget-reservations')).toBeVisible();
     await expect(page.getByTestId('run-budget-reservations')).toContainText('1.25');
     fixture('budget-consume', projectId, runId);
@@ -49,7 +61,29 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
 
     await page.goto('/mejora-continua');
     await waitForAppMounted(page);
+    await expect.poll(() => diagnosisResponseStatuses.length).toBeGreaterThan(0);
+    await expect(page.getByTestId('improvement-feed-revision')).toHaveText('0');
+    const diagnosesBeforeWriter = diagnosisResponseStatuses.length;
+    await page.evaluate(() => {
+      document.documentElement.dataset.projectionEvents = '[]';
+      const observer = new EventSource('/api/v1/events');
+      observer.addEventListener('projection.changed', (event) => {
+        const entries = JSON.parse(document.documentElement.dataset.projectionEvents || '[]');
+        entries.push(JSON.parse((event as MessageEvent).data));
+        document.documentElement.dataset.projectionEvents = JSON.stringify(entries);
+      });
+    });
     fixture('diagnosis-create', projectId, runId);
+    await expect.poll(() => page!.evaluate(() => document.documentElement.dataset.projectionEvents || '[]'))
+      .toContain('"projection":"improvement"');
+    await expect(page.getByTestId('improvement-feed-revision')).toHaveText('1');
+    const observedProjection = await page.evaluate(() => JSON.parse(document.documentElement.dataset.projectionEvents || '[]'));
+    expect(observedProjection).toContainEqual({ project_id: projectId, projection: 'improvement' });
+    expect(await page.evaluate(() => localStorage.getItem('minime_selected_project_id'))).toBe(projectId);
+    const diagnosisSnapshot = await page.request.get(`/api/v1/admin/watchdog/diagnoses?project_id=${encodeURIComponent(projectId)}`);
+    expect(diagnosisSnapshot.ok()).toBe(true);
+    expect(JSON.stringify(await diagnosisSnapshot.json())).toContain('Diagnosis delivered by the independent writer process');
+    await expect.poll(() => diagnosisResponseStatuses.length).toBeGreaterThan(diagnosesBeforeWriter);
     await expect(page.getByText('Diagnosis delivered by the independent writer process')).toBeVisible();
   } finally {
     if (page) await page.close();

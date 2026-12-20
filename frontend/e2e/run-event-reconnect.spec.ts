@@ -1,16 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { setupAuthSession, waitForAppMounted } from './helpers';
 
 const repositoryRoot = resolve(process.cwd(), '..');
 const fixtureScript = 'tests/realtime_run_e2e_fixture.py';
+const python = process.env['PYTHON'] || (existsSync(resolve(repositoryRoot, '.venv/bin/python'))
+  ? resolve(repositoryRoot, '.venv/bin/python')
+  : 'python3');
 
 function fixture(command: string, projectId: string, runId: string, stage?: string): string {
   const args = [fixtureScript, command, projectId, runId];
   if (stage) args.push(stage);
-  return execFileSync(process.env['PYTHON'] || 'python3', args, {
+  return execFileSync(python, args, {
     cwd: repositoryRoot,
     encoding: 'utf8',
     env: {

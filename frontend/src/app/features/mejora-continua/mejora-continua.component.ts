@@ -32,6 +32,7 @@ interface WatchdogSuggestion {
         <h1 class="text-2xl font-bold">Mejora Continua</h1>
         <p class="mt-1 text-sm text-slate-400">Sugerencias observadas por Watchdog; no se crean Issues automáticamente.</p>
       </header>
+      <span class="hidden" data-testid="improvement-feed-revision">{{ refresh.improvementFeedRevision() }}</span>
       <div class="flex flex-wrap gap-3 rounded-xl border border-slate-700 bg-slate-800/40 p-4">
         <label class="text-sm text-slate-300">Proyecto
           <select [(ngModel)]="projectFilter" (change)="load()" class="ml-2 rounded border border-slate-600 bg-slate-900 px-2 py-1">
