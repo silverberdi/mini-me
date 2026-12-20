@@ -12092,9 +12092,20 @@ class NativeOrchestrationCoordinator:
         ) -> Any:
             if uow is None or run is None:
                 raise RuntimeError("Durable stage invocation context is required for DOC_CLOSING")
+            doc_run, doc_budget_ctx, doc_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    run,
+                    provider=provider,
+                    role="thinking",
+                    stage=operation.upper(),
+                )
+            )
+            if doc_budget_err:
+                raise RuntimeError(doc_budget_err)
             invocation = await self._begin_stage_invocation(
                 uow,
-                run,
+                doc_run,
                 doc_path,
                 operation.upper(),
                 allow_human_resume=bool(operator_response),
@@ -12110,17 +12121,6 @@ class NativeOrchestrationCoordinator:
                     "\n\nAccepted operator response for the current gate (context only):\n"
                     + operator_response.strip()
                 )
-            doc_run, doc_budget_ctx, doc_budget_err = (
-                await self._prepare_opencode_stage_budget_context(
-                    uow,
-                    run,
-                    provider=provider,
-                    role="thinking",
-                    stage=operation.upper(),
-                )
-            )
-            if doc_budget_err:
-                raise RuntimeError(doc_budget_err)
             try:
                 result = await self._run_claimed(
                     uow,
