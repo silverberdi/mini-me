@@ -194,16 +194,33 @@ class OpenCodeBudgetGateway:
                 except ValueError:
                     continue
 
+        if not candidates:
+            self._unidentified_usage_seq += 1
+            key = f"anon:{self._unidentified_usage_seq}"
+            self._observed_generations[key] = {
+                "generation_id": None,
+                "model": None,
+                "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "cost": None},
+                "usage_missing": True,
+            }
+            return
+
         for payload in candidates:
             usage = payload.get("usage")
-            if not isinstance(usage, dict):
-                continue
             gen_id = payload.get("id")
             if isinstance(gen_id, str) and gen_id.strip():
                 key = gen_id.strip()
             else:
                 self._unidentified_usage_seq += 1
                 key = f"anon:{self._unidentified_usage_seq}"
+            if not isinstance(usage, dict):
+                self._observed_generations[key] = {
+                    "generation_id": key if not key.startswith("anon:") else None,
+                    "model": payload.get("model"),
+                    "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "cost": None},
+                    "usage_missing": True,
+                }
+                continue
             record: dict[str, Any] = {
                 "generation_id": key if not key.startswith("anon:") else None,
                 "model": payload.get("model"),

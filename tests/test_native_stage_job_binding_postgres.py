@@ -1354,3 +1354,73 @@ async def test_postgres_doc_closing_budget_preflight_failure_leaves_no_orphan_cl
     finally:
         _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
         engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="MINIME_TEST_DATABASE_URL is not configured")
+def test_postgres_idempotent_usage_settlement_and_chart_breakdown() -> None:
+    """Real Postgres 17: idempotent budget_ledger settlement deduplicates usage_identity and projects to chart."""
+    from minime.domain.models import BudgetLedgerEntry, Job
+    from minime.services.budget_service import BudgetService
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Ledger Chart",
+                    repository="Pilopia/multiplo",
+                )
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="req-254-footer-svg",
+                    implementer_role="thinking",
+                )
+            )
+            uow.flush()
+            entry = BudgetLedgerEntry(
+                entry_type="SETTLEMENT",
+                project_id=project_id,
+                job_id=job_id,
+                run_id=run_id,
+                change_id="req-254-footer-svg",
+                role="thinking",
+                canonical_model_identity="openrouter/minimax/minimax-m4",
+                amount_usd=Decimal("0.003500"),
+                prompt_tokens=300,
+                completion_tokens=70,
+                total_tokens=370,
+                usage_identity=f"usage:test-{run_id}",
+                provider="openrouter",
+            )
+            if uow.budget_ledger.get_by_usage_identity(entry.usage_identity) is None:
+                uow.budget_ledger.save(entry)
+                uow.flush()
+            # Repeat check with same usage_identity must not insert a duplicate row.
+            if uow.budget_ledger.get_by_usage_identity(entry.usage_identity) is None:
+                uow.budget_ledger.save(entry)
+            uow.commit()
+
+        with Session() as read_session:
+            read_uow = PostgresPersistenceUnitOfWork(read_session)
+            breakdown = BudgetService(read_uow).get_token_usage_breakdown(project_id)
+            assert "openrouter/minimax/minimax-m4" in breakdown
+            model_row = breakdown["openrouter/minimax/minimax-m4"]
+            assert model_row["prompt_tokens"] == 300
+            assert model_row["completion_tokens"] == 70
+            assert model_row["total_tokens"] == 370
+            assert model_row["amount_usd"] == Decimal("0.003500")
+            assert model_row["call_count"] == 1
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()
