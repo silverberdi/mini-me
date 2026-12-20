@@ -116,6 +116,29 @@ async def test_failed_project_mutation_does_not_publish_sse_event(in_memory_uow,
 
 
 @pytest.mark.asyncio
+async def test_provider_quota_observer_emits_without_scheduler_or_request(monkeypatch):
+    published = []
+
+    async def publish(event_type, payload):
+        published.append((event_type, payload))
+
+    async def snapshot():
+        return [{"provider": "local-test", "state": "AVAILABLE"}]
+
+    async def stop_after_one(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(api_module, "event_broker", type("Broker", (), {"publish": staticmethod(publish)})())
+    monkeypatch.setattr(api_module.quota_telemetry, "snapshot", snapshot)
+    monkeypatch.setattr(api_module.asyncio, "sleep", stop_after_one)
+
+    with pytest.raises(asyncio.CancelledError):
+        await api_module._publish_quota_observations()
+
+    assert published == [("quota.update", {"providers": [{"provider": "local-test", "state": "AVAILABLE"}]})]
+
+
+@pytest.mark.asyncio
 async def test_gate_acknowledgement_reaches_sse_before_coordinator_finishes(
     in_memory_uow, monkeypatch, tmp_path
 ):

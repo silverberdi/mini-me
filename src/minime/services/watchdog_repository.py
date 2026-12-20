@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -112,6 +112,7 @@ class PostgresWatchdogRepository:
             visible_changed = (
                 row.status != str(values["status"])
                 or row.root_cause != str(values["root_cause"])
+                or row.affected_component != str(values["affected_component"])
                 or row.summary != str(values["summary"])
                 or bool(values.get("improvement_suggestion"))
                 and row.improvement_suggestion != values.get("improvement_suggestion")
@@ -157,11 +158,24 @@ class PostgresWatchdogRepository:
         row = self.session.get(WatchdogDiagnosisModel, diagnosis_id)
         if row is None:
             return None
+        visible_fields = {
+            "status", "root_cause", "affected_component", "summary",
+            "improvement_suggestion", "suggestion_status", "evidence",
+        }
+        visible_changed = any(
+            key in visible_fields and getattr(row, key) != value
+            for key, value in updates.items()
+            if hasattr(row, key)
+        )
         for key, value in updates.items():
             if hasattr(row, key):
                 setattr(row, key, value)
         row.updated_at = datetime.now(UTC)
         self.session.flush()
+        if visible_changed:
+            notify_projection_changed(
+                self.session, project_id=row.project_id, projection="improvement"
+            )
         return self._diagnosis_payload(row)
 
     def list_diagnoses(
