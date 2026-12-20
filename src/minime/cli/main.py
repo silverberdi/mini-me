@@ -924,7 +924,10 @@ def scheduler_run_cmd(
     from minime.services.capacity_lifecycle_service import CapacityLifecycleService
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.scheduler_wakeup import SchedulerWakeupBridge
-    from minime.services.watchdog_service import WatchdogObservationService
+    from minime.services.watchdog_service import (
+        WatchdogObservationService,
+        fetch_pr1_state_for_watchdog,
+    )
     from minime.services.worktree_manager import WorktreeManager
 
     iterations = 0
@@ -1020,11 +1023,13 @@ def scheduler_run_cmd(
                                 else []
                             )
                             watchdog_service = WatchdogObservationService()
+                            pr_state = fetch_pr1_state_for_watchdog(uow, active_run, github_adapter_registry)
                             observation = watchdog_service.observe(
                                 active_run,
                                 stage_events,
                                 job_logs=job_logs,
                                 threshold_minutes=settings["inactivity_threshold_minutes"],
+                                pr_state=pr_state,
                             )
                             gate_payload = (active_run.stop_details or {}).get("human_payload")
                             gate_observation = (

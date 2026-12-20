@@ -87,6 +87,50 @@ def _as_utc(value: Any) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def is_pr_conflicting(pr_data: dict[str, Any] | None) -> bool:
+    """Return True when GitHub reports a PR merge conflict (CONFLICTING / DIRTY / mergeable=False)."""
+    if not isinstance(pr_data, dict):
+        return False
+    mergeable = pr_data.get("mergeable")
+    if mergeable is False:
+        return True
+    if isinstance(mergeable, str) and mergeable.strip().upper() == "CONFLICTING":
+        return True
+    mergeable_state = str(
+        pr_data.get("mergeable_state") or pr_data.get("mergeStateStatus") or ""
+    ).strip().upper()
+    return mergeable_state == "DIRTY"
+
+
+def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> dict[str, Any] | None:
+    """Best-effort read of open PR1 mergeability for Watchdog PR1_PENDING diagnostics."""
+    stage = getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None))
+    details = getattr(run, "stop_details", None) or {}
+    pr_number = details.get("pr1_number")
+    if stage != "PR1_PENDING" or not pr_number or adapter_registry is None:
+        return None
+    try:
+        project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None
+        if project is None:
+            return None
+        repo = None
+        if getattr(uow, "project_bindings", None):
+            binding = uow.project_bindings.get_by_project_id(run.project_id)
+            repo = getattr(binding, "git_pr_repository", None) or getattr(binding, "repository", None)
+        with adapter_registry.acquire(project, "git_pr") as adapter:
+            getter = getattr(adapter, "get_pull_request_details", None)
+            if not callable(getter):
+                return None
+            kwargs: dict[str, Any] = {"pr_number": int(pr_number)}
+            if repo:
+                kwargs["repository"] = repo
+            res = getter(**kwargs)
+            data = res.data if hasattr(res, "data") else res
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 class WatchdogObservationService:
     """Classify durable inactivity without changing orchestration state."""
 
@@ -99,6 +143,7 @@ class WatchdogObservationService:
         threshold_minutes: int = 15,
         force: bool = False,
         now: datetime | None = None,
+        pr_state: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         forced = force or threshold_minutes == 0
         if not getattr(run, "is_active", False):
@@ -205,7 +250,9 @@ class WatchdogObservationService:
         stale = forced or (
             elapsed is not None and elapsed >= max(1, effective_threshold_minutes) * 60
         )
-        if not forced and stage in {"PR1_PENDING", "PR2_PENDING"}:
+        if not forced and stage in {"PR1_PENDING", "PR2_PENDING"} and not (
+            stage == "PR1_PENDING" and is_pr_conflicting(pr_state)
+        ):
             ci_checks = (getattr(run, "stop_details", None) or {}).get("required_project_ci_checks")
             if isinstance(ci_checks, dict) and any(
                 isinstance(obs, dict) and obs.get("status") != "completed"
@@ -310,9 +357,30 @@ class WatchdogObservationService:
             "event_count": len(events),
             "job_log_count": len(job_logs or []),
         }
-        cause = "orphaned_stage_process" if orphaned_process else "no_recent_activity"
+        pr1_conflict = (
+            stage == "PR1_PENDING"
+            and attempt_id is None
+            and is_pr_conflicting(pr_state)
+        )
+        if pr1_conflict and isinstance(pr_state, dict):
+            evidence["pr1_conflict"] = {
+                "pr_number": pr_state.get("number") or details.get("pr1_number"),
+                "mergeable": pr_state.get("mergeable"),
+                "mergeable_state": pr_state.get("mergeable_state") or pr_state.get("mergeStateStatus"),
+                "base_branch": pr_state.get("base_branch"),
+                "head_branch": pr_state.get("head_branch"),
+            }
+        cause = (
+            "pr1_merge_conflict"
+            if pr1_conflict
+            else "orphaned_stage_process"
+            if orphaned_process
+            else "no_recent_activity"
+        )
         summary = (
-            "El proceso registrado para la invocación ya no existe; la recuperación debe pasar por el coordinador nativo."
+            "PR1 presenta conflicto de fusión (CONFLICTING/DIRTY) en GitHub; debe devolverse automáticamente a IMPLEMENTING para resolver el conflicto."
+            if pr1_conflict
+            else "El proceso registrado para la invocación ya no existe; la recuperación debe pasar por el coordinador nativo."
             if orphaned_process
             else f"No se observó actividad durable durante {evidence['inactive_seconds']} segundos."
         )
@@ -404,6 +472,7 @@ class WatchdogObservationService:
             "orphaned_stage_process",
             "no_recent_activity",
             "recovery_hold",
+            "pr1_merge_conflict",
         }:
             return False, "La causa observada no pertenece a un playbook de recuperación mecánica."
         if details.get("retry_exhausted") is True or details.get("recovery_exhausted") is True:
@@ -903,6 +972,22 @@ class WatchdogObservationService:
         human_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Ask only the explicitly selected model to explain an already observed stall."""
+        if observation.get("root_cause") == "pr1_merge_conflict":
+            pr_conflict = (observation.get("evidence") or {}).get("pr1_conflict") or {}
+            base_branch = pr_conflict.get("base_branch") or "main"
+            pr_num = pr_conflict.get("pr_number")
+            observation["evidence"]["semantic_model_status"] = "SKIPPED_DETERMINISTIC_CONFLICT"
+            observation["evidence"]["semantic_structured"] = {
+                "classification": "runtime_remediation",
+                "playbook": "none",
+                "what_is_happening": f"PR1 (#{pr_num}) está en conflicto de fusión (CONFLICTING/DIRTY).",
+                "why_it_is_happening": f"La rama base origin/{base_branch} avanzó después de crear la rama candidata.",
+                "optimal_solution": f"Devolver el run a IMPLEMENTING con pending_corrections para sincronizar con origin/{base_branch}, resolver conflictos y revalidar.",
+                "recommended_action": "return_pr1_conflict_to_implementing",
+                "human_notice": "",
+                "suggested_options": [],
+            }
+            return observation
         selection = (
             settings.get("provider_id"),
             settings.get("harness_id"),

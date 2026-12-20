@@ -84,6 +84,7 @@ from minime.services.watchdog_service import (
     PARTIAL_IMPLEMENTING_RECOVERY_GATE,
     RESUME_PARTIAL_IMPLEMENTATION,
     WatchdogObservationService,
+    is_pr_conflicting,
     worktree_snapshot_identity,
 )
 from minime.services.worktree_manager import WorktreeManager
@@ -7169,6 +7170,19 @@ class NativeOrchestrationCoordinator:
 
         # Merge PR1 automatically after approved verification and independent review (Contrato 2.1 §4).
         if active_run.current_stage == OrchestrationStage.PR1_PENDING:
+            conflict_result = await self._handle_pr1_conflict_if_any(
+                uow,
+                active_run,
+                repository=repository,
+                pr1_number=pr1_number,
+                pr1_url=pr1_url,
+                head_branch=worktree_info.branch_name,
+                base_branch=base_branch,
+                candidate_sha=candidate_sha,
+            )
+            if conflict_result is not None:
+                return conflict_result
+
             ci_wait = await self._required_project_ci_before_merge(
                 uow,
                 active_run,
@@ -7787,6 +7801,109 @@ class NativeOrchestrationCoordinator:
         if hasattr(uow, "commit"):
             uow.commit()
         return admitted
+
+    async def _handle_pr1_conflict_if_any(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        repository: str,
+        pr1_number: int | None,
+        pr1_url: str | None,
+        head_branch: str,
+        base_branch: str,
+        candidate_sha: str | None,
+    ) -> OrchestrationCoordinationResult | None:
+        """Detect PR1 merge conflict (CONFLICTING/DIRTY) and return transactionally to IMPLEMENTING."""
+        if not pr1_number:
+            return None
+        getter = getattr(self.github_adapter, "get_pull_request_details", None)
+        if not callable(getter):
+            return None
+        result = getter(repository=repository, pr_number=pr1_number)
+        result = await result if inspect.isawaitable(result) else result
+        if not self._external_success(result):
+            return None
+        data = result.data if hasattr(result, "data") else result
+        if not is_pr_conflicting(data):
+            return None
+
+        target_base = str((data or {}).get("base_branch") or base_branch or "main").strip()
+        details = dict(run.stop_details or {})
+        attempts = int(details.get("pr1_conflict_correction_attempts") or 0) + 1
+        max_attempts = int(details.get("pr1_conflict_max_attempts") or 3)
+        if attempts > max_attempts:
+            reason = (
+                f"PR1 #{pr1_number} remains in merge conflict against origin/{target_base} "
+                f"after {attempts - 1} automatic return(s) to IMPLEMENTING (limit={max_attempts})."
+            )
+            payload = self._record_current_human_gate(
+                uow,
+                run,
+                gate="pr1_conflict_limit_reached",
+                question=reason,
+                options=[
+                    {"id": "retry", "label": "Reintentar resolución en IMPLEMENTING"},
+                    {"id": "cancel", "label": "Cancelar run y preservar worktree"},
+                ],
+                question_es=(
+                    f"PR1 #{pr1_number} sigue en conflicto de fusión contra origin/{target_base} "
+                    f"tras {attempts - 1}/{max_attempts} retornos automáticos a IMPLEMENTING."
+                ),
+                options_es=[
+                    "Reintentar resolución en IMPLEMENTING",
+                    "Cancelar run y preservar worktree",
+                ],
+            )
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.PR1_PENDING,
+                pr1_url=pr1_url,
+                message=payload["question"],
+                human_payload=payload,
+            )
+
+        details["pr1_conflict_correction_attempts"] = attempts
+        details["pending_corrections"] = [
+            {
+                "severity": "MAJOR",
+                "location": f"PR #{pr1_number} ({head_branch} -> {target_base})",
+                "violated_requirement": "PR1 must merge cleanly into base branch without merge conflicts.",
+                "expected_correction": (
+                    f"Sincroniza la rama candidata con origin/{target_base} "
+                    f"(git fetch origin {target_base} && git merge/rebase origin/{target_base}), "
+                    "resuelve los conflictos de fusión, ejecuta las pruebas pertinentes y revalida antes de reintentar PR1."
+                ),
+            }
+        ]
+        details["code_review"] = {
+            "status": "changes_required",
+            "source": "pr1_merge_conflict",
+            "pr_number": pr1_number,
+            "candidate_run_id": run.run_id,
+            "candidate_change_name": run.change_name,
+            "candidate_branch": head_branch,
+            "candidate_sha": candidate_sha,
+        }
+        details.pop("required_project_ci_checks", None)
+        run.stop_details = details
+        self._clear_current_human_gate(uow, run)
+        self._update_stage(uow, run, OrchestrationStage.IMPLEMENTING)
+        if hasattr(uow, "orchestration_runs"):
+            uow.orchestration_runs.save(run)
+        if hasattr(uow, "commit"):
+            uow.commit()
+        return OrchestrationCoordinationResult(
+            status="RUNNING",
+            run_id=run.run_id,
+            current_stage=OrchestrationStage.IMPLEMENTING,
+            pr1_url=pr1_url,
+            message=(
+                f"PR1 #{pr1_number} has merge conflicts against origin/{target_base} (CONFLICTING/DIRTY); "
+                "returning run to IMPLEMENTING with pending_corrections."
+            ),
+        )
 
     async def _fetch_pr_merge_commit_sha(
         self, repository: str, pr_number: int, candidate_sha: str | None = None
