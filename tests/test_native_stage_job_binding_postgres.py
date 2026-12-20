@@ -2327,6 +2327,83 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
                 if e.event_type == "STAGE_INVOCATION_HUMAN_REQUIRED"
             ]
             assert len(human_events) == 1
+            assert runner.run.call_count == 1
+
+            # Re-entering without operator response preserves gate and does NOT re-invoke the model.
+            no_reply_res = await coordinator._route_proposal_changes_required(
+                uow=uow,
+                project_id=project_id,
+                run=reloaded_after_handoff,
+                result={
+                    "findings": [
+                        {
+                            "severity": "MAJOR",
+                            "location": "proposal.md",
+                            "violated_requirement": "logo clarity",
+                            "expected_correction": "clarify svg",
+                        }
+                    ],
+                    "artifact_hashes": {"proposal.md": "old"},
+                },
+                worktree_path=tmp_path,
+                thinker_provider="opencode",
+                change_name="req-254-footer-svg",
+            )
+            assert no_reply_res.status == "HUMAN_REQUIRED"
+            assert no_reply_res.human_payload["gate"] == "native_update_human_required"
+            assert runner.run.call_count == 1
+
+            # With linked operator response, continuation runs once and receives the operator decision.
+            seen_prompts: list[str] = []
+
+            async def _fake_update_after_reply(**kwargs):
+                seen_prompts.append(kwargs["prompt_context"])
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response="UPDATED",
+                    final_response_status="COMPLETE",
+                    final_response_source="stdout",
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0004"),
+                    usage_identity=f"usage:update-resumed-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=40,
+                    completion_tokens=10,
+                    total_tokens=50,
+                )
+
+            runner.run = AsyncMock(side_effect=_fake_update_after_reply)
+            resumed_res = await coordinator._route_proposal_changes_required(
+                uow=uow,
+                project_id=project_id,
+                run=reloaded_after_handoff,
+                result={
+                    "findings": [
+                        {
+                            "severity": "MAJOR",
+                            "location": "proposal.md",
+                            "violated_requirement": "logo clarity",
+                            "expected_correction": "clarify svg",
+                        }
+                    ],
+                    "artifact_hashes": {"proposal.md": "old"},
+                },
+                worktree_path=tmp_path,
+                thinker_provider="opencode",
+                change_name="req-254-footer-svg",
+                operator_clarification="Use SVG?",
+            )
+            assert runner.run.call_count == 1
+            assert "Use SVG?" in seen_prompts[0]
+            assert resumed_res.status == "RUNNING"
 
             # PR_PREPARE with invalid JSON still settles billed provider cost before raising ValueError.
             async def _fake_pr_invalid(**kwargs):
@@ -2378,8 +2455,8 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
                     run=run,
                 )
             after_invalid = get_budget_usage(uow, project_id)
-            assert len(after_invalid["ledger"]) == 6
-            assert after_invalid["token_usage_by_model"]["openrouter/minimax/minimax-m4"]["amount_usd"] == Decimal("0.005500")
+            assert len(after_invalid["ledger"]) == 7
+            assert after_invalid["token_usage_by_model"]["openrouter/minimax/minimax-m4"]["amount_usd"] == Decimal("0.005900")
     finally:
         with engine.begin() as conn:
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})

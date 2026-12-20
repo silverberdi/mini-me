@@ -5220,6 +5220,7 @@ class NativeOrchestrationCoordinator:
                             durable_budget_reserver=(
                                 update_budget_ctx.durable_reserver if update_budget_ctx else None
                             ),
+                            operator_response=operator_clarification,
                         ),
                         allow_human_resume=bool(operator_clarification),
                     )
@@ -5431,6 +5432,7 @@ class NativeOrchestrationCoordinator:
                         worktree_path=worktree_path,
                         thinker_provider=thinker_provider,
                         change_name=change_name,
+                        operator_clarification=operator_clarification,
                     )
                 return OrchestrationCoordinationResult(
                     status="PAUSED",
@@ -5637,6 +5639,7 @@ class NativeOrchestrationCoordinator:
                             worktree_path=worktree_path,
                             thinker_provider=thinker_provider,
                             change_name=change_name,
+                            operator_clarification=operator_clarification,
                         )
                     return OrchestrationCoordinationResult(
                         status="PAUSED",
@@ -10451,6 +10454,7 @@ class NativeOrchestrationCoordinator:
         provider_base_url: str | None = None,
         durable_budget_reserver: Any = None,
         allow_insecure_local_provider: bool = False,
+        operator_response: str | None = None,
     ) -> dict[str, Any]:
         """Run the native OpenSpec update workflow for review findings."""
         wf = self.agent_runner.resolve_workflow(
@@ -10466,6 +10470,11 @@ class NativeOrchestrationCoordinator:
             f"openspec/changes/{change_name}/. Preserve valid decisions and keep the change within "
             f"its authorized scope. Then ensure the planning artifacts validate cleanly."
         )
+        if operator_response and operator_response.strip():
+            prompt += (
+                "\n\nAccepted operator response for the current gate:\n"
+                + operator_response.strip()
+            )
         result = await self.agent_runner.run(
             worktree_path=worktree_path,
             prompt_context=prompt,
@@ -10510,8 +10519,22 @@ class NativeOrchestrationCoordinator:
         worktree_path: Path,
         thinker_provider: str,
         change_name: str,
+        operator_clarification: str | None = None,
     ) -> OrchestrationCoordinationResult:
         """Correct proposal findings once, then require a second independent review."""
+        existing_gate = (run.stop_details or {}).get("human_payload")
+        if (
+            not (operator_clarification and operator_clarification.strip())
+            and isinstance(existing_gate, dict)
+            and existing_gate.get("gate") == "native_update_human_required"
+        ):
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.PROPOSAL_REVIEW,
+                message=str(existing_gate.get("question") or "Operator input required."),
+                human_payload=existing_gate,
+            )
         findings = result.get("findings") or []
         substantive_findings = [
             finding
@@ -10634,8 +10657,9 @@ class NativeOrchestrationCoordinator:
                     durable_budget_reserver=(
                         update_budget_ctx.durable_reserver if update_budget_ctx else None
                     ),
+                    operator_response=operator_clarification,
                 ),
-                allow_human_resume=True,
+                allow_human_resume=bool(operator_clarification and operator_clarification.strip()),
             )
         except NativeStageHumanRequired as handoff:
             return OrchestrationCoordinationResult(
