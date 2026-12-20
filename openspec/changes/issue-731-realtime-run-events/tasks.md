@@ -1,16 +1,22 @@
-## 1. Publish committed reservation changes
+## 1. Map application state to reactive projections
 
-- [ ] 1.1 Inventory reservation writers and identify the material persisted fields for creation, consumption, settlement, release, and status updates; route any bypassing writer through the existing repository boundary.
-- [ ] 1.2 Add a bounded PostgreSQL reservation notification emitted transactionally for material reservation changes; prove commit delivery and no notification for rollback or no-op saves in `pytest tests/test_budget_reservation_notifications.py`.
-- [ ] 1.3 Extend the existing PostgreSQL listener and bounded broker to validate reservation hints, relay them as an authenticated SSE event, and reconnect only a subscriber that loses a relevant event; cover parsing, redaction, and queue behavior in `pytest tests/test_postgres_run_event_listener.py tests/test_realtime_sse_events.py`.
+- [ ] 1.1 Inventory user-visible authoritative state and writers for Dashboard, Trabajo, Trabajo actual, Proyectos, and Backlog; record which mutations use synchronous responses and which cross-process changes lack an event.
+- [ ] 1.2 Define the scoped event-to-projection map for project/configuration, Request, Run/stage, human gate, provider/capacity, cost, and budget state; cover it in `node --test frontend/tests/application-wide-reactivity.test.mjs`.
 
-## 2. Refresh and display the authoritative projection
+## 2. Deliver committed changes across processes
 
-- [ ] 2.1 Add project-scoped budget-usage state and targeted refresh handling to `RefreshService` for reservation SSE events and EventSource reconnects; cover filtering, refresh, and reconnect behavior in `node --test frontend/tests/budget-reservation-refresh.test.mjs`.
-- [ ] 2.2 Show the active Run's persisted reservation status and recorded reserved/consumed values in Trabajo actual, with explicit unavailable states and no inferred costs; cover the view projection in `node --test frontend/tests/budget-reservation-refresh.test.mjs` and compile with `npm --prefix frontend run build`.
+- [ ] 2.1 Route uncovered committed mutations through transaction-bound, bounded notifications; prove commit-only delivery and rollback/no-op suppression in the focused PostgreSQL test files for each changed writer.
+- [ ] 2.2 Extend the existing listener and authenticated SSE broker to validate and relay the scoped event map; prove malformed payload rejection and per-subscriber recovery in `pytest tests/test_postgres_run_event_listener.py tests/test_realtime_sse_events.py`.
+- [ ] 2.3 Add reservation-change notifications through `PostgresBudgetReservationRepository`; prove create, material update, rollback, and no-op behavior in `pytest tests/test_budget_reservation_notifications.py`.
 
-## 3. Prove cross-process behavior
+## 3. Keep all PWA views current
 
-- [ ] 3.1 Extend disposable PostgreSQL E2E coverage for stage and same-stage gate notifications and listener recovery in `pytest tests/test_run_transition_postgres_notify_e2e.py`.
-- [ ] 3.2 Extend `frontend/e2e/run-event-reconnect.spec.ts` and its isolated fixture to commit reservation create/update operations from a separate process; using the real API, PostgreSQL, authenticated browser, and Playwright, verify the visible reservation projection updates without page reload and reconciles after listener recovery with no duplicate or cross-project state.
-- [ ] 3.3 Run the focused Playwright spec with `npm --prefix frontend run test:e2e -- e2e/run-event-reconnect.spec.ts` against the isolated migrated test database; run `uv run ruff check src/minime/db/notifications.py src/minime/db/repository.py src/minime/services/postgres_run_event_listener.py src/minime/services/event_broker.py`; and validate with `openspec validate issue-731-realtime-run-events --strict`.
+- [ ] 3.1 Implement targeted event-to-projection refresh in `RefreshService` for every mapped state family and reconcile visible projections on EventSource open/reconnect; cover mapping and view isolation in `node --test frontend/tests/application-wide-reactivity.test.mjs frontend/tests/budget-reservation-refresh.test.mjs`.
+- [ ] 3.2 Show the authoritative active Run reservation status and recorded values in Trabajo actual without estimated costs; cover the projection in `node --test frontend/tests/budget-reservation-refresh.test.mjs`.
+- [ ] 3.3 Verify Dashboard, Trabajo, Trabajo actual, Proyectos, and Backlog update their affected data without resetting unrelated forms or using blind global polling in `node --test frontend/tests/application-wide-reactivity.test.mjs frontend/tests/realtime-sse-gate-feedback.test.mjs`; compile with `npm --prefix frontend run build`.
+
+## 4. Prove end-to-end reactivity
+
+- [ ] 4.1 Extend PostgreSQL E2E tests for committed stage/gate notifications, reservation changes, rollback behavior, and listener recovery in `pytest tests/test_run_transition_postgres_notify_e2e.py tests/test_budget_reservation_notifications.py`.
+- [ ] 4.2 Add real multi-process Playwright coverage in `frontend/e2e/application-wide-reactivity.spec.ts` using authenticated browsers, the running API/SSE stream, disposable PostgreSQL, and separate state writers; assert that each state family updates only its affected view without page reload.
+- [ ] 4.3 Run the focused browser specs with `npm --prefix frontend run test:e2e -- e2e/application-wide-reactivity.spec.ts e2e/run-event-reconnect.spec.ts`, run the PostgreSQL tests from task 4.1, run `uv run ruff check` on touched Python files, and validate with `openspec validate issue-731-realtime-run-events --strict`.
