@@ -1160,6 +1160,27 @@ async def test_all_opencode_thinker_stages_and_deepseek_reviewer_budget_context(
     )
     assert review_res.exit_code == 0
 
+    # Omitting/failing refresh without valid capacity evidence NEVER bypasses eligibility.
+    uow_missing_cap = SimpleNamespace(
+        projects=uow.projects,
+        jobs=uow.jobs,
+        orchestration_runs=uow.orchestration_runs,
+        events=SimpleNamespace(list_events=lambda **kwargs: []),
+        pricing_snapshots=uow.pricing_snapshots,
+        budget_reservations=uow.budget_reservations,
+        session=uow.session,
+        commit=uow.commit,
+    )
+    monkeypatch.setattr(
+        "minime.services.provider_health_service.ProviderHealthService.refresh_capacity_from_read_only_source",
+        AsyncMock(return_value=False),
+    )
+    _, missing_ctx, missing_err = await coord._prepare_opencode_stage_budget_context(
+        uow_missing_cap, run, provider="opencode", role="thinking", stage="VALIDATE"
+    )
+    assert missing_ctx is None
+    assert missing_err == "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
+
     # Verify _assess_complexity and _prepare_semantic_pr_content forward budget context.
     _, val_ctx, _ = await coord._prepare_opencode_stage_budget_context(
         uow, run, provider="opencode", role="thinking", stage="VALIDATE"

@@ -551,15 +551,11 @@ class NativeOrchestrationCoordinator:
         if provider.strip().lower() != "opencode":
             return run, None, None
         try:
-            from minime.adapters.provider_adapter import get_provider_adapter
             from minime.services.provider_health_service import ProviderHealthService
 
             capability = self._resolve_opencode_capability(uow, run.project_id, role=role)
             billing_provider = (getattr(capability, "provider", None) or "").strip()
             if capability is not None and billing_provider:
-                adapter = get_provider_adapter(billing_provider)
-                if not getattr(adapter, "supports_read_only_capacity_observation", False):
-                    return run, None, None
                 await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
                     billing_provider,
                     model=capability.model,

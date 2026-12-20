@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Authorized primary invocation budget reservation
-Before claiming a billable primary-stage invocation, the system SHALL require a verified USD price snapshot for the exact billing provider, account, and canonical model, fresh provider-scoped available-budget evidence, a configured timeout, and single-invocation ownership. A configured operator spend limit SHALL cap the stage when present; otherwise the provider-reported available budget for the observed account/quota scope SHALL supply the monetary ceiling. Operator-configured request or token ceilings SHALL be enforced when present; the system SHALL NOT inject synthetic pilot ceilings or defaults for cost, requests, or tokens. It SHALL reserve an idempotent conservative upper cost bound before dispatch and account for every outbound model request, including tool follow-ups and retries, against the same reservation before sending it. Each request SHALL provide a verifiable output bound for cost reservation; provider/model execution limits remain applicable. If the next request would exceed the available monetary ceiling or a configured operator limit, the system SHALL block it before provider dispatch and return an actionable budget reason. It SHALL retain observed usage and reconcile the reservation at terminal completion. Missing price, fresh provider budget evidence, timeout, invocation ownership, or remaining monetary budget SHALL block dispatch before claim. Catalog listing alone SHALL NOT substitute for capacity evidence.
+Before claiming a billable primary-stage invocation, the system SHALL require a verified USD price snapshot for the exact billing provider, account, and canonical model, fresh provider-scoped capacity/model-identity evidence, a configured timeout, and single-invocation ownership. A configured operator spend limit SHALL cap the stage when present; when absent, provider-reported balance/credits SHALL remain purely informational (`max_cost_usd = None`) and SHALL NOT create a local monetary ceiling or veto, even when the informational balance read is absent, zero, or failed. Operator-configured request or token ceilings SHALL be enforced when present; the system SHALL NOT inject synthetic pilot ceilings or defaults for cost, requests, or tokens. It SHALL reserve an idempotent conservative upper cost bound before dispatch and account for every outbound model request, including tool follow-ups and retries, against the same reservation before sending it. Each request SHALL provide a verifiable output bound for cost reservation; provider/model execution limits remain applicable. If the next request would exceed a configured operator limit, the system SHALL block it before provider dispatch and return an actionable budget reason; real provider HTTP rejections (such as `402` or `429`) SHALL propagate faithfully. It SHALL retain observed usage and reconcile the reservation at terminal completion. Missing price, fresh provider capacity/model-identity evidence, timeout, or invocation ownership SHALL block dispatch before claim. Catalog listing alone SHALL NOT substitute for capacity evidence.
 
 #### Scenario: Authorized primary invocation is reserved
 - **GIVEN** a primary model has a verified pricing snapshot, fresh provider-scoped available-budget evidence, a configured timeout, and sufficient remaining budget
@@ -24,9 +24,9 @@ Before claiming a billable primary-stage invocation, the system SHALL require a 
 - **THEN** each configured ceiling is enforced cumulatively, and a request that would exceed one is blocked before dispatch
 
 #### Scenario: Provider budget replaces absent pilot limits
-- **GIVEN** no operator cost, request, or token ceiling is configured and a fresh provider-scoped available budget exceeds USD 0.10
-- **WHEN** an authorized isolated Apply makes requests whose cumulative conservative cost exceeds USD 0.10 but remains below the provider-reported budget
-- **THEN** the stage proceeds without a synthetic USD 0.10, request-count, or token ceiling, while recording all requests and costs against the provider budget
+- **GIVEN** no operator cost, request, or token ceiling is configured and informational provider-reported balance is small, zero, or unavailable
+- **WHEN** an authorized isolated Apply makes requests whose cumulative conservative cost exceeds the informational balance
+- **THEN** the stage proceeds without a local USD, request-count, or token ceiling while recording all requests and conservative estimates, stopping locally only if an explicit operator ceiling is exceeded or if the provider itself returns an HTTP rejection (`402`/`429`)
 
 #### Scenario: Provider execution bound is unavailable
 - **GIVEN** the configured harness cannot route every model request through the budget gateway, or a request has no verifiable output bound
@@ -35,7 +35,7 @@ Before claiming a billable primary-stage invocation, the system SHALL require a 
 
 #### Scenario: Multiple model requests share one cumulative stage budget
 - **GIVEN** OpenCode makes multiple model requests during one stage, including requests after tool calls and retries
-- **WHEN** the next request's conservative cost would exceed the remaining provider budget or configured operator ceiling
+- **WHEN** the next request's conservative cost would exceed a configured operator USD ceiling
 - **THEN** that request is blocked before provider dispatch, prior confirmed usage remains recorded, and the stage reports the exhausted authorized limit
 
 #### Scenario: Repeated tool follow-ups cannot reset the budget
