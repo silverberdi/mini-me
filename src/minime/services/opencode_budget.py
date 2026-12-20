@@ -7,7 +7,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Awaitable, Callable
 
 from sqlalchemy.orm import sessionmaker
@@ -337,6 +337,10 @@ def prepare_authorized_opencode_stage_budget(
         f"{run.project_id}:{run.run_id}:{normalized_stage}:{role}:{provider}:{account_fingerprint}:"
         f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}".encode()
     ).hexdigest()
+    accepted_amounts = {
+        max_cost,
+        max_cost.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
+    }
     idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}"
     reservation_repo = getattr(uow, "budget_reservations")
     reservation = reservation_repo.get_by_idempotency_key(idempotency_key)
@@ -380,7 +384,7 @@ def prepare_authorized_opencode_stage_budget(
         and reservation.max_requests == max_requests
         and reservation.max_input_tokens == max_input
         and reservation.max_output_tokens == max_output
-        and reservation.reserved_amount_usd == max_cost
+        and reservation.reserved_amount_usd in accepted_amounts
     ):
         return None, "OPENCODE_STAGE_BUDGET_RESERVATION_CONFLICT"
 
@@ -421,7 +425,7 @@ def prepare_authorized_opencode_stage_budget(
                 model=canonical_model,
                 provider=provider,
                 account_fingerprint=account_fingerprint,
-                authorization_id=authorization_id,
+                authorization_id=reservation.authorization_id,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 amount_usd=amount_usd,
