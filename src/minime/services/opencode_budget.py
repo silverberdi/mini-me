@@ -215,6 +215,7 @@ def prepare_authorized_opencode_stage_budget(
     billing_account_key: str | None,
     provider_base_url: str,
     stage: str,
+    recovery_authorization_id: str | None = None,
 ) -> tuple[AuthorizedStageBudgetContext | None, str | None]:
     """Open or reuse one durable, exact-identity budget for a normal Run stage.
 
@@ -342,15 +343,16 @@ def prepare_authorized_opencode_stage_budget(
     normalized_stage = stage.strip().upper()
     if not normalized_stage:
         return None, "OPENCODE_STAGE_IDENTITY_MISSING"
+    recovery_suffix = f":recovery:{recovery_authorization_id}" if recovery_authorization_id else ""
     authorization_id = hashlib.sha256(
         f"{run.project_id}:{run.run_id}:{normalized_stage}:{role}:{provider}:{account_fingerprint}:"
-        f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}".encode()
+        f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}{recovery_suffix}".encode()
     ).hexdigest()
     accepted_amounts = {
         persisted_reserved_amount,
         persisted_reserved_amount.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
     }
-    idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}"
+    idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}{recovery_suffix}"
     reservation_repo = getattr(uow, "budget_reservations")
     reservation = reservation_repo.get_by_idempotency_key(idempotency_key)
     if reservation is None:

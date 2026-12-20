@@ -2473,3 +2473,452 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                 )
                 conn.execute(text("delete from projects where id=:id"), {"id": project_id})
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path, monkeypatch):
+    """End-to-end VALIDATING recovery from settled #254-like state using real PG + OpenCode."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    from minime.api.app import app, get_current_operator, get_uow
+    from minime.domain.models import (
+        AuthorizedOperator,
+        BudgetReservation,
+        ProjectManagedRepositoryBinding,
+    )
+    from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id, job_id, snapshot_id, run_id = (str(uuid4()) for _ in range(4))
+    account_key = "simulated-provider-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
+    model = "openrouter/minimax/minimax-m4"
+    change_name = "chg-254-logo"
+
+    received: list[dict] = []
+    validate_json = json.dumps(
+        {
+            "complexity": "high",
+            "evidence": "Single SVG logo asset replacement in footer.",
+            "feasibility_status": "FEASIBLE",
+            "task_feasibility": [{"task_id": "1.1", "feasible": True, "reason": "Direct SVG swap"}],
+            "scenario_coverage": [{"scenario": "Footer logo", "covered": True}],
+            "feasibility_blockers": [],
+            "feasibility_actions": [],
+        }
+    )
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            payload_text = json.dumps(payload).lower()
+            is_validate = "complexity" in payload_text and "generate a title" not in payload_text
+            received.append(
+                {
+                    "model": payload.get("model"),
+                    "gateway": self.headers.get("X-MiniMe-Budget-Gateway"),
+                    "is_validate": is_validate,
+                }
+            )
+            if not is_validate:
+                stop_json = '{"verdict":"NEEDS_CHANGES","summary":"stop","findings":[{"severity":"major","message":"stop"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for c in (
+                    {"id": "pr-stop", "object": "chat.completion.chunk", "created": 1, "model": payload.get("model"), "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                    {"id": "pr-stop", "object": "chat.completion.chunk", "created": 1, "model": payload.get("model"), "choices": [{"index": 0, "delta": {"content": stop_json}, "finish_reason": "stop"}]},
+                ):
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
+            chunks = (
+                {
+                    "id": "validate-sim-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": payload.get("model"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": validate_json},
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "validate-sim-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": payload.get("model"),
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32, "cost": 0.0011},
+                },
+            )
+            body = (
+                b"".join(f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks)
+                + b"data: [DONE]\n\n"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{receiver.server_port}/v1"
+
+    try:
+        repo_root = tmp_path / "repo"
+        worktree = tmp_path / "wt"
+        for d in (repo_root, worktree):
+            (d / "openspec" / "config.yaml").parent.mkdir(parents=True, exist_ok=True)
+            (d / "openspec" / "config.yaml").write_text("schema: spec-driven\n", encoding="utf-8")
+            cdir = d / "openspec" / "changes" / change_name
+            (cdir / "specs" / "footer-logo").mkdir(parents=True, exist_ok=True)
+            (cdir / "proposal.md").write_text(
+                "## Why\nUpdate footer logo\n\n## What Changes\n- Add footer-logo.svg\n\n"
+                "## Capabilities\n\n### New Capabilities\n- `footer-logo`: Footer SVG asset\n\n## Impact\n- frontend\n",
+                encoding="utf-8",
+            )
+            (cdir / "design.md").write_text(
+                "## Context\nFooter logo\n\n## Goals / Non-Goals\n- Goals: Add SVG\n\n"
+                "## Decisions\n- Decision: Inline SVG file\n",
+                encoding="utf-8",
+            )
+            (cdir / "specs" / "footer-logo" / "spec.md").write_text(
+                "## ADDED Requirements\n\n### Requirement: Footer SVG\n"
+                "The footer SHALL render the SVG logo.\n\n#### Scenario: Logo rendered\n"
+                "- **WHEN** the footer loads\n- **THEN** `footer-logo.svg` is present\n",
+                encoding="utf-8",
+            )
+            (cdir / "tasks.md").write_text(
+                "## 1. Implementation\n\n- [ ] 1.1 Add `footer-logo.svg`\n",
+                encoding="utf-8",
+            )
+            skill_file = d / ".agents" / "skills" / "openspec-propose" / "SKILL.md"
+            skill_file.parent.mkdir(parents=True, exist_ok=True)
+            skill_file.write_text("# openspec-propose\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=d, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=d, check=True)
+            subprocess.run(["git", "add", "."], cwd=d, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=d, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
+
+        runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime"
+        runtime_root.mkdir(exist_ok=True)
+        monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+        monkeypatch.setenv("TEST_OPENROUTER_API_KEY", account_key)
+        monkeypatch.setenv("OPENROUTER_API_KEY", account_key)
+        from minime.config import load_config as real_load_config
+
+        base_cfg = real_load_config()
+        cfg = base_cfg.model_copy(
+            update={
+                "providers": {
+                    **base_cfg.providers,
+                    "openrouter": ProviderConfig(
+                        type="openrouter",
+                        base_url=base_url,
+                        api_key_env="TEST_OPENROUTER_API_KEY",
+                        opencode=OpenCodeCapabilityConfig(
+                            enabled=True,
+                            allowed_models=[model],
+                            stage_max_cost_usd=None,
+                        ),
+                    ),
+                },
+                "openrouter": OpenRouterConfig(
+                    api_key_env="TEST_OPENROUTER_API_KEY", base_url=base_url
+                ),
+            }
+        )
+        orig_runner_run = CliAgentRunner.run
+
+        async def _allow_local_run(self, *args, **kwargs):
+            kwargs["allow_insecure_local_provider"] = True
+            return await orig_runner_run(self, *args, **kwargs)
+
+        monkeypatch.setattr(CliAgentRunner, "run", _allow_local_run)
+        monkeypatch.setattr("minime.config.load_config", lambda *_a, **_kw: cfg)
+        monkeypatch.setattr("minime.services.agent_runner.load_config", lambda *_a, **_kw: cfg)
+        monkeypatch.setattr(
+            NativeOrchestrationCoordinator,
+            "_run_proposal_review",
+            AsyncMock(return_value=False),
+        )
+
+        run_stub = OrchestrationRun(
+            run_id=run_id,
+            project_id=project_id,
+            issue_number=254,
+            change_name=change_name,
+            base_sha=sha,
+            current_candidate_sha=sha,
+            current_stage=OrchestrationStage.VALIDATING,
+            is_active=True,
+            stop_details={"issue_number": 254, "issue_title": "Logo", "issue_body": "Update logo"},
+        )
+        context_hashes = NativeOrchestrationCoordinator._classification_context_hashes(
+            run_stub, 254, "Logo", "Update logo"
+        )
+        prior_attempt = {
+            "attempt_id": "att-billed-254",
+            "status": "PREFLIGHT_FAILED",
+            "exit_code": 0,
+            "context_hashes": context_hashes,
+            "candidate_sha": sha,
+            "cost_evidence": {
+                "provider": "openrouter",
+                "amount_usd": "0.05",
+                "usage_identity": f"usage:prior:{run_id}",
+                "observed_at": datetime.now(UTC).isoformat(),
+            },
+        }
+
+        profiles = {
+            role_key: {
+                "agent_id": "opencode",
+                "model_id": model,
+                "provider_id": "openrouter",
+                "harness_id": "opencode",
+                "route": "openrouter",
+            }
+            for role_key in ("thinking", "execution", "independent_review", "fallback")
+        }
+        with Session() as seed_session:
+            seed_uow = PostgresPersistenceUnitOfWork(seed_session)
+            seed_uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo",
+                    repository="Pilopia/multiplo",
+                    agent_profiles=profiles,
+                )
+            )
+            seed_uow.project_managed_repository_bindings.save(
+                ProjectManagedRepositoryBinding(
+                    project_id=project_id,
+                    canonical_repository_identity="github.com/pilopia/multiplo",
+                    managed_repository_root=str(repo_root),
+                    worktree_parent_dir=str(tmp_path),
+                )
+            )
+            seed_uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name=change_name,
+                    implementer_role="thinking",
+                    base_sha=sha,
+                    candidate_sha=sha,
+                    current_executor="openrouter",
+                )
+            )
+            seed_uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    model_id=model,
+                    canonical_model_identity=model,
+                    routed_model_identity=model,
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                    currency="USD",
+                    prompt_price_per_token=Decimal("0.000001"),
+                    output_price_per_token=Decimal("0.000002"),
+                    observed_at=datetime.now(UTC),
+                    is_verified=True,
+                )
+            )
+            seed_uow.flush()
+            seed_uow.events.save(
+                Event(
+                    project_id=project_id,
+                    change_id=change_name,
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    payload={
+                        "provider": "openrouter",
+                        "model": model,
+                        "account_fingerprint": account_fingerprint,
+                        "source": get_provider_adapter("openrouter").capacity_source_signal.value,
+                        "source_invocation_id": f"cap-{run_id}",
+                        "observed_at": datetime.now(UTC).isoformat(),
+                        "expires_at": (datetime.now(UTC) + timedelta(seconds=45)).isoformat(),
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "quota_scope": "openrouter_informational_unbounded",
+                        "available_budget_usd": "10.00",
+                    },
+                )
+            )
+            seed_uow.budget_reservations.save(
+                BudgetReservation(
+                    reservation_id=str(uuid4()),
+                    project_id=project_id,
+                    job_id=job_id,
+                    run_id=run_id,
+                    change_id=change_name,
+                    role="thinking",
+                    canonical_model_identity=model,
+                    reserved_amount_usd=Decimal("0"),
+                    status="SETTLED",
+                    pricing_snapshot_id=snapshot_id,
+                    correlation_id=f"opencode-stage:{run_id}:VALIDATE:thinking",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    stage="VALIDATE",
+                    billing_origin="openrouter",
+                    idempotency_key=f"opencode-stage:{run_id}:VALIDATE:thinking",
+                )
+            )
+            seed_uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    issue_number=254,
+                    change_name=change_name,
+                    base_sha=sha,
+                    current_candidate_sha=sha,
+                    active_job_id=job_id,
+                    current_stage=OrchestrationStage.VALIDATING,
+                    is_active=True,
+                    stop_details={
+                        "issue_number": 254,
+                        "issue_title": "Logo",
+                        "issue_body": "Update logo",
+                        "request_normalization": {"normalized_body": "Update logo"},
+                        "complexity_attempts": [prior_attempt],
+                        "complexity_assessment": prior_attempt,
+                        "complexity_cost_settlement": {
+                            "status": "SETTLED",
+                            "stage": "VALIDATE",
+                            "attempt_id": "att-billed-254",
+                        },
+                    },
+                )
+            )
+            seed_uow.commit()
+
+        class _FakeWt(WorktreeManager):
+            async def create_request_worktree(self, *_a, **_kw):
+                return WorktreeInfo(path=worktree, branch_name="feat/254", base_sha=sha)
+
+        # 1. Default pause without authorization -> zero calls
+        with Session() as s1:
+            uow1 = PostgresPersistenceUnitOfWork(s1)
+            runner1 = CliAgentRunner.for_project_profiles(profiles, config=cfg)
+            coord1 = NativeOrchestrationCoordinator(
+                uow_factory=lambda: uow1,
+                github_adapter=None,
+                worktree_manager=_FakeWt(repo_root, uow=uow1),
+                agent_runner=runner1,
+            )
+            paused = await coord1._execute_project_request_once(
+                project_id, target_run_id=run_id, thinker_provider="opencode", implementer_provider="opencode"
+            )
+            assert paused.status == "PAUSED"
+            assert "already assessed" in paused.message
+            assert len(received) == 0
+
+        # 2. Real FastAPI endpoint accepts first auth and rejects second auth with different ID
+        with Session() as api_s:
+            api_uow = PostgresPersistenceUnitOfWork(api_s)
+            app.dependency_overrides[get_uow] = lambda: api_uow
+            app.dependency_overrides[get_current_operator] = lambda: AuthorizedOperator(
+                email="op@example.com", display_name="Op", is_active=True
+            )
+            try:
+                client = TestClient(app)
+                r_ok = client.post(
+                    f"/api/v1/projects/{project_id}/runs/{run_id}/validating-recovery-authorizations",
+                    json={"prior_attempt_id": "att-billed-254", "action_request_id": "auth-e2e-1"},
+                )
+                assert r_ok.status_code == 200, r_ok.json()
+                r_dup = client.post(
+                    f"/api/v1/projects/{project_id}/runs/{run_id}/validating-recovery-authorizations",
+                    json={"prior_attempt_id": "att-billed-254", "action_request_id": "auth-e2e-2-diff"},
+                )
+                assert r_dup.status_code == 409
+            finally:
+                app.dependency_overrides.clear()
+
+        # 3. Concurrent execution against real PG with real OpenCode -> at most 1 dispatch
+        def _run_worker_sync():
+            async def _run():
+                with Session() as ws:
+                    wuow = PostgresPersistenceUnitOfWork(ws)
+                    wrunner = CliAgentRunner.for_project_profiles(profiles, config=cfg)
+                    wcoord = NativeOrchestrationCoordinator(
+                        uow_factory=lambda: wuow,
+                        github_adapter=None,
+                        worktree_manager=_FakeWt(repo_root, uow=wuow),
+                        agent_runner=wrunner,
+                    )
+                    return await wcoord._execute_project_request_once(
+                        project_id,
+                        target_run_id=run_id,
+                        validating_recovery_authorization_id="auth-e2e-1",
+                        thinker_provider="opencode",
+                        implementer_provider="opencode",
+                    )
+
+            return asyncio.run(_run())
+
+        res_a, res_b = await asyncio.gather(
+            asyncio.to_thread(_run_worker_sync),
+            asyncio.to_thread(_run_worker_sync),
+        )
+        with Session() as ds:
+            _ca = PostgresPersistenceUnitOfWork(ds).orchestration_runs.get_by_id(run_id).stop_details.get("complexity_assessment")
+        assert len([r for r in received if r["is_validate"]]) == 1, (
+            res_a.message,
+            res_b.message,
+            _ca.get("preflight_error"),
+            _ca.get("diagnostic_output"),
+        )
+        assert any(r.status == "PAUSED" and "already consumed" in r.message for r in (res_a, res_b))
+
+        # 4. Verify old SETTLED reservation untouched, new RESERVED recovery reservation created, and VALID assessment saved
+        with Session() as verify_s:
+            verify_uow = PostgresPersistenceUnitOfWork(verify_s)
+            reservations = verify_uow.budget_reservations.list_by_project(project_id)
+            by_key = {r.idempotency_key: r for r in reservations}
+            assert by_key[f"opencode-stage:{run_id}:VALIDATE:thinking"].status == "SETTLED"
+            assert by_key[f"opencode-stage:{run_id}:VALIDATE:thinking:recovery:auth-e2e-1"].status == "RESERVED"
+            stored_run = verify_uow.orchestration_runs.get_by_id(run_id)
+            assert stored_run.stop_details["complexity_assessment"]["status"] == "VALID"
+            assert stored_run.stop_details["complexity_assessment"]["complexity"] == "high"
+            assert stored_run.stop_details["complexity_assessment"]["evidence"]
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+        with engine.begin() as conn:
+            conn.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
+            conn.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from budget_reservations where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
+            conn.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
+            conn.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
+            conn.execute(text("delete from project_managed_repository_bindings where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()

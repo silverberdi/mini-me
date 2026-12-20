@@ -2321,6 +2321,9 @@ def _build_validating_recovery_harness(tmp_path, monkeypatch, *, preflight_ok: b
         def get_by_request_id(self, request_id: str):
             return actions_store.get(request_id)
 
+        def list_by_run(self, run_id: str, limit: int = 50):
+            return [rec for rec in actions_store.values() if rec.run_id == run_id][:limit]
+
         def save(self, record):
             actions_store[record.action_request_id] = record
             return record
@@ -2442,25 +2445,7 @@ async def test_validating_recovery_requires_reservation_context_sha_and_is_singl
     assert "already assessed" in default_res.message
     assert runner.run.await_count == 0
 
-    # 2. Rejects registration when reservation is not RESERVED
-    reservation.status = "SETTLED"
-    assert (
-        coordinator.register_recovery_authorization(
-            project_id="multiplo",
-            run_id=run.run_id,
-            authorization_reference="auth-val-bad-res",
-            actor_identity="op@test.com",
-            source_interface="api",
-            issue_number=254,
-            provider="opencode",
-            prior_attempt_id="att-billed-1",
-            stage="validating",
-        )
-        is False
-    )
-    reservation.status = "RESERVED"
-
-    # 3. Registers one-shot authorization bound to run, context_hashes, candidate_sha, reservation
+    # 2. Registers one-shot authorization bound to run, context_hashes, candidate_sha, prior_attempt_id
     assert (
         coordinator.register_recovery_authorization(
             project_id="multiplo",
@@ -2475,7 +2460,21 @@ async def test_validating_recovery_requires_reservation_context_sha_and_is_singl
         )
         is True
     )
-    assert actions_store["auth-val-1"].parameters_json["reservation_id"] == "res-val-1"
+    # 2b. Second authorization with a DIFFERENT ID for the SAME attempt is rejected
+    assert (
+        coordinator.register_recovery_authorization(
+            project_id="multiplo",
+            run_id=run.run_id,
+            authorization_reference="auth-val-2-different-id",
+            actor_identity="op@test.com",
+            source_interface="api",
+            issue_number=254,
+            provider="opencode",
+            prior_attempt_id="att-billed-1",
+            stage="validating",
+        )
+        is False
+    )
 
     # 4. Rejects execution if candidate_sha changed (without consuming or dispatching)
     monkeypatch.setattr(coordinator, "_get_git_head_sha", AsyncMock(return_value="deadbeef"))
@@ -2643,6 +2642,7 @@ def test_api_authorize_validating_recovery_endpoint(tmp_path):
         managed_repository_root=str(tmp_path)
     )
     uow.operator_actions.get_by_request_id.return_value = None
+    uow.operator_actions.list_by_run.return_value = []
     uow.budget_reservations.get_by_idempotency_key.return_value = reservation
 
     app.dependency_overrides[get_uow] = lambda: uow
