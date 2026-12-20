@@ -4,12 +4,12 @@
 Before claiming a billable primary-stage invocation, the system SHALL require a verified USD price snapshot for the exact billing provider, account, and canonical model, fresh provider-scoped capacity/model-identity evidence, a configured timeout, and single-invocation ownership. A configured operator spend limit SHALL cap the stage when present; when absent, provider-reported balance/credits SHALL remain purely informational (`max_cost_usd = None`) and SHALL NOT create a local monetary ceiling or veto, even when the informational balance read is absent, zero, or failed. Operator-configured request or token ceilings SHALL be enforced when present; the system SHALL NOT inject synthetic pilot ceilings or defaults for cost, requests, or tokens. It SHALL reserve an idempotent conservative upper cost bound before dispatch and account for every outbound model request, including tool follow-ups and retries, against the same reservation before sending it. Each request SHALL provide a verifiable output bound for cost reservation; provider/model execution limits remain applicable. If the next request would exceed a configured operator limit, the system SHALL block it before provider dispatch and return an actionable budget reason; real provider HTTP rejections (such as `402` or `429`) SHALL propagate faithfully. It SHALL retain observed usage and reconcile the reservation at terminal completion. Missing price, fresh provider capacity/model-identity evidence, timeout, or invocation ownership SHALL block dispatch before claim. Catalog listing alone SHALL NOT substitute for capacity evidence.
 
 #### Scenario: Authorized primary invocation is reserved
-- **GIVEN** a primary model has a verified pricing snapshot, fresh provider-scoped available-budget evidence, a configured timeout, and sufficient remaining budget
+- **GIVEN** a primary model has a verified pricing snapshot, fresh provider-scoped capacity/model-identity evidence, a configured timeout, and (when an explicit operator USD ceiling is configured) sufficient remaining budget
 - **WHEN** the stage is prepared
-- **THEN** Mini Me reserves the conservative upper cost for the exact run, stage, billing account, and canonical model before dispatch
+- **THEN** Mini Me creates or reuses the durable reservation (`max_cost_usd = None` when no explicit operator USD ceiling is configured) for the exact run, stage, billing account, and canonical model before dispatch
 
 #### Scenario: Missing pricing or provider budget evidence blocks dispatch
-- **GIVEN** the model price snapshot or fresh provider-scoped budget evidence is missing, stale, or mismatched
+- **GIVEN** the model price snapshot or fresh provider-scoped capacity/model-identity evidence is missing, stale, or mismatched (or an explicit operator USD ceiling exceeds provider-reported remaining budget)
 - **WHEN** a billable primary stage is prepared
 - **THEN** the stage is rejected before claim without dispatch or an invented cost estimate
 
