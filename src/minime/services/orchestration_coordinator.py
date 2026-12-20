@@ -11331,6 +11331,8 @@ class NativeOrchestrationCoordinator:
             '[PUBLISHED_EVIDENCE source="<source identity>"; sha=<full immutable SHA|unknown>]. '
             "Never mark such published-version evidence complete for this candidate unless its full SHA exactly "
             "matches the candidate SHA; otherwise keep that candidate-specific task unchecked and identify the missing candidate evidence."
+            "\n\nEnd your final response with a single standalone line containing ONLY one of: "
+            "COMPLETE, INCOMPLETE, or HUMAN_REQUIRED."
             f"{correction_instruction}"
             f"{recovery_context}"
         )
