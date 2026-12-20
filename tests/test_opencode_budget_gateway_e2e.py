@@ -386,6 +386,445 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
     assert all(row["model"] == expected_wire_model for row in received)
     assert len(received) == 2
 
+
+@pytest.mark.asyncio
+async def test_real_opencode_explore_recovery_from_exploring_without_job_reaches_ready_to_propose(
+    tmp_path: Path, monkeypatch
+):
+    """Recover a persisted EXPLORING run (active_job_id=None, AMBIGUOUS) through real OpenCode."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    from unittest.mock import AsyncMock, MagicMock
+
+    from minime.adapters.provider_adapter import CapacityObservation
+    from minime.domain.enums import (
+        CapacitySignalSource,
+        ExternalOutcome,
+        ExternalReasonCode,
+        RetrySafety,
+    )
+    from minime.domain.models import ExternalActionResult, ProjectManagedRepositoryBinding
+    from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, prior_attempt_id = (str(uuid4()) for _ in range(3))
+    account_key = "simulated-provider-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
+    model = "openrouter/minimax/minimax-m4"
+    key_env = "TEST_OPENROUTER_API_KEY"
+
+    received: list[dict] = []
+
+    class SimulatedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            received.append(
+                {
+                    "model": payload.get("model"),
+                    "gateway": self.headers.get("X-MiniMe-Budget-Gateway"),
+                }
+            )
+            ordinal = len(received)
+            has_tool_result = any(
+                message.get("role") == "tool" for message in payload.get("messages", [])
+            )
+            if ordinal == 1 and not has_tool_result:
+                chunks = (
+                    {
+                        "id": "explore-recovery-sim",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                        ],
+                    },
+                    {
+                        "id": "explore-recovery-sim",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "explore-tool",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": json.dumps(
+                                                    {"command": "printf 'EXPLORE_RECOVERY_RAN\\n'"}
+                                                ),
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "explore-recovery-sim",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": payload.get("model"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    },
+                )
+            else:
+                chunks = (
+                    {
+                        "id": "explore-recovery-sim",
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "COMPLETE"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "explore-recovery-sim",
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": payload.get("model"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32},
+                    },
+                )
+            response = b"".join(_stream(chunk) for chunk in chunks) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    runtime_root = tmp_path.parent / f"{tmp_path.name}-runtime-rec"
+    runtime_root.mkdir()
+    monkeypatch.setenv("MINIME_RUNTIME_ROOT", str(runtime_root))
+    monkeypatch.setenv(key_env, account_key)
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    managed_root = tmp_path / "worktrees"
+    managed_root.mkdir()
+    skill = repo_dir / ".agents" / "skills" / "openspec-explore" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("# Explore\nSummarize the request context.\n")
+    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Explore E2E"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.email", "explore-e2e@example.invalid"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo_dir), "add", ".agents"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-qm", "Explore recovery fixture"], check=True)
+
+    app_config = AppConfig(
+        providers={
+            "openrouter": ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env=key_env,
+            )
+        },
+        projects={},
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.provider_health_service.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    async def _simulated_read_only_obs(*args, **kwargs):
+        ts = datetime.now(UTC)
+        return CapacityObservation(
+            provider="openrouter",
+            ordinary_usage_allowed=True,
+            observed_at=ts,
+            expires_at=ts + timedelta(seconds=60),
+            source_signal=CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY,
+            account_id=account_fingerprint,
+            model=model,
+            quota_scope="openrouter_api_key_effective_budget",
+            available_budget_usd=Decimal("100.00"),
+            prompt_price_per_token=Decimal("0.000001"),
+            output_price_per_token=Decimal("0.000002"),
+            additional_cost_per_request=Decimal("0"),
+            pricing_source="openrouter_catalog_api",
+        )
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenRouterProviderAdapter.read_capacity_observation",
+        _simulated_read_only_obs,
+    )
+
+    capacity_time = datetime.now(UTC)
+    github_mock = MagicMock()
+    github_mock.list_issues.return_value = ExternalActionResult(
+        outcome=ExternalOutcome.SUCCESS,
+        source_adapter="github",
+        reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+        retry_safety=RetrySafety.SAFE,
+        data=[
+            {
+                "number": 254,
+                "title": "Footer SVG",
+                "body": "Normalized issue body",
+                "labels": [],
+                "created_at": "2026-12-18T16:00:00Z",
+                "updated_at": "2026-12-18T16:00:00Z",
+                "html_url": "https://github.com/Pilopia/multiplo/issues/254",
+            }
+        ],
+    )
+
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Explore Recovery E2E",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "model_id": model,
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                            "effort": "medium",
+                            "workflows": ["$openspec-explore", "$openspec-propose"],
+                            "skills": ["openspec-explore", "openspec-propose"],
+                        }
+                    },
+                )
+            )
+            uow.flush()
+            uow.project_managed_repository_bindings.save(
+                ProjectManagedRepositoryBinding(
+                    project_id=project_id,
+                    canonical_repository_identity="github.com/pilopia/multiplo",
+                    managed_repository_root=str(repo_dir),
+                    worktree_parent_dir=str(managed_root),
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity=model,
+                    routed_model_identity=model,
+                    prompt_price_per_token=Decimal("0.000001"),
+                    output_price_per_token=Decimal("0.000002"),
+                    source="openrouter_catalog_api",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                )
+            )
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="request-254-footer-svg",
+                    payload={
+                        "provider": "openrouter",
+                        "model": model,
+                        "account_fingerprint": account_fingerprint,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY.value,
+                        "source_invocation_id": "simulated-capacity-openrouter",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "available_budget_usd": "100.00",
+                        "observed_at": capacity_time.isoformat(),
+                        "expires_at": (capacity_time + timedelta(seconds=60)).isoformat(),
+                    },
+                    timestamp=capacity_time,
+                )
+            )
+            uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    change_name="request-254-footer-svg",
+                    base_sha="main",
+                    active_job_id=None,
+                    current_stage=OrchestrationStage.EXPLORING,
+                    resumable_stage=OrchestrationStage.EXPLORING,
+                    is_active=True,
+                    stop_details={
+                        "issue_number": 254,
+                        "issue_title": "Footer SVG",
+                        "request_normalization": {
+                            "normalized": True,
+                            "normalized_body": "Normalized issue body",
+                        },
+                        "explore_attempt": {
+                            "attempt_id": prior_attempt_id,
+                            "status": "AMBIGUOUS",
+                            "provider": "opencode",
+                            "issue_number": 254,
+                            "action_key": f"explore:{run_id}:{prior_attempt_id}",
+                        },
+                        "recovery_hold": {
+                            "stage": "explore",
+                            "reason": "Prior Explore evidence is incomplete.",
+                            "attempt_id": prior_attempt_id,
+                        },
+                    },
+                )
+            )
+            uow.commit()
+
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            wt_manager = WorktreeManager(repo_dir, uow=uow)
+            wt_manager.create_request_worktree = AsyncMock(
+                return_value=WorktreeInfo(
+                    path=repo_dir,
+                    branch_name="request-254-footer-svg",
+                    base_sha="main",
+                )
+            )
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: uow,
+                github_adapter=github_mock,
+                worktree_manager=wt_manager,
+                agent_runner=CliAgentRunner(),
+            )
+            coordinator._run_propose = AsyncMock(
+                return_value={"status": "PAUSED", "message": "stop_after_explore"}
+            )
+            real_run_explore = coordinator._run_explore
+
+            async def _local_run_explore(*args, **kwargs):
+                kwargs["allow_insecure_local_provider"] = True
+                return await real_run_explore(*args, **kwargs)
+
+            coordinator._run_explore = _local_run_explore
+
+            # 1. Without recovery authorization, must pause without invoking provider or creating Job/reservation.
+            unauth = await coordinator.execute_project_request(
+                project_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
+            assert unauth.status == "PAUSED"
+            assert len(received) == 0
+            assert len(uow.jobs.list_by_project(project_id)) == 0
+            assert (
+                uow.budget_reservations.get_by_idempotency_key(
+                    f"opencode-stage:{run_id}:EXPLORE:thinking"
+                )
+                is None
+            )
+
+            # 2. Authorize Explore recovery via supported mechanism and dispatch real OpenCode.
+            recovery_auth_id = str(uuid4())
+            accepted = coordinator.register_recovery_authorization(
+                project_id=project_id,
+                run_id=run_id,
+                authorization_reference=recovery_auth_id,
+                actor_identity="operator@example.com",
+                source_interface="api",
+                issue_number=254,
+                provider="opencode",
+                prior_attempt_id=prior_attempt_id,
+                stage="explore",
+            )
+            assert accepted is True
+
+            resumed = await coordinator.execute_project_request(
+                project_id,
+                explore_recovery_authorization_id=recovery_auth_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
+            persisted_run = uow.orchestration_runs.get_by_id(run_id)
+            assert persisted_run is not None
+            assert persisted_run.active_job_id is not None
+            assert persisted_run.current_stage == OrchestrationStage.PROPOSING, (
+                f"resumed={resumed}, received={received}"
+            )
+            assert (persisted_run.stop_details or {}).get("explore_attempt", {}).get(
+                "status"
+            ) == "COMPLETE"
+            assert len(uow.jobs.list_by_project(project_id)) == 1
+            reservation = uow.budget_reservations.get_by_idempotency_key(
+                f"opencode-stage:{run_id}:EXPLORE:thinking"
+            )
+            assert reservation is not None
+            assert reservation.job_id == persisted_run.active_job_id
+            assert received and all(row["gateway"] == "enforced" for row in received)
+            assert all(row["model"] == "minimax/minimax-m4" for row in received)
+            provider_calls_after_ready = len(received)
+
+            # 3. Repeating without a new authorization must not re-invoke the provider or duplicate Job/reservation.
+            repeat_res = await coordinator.execute_project_request(
+                project_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
+            assert repeat_res is not None
+            assert len(received) == provider_calls_after_ready
+            assert len(uow.jobs.list_by_project(project_id)) == 1
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+        with engine.begin() as connection:
+            connection.execute(
+                text("delete from budget_reservations where project_id=:id"), {"id": project_id}
+            )
+            connection.execute(
+                text("delete from operator_action_records where project_id=:id"),
+                {"id": project_id},
+            )
+            connection.execute(
+                text("delete from orchestration_external_actions where run_id=:id"),
+                {"id": run_id},
+            )
+            connection.execute(
+                text("delete from orchestration_stage_events where run_id=:id"),
+                {"id": run_id},
+            )
+            connection.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            connection.execute(
+                text("delete from orchestration_runs where id=:id"), {"id": run_id}
+            )
+            connection.execute(
+                text("delete from openrouter_pricing_snapshots where id=:id"),
+                {"id": snapshot_id},
+            )
+            connection.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
+            connection.execute(
+                text("delete from project_managed_repository_bindings where project_id=:id"),
+                {"id": project_id},
+            )
+            connection.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()
+
 def _stream(payload: dict) -> bytes:
     return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
 

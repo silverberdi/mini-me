@@ -1,0 +1,526 @@
+"""Isolated PostgreSQL tests for transactional native-stage Job binding before OpenCode preflight."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from minime.adapters.provider_adapter import CapacityObservation
+from minime.config import AppConfig, ProviderConfig
+from minime.db.repository import PostgresPersistenceUnitOfWork
+from minime.domain.enums import (
+    CapacitySignalSource,
+    EventType,
+    ExternalOutcome,
+    ExternalReasonCode,
+    OrchestrationStage,
+    RetrySafety,
+)
+from minime.domain.models import (
+    Event,
+    ExternalActionResult,
+    OpenRouterPricingSnapshot,
+    OrchestrationRun,
+    Project,
+    ProjectManagedRepositoryBinding,
+)
+from minime.services.agent_runner import AgentExecutionResult, CliAgentRunner
+from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+DATABASE_URL = os.environ.get("MINIME_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(
+    not DATABASE_URL,
+    reason="MINIME_TEST_DATABASE_URL must target an isolated PostgreSQL test database",
+)
+
+
+def _cleanup_postgres_rows(engine, *, project_id: str, run_id: str, snapshot_id: str) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text("delete from budget_reservations where project_id = :project_id"),
+            {"project_id": project_id},
+        )
+        connection.execute(
+            text("delete from operator_action_records where project_id = :project_id"),
+            {"project_id": project_id},
+        )
+        connection.execute(
+            text("delete from orchestration_external_actions where run_id = :run_id"),
+            {"run_id": run_id},
+        )
+        connection.execute(
+            text("delete from orchestration_stage_events where run_id = :run_id"),
+            {"run_id": run_id},
+        )
+        connection.execute(
+            text("delete from orchestration_runs where id = :run_id"),
+            {"run_id": run_id},
+        )
+        connection.execute(
+            text("delete from jobs where project_id = :project_id"),
+            {"project_id": project_id},
+        )
+        connection.execute(
+            text("delete from openrouter_pricing_snapshots where id = :snapshot_id"),
+            {"snapshot_id": snapshot_id},
+        )
+        connection.execute(
+            text("delete from events where project_id = :project_id"),
+            {"project_id": project_id},
+        )
+        connection.execute(
+            text("delete from project_managed_repository_bindings where project_id = :project_id"),
+            {"project_id": project_id},
+        )
+        connection.execute(
+            text("delete from projects where id = :project_id"),
+            {"project_id": project_id},
+        )
+
+
+@pytest.mark.asyncio
+async def test_native_explore_binds_job_and_dispatches_opencode_without_duplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, prior_attempt_id = (str(uuid4()) for _ in range(3))
+    api_key = "simulated-openrouter-key"
+    account = hashlib.sha256(api_key.encode()).hexdigest()
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    managed_root = tmp_path / "worktrees"
+    managed_root.mkdir()
+    skill_dir = repo_dir / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# OpenCode Explore\n")
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.provider_health_service.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Isolated",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "provider_id": "openrouter",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                        }
+                    },
+                )
+            )
+            uow.flush()
+            uow.project_managed_repository_bindings.save(
+                ProjectManagedRepositoryBinding(
+                    project_id=project_id,
+                    canonical_repository_identity="github.com/pilopia/multiplo",
+                    managed_repository_root=str(repo_dir),
+                    worktree_parent_dir=str(managed_root),
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity="openrouter/minimax/minimax-m4",
+                    routed_model_identity="openrouter/minimax/minimax-m4",
+                    prompt_price_per_token=Decimal("0.0000008"),
+                    output_price_per_token=Decimal("0.0000031"),
+                    additional_cost_per_request=Decimal("0"),
+                    source="openrouter_catalog_api",
+                    provider="openrouter",
+                    account_fingerprint=account,
+                    billing_origin="openrouter",
+                )
+            )
+            now = datetime.now(UTC)
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="request-254-footer-svg",
+                    payload={
+                        "provider": "openrouter",
+                        "model": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": "provider_read_only_capacity",
+                        "source_invocation_id": "simulated-probe",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "available_budget_usd": "1.62",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+                    },
+                    timestamp=now,
+                )
+            )
+            uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    change_name="request-254-footer-svg",
+                    base_sha="main",
+                    current_stage=OrchestrationStage.EXPLORING,
+                    resumable_stage=OrchestrationStage.EXPLORING,
+                    active_job_id=None,
+                    is_active=True,
+                    stop_details={
+                        "issue_number": 254,
+                        "issue_title": "Footer SVG",
+                        "request_normalization": {
+                            "normalized": True,
+                            "normalized_body": "Normalized issue body",
+                        },
+                        "explore_attempt": {
+                            "attempt_id": prior_attempt_id,
+                            "status": "AMBIGUOUS",
+                            "provider": "opencode",
+                            "issue_number": 254,
+                            "action_key": f"explore:{run_id}:{prior_attempt_id}",
+                        },
+                        "recovery_hold": {
+                            "stage": "explore",
+                            "reason": "Prior Explore evidence is incomplete.",
+                            "attempt_id": prior_attempt_id,
+                        },
+                    },
+                )
+            )
+            uow.commit()
+
+        async def _simulated_read_only_obs(*args, **kwargs):
+            ts = datetime.now(UTC)
+            return CapacityObservation(
+                provider="openrouter",
+                ordinary_usage_allowed=True,
+                observed_at=ts,
+                expires_at=ts + timedelta(seconds=60),
+                source_signal=CapacitySignalSource.PROVIDER_READ_ONLY_CAPACITY,
+                account_id=account,
+                model="openrouter/minimax/minimax-m4",
+                quota_scope="openrouter_api_key_effective_budget",
+                available_budget_usd=Decimal("1.62"),
+                prompt_price_per_token=Decimal("0.0000008"),
+                output_price_per_token=Decimal("0.0000031"),
+                additional_cost_per_request=Decimal("0"),
+                pricing_source="openrouter_catalog_api",
+            )
+
+        monkeypatch.setattr(
+            "minime.adapters.provider_adapter.OpenRouterProviderAdapter.read_capacity_observation",
+            _simulated_read_only_obs,
+        )
+
+        github_mock = MagicMock()
+        github_mock.list_issues.return_value = ExternalActionResult(
+            outcome=ExternalOutcome.SUCCESS,
+            source_adapter="github",
+            reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+            retry_safety=RetrySafety.SAFE,
+            data=[
+                {
+                    "number": 254,
+                    "title": "Footer SVG",
+                    "body": "Normalized issue body",
+                    "labels": [],
+                    "created_at": "2026-12-18T16:00:00Z",
+                    "updated_at": "2026-12-18T16:00:00Z",
+                    "html_url": "https://github.com/Pilopia/multiplo/issues/254",
+                }
+            ],
+        )
+
+        dispatched_budgets: list[object] = []
+
+        async def _simulated_agent_run(worktree_path, prompt_context, **kwargs):
+            dispatched_budgets.append(kwargs.get("stage_budget"))
+            return AgentExecutionResult(
+                exit_code=0,
+                timed_out=False,
+                stdout=["READY_TO_PROPOSE"],
+                stderr=[],
+                duration_ms=5,
+            )
+
+        with Session() as coord_session:
+            coord_uow = PostgresPersistenceUnitOfWork(coord_session)
+            wt_manager = WorktreeManager(repo_dir, uow=coord_uow)
+            wt_manager.create_request_worktree = AsyncMock(
+                return_value=WorktreeInfo(
+                    path=repo_dir,
+                    branch_name="request-254-footer-svg",
+                    base_sha="main",
+                )
+            )
+            agent_runner = CliAgentRunner()
+            agent_runner.run = AsyncMock(side_effect=_simulated_agent_run)
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: coord_uow,
+                github_adapter=github_mock,
+                worktree_manager=wt_manager,
+                agent_runner=agent_runner,
+            )
+            coordinator._run_propose = AsyncMock(
+                return_value={"status": "PAUSED", "message": "stop_after_explore"}
+            )
+
+            # 1. Without recovery authorization, must pause with 0 provider calls, 0 Jobs, 0 reservations.
+            unauth_result = await coordinator.execute_project_request(
+                project_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
+            assert unauth_result.status == "PAUSED"
+            assert len(dispatched_budgets) == 0
+            assert len(coord_uow.jobs.list_by_project(project_id)) == 0
+
+            # 2. Authorize recovery via supported mechanism and dispatch Explore to READY_TO_PROPOSE.
+            recovery_auth_id = str(uuid4())
+            accepted = coordinator.register_recovery_authorization(
+                project_id=project_id,
+                run_id=run_id,
+                authorization_reference=recovery_auth_id,
+                actor_identity="operator@example.com",
+                source_interface="api",
+                issue_number=254,
+                provider="opencode",
+                prior_attempt_id=prior_attempt_id,
+                stage="explore",
+            )
+            assert accepted is True
+
+            first_result = await coordinator.execute_project_request(
+                project_id,
+                explore_recovery_authorization_id=recovery_auth_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
+            assert first_result.message != "OPENCODE_STAGE_RUN_JOB_BINDING_MISSING"
+            assert len(dispatched_budgets) == 1, f"paused early: {first_result}"
+            assert dispatched_budgets[0] is not None
+            assert dispatched_budgets[0].wire_model == "openrouter/minimax/minimax-m4"
+            assert dispatched_budgets[0].upstream_model == "minimax/minimax-m4"
+
+        with Session() as verify_session:
+            verify_uow = PostgresPersistenceUnitOfWork(verify_session)
+            persisted_run = verify_uow.orchestration_runs.get_by_id(run_id)
+            assert persisted_run is not None
+            assert persisted_run.active_job_id is not None
+            assert persisted_run.current_stage == OrchestrationStage.PROPOSING
+            assert (persisted_run.stop_details or {}).get("explore_attempt", {}).get(
+                "status"
+            ) == "COMPLETE"
+            bound_job_id = persisted_run.active_job_id
+            jobs = verify_uow.jobs.list_by_project(project_id)
+            assert len(jobs) == 1
+            assert jobs[0].job_id == bound_job_id
+            reservation = verify_uow.budget_reservations.get_by_idempotency_key(
+                f"opencode-stage:{run_id}:EXPLORE:thinking"
+            )
+            assert reservation is not None
+            assert reservation.job_id == bound_job_id
+            reservation_id = reservation.reservation_id
+
+        # 3. Repeating without a new authorization must reuse the same binding,
+        # must not duplicate Job or BudgetReservation, and must not re-run OpenCode.
+        with Session() as retry_session:
+            retry_uow = PostgresPersistenceUnitOfWork(retry_session)
+            wt_manager_retry = WorktreeManager(repo_dir, uow=retry_uow)
+            wt_manager_retry.create_request_worktree = AsyncMock(
+                return_value=WorktreeInfo(
+                    path=repo_dir,
+                    branch_name="request-254-footer-svg",
+                    base_sha="main",
+                )
+            )
+            agent_runner_retry = CliAgentRunner()
+            agent_runner_retry.run = AsyncMock(side_effect=_simulated_agent_run)
+            retry_coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: retry_uow,
+                github_adapter=github_mock,
+                worktree_manager=wt_manager_retry,
+                agent_runner=agent_runner_retry,
+            )
+            retry_coordinator._run_propose = AsyncMock(
+                return_value={"status": "PAUSED", "message": "stop_after_explore"}
+            )
+
+            await retry_coordinator.execute_project_request(
+                project_id,
+                thinker_provider="opencode",
+                implementer_provider="opencode",
+                reviewer_provider="deepseek",
+            )
+            assert len(dispatched_budgets) == 1, f"paused early: {first_result}"
+
+        with Session() as final_session:
+            final_uow = PostgresPersistenceUnitOfWork(final_session)
+            final_run = final_uow.orchestration_runs.get_by_id(run_id)
+            assert final_run is not None
+            assert final_run.active_job_id == bound_job_id
+            assert len(final_uow.jobs.list_by_project(project_id)) == 1
+            final_res = final_uow.budget_reservations.get_by_idempotency_key(
+                f"opencode-stage:{run_id}:EXPLORE:thinking"
+            )
+            assert final_res is not None
+            assert final_res.reservation_id == reservation_id
+    finally:
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()
+
+
+def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, prior_attempt_id = (str(uuid4()) for _ in range(3))
+    api_key = "simulated-openrouter-key"
+    account = hashlib.sha256(api_key.encode()).hexdigest()
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Binding Reuse",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "provider_id": "openrouter",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                        }
+                    },
+                )
+            )
+            uow.flush()
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity="openrouter/minimax/minimax-m4",
+                    routed_model_identity="openrouter/minimax/minimax-m4",
+                    prompt_price_per_token=Decimal("0.0000008"),
+                    output_price_per_token=Decimal("0.0000031"),
+                    additional_cost_per_request=Decimal("0"),
+                    source="openrouter_catalog_api",
+                    provider="openrouter",
+                    account_fingerprint=account,
+                    billing_origin="openrouter",
+                )
+            )
+            now = datetime.now(UTC)
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="request-254-footer-svg",
+                    payload={
+                        "provider": "openrouter",
+                        "model": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": "provider_read_only_capacity",
+                        "source_invocation_id": "simulated-probe",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "available_budget_usd": "1.62",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+                    },
+                    timestamp=now,
+                )
+            )
+            run = OrchestrationRun(
+                run_id=run_id,
+                project_id=project_id,
+                change_name="request-254-footer-svg",
+                base_sha="main",
+                current_stage=OrchestrationStage.EXPLORING,
+                resumable_stage=OrchestrationStage.EXPLORING,
+                active_job_id=None,
+                is_active=True,
+            )
+            uow.orchestration_runs.save(run)
+            uow.commit()
+
+            ctx1, err1 = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+                uow, run, role="thinking", stage="EXPLORE"
+            )
+            assert err1 is None
+            assert ctx1 is not None
+
+            reloaded_run = uow.orchestration_runs.get_by_id(run_id)
+            assert reloaded_run is not None
+            assert reloaded_run.active_job_id is not None
+
+            ctx2, err2 = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+                uow, reloaded_run, role="thinking", stage="EXPLORE"
+            )
+            assert err2 is None
+            assert ctx2 is not None
+            assert ctx2.budget.reservation_id == ctx1.budget.reservation_id
+            assert len(uow.jobs.list_by_project(project_id)) == 1
+    finally:
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()
