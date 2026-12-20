@@ -204,45 +204,57 @@ async def _review_permission_config_for(
 
 
 def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
-    """Require an explicit terminal result before accepting CLI output."""
+    """Require an explicit terminal result at the end of CLI output."""
     valid_results = {"COMPLETE", "INCOMPLETE", "HUMAN_REQUIRED", "READY_TO_MERGE", "CHANGES_REQUIRED"}
-    for line in reversed(stdout):
-        stripped = line.strip().strip('`*._').upper()
-        if stripped in valid_results:
-            return True
-        try:
-            payload = json.loads(line.strip())
-            if isinstance(payload, dict):
-                status = str(payload.get("status", "")).upper()
-                verdict = str(payload.get("verdict", "")).upper()
-                if status in valid_results or verdict in valid_results:
-                    return True
-        except (TypeError, json.JSONDecodeError):
-            pass
+    heading_pattern = re.compile(
+        r"^(COMPLETE|INCOMPLETE|HUMAN_REQUIRED|READY_TO_MERGE|CHANGES_REQUIRED)(?:\s*[—:-].*)?$"
+    )
+    non_empty = [line.strip() for line in stdout if line.strip()]
+    if not non_empty:
+        return False
 
-    import re
+    # 1. Check the final non-empty line for an explicit terminal token or single-line JSON.
+    last_line = non_empty[-1]
+    stripped_last = last_line.lstrip("#").strip().strip('`*._').upper()
+    if not last_line.startswith(">") and (
+        stripped_last in valid_results or heading_pattern.match(stripped_last)
+    ):
+        return True
+    try:
+        payload = json.loads(last_line)
+        if isinstance(payload, dict):
+            status = str(payload.get("status", "")).upper()
+            verdict = str(payload.get("verdict", "")).upper()
+            if status in valid_results or verdict in valid_results:
+                return True
+    except (TypeError, json.JSONDecodeError):
+        pass
+
+    # 2. Check a terminal fenced JSON block at the very end of stdout.
     full_text = "\n".join(stdout).strip()
-    json_blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", full_text, re.DOTALL)
-    for block in json_blocks:
+    terminal_block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```\Z", full_text, re.DOTALL)
+    if terminal_block:
         try:
-            payload = json.loads(block)
+            payload = json.loads(terminal_block.group(1))
             if isinstance(payload, dict):
                 status = str(payload.get("status", "")).upper()
                 verdict = str(payload.get("verdict", "")).upper()
                 if status in valid_results or verdict in valid_results:
                     return True
-        except Exception:
-            pass
-
-    m = re.search(r"\{.*\}", full_text, re.DOTALL)
-    if m:
-        try:
-            payload = json.loads(m.group(0))
-            if isinstance(payload, dict):
-                status = str(payload.get("status", "")).upper()
-                verdict = str(payload.get("verdict", "")).upper()
-                if status in valid_results or verdict in valid_results:
-                    return True
+                if (
+                    isinstance(payload.get("question"), str)
+                    and payload["question"].strip()
+                    and payload.get("requires_human_authorization") is True
+                ):
+                    prefix_lines = [
+                        line.strip()
+                        for line in full_text[: terminal_block.start()].splitlines()
+                        if line.strip()
+                    ]
+                    if prefix_lines and not prefix_lines[-1].startswith(">"):
+                        last_heading = prefix_lines[-1].lstrip("#").strip().strip('`*._').upper()
+                        if heading_pattern.match(last_heading):
+                            return True
         except Exception:
             pass
 
@@ -296,9 +308,15 @@ def _provider_failure_reason(
                     if isinstance(value, str) and value.strip():
                         failure_diagnostics.append(value.strip())
 
-    # Structured failure events provide the causal diagnostic. For CLI versions
-    # that emit plain stderr, only the final non-empty diagnostic is attributable
-    # to the failed process result; unrelated earlier logs must not override it.
+    # Structured failure events provide the causal diagnostic. When the process
+    # exited 0 without structured failure events, plain stderr is repo/tool output
+    # and must never be misclassified as a provider quota/rate-limit failure.
+    if returncode == 0 and not structured_failure_event:
+        return "NON_AUTHORITATIVE_PROCESS_RESULT"
+
+    if returncode == 0 and not structured_failure_event:
+        return "NON_AUTHORITATIVE_PROCESS_RESULT"
+
     diagnostics = failure_diagnostics + plain_diagnostics
     explicit_quota = any(strong_quota_pattern.search(line) for line in diagnostics)
     explicit_denial = any(denial_pattern.search(line) for line in diagnostics)
