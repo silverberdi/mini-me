@@ -74,6 +74,16 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
         def log_message(self, *_args):
             return
 
+        def do_GET(self):
+            payload = json.dumps(
+                {"data": {"label": "sim", "usage": 0.0, "limit": 10.0, "limit_remaining": 10.0}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             received.append(
@@ -453,6 +463,16 @@ async def test_real_opencode_explore_recovery_from_exploring_without_job_reaches
     class SimulatedProvider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
+
+        def do_GET(self):
+            payload = json.dumps(
+                {"data": {"label": "sim", "usage": 0.0, "limit": 10.0, "limit_remaining": 10.0}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
@@ -872,6 +892,16 @@ async def test_real_opencode_stage_budget_gateway_blocks_before_simulated_provid
         def log_message(self, *_args):
             return
 
+        def do_GET(self):
+            payload = json.dumps(
+                {"data": {"label": "sim", "usage": 0.0, "limit": 10.0, "limit_remaining": 10.0}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             payload = json.loads(body)
@@ -1043,6 +1073,16 @@ async def test_real_opencode_apply_completes_small_change_above_pilot_amount_wit
     class SimulatedProvider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
+
+        def do_GET(self):
+            payload = json.dumps(
+                {"data": {"label": "sim", "usage": 0.0, "limit": 10.0, "limit_remaining": 10.0}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
@@ -1246,6 +1286,16 @@ async def test_orchestrated_opencode_apply_uses_one_postgres_budget_and_closes_c
     class SimulatedProvider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
+
+        def do_GET(self):
+            payload = json.dumps(
+                {"data": {"label": "sim", "usage": 0.0, "limit": 10.0, "limit_remaining": 10.0}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
@@ -2485,16 +2535,26 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
         pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
 
     import asyncio
+    from contextlib import nullcontext
     from unittest.mock import AsyncMock
 
-    from fastapi.testclient import TestClient
+    import httpx
 
-    from minime.api.app import app, get_current_operator, get_uow
+    from minime.api.app import (
+        app,
+        get_current_operator,
+        get_uow,
+        github_adapter_registry,
+    )
+    from minime.cli.main import _select_active_scheduler_projects
+    from minime.domain.enums import ProjectStatus, ProviderHealthStatus
     from minime.domain.models import (
         AuthorizedOperator,
         BudgetReservation,
         ProjectManagedRepositoryBinding,
+        ProviderHealth,
     )
+    from minime.services.budget_service import ObservedCost, ObservedCostSettlementService
     from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
 
     engine = create_engine(database_url, pool_pre_ping=True)
@@ -2522,6 +2582,16 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
         def log_message(self, *_args):
             return
 
+        def do_GET(self):
+            payload = json.dumps(
+                {"data": {"label": "sim", "usage": 0.0, "limit": 10.0, "limit_remaining": 10.0}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             payload_text = json.dumps(payload).lower()
@@ -2539,8 +2609,8 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 for c in (
-                    {"id": "pr-stop", "object": "chat.completion.chunk", "created": 1, "model": payload.get("model"), "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
-                    {"id": "pr-stop", "object": "chat.completion.chunk", "created": 1, "model": payload.get("model"), "choices": [{"index": 0, "delta": {"content": stop_json}, "finish_reason": "stop"}]},
+                    {"id": "pr-stop", "object": "chat.completion.chunk", "created": int(datetime.now(UTC).timestamp()), "model": payload.get("model"), "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                    {"id": "pr-stop", "object": "chat.completion.chunk", "created": int(datetime.now(UTC).timestamp()), "model": payload.get("model"), "choices": [{"index": 0, "delta": {"content": stop_json}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": 0.0001}},
                 ):
                     self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -2663,6 +2733,10 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
             "_run_proposal_review",
             AsyncMock(return_value=False),
         )
+        monkeypatch.setattr(
+            "minime.services.provider_health_service.ProviderHealthService.refresh_capacity_from_read_only_source",
+            AsyncMock(return_value=True),
+        )
 
         run_stub = OrchestrationRun(
             run_id=run_id,
@@ -2704,11 +2778,18 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
         }
         with Session() as seed_session:
             seed_uow = PostgresPersistenceUnitOfWork(seed_session)
+            seed_uow.provider_health.save(
+                ProviderHealth(provider="opencode", status=ProviderHealthStatus.AVAILABLE)
+            )
+            seed_uow.provider_health.save(
+                ProviderHealth(provider="openrouter", status=ProviderHealthStatus.AVAILABLE)
+            )
             seed_uow.projects.save(
                 Project(
                     project_id=project_id,
                     display_name="Multiplo",
                     repository="Pilopia/multiplo",
+                    status=ProjectStatus.PAUSED,
                     agent_profiles=profiles,
                 )
             )
@@ -2768,9 +2849,10 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
                     },
                 )
             )
+            prior_res_id = str(uuid4())
             seed_uow.budget_reservations.save(
                 BudgetReservation(
-                    reservation_id=str(uuid4()),
+                    reservation_id=prior_res_id,
                     project_id=project_id,
                     job_id=job_id,
                     run_id=run_id,
@@ -2786,6 +2868,20 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
                     stage="VALIDATE",
                     billing_origin="openrouter",
                     idempotency_key=f"opencode-stage:{run_id}:VALIDATE:thinking",
+                )
+            )
+            ObservedCostSettlementService(seed_uow).settle(
+                ObservedCost(
+                    project_id=project_id,
+                    job_id=job_id,
+                    change_id=change_name,
+                    provider="openrouter",
+                    model=model,
+                    amount_usd=Decimal("0.050000"),
+                    usage_identity=f"usage:prior:{run_id}",
+                    observed_at=datetime.now(UTC),
+                    source="openrouter",
+                    role="thinking",
                 )
             )
             seed_uow.orchestration_runs.save(
@@ -2820,9 +2916,15 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
             async def create_request_worktree(self, *_a, **_kw):
                 return WorktreeInfo(path=worktree, branch_name="feat/254", base_sha=sha)
 
-        # 1. Default pause without authorization -> zero calls
+        # 1. General scheduler queue skips PAUSED project & default pause returns PAUSED with 0 calls
         with Session() as s1:
             uow1 = PostgresPersistenceUnitOfWork(s1)
+            from minime.services.capacity_lifecycle_service import CapacityLifecycleService
+
+            assert CapacityLifecycleService(uow1).can_admit_change(project_id) == (True, None)
+            paused_proj = uow1.projects.get_by_id(project_id)
+            assert paused_proj.status == ProjectStatus.PAUSED
+            assert _select_active_scheduler_projects([paused_proj], uow1.orchestration_runs) == []
             runner1 = CliAgentRunner.for_project_profiles(profiles, config=cfg)
             coord1 = NativeOrchestrationCoordinator(
                 uow_factory=lambda: uow1,
@@ -2837,29 +2939,55 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
             assert "already assessed" in paused.message
             assert len(received) == 0
 
-        # 2. Real FastAPI endpoint accepts first auth and rejects second auth with different ID
-        with Session() as api_s:
-            api_uow = PostgresPersistenceUnitOfWork(api_s)
-            app.dependency_overrides[get_uow] = lambda: api_uow
-            app.dependency_overrides[get_current_operator] = lambda: AuthorizedOperator(
-                email="op@example.com", display_name="Op", is_active=True
-            )
-            try:
-                client = TestClient(app)
-                r_ok = client.post(
+        # 2. Official FastAPI endpoints: authorize once (409 on diff ID) + dispatch via /requests/run while PAUSED
+        monkeypatch.setattr(github_adapter_registry, "acquire", lambda *_a, **_kw: nullcontext(None))
+        monkeypatch.setattr("minime.services.worktree_manager.WorktreeManager.create_request_worktree", AsyncMock(return_value=WorktreeInfo(path=worktree, branch_name="feat/254", base_sha=sha)))
+        scheduled_tasks: list[asyncio.Task] = []
+        orig_create_task = asyncio.create_task
+
+        def _capture_task(coro, *args, **kwargs):
+            t = orig_create_task(coro, *args, **kwargs)
+            scheduled_tasks.append(t)
+            return t
+
+        monkeypatch.setattr(asyncio, "create_task", _capture_task)
+        def _override_uow():
+            with Session() as s:
+                yield PostgresPersistenceUnitOfWork(s)
+
+        app.dependency_overrides[get_uow] = _override_uow
+        app.dependency_overrides[get_current_operator] = lambda: AuthorizedOperator(
+            email="op@example.com", display_name="Op", is_active=True
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                r_ok = await client.post(
                     f"/api/v1/projects/{project_id}/runs/{run_id}/validating-recovery-authorizations",
                     json={"prior_attempt_id": "att-billed-254", "action_request_id": "auth-e2e-1"},
                 )
                 assert r_ok.status_code == 200, r_ok.json()
-                r_dup = client.post(
+                r_dup = await client.post(
                     f"/api/v1/projects/{project_id}/runs/{run_id}/validating-recovery-authorizations",
                     json={"prior_attempt_id": "att-billed-254", "action_request_id": "auth-e2e-2-diff"},
                 )
                 assert r_dup.status_code == 409
-            finally:
-                app.dependency_overrides.clear()
+                r_run = await client.post(
+                    f"/api/v1/projects/{project_id}/requests/run",
+                    json={
+                        "target_run_id": run_id,
+                        "validating_recovery_authorization_id": "auth-e2e-1",
+                        "idempotency_key": f"rec-run-{run_id}",
+                    },
+                )
+                assert r_run.status_code == 202, r_run.json()
+        finally:
+            app.dependency_overrides.clear()
+        if scheduled_tasks:
+            await asyncio.gather(*scheduled_tasks)
 
-        # 3. Concurrent execution against real PG with real OpenCode -> at most 1 dispatch
+        # 3. Concurrent execution after official dispatch -> 0 additional dispatches (at most 1 total)
         def _run_worker_sync():
             async def _run():
                 with Session() as ws:
@@ -2893,15 +3021,34 @@ async def test_validating_recovery_real_postgres_and_opencode_e2e(tmp_path: Path
             _ca.get("preflight_error"),
             _ca.get("diagnostic_output"),
         )
-        assert any(r.status == "PAUSED" and "already consumed" in r.message for r in (res_a, res_b))
+        assert all(r.current_stage == OrchestrationStage.PROPOSAL_REVIEW for r in (res_a, res_b))
 
-        # 4. Verify old SETTLED reservation untouched, new RESERVED recovery reservation created, and VALID assessment saved
+        # 4. Verify project stayed PAUSED, old SETTLED untouched, new reservation + exact ledger charge recorded once
         with Session() as verify_s:
             verify_uow = PostgresPersistenceUnitOfWork(verify_s)
+            verified_proj = verify_uow.projects.get_by_id(project_id)
+            assert verified_proj.status == ProjectStatus.PAUSED
+            assert _select_active_scheduler_projects([verified_proj], verify_uow.orchestration_runs) == []
             reservations = verify_uow.budget_reservations.list_by_project(project_id)
             by_key = {r.idempotency_key: r for r in reservations}
-            assert by_key[f"opencode-stage:{run_id}:VALIDATE:thinking"].status == "SETTLED"
-            assert by_key[f"opencode-stage:{run_id}:VALIDATE:thinking:recovery:auth-e2e-1"].status == "RESERVED"
+            old_res = by_key[f"opencode-stage:{run_id}:VALIDATE:thinking"]
+            new_res = by_key[f"opencode-stage:{run_id}:VALIDATE:thinking:recovery:auth-e2e-1"]
+            assert old_res.status == "SETTLED"
+            assert old_res.consumed_requests == 0
+            assert new_res.status == "RESERVED"
+            assert new_res.consumed_requests >= 1
+            assert new_res.consumed_amount_usd > Decimal("0")
+            ledger_entries = verify_uow.budget_ledger.list_by_project(project_id)
+            stored_run = verify_uow.orchestration_runs.get_by_id(run_id)
+            assert len(ledger_entries) == 2, (
+                ledger_entries,
+                stored_run.stop_details.get("complexity_cost_settlement"),
+                stored_run.stop_details["complexity_assessment"].get("cost_evidence"),
+            )
+            new_entries = [e for e in ledger_entries if e.usage_identity != f"usage:prior:{run_id}"]
+            assert len(new_entries) == 1
+            assert new_entries[0].amount_usd == Decimal("0.001200")
+            assert new_entries[0].job_id == job_id
             stored_run = verify_uow.orchestration_runs.get_by_id(run_id)
             assert stored_run.stop_details["complexity_assessment"]["status"] == "VALID"
             assert stored_run.stop_details["complexity_assessment"]["complexity"] == "high"
