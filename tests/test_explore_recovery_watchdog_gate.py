@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,11 +18,34 @@ from minime.domain.enums import (
     OrchestrationStopOutcome,
 )
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+from minime.services.watchdog_service import WatchdogObservationService
 
 
+def test_watchdog_ignores_run_with_active_recovery_hold_when_not_forced() -> None:
+    watchdog = WatchdogObservationService()
+    run = SimpleNamespace(
+        run_id="run-745",
+        project_id="picas-fijas",
+        change_name="req-26-test",
+        current_stage=OrchestrationStage.EXPLORING,
+        human_gate=None,
+        stop_outcome=None,
+        is_active=True,
+        current_generation=1,
+        current_candidate_sha=None,
+        active_job_id=None,
+        updated_at=datetime.now(UTC) - timedelta(minutes=20),
+        stop_details={"recovery_hold": {"stage": "explore"}},
+    )
+
+    assert watchdog.observe(run, [], force=False) is None
+
+
+@pytest.mark.parametrize("gate_name", ["watchdog_escalation", "structural_improvement_required", "any_other_gate"])
 @pytest.mark.asyncio
 async def test_explore_recovery_authorization_clears_watchdog_escalation_gate(
     tmp_path: Path,
+    gate_name: str,
 ) -> None:
     run = SimpleNamespace(
         run_id="run-745",
@@ -46,7 +70,7 @@ async def test_explore_recovery_authorization_clears_watchdog_escalation_gate(
                 "already_normalized": True,
             },
             "human_payload": {
-                "gate": "watchdog_escalation",
+                "gate": gate_name,
                 "gate_id": "wd-1",
                 "question": "Autorizar repetir Explore",
             },
