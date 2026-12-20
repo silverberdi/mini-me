@@ -90,7 +90,7 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             if ordinal == 1 and not has_tool_result:
                 chunks = (
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": 1,
                         "model": payload.get("model"),
@@ -99,7 +99,7 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
                         ],
                     },
                     {
-                        "id": "explore-simulated",
+                        "id": f"explore-simulated-{ordinal}",
                         "object": "chat.completion.chunk",
                         "created": 1,
                         "model": payload.get("model"),
@@ -1709,6 +1709,9 @@ async def test_normal_coordinator_verify_uses_budget_gateway_and_settles(tmp_pat
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
     (tmp_path / "README.md").write_text("verify\n")
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-verify-change"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# OpenSpec Verify\n")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
@@ -1793,18 +1796,18 @@ async def test_normal_coordinator_verify_uses_budget_gateway_and_settles(tmp_pat
             )
             uow.commit()
 
-            run = uow.orchestration_runs.get_by_id(run_id)
-            run, verify_ctx, verify_err = await NativeOrchestrationCoordinator._prepare_opencode_stage_budget_context(
-                uow, run, provider="opencode", role="execution", stage="VERIFY"
-            )
-            assert verify_err is None and verify_ctx is not None
-            reservation_id = verify_ctx.budget.reservation_id
             coordinator = NativeOrchestrationCoordinator(
                 uow_factory=lambda: PostgresPersistenceUnitOfWork(Session()),
                 github_adapter=object(),
                 worktree_manager=object(),
                 agent_runner=CliAgentRunner(),
             )
+            run = uow.orchestration_runs.get_by_id(run_id)
+            run, verify_ctx, verify_err = await coordinator._prepare_opencode_stage_budget_context(
+                uow, run, provider="opencode", role="execution", stage="VERIFY"
+            )
+            assert verify_err is None and verify_ctx is not None
+            reservation_id = verify_ctx.budget.reservation_id
             acquired = uow.claims.acquire_or_reacquire(
                 claim_key=f"stage-invocation:{run_id}:VERIFY:{sha}",
                 owner_instance_id="e2e-verify",

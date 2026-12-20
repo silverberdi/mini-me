@@ -11814,7 +11814,6 @@ class NativeOrchestrationCoordinator:
             workflow=wf,
             process_start_observer=process_start_observer,
             run_id=run_id,
-            attempt_id=attempt_id,
             stage_budget=stage_budget,
             stage_eligibility=stage_eligibility,
             provider_base_url=provider_base_url,
