@@ -2264,6 +2264,116 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
             after_all = get_budget_usage(uow, project_id)
             assert len(after_all["ledger"]) == 4
             assert after_all["token_usage_by_model"]["openrouter/minimax/minimax-m4"]["amount_usd"] == Decimal("0.004400")
+
+            # UPDATE with workflow_handoff=HUMAN_REQUIRED preserves human gate, returns False, and settles cost.
+            from types import SimpleNamespace
+
+            async def _fake_update_handoff(**kwargs):
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response="QUESTION",
+                    final_response_status="COMPLETE",
+                    final_response_source="stdout",
+                    workflow_handoff_required=True,
+                    workflow_handoff=SimpleNamespace(
+                        status="HUMAN_REQUIRED",
+                        summary="Clarify target logo asset",
+                        pending=["Use SVG?", "Keep PNG?"],
+                    ),
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0006"),
+                    usage_identity=f"usage:update-human-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=60,
+                    completion_tokens=10,
+                    total_tokens=70,
+                )
+
+            runner.run = AsyncMock(side_effect=_fake_update_handoff)
+            handoff_ok = await coordinator._run_native_boolean_stage(
+                uow,
+                run,
+                tmp_path,
+                "UPDATE",
+                lambda obs: coordinator._run_propose_correction(
+                    tmp_path,
+                    "opencode",
+                    "req-254-footer-svg",
+                    "err",
+                    project_id=project_id,
+                    process_start_observer=obs,
+                    run_id=run_id,
+                ),
+            )
+            assert handoff_ok is False
+            reloaded_after_handoff = uow.orchestration_runs.get_by_id(run_id)
+            assert reloaded_after_handoff.stop_details["human_payload"]["question"] == "Clarify target logo asset"
+            human_events = [
+                e for e in uow.orchestration_stage_events.list_by_run(run_id)
+                if e.event_type == "STAGE_INVOCATION_HUMAN_REQUIRED"
+            ]
+            assert len(human_events) == 1
+
+            # PR_PREPARE with invalid JSON still settles billed provider cost before raising ValueError.
+            async def _fake_pr_invalid(**kwargs):
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response="not-json",
+                    final_response_status="COMPLETE",
+                    final_response_source="structured_file",
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0005"),
+                    usage_identity=f"usage:pr-invalid-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=50,
+                    completion_tokens=10,
+                    total_tokens=60,
+                )
+
+            runner.run = AsyncMock(side_effect=_fake_pr_invalid)
+            with pytest.raises(ValueError, match="title/body"):
+                await coordinator._prepare_semantic_pr_content(
+                    worktree_path=tmp_path,
+                    provider="opencode",
+                    project_id=project_id,
+                    run_id=run_id,
+                    pr_input=PrPreparationInput(
+                        pr_type="PR1",
+                        project_id=project_id,
+                        repository="Pilopia/multiplo",
+                        issue_number=254,
+                        issue_title="Logo",
+                        change_name="req-254-footer-svg",
+                        base_branch="main",
+                        candidate_branch="feat/254",
+                        candidate_sha="a" * 40,
+                        change_summary="summary",
+                        test_evidence="passed",
+                        complexity="low",
+                    ),
+                    request_body="body",
+                    uow=uow,
+                    run=run,
+                )
+            after_invalid = get_budget_usage(uow, project_id)
+            assert len(after_invalid["ledger"]) == 6
+            assert after_invalid["token_usage_by_model"]["openrouter/minimax/minimax-m4"]["amount_usd"] == Decimal("0.005500")
     finally:
         with engine.begin() as conn:
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})

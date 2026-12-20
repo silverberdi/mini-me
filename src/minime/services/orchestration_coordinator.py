@@ -3215,17 +3215,42 @@ class NativeOrchestrationCoordinator:
                 lambda: dispatch(self._observe_stage_process(uow, run, invocation)),
             )
             self._persist_agent_output_logs(uow, run, result)
-            complete = bool(result.get("success") if isinstance(result, dict) else result)
+            human_required = isinstance(result, dict) and bool(result.get("human_required"))
+            handoff = result.get("handoff") if isinstance(result, dict) else None
+            complete = (
+                False
+                if human_required
+                else bool(result.get("success") if isinstance(result, dict) else result)
+            )
+            invocation_status = (
+                "HUMAN_REQUIRED" if human_required else ("COMPLETE" if complete else "FAILED")
+            )
             await self._finish_stage_invocation(
                 uow,
                 run,
                 invocation,
-                "COMPLETE" if complete else "FAILED",
+                invocation_status,
                 {
                     "observed_success": complete,
+                    "human_question": getattr(handoff, "summary", None) if handoff else None,
                     "cost_evidence": self._execution_cost_evidence(result),
                 },
             )
+            if human_required and handoff is not None:
+                self._record_current_human_gate(
+                    uow,
+                    run,
+                    gate=f"native_{stage.lower()}_human_required",
+                    question=handoff.summary,
+                    options=list(getattr(handoff, "pending", ())),
+                    question_es=getattr(handoff, "summary_es", None),
+                    options_es=list(getattr(handoff, "pending_es", ())),
+                )
+                if getattr(uow, "orchestration_runs", None) is not None:
+                    uow.orchestration_runs.save(run)
+                if callable(getattr(uow, "commit", None)):
+                    uow.commit()
+                return False
             return complete
         except Exception:
             uow.claims.release_claim(invocation.claim)
@@ -9009,32 +9034,6 @@ class NativeOrchestrationCoordinator:
             },
             output_last_message_path=response_path,
         )
-        if (
-            result.exit_code != 0
-            or result.timed_out
-            or result.preflight_error
-            or result.structured_output_missing
-            or result.structured_output_too_large
-        ):
-            if result.preflight_error == "codex_auth_expired":
-                raise ValueError(
-                    "codex_auth_expired: Codex OAuth refresh token expired or reused; "
-                    "re-authenticate via 'codex login --device-auth'."
-                )
-            raise ValueError("PR semantic agent did not produce verified content")
-        payload = self._parse_json_object(result.response_output)
-        if (
-            not payload
-            or not isinstance(payload.get("title"), str)
-            or not isinstance(payload.get("body"), str)
-        ):
-            raise ValueError(
-                "PR semantic agent response was not a single structured title/body object"
-            )
-        title = payload["title"].strip()
-        body = payload["body"].strip()
-        if not title or not body:
-            raise ValueError("PR semantic agent returned empty content")
         cost_evidence = self._execution_cost_evidence(result)
         if uow is not None and run is not None and cost_evidence:
             settlement = self._settle_stage_cost(
@@ -9078,6 +9077,32 @@ class NativeOrchestrationCoordinator:
                         },
                         commit=True,
                     )
+        if (
+            result.exit_code != 0
+            or result.timed_out
+            or result.preflight_error
+            or result.structured_output_missing
+            or result.structured_output_too_large
+        ):
+            if result.preflight_error == "codex_auth_expired":
+                raise ValueError(
+                    "codex_auth_expired: Codex OAuth refresh token expired or reused; "
+                    "re-authenticate via 'codex login --device-auth'."
+                )
+            raise ValueError("PR semantic agent did not produce verified content")
+        payload = self._parse_json_object(result.response_output)
+        if (
+            not payload
+            or not isinstance(payload.get("title"), str)
+            or not isinstance(payload.get("body"), str)
+        ):
+            raise ValueError(
+                "PR semantic agent response was not a single structured title/body object"
+            )
+        title = payload["title"].strip()
+        body = payload["body"].strip()
+        if not title or not body:
+            raise ValueError("PR semantic agent returned empty content")
         return title, body
 
     @classmethod
@@ -10438,6 +10463,19 @@ class NativeOrchestrationCoordinator:
             allow_insecure_local_provider=allow_insecure_local_provider,
             durable_budget_reserver=durable_budget_reserver,
         )
+        handoff = getattr(result, "workflow_handoff", None)
+        if (
+            getattr(result, "workflow_handoff_required", False)
+            and handoff is not None
+            and handoff.status == "HUMAN_REQUIRED"
+        ):
+            return {
+                "success": False,
+                "human_required": True,
+                "handoff": handoff,
+                "execution": result,
+                "cost_evidence": self._execution_cost_evidence(result),
+            }
         return {
             "success": self._execution_is_successful(result),
             "execution": result,
