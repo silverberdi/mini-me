@@ -36,6 +36,8 @@ from minime.domain.interfaces import PersistenceUnitOfWork
 from minime.domain.models import (
     DispatchAuthorization,
     ExternalActionResult,
+    Job,
+    JobStatus,
     OperatorActionRecord,
     OrchestrationExternalAction,
     OrchestrationRun,
@@ -411,6 +413,82 @@ class NativeOrchestrationCoordinator:
         )
 
     @staticmethod
+    def _ensure_native_stage_job_binding(
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        role: str,
+        stage: str,
+        provider: str | None = None,
+    ) -> OrchestrationRun:
+        """Persist and bind a durable Job to a native run before OpenCode budget preflight."""
+        jobs_repo = getattr(uow, "jobs", None)
+        runs_repo = getattr(uow, "orchestration_runs", None)
+        existing_job_id = getattr(run, "active_job_id", None)
+        if existing_job_id:
+            if jobs_repo is None:
+                return run
+            existing_job = jobs_repo.get_by_id(existing_job_id)
+            if (
+                existing_job is not None
+                and existing_job.project_id == run.project_id
+                and existing_job.change_name == run.change_name
+            ):
+                return run
+
+        if jobs_repo is None or runs_repo is None or not hasattr(runs_repo, "update_active_job"):
+            return run
+
+        if hasattr(runs_repo, "get_for_update"):
+            locked_run = runs_repo.get_for_update(run.run_id)
+            if locked_run is not None:
+                run = locked_run
+                locked_job_id = getattr(run, "active_job_id", None)
+                if locked_job_id:
+                    existing_job = jobs_repo.get_by_id(locked_job_id)
+                    if (
+                        existing_job is not None
+                        and existing_job.project_id == run.project_id
+                        and existing_job.change_name == run.change_name
+                    ):
+                        return run
+
+        normalized_stage = stage.strip().upper()
+        reservation_repo = getattr(uow, "budget_reservations", None)
+        if reservation_repo is not None and normalized_stage:
+            idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}"
+            existing_reservation = reservation_repo.get_by_idempotency_key(idempotency_key)
+            if existing_reservation is not None and getattr(existing_reservation, "job_id", None):
+                reserved_job = jobs_repo.get_by_id(existing_reservation.job_id)
+                if (
+                    reserved_job is not None
+                    and reserved_job.project_id == run.project_id
+                    and reserved_job.change_name == run.change_name
+                ):
+                    updated_run = runs_repo.update_active_job(run.run_id, reserved_job.job_id)
+                    if hasattr(uow, "commit"):
+                        uow.commit()
+                    return updated_run
+
+        job = Job(
+            project_id=run.project_id,
+            change_name=run.change_name,
+            status=JobStatus.RUNNING,
+            implementer_role=role,
+            base_sha=run.base_sha,
+            candidate_sha=run.current_candidate_sha,
+            current_executor=provider,
+        )
+        jobs_repo.save(job)
+        session = getattr(uow, "session", None)
+        if session is not None and hasattr(session, "flush"):
+            session.flush()
+        updated_run = runs_repo.update_active_job(run.run_id, job.job_id)
+        if hasattr(uow, "commit"):
+            uow.commit()
+        return updated_run
+
+    @staticmethod
     def _resolve_opencode_stage_budget(
         uow: Any, run: OrchestrationRun, *, role: str, stage: str
     ):
@@ -440,6 +518,9 @@ class NativeOrchestrationCoordinator:
         )
         if not provider_base_url:
             return None, "OPENCODE_PRIMARY_PROVIDER_ENDPOINT_UNAVAILABLE"
+        run = NativeOrchestrationCoordinator._ensure_native_stage_job_binding(
+            uow, run, role=role, stage=stage, provider=provider
+        )
         return prepare_authorized_opencode_stage_budget(
             uow=uow,
             run=run,
@@ -4567,6 +4648,13 @@ class NativeOrchestrationCoordinator:
                                 model=capability.model,
                                 project_id=active_run.project_id,
                             )
+                        active_run = self._ensure_native_stage_job_binding(
+                            uow,
+                            active_run,
+                            role="thinking",
+                            stage="EXPLORE",
+                            provider=billing_provider or thinker_provider,
+                        )
                         explore_budget_context, explore_budget_error = self._resolve_opencode_stage_budget(
                             uow, active_run, role="thinking", stage="EXPLORE"
                         )
@@ -5648,6 +5736,13 @@ class NativeOrchestrationCoordinator:
                                     model=capability.model,
                                     project_id=active_run.project_id,
                                 )
+                            active_run = self._ensure_native_stage_job_binding(
+                                uow,
+                                active_run,
+                                role="execution",
+                                stage="APPLY",
+                                provider=billing_provider or implementer_provider,
+                            )
                             stage_budget_context, stage_budget_error = self._resolve_opencode_apply_budget(
                                 uow, active_run
                             )
