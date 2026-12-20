@@ -1613,3 +1613,181 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
         _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
         engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="MINIME_TEST_DATABASE_URL is not configured")
+@pytest.mark.asyncio
+async def test_postgres_finish_stage_invocation_preserves_outcome_when_ledger_fails() -> None:
+    """Ledger settlement failure must not turn a completed or HUMAN_REQUIRED invocation into FAILED."""
+    from minime.services.orchestration_coordinator import RecoveryClaimContext, StageInvocation
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Ledger Resilience",
+                    repository="Pilopia/multiplo",
+                )
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="req-254-footer-svg",
+                    implementer_role="thinking",
+                )
+            )
+            run = OrchestrationRun(
+                run_id=run_id,
+                project_id=project_id,
+                issue_number=254,
+                change_name="req-254-footer-svg",
+                base_sha="a" * 40,
+                active_job_id=job_id,
+                current_stage=OrchestrationStage.EXPLORING,
+            )
+            uow.orchestration_runs.save(run)
+            uow.commit()
+
+        coordinator = NativeOrchestrationCoordinator(
+            uow_factory=MagicMock(),
+            github_adapter=MagicMock(),
+            worktree_manager=MagicMock(spec=WorktreeManager),
+            agent_runner=MagicMock(spec=CliAgentRunner),
+        )
+        cost_evidence = {
+            "amount_usd": Decimal("0.0021"),
+            "usage_identity": f"usage:ledger-fail-{run_id}",
+            "observed_at": datetime.now(UTC),
+            "provider": "openrouter",
+            "model": "openrouter/minimax/minimax-m4",
+            "source": "opencode-response",
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+        }
+
+        # Case A: ledger save raises -> HUMAN_REQUIRED outcome and claim release are preserved.
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            acquired = uow.claims.acquire_or_reacquire(
+                claim_key=f"stage-invocation:{run_id}:EXPLORE:cand-a",
+                owner_instance_id="test-instance",
+                lease_seconds=60,
+            )
+            claim = RecoveryClaimContext(
+                claim_key=acquired.claim_key,
+                owner_instance_id=acquired.owner_instance_id,
+                fence_token=acquired.fence_token,
+                lease_expires_at=acquired.lease_expires_at,
+            )
+            uow.commit()
+            invocation = StageInvocation(
+                attempt_id=f"att-a-{uuid4().hex[:6]}",
+                claim=claim,
+                claim_key=claim.claim_key,
+                candidate={"fingerprint": "cand-a"},
+                recovery_count=0,
+                started_monotonic=0.0,
+            )
+            coordinator._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {"attempt_id": invocation.attempt_id, "execution_role": "thinking"},
+                commit=True,
+            )
+            uow.budget_ledger.save = MagicMock(side_effect=RuntimeError("ledger write error"))
+            await coordinator._finish_stage_invocation(
+                uow,
+                run,
+                invocation,
+                "HUMAN_REQUIRED",
+                {"status": "HUMAN_REQUIRED", "cost_evidence": cost_evidence},
+            )
+            events = [
+                e for e in uow.orchestration_stage_events.list_by_run(run_id)
+                if (e.evidence_references or {}).get("attempt_id") == invocation.attempt_id
+                and e.event_type != "STAGE_INVOCATION_STARTED"
+            ]
+            assert len(events) == 1
+            assert events[0].event_type == "STAGE_INVOCATION_HUMAN_REQUIRED"
+            assert events[0].evidence_references["status"] == "HUMAN_REQUIRED"
+            assert events[0].evidence_references["settlement"]["status"] == "UNSETTLED"
+            assert events[0].evidence_references["settlement"]["reason"] == "ledger_commit_required"
+            session.expire_all()
+            assert uow.claims.get_by_key(claim.claim_key).released_at is not None
+
+        # Case B: first commit fails while ledger row is pending -> COMPLETE outcome and claim release are preserved.
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            acquired = uow.claims.acquire_or_reacquire(
+                claim_key=f"stage-invocation:{run_id}:EXPLORE:cand-b",
+                owner_instance_id="test-instance",
+                lease_seconds=60,
+            )
+            claim = RecoveryClaimContext(
+                claim_key=acquired.claim_key,
+                owner_instance_id=acquired.owner_instance_id,
+                fence_token=acquired.fence_token,
+                lease_expires_at=acquired.lease_expires_at,
+            )
+            uow.commit()
+            invocation = StageInvocation(
+                attempt_id=f"att-b-{uuid4().hex[:6]}",
+                claim=claim,
+                claim_key=claim.claim_key,
+                candidate={"fingerprint": "cand-b"},
+                recovery_count=0,
+                started_monotonic=0.0,
+            )
+            coordinator._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {"attempt_id": invocation.attempt_id, "execution_role": "thinking"},
+                commit=True,
+            )
+            real_commit = uow.commit
+            commit_calls = {"count": 0}
+
+            def _fail_first_commit() -> None:
+                commit_calls["count"] += 1
+                if commit_calls["count"] == 1:
+                    raise RuntimeError("ledger commit failure")
+                real_commit()
+
+            uow.commit = _fail_first_commit
+            await coordinator._finish_stage_invocation(
+                uow,
+                run,
+                invocation,
+                "COMPLETE",
+                {"status": "COMPLETE", "cost_evidence": cost_evidence},
+            )
+            assert commit_calls["count"] == 2
+            events = [
+                e for e in uow.orchestration_stage_events.list_by_run(run_id)
+                if (e.evidence_references or {}).get("attempt_id") == invocation.attempt_id
+                and e.event_type != "STAGE_INVOCATION_STARTED"
+            ]
+            assert len(events) == 1
+            assert events[0].event_type == "STAGE_INVOCATION_COMPLETED"
+            assert events[0].evidence_references["status"] == "COMPLETE"
+            assert events[0].evidence_references["settlement"]["status"] == "UNSETTLED"
+            assert events[0].evidence_references["settlement"]["reason"] == "ledger_commit_failed"
+            session.expire_all()
+            assert uow.claims.get_by_key(claim.claim_key).released_at is not None
+            assert uow.budget_ledger.list_by_project(project_id) == []
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()

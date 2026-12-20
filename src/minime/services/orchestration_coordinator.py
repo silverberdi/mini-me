@@ -1354,6 +1354,11 @@ class NativeOrchestrationCoordinator:
         amount = evidence.get("amount_usd")
         identity = evidence.get("usage_identity")
         observed_at = evidence.get("observed_at")
+        if isinstance(observed_at, str):
+            try:
+                observed_at = datetime.fromisoformat(observed_at)
+            except ValueError:
+                observed_at = None
         if amount is None or not identity or not isinstance(observed_at, datetime):
             return {
                 "status": "UNSETTLED",
@@ -2906,64 +2911,62 @@ class NativeOrchestrationCoordinator:
             result,
             role=self._invocation_execution_role(uow, run, invocation),
         )
-        settlement_failed = (
+        if (
             settlement["status"] == "UNSETTLED"
             and settlement.get("reason") == "ledger_commit_required"
-        )
-        if settlement_failed and callable(getattr(uow, "rollback", None)):
+            and callable(getattr(uow, "rollback", None))
+        ):
             uow.rollback()
-            event_type = "STAGE_INVOCATION_FAILED"
-            status = "FAILED"
+        terminal_evidence = {
+            "attempt_id": invocation.attempt_id,
+            "claim_key": invocation.claim_key,
+            "fence_token": claim.fence_token,
+            "candidate": invocation.candidate,
+            "status": status,
+            "finished_at": utc_now().isoformat(),
+            "duration_ms": elapsed_ms,
+            "result": json.loads(json.dumps(redact_secrets(result), default=str)),
+            "settlement": settlement,
+        }
         self._save_stage_invocation_event(
             uow,
             run,
             event_type,
-            {
-                "attempt_id": invocation.attempt_id,
-                "claim_key": invocation.claim_key,
-                "fence_token": claim.fence_token,
-                "candidate": invocation.candidate,
-                "status": status,
-                "finished_at": utc_now().isoformat(),
-                "duration_ms": elapsed_ms,
-                "result": redact_secrets(result),
-                "settlement": settlement,
-            },
+            terminal_evidence,
             commit=False,
         )
         uow.claims.release_claim(claim)
         try:
             uow.commit()
         except Exception as exc:
-            # A transaction containing both the terminal event and settlement
-            # must fail closed. Roll back the ledger insert, then persist only
-            # an explicit unresolved terminal outcome for reconciliation.
+            # Separate real stage outcome from ledger settlement: if the ledger
+            # insert failed on commit, roll back and persist the real terminal
+            # outcome + release the claim with settlement=UNSETTLED so the model
+            # is never re-invoked. If persisting the outcome or validating the
+            # claim also fails, let the error propagate to preserve continuity.
             if callable(getattr(uow, "rollback", None)):
                 uow.rollback()
-            failed_evidence = {
-                "attempt_id": invocation.attempt_id,
-                "claim_key": invocation.claim_key,
-                "fence_token": claim.fence_token,
-                "candidate": invocation.candidate,
-                "status": "FAILED",
-                "finished_at": utc_now().isoformat(),
-                "duration_ms": elapsed_ms,
-                "result": redact_secrets(result),
-                "settlement": {
-                    "status": "UNSETTLED",
-                    "reason": "ledger_commit_failed",
-                    "error": redact_secrets(str(exc))[:500],
-                },
-            }
+            if not uow.claims.validate_cas(
+                claim.claim_key, claim.owner_instance_id, claim.fence_token
+            ):
+                raise RuntimeError("Stage invocation result rejected by stale fence") from exc
             self._save_stage_invocation_event(
-                uow, run, "STAGE_INVOCATION_FAILED", failed_evidence, commit=False
+                uow,
+                run,
+                event_type,
+                {
+                    **terminal_evidence,
+                    "finished_at": utc_now().isoformat(),
+                    "settlement": {
+                        "status": "UNSETTLED",
+                        "reason": "ledger_commit_failed",
+                        "error": redact_secrets(str(exc))[:500],
+                    },
+                },
+                commit=False,
             )
+            uow.claims.release_claim(claim)
             uow.commit()
-            raise RuntimeError(
-                "Provider invocation completed but durable cost settlement failed"
-            ) from exc
-        if settlement_failed:
-            raise RuntimeError("Provider invocation completed but durable cost settlement failed")
 
     async def _close_preflight_failed_invocation(
         self,
