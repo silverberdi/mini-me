@@ -48,14 +48,36 @@ async def test_listener_validates_and_relays_scoped_projection_notifications():
     )
     await listener._handle_notification(
         "minime_projection_changed",
+        json.dumps({
+            "project_id": "project-a",
+            "projection": "budget",
+            "run_id": "run-a",
+            "reservation_id": "reservation-a",
+        }),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
         json.dumps({"project_id": "project-a", "projection": "unknown"}),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": "project-a", "projection": "budget", "run_id": ""}),
     )
     await listener._handle_notification(
         "minime_projection_changed",
         json.dumps({"project_id": "project-a", "projection": "improvement", "secret": "x"}),
     )
     assert published == [
-        ("projection.changed", {"project_id": "project-a", "projection": "budget"})
+        ("projection.changed", {"project_id": "project-a", "projection": "budget"}),
+        (
+            "projection.changed",
+            {
+                "project_id": "project-a",
+                "projection": "budget",
+                "run_id": "run-a",
+                "reservation_id": "reservation-a",
+            },
+        ),
     ]
 
 

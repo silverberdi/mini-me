@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Committed budget reservation changes reach active UI through SSE
-When a scheduler or API process commits a material create or update to a budget reservation, the system SHALL notify the API across process boundaries and cause connected clients observing the affected project to refresh the authoritative budget usage projection without a page reload. Trabajo actual SHALL show the active Run's reservation status and recorded reserved/consumed values from that projection; it SHALL NOT infer or fabricate amounts or usage. Notifications SHALL be transaction-bound and delivered only after commit, SHALL be bounded, and SHALL identify only the affected project and Run/reservation scope needed for refresh; they SHALL NOT contain amounts, token counts, credentials, or other reservation details. No-op saves and rolled-back transactions SHALL NOT produce a client-visible update.
+Each material budget-reservation create/update committed SHALL emit a bounded transaction-bound notification scoped to its project and Run/reservation. Authenticated SSE clients SHALL reload authoritative budget usage; Trabajo actual SHALL show the active Run's persisted status and recorded reserved/consumed values without estimates. Rollbacks and no-op saves SHALL emit no update. Payloads SHALL omit amounts, tokens, credentials, provider responses, and gate content.
 
 #### Scenario: A committed reservation change refreshes the affected project
 - **GIVEN** PostgreSQL, the API, and the browser client run as separate processes

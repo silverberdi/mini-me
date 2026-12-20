@@ -85,7 +85,11 @@ class PostgresRunEventListener:
         try:
             data = json.loads(payload)
             if channel == PROJECTION_CHANGED_CHANNEL:
-                if not isinstance(data, dict) or set(data) != {"project_id", "projection"}:
+                if (
+                    not isinstance(data, dict)
+                    or not {"project_id", "projection"}.issubset(data)
+                    or set(data) - {"project_id", "projection", "run_id", "reservation_id"}
+                ):
                     raise ValueError("invalid fields")
                 project_id = data["project_id"]
                 projection = data["projection"]
@@ -94,8 +98,16 @@ class PostgresRunEventListener:
                     or projection not in {"budget", "improvement", "projects"}
                 ):
                     raise ValueError("invalid projection identity")
+                for field in ("run_id", "reservation_id"):
+                    value = data.get(field)
+                    if value is not None and (
+                        not isinstance(value, str) or not value or len(value) > 128
+                    ):
+                        raise ValueError("invalid projection scope")
+                if projection != "budget" and {"run_id", "reservation_id"}.intersection(data):
+                    raise ValueError("run and reservation scope is only valid for budget")
                 await self._publish(
-                    "projection.changed", {"project_id": project_id, "projection": projection}
+                    "projection.changed", data
                 )
                 return
             if not isinstance(data, dict) or set(data) != {"project_id", "run_id", "stage"}:

@@ -13,6 +13,8 @@ test('application state projections reconcile after SSE reconnect and scoped inv
   assert.match(refreshSource, /this\.events\.onopen\s*=\s*\(\)\s*=>\s*\{[\s\S]*?this\.read\(true\)/);
   assert.match(refreshSource, /data\.projection === 'budget'[\s\S]*?refreshBudgetUsage/);
   assert.match(refreshSource, /data\.projection === 'improvement'[\s\S]*?improvementFeedChanged\.next\(\)/);
+  assert.match(refreshSource, /state\.resync'[\s\S]*?reconcileVisibleProjections/);
+  assert.match(refreshSource, /reconcileVisibleProjections\(\): Promise<void>[\s\S]*?improvementFeedChanged\.next\(\)/);
 });
 
 test('background invalidations update continuous improvement without replacing form/filter state', () => {

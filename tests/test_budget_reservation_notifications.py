@@ -131,7 +131,7 @@ async def test_reservation_notifications_are_commit_bound_material_and_scoped():
         uow.projects.save(Project(project_id=project_id, display_name="Reactive test", repository="test/reactive"))
         reservation = BudgetReservation(
             reservation_id=reservation_id, project_id=project_id, job_id="job",
-            change_id="change", role="implementer", canonical_model_identity="model",
+        run_id=f"run-{uuid4().hex}", change_id="change", role="implementer", canonical_model_identity="model",
             reserved_amount_usd=Decimal("1.00"), status="reserved", pricing_snapshot_id="snapshot",
         )
         uow.budget_reservations.save(reservation)
@@ -157,7 +157,12 @@ async def test_reservation_notifications_are_commit_bound_material_and_scoped():
         assert notification.channel == PROJECTION_CHANGED_CHANNEL
         assert json.loads(notification.payload) == {"project_id": project_id, "projection": "projects"}
         notification = await asyncio.wait_for(received.get(), timeout=2)
-        assert json.loads(notification.payload) == {"project_id": project_id, "projection": "budget"}
+        assert json.loads(notification.payload) == {
+            "project_id": project_id,
+            "projection": "budget",
+            "run_id": reservation.run_id,
+            "reservation_id": reservation_id,
+        }
 
         uow.budget_reservations.save(reservation)
         session.commit()
@@ -168,6 +173,7 @@ async def test_reservation_notifications_are_commit_bound_material_and_scoped():
             project_id=project_id,
             job_id=job_id,
             change_id="change",
+            reservation_id=reservation_id,
             role="implementer",
             canonical_model_identity="model",
             amount_usd=Decimal("0.75"),
@@ -175,14 +181,23 @@ async def test_reservation_notifications_are_commit_bound_material_and_scoped():
         ))
         session.commit()
         notification = await asyncio.wait_for(received.get(), timeout=2)
-        assert json.loads(notification.payload) == {"project_id": project_id, "projection": "budget"}
+        assert json.loads(notification.payload) == {
+            "project_id": project_id,
+            "projection": "budget",
+            "reservation_id": reservation_id,
+        }
 
         reservation.status = "consumed"
         reservation.consumed_amount_usd = Decimal("0.75")
         uow.budget_reservations.save(reservation)
         session.commit()
         notification = await asyncio.wait_for(received.get(), timeout=2)
-        assert json.loads(notification.payload) == {"project_id": project_id, "projection": "budget"}
+        assert json.loads(notification.payload) == {
+            "project_id": project_id,
+            "projection": "budget",
+            "run_id": reservation.run_id,
+            "reservation_id": reservation_id,
+        }
     finally:
         if session is not None:
             session.rollback()

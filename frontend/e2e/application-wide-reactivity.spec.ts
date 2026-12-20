@@ -49,8 +49,31 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     await waitForAppMounted(page);
     await expect.poll(() => eventStreamConnected).toBe(true);
     await expect.poll(() => budgetUsageStatuses.length).toBeGreaterThan(0);
+    await page.evaluate(() => {
+      document.documentElement.dataset.budgetProjectionEvents = '[]';
+      const observer = new EventSource('/api/v1/events');
+      observer.addEventListener('projection.changed', (event) => {
+        const entries = JSON.parse(document.documentElement.dataset.budgetProjectionEvents || '[]');
+        entries.push(JSON.parse((event as MessageEvent).data));
+        document.documentElement.dataset.budgetProjectionEvents = JSON.stringify(entries);
+      });
+      observer.onopen = () => { document.documentElement.dataset.budgetObserverConnected = 'true'; };
+    });
+    await expect.poll(() => page!.evaluate(() => document.documentElement.dataset.budgetObserverConnected)).toBe('true');
     const readsBeforeReservation = budgetUsageStatuses.length;
-    fixture('budget-create', projectId, runId);
+    const reservationId = fixture('budget-create', projectId, runId);
+    await expect.poll(() => page!.evaluate(() => document.documentElement.dataset.budgetProjectionEvents || '[]'))
+      .toContain(reservationId);
+    const reservationEvent = await page.evaluate((id) => {
+      const events = JSON.parse(document.documentElement.dataset.budgetProjectionEvents || '[]');
+      return events.find((item: { reservation_id?: string }) => item.reservation_id === id);
+    }, reservationId);
+    expect(reservationEvent).toEqual({
+      project_id: projectId,
+      projection: 'budget',
+      run_id: runId,
+      reservation_id: reservationId,
+    });
     await expect.poll(() => budgetUsageStatuses.length).toBeGreaterThan(readsBeforeReservation);
     expect(budgetUsageStatuses.at(-1)).toBe(200);
     await expect(page.getByTestId('run-budget-reservations')).toBeVisible();
@@ -83,6 +106,10 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     expect(JSON.stringify(await diagnosisSnapshot.json())).toContain('Diagnosis delivered by the independent writer process');
     await expect.poll(() => diagnosisResponseStatuses.length).toBeGreaterThan(diagnosesBeforeWriter);
     await expect(page.getByText('Diagnosis delivered by the independent writer process')).toBeVisible();
+    const diagnosesBeforeListenerRecovery = diagnosisResponseStatuses.length;
+    fixture('recover-listener', projectId, runId);
+    await expect.poll(() => diagnosisResponseStatuses.length, { timeout: 15000 })
+      .toBeGreaterThan(diagnosesBeforeListenerRecovery);
 
     await page.goto('/proyectos');
     await waitForAppMounted(page);

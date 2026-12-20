@@ -478,7 +478,7 @@ export class RefreshService implements OnDestroy {
       }
     });
     this.events.addEventListener('state.resync', () => {
-      void this.read(true).then(() => this.refreshBudgetUsage());
+      void this.reconcileVisibleProjections();
     });
 
     this.events.addEventListener('app.version', (event: MessageEvent) => {
@@ -502,7 +502,7 @@ export class RefreshService implements OnDestroy {
     });
 
     this.events.onopen = () => {
-      void this.read(true).then(() => this.refreshBudgetUsage()).then(() => {
+      void this.reconcileVisibleProjections().then(() => {
         if (this.events?.readyState === EventSource.OPEN) {
           this.isConnected.set(true);
           requestUpdateCheck();
@@ -522,6 +522,12 @@ export class RefreshService implements OnDestroy {
         }, 3000);
       }
     };
+  }
+
+  private async reconcileVisibleProjections(): Promise<void> {
+    await this.read(true);
+    await this.refreshBudgetUsage();
+    this.improvementFeedChanged.next();
   }
 
   private onOnline = () => {

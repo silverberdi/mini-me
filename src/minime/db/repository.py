@@ -2461,7 +2461,11 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
             existing.consumed_amount_usd = reservation.consumed_amount_usd
             existing.updated_at = reservation.updated_at
             notify_projection_changed(
-                self.session, project_id=reservation.project_id, projection="budget"
+                self.session,
+                project_id=reservation.project_id,
+                projection="budget",
+                run_id=reservation.run_id,
+                reservation_id=reservation.reservation_id,
             )
             return
         self.session.add(
@@ -2495,7 +2499,11 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
             )
         )
         notify_projection_changed(
-            self.session, project_id=reservation.project_id, projection="budget"
+            self.session,
+            project_id=reservation.project_id,
+            projection="budget",
+            run_id=reservation.run_id,
+            reservation_id=reservation.reservation_id,
         )
 
     def get_by_id(self, reservation_id: str) -> BudgetReservation | None:
@@ -2577,7 +2585,11 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
         reservation.updated_at = utc_now()
         self.session.flush()
         notify_projection_changed(
-            self.session, project_id=reservation.project_id, projection="budget"
+            self.session,
+            project_id=reservation.project_id,
+            projection="budget",
+            run_id=reservation.run_id,
+            reservation_id=reservation.reservation_id,
         )
         return True, "RESERVED_BEFORE_SEND", request_number, next_input, next_output, next_amount
 
@@ -2622,7 +2634,10 @@ class PostgresBudgetLedgerRepository(BudgetLedgerRepositoryInterface):
             )
         )
         notify_projection_changed(
-            self.session, project_id=entry.project_id, projection="budget"
+            self.session,
+            project_id=entry.project_id,
+            projection="budget",
+            reservation_id=entry.reservation_id,
         )
 
     def list_by_project(self, project_id: str) -> list[BudgetLedgerEntry]:

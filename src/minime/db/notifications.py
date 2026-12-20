@@ -54,14 +54,22 @@ def notify_run_transition(
 
 
 def notify_projection_changed(
-    session: Session, *, project_id: str, projection: str
+    session: Session,
+    *,
+    project_id: str,
+    projection: str,
+    run_id: str | None = None,
+    reservation_id: str | None = None,
 ) -> None:
     """Queue a scoped invalidation hint in the writer's transaction."""
     if projection not in {"budget", "improvement", "projects"}:
         raise ValueError("Unsupported projection notification")
-    payload = json.dumps(
-        {"project_id": project_id, "projection": projection}, separators=(",", ":")
-    )
+    identity = {"project_id": project_id, "projection": projection}
+    if run_id is not None:
+        identity["run_id"] = run_id
+    if reservation_id is not None:
+        identity["reservation_id"] = reservation_id
+    payload = json.dumps(identity, separators=(",", ":"))
     if len(payload.encode("utf-8")) > PROJECTION_CHANGED_MAX_PAYLOAD_BYTES:
         raise ValueError("Projection notification payload exceeds 512 bytes")
     session.execute(
