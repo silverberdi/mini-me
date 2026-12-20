@@ -395,7 +395,7 @@ class BudgetService:
             return None, "REVIEW_STAGE_LIMIT_INVALID"
         if maximum_combined_usd is not None and combined_limit is None:
             return None, "REVIEW_COMBINED_LIMIT_INVALID"
-        if max_cost <= 0:
+        if not max_cost.is_finite() or max_cost < 0:
             return None, "REVIEW_COST_BOUND_INVALID"
         if stage_limit is None and combined_limit is None:
             return None, None
