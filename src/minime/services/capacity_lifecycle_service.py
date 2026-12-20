@@ -171,7 +171,15 @@ class CapacityLifecycleService:
 
         implementer = normalize_provider(project.effective_execution_provider())
         selected = normalize_provider(primary_provider)
-        if selected != implementer:
+        exec_profile = (project.agent_profiles or {}).get("execution")
+        configured_harness = (
+            normalize_provider(str(exec_profile.get("agent_id") or ""))
+            if isinstance(exec_profile, dict) and exec_profile.get("agent_id")
+            else None
+        )
+        if selected != implementer and not (
+            configured_harness and selected == configured_harness and implementer
+        ):
             return False
 
         def health_without_active_failure(provider: str):

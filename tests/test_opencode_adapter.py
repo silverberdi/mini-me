@@ -2661,3 +2661,49 @@ def test_api_authorize_validating_recovery_endpoint(tmp_path):
         }
     finally:
         app.dependency_overrides.clear()
+
+
+def test_capacity_can_execute_inflight_apply_allows_opencode_harness_for_openrouter():
+    from unittest.mock import MagicMock
+
+    from minime.domain.enums import OrchestrationStage, ProviderHealthStatus
+    from minime.domain.models import OrchestrationRun, Project, ProviderHealth
+    from minime.services.capacity_lifecycle_service import CapacityLifecycleService
+
+    project = Project(
+        project_id="multiplo",
+        display_name="Multiplo",
+        repository="Pilopia/multiplo",
+        agent_profiles={
+            "execution": {
+                "agent_id": "opencode",
+                "model_id": "openrouter/minimax/minimax-m4",
+                "provider_id": "openrouter",
+                "harness_id": "opencode",
+                "route": "openrouter",
+            },
+            "independent_review": {
+                "agent_id": "deepseek",
+                "model_id": "deepseek-reasoner",
+                "provider_id": "deepseek",
+            },
+        },
+    )
+    run = OrchestrationRun(
+        run_id="run-apply-cap-1",
+        project_id="multiplo",
+        change_name="chg-254",
+        base_sha="abc123",
+        current_stage=OrchestrationStage.IMPLEMENTING,
+        is_active=True,
+    )
+    uow = MagicMock()
+    uow.orchestration_runs.get_by_id.return_value = run
+    uow.projects.get_by_id.return_value = project
+    uow.jobs.list_active_jobs.return_value = []
+    uow.provider_health.get_by_provider.side_effect = lambda p: ProviderHealth(
+        provider=p, status=ProviderHealthStatus.AVAILABLE
+    )
+
+    svc = CapacityLifecycleService(uow)
+    assert svc.can_execute_inflight_apply("multiplo", "run-apply-cap-1", "opencode") is True
