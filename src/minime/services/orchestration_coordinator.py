@@ -4473,10 +4473,14 @@ class NativeOrchestrationCoordinator:
             gate_pending = False
             pending_gate = None
             accepted_checkpoint_recovery_response = True
+        explore_checkpoint = (active_run.stop_details or {}).get("explore_checkpoint")
+        is_native_explore_question = (
+            isinstance(explore_checkpoint, dict)
+            and explore_checkpoint.get("status") == "HUMAN_REQUIRED"
+        )
         if (
             gate_pending
-            and isinstance(pending_gate, dict)
-            and pending_gate.get("gate") in {"watchdog_escalation", "structural_improvement_required"}
+            and not is_native_explore_question
             and entry_stage == OrchestrationStage.EXPLORING
             and (explore_recovery_authorization_id or operator_action_id)
         ):

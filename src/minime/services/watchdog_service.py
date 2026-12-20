@@ -277,7 +277,9 @@ class WatchdogObservationService:
                 now,
             )
         recovery_hold = (getattr(run, "stop_details", None) or {}).get("recovery_hold")
-        if forced and isinstance(recovery_hold, dict):
+        if isinstance(recovery_hold, dict):
+            if not forced:
+                return None
             return self._observation(
                 run,
                 stage,
