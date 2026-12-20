@@ -2005,3 +2005,34 @@ def test_distinct_provider_generations_produce_distinct_usage_identities_without
     )
     assert first["usage_identity"] != second["usage_identity"]
     assert first["usage_identity"] == replay_first["usage_identity"]
+
+
+def test_cost_without_reliable_generation_or_session_id_is_not_attributable():
+    """A billed response lacking both generation_id and session_id cannot settle or sum as complete."""
+    from minime.services.opencode_adapter import extract_execution_usage
+
+    parts = ("multiplo", "execution", "verify", "sha-same", "run-same", "")
+    # Single unidentified billed response -> not attributable.
+    unidentified = extract_execution_usage(
+        (json.dumps({"generation_id": None, "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    assert unidentified["input_tokens"] == 40
+    assert unidentified["output_tokens"] == 10
+    assert unidentified["observed_cost_usd"] is None
+    assert unidentified["usage_identity"] is None
+
+    # Identified + unidentified billed responses -> refuses partial/unattributable total.
+    mixed = extract_execution_usage(
+        (
+            json.dumps({"generation_id": "gen-ok-1", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),
+            json.dumps({"generation_id": None, "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, "cost": 0.0005}}),
+        ),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    assert mixed["observed_cost_usd"] is None
+    assert mixed["usage_identity"] is None

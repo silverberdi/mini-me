@@ -445,6 +445,9 @@ def extract_execution_usage(
     observed_cost: Decimal | None = None
     missing_cost_seen = False
 
+    session_id = find_value(("session_id", "sessionID", "thread_id", "threadId"))
+    has_session_id = isinstance(session_id, str) and bool(session_id.strip())
+
     for item in deduped_records:
         in_tok = _int_value(find_in_item(item, ("input_tokens", "prompt_tokens", "input")))
         out_tok = _int_value(find_in_item(item, ("output_tokens", "completion_tokens", "output")))
@@ -463,7 +466,9 @@ def extract_execution_usage(
             output_tokens = (output_tokens or 0) + out_tok
         if tot_tok is not None:
             total_tokens = (total_tokens or 0) + tot_tok
-        if cost_val is not None and not item.get("usage_missing"):
+        raw_item_gen = item.get("generation_id") or item.get("id")
+        has_gen_id = isinstance(raw_item_gen, str) and bool(raw_item_gen.strip())
+        if cost_val is not None and not item.get("usage_missing") and (has_gen_id or has_session_id):
             observed_cost = (observed_cost or Decimal("0")) + cost_val
         else:
             missing_cost_seen = True
@@ -472,7 +477,6 @@ def extract_execution_usage(
         observed_cost = None
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
-    session_id = find_value(("session_id", "sessionID", "thread_id", "threadId"))
     observed_at = _timestamp_value(find_value(("observed_at", "timestamp", "created_at", "createdAt")))
     provider_value = str(find_value(("cost_provider", "provider")) or provider).strip().lower()
     model_value = str(model or find_value(("cost_model", "model")) or "").strip() or None
