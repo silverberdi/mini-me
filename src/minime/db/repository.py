@@ -2589,7 +2589,7 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
             project_id=reservation.project_id,
             projection="budget",
             run_id=reservation.run_id,
-            reservation_id=reservation.reservation_id,
+            reservation_id=reservation.id,
         )
         return True, "RESERVED_BEFORE_SEND", request_number, next_input, next_output, next_amount
 

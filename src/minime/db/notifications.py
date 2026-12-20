@@ -15,6 +15,20 @@ SCHEDULER_WAKEUP_CHANNEL = "minime_scheduler_wakeup"
 SCHEDULER_WAKEUP_MAX_PAYLOAD_BYTES = 512
 
 
+def _execute_pg_notify(session: Session, channel: str, payload: str) -> None:
+    """Queue a notification only when backed by a PostgreSQL session."""
+    get_bind = getattr(session, "get_bind", None)
+    if not callable(get_bind):
+        return
+    bind = get_bind()
+    if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+        return
+    session.execute(
+        text("SELECT pg_notify(:channel, :payload)"),
+        {"channel": channel, "payload": payload},
+    )
+
+
 def notify_scheduler_wakeup(
     session: Session, *, project_id: str, run_id: str, action_id: str, reason: str
 ) -> None:
@@ -28,10 +42,7 @@ def notify_scheduler_wakeup(
     serialized = json.dumps(payload, separators=(",", ":"))
     if len(serialized.encode("utf-8")) > SCHEDULER_WAKEUP_MAX_PAYLOAD_BYTES:
         raise ValueError("Scheduler wake-up notification payload exceeds 512 bytes")
-    session.execute(
-        text("SELECT pg_notify(:channel, :payload)"),
-        {"channel": SCHEDULER_WAKEUP_CHANNEL, "payload": serialized},
-    )
+    _execute_pg_notify(session, SCHEDULER_WAKEUP_CHANNEL, serialized)
 
 
 def notify_run_transition(
@@ -47,10 +58,7 @@ def notify_run_transition(
     if len(serialized.encode("utf-8")) > 512:
         raise ValueError("Run transition notification payload exceeds 512 bytes")
 
-    session.execute(
-        text("SELECT pg_notify(:channel, :payload)"),
-        {"channel": RUN_TRANSITION_CHANNEL, "payload": serialized},
-    )
+    _execute_pg_notify(session, RUN_TRANSITION_CHANNEL, serialized)
 
 
 def notify_projection_changed(
@@ -72,7 +80,4 @@ def notify_projection_changed(
     payload = json.dumps(identity, separators=(",", ":"))
     if len(payload.encode("utf-8")) > PROJECTION_CHANGED_MAX_PAYLOAD_BYTES:
         raise ValueError("Projection notification payload exceeds 512 bytes")
-    session.execute(
-        text("SELECT pg_notify(:channel, :payload)"),
-        {"channel": PROJECTION_CHANGED_CHANNEL, "payload": payload},
-    )
+    _execute_pg_notify(session, PROJECTION_CHANGED_CHANNEL, payload)
