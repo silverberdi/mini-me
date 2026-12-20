@@ -18,12 +18,14 @@ SCHEDULER_WAKEUP_MAX_PAYLOAD_BYTES = 512
 def _execute_pg_notify(session: Session, channel: str, payload: str) -> None:
     """Queue a notification only when backed by a PostgreSQL session."""
     get_bind = getattr(session, "get_bind", None)
-    if not callable(get_bind):
+    if callable(get_bind):
+        bind = get_bind()
+        if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+            return
+    execute = getattr(session, "execute", None)
+    if not callable(execute):
         return
-    bind = get_bind()
-    if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
-        return
-    session.execute(
+    execute(
         text("SELECT pg_notify(:channel, :payload)"),
         {"channel": channel, "payload": payload},
     )
