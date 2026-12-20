@@ -1648,6 +1648,7 @@ class ProjectRequestRunPayload(BaseModel):
     operator_clarification: str | None = None
     explore_recovery_authorization_id: str | None = None
     propose_recovery_authorization_id: str | None = None
+    validating_recovery_authorization_id: str | None = None
     proposal_review_recovery_authorization_id: str | None = None
     code_review_recovery_authorization_id: str | None = None
     thinker_provider: str | None = None
@@ -1764,6 +1765,7 @@ async def _execute_request_in_fresh_session(
                 operator_clarification=body.operator_clarification or body.operator_response,
                 explore_recovery_authorization_id=body.explore_recovery_authorization_id,
                 propose_recovery_authorization_id=body.propose_recovery_authorization_id,
+                validating_recovery_authorization_id=body.validating_recovery_authorization_id,
                 proposal_review_recovery_authorization_id=body.proposal_review_recovery_authorization_id,
                 code_review_recovery_authorization_id=body.code_review_recovery_authorization_id,
                 operator_action_id=(
@@ -2833,6 +2835,88 @@ def authorize_code_review_recovery(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Code review recovery authorization was rejected",
+        )
+    return {"action_request_id": action_request_id, "run_id": run_id, "status": "ACCEPTED"}
+
+
+@app.post(
+    "/api/v1/projects/{project_id}/runs/{run_id}/validating-recovery-authorizations",
+    tags=["requests"],
+)
+def authorize_validating_recovery(
+    project_id: str,
+    run_id: str,
+    operator: AuthenticatedOperatorDep,
+    payload: ExploreRecoveryAuthorizationPayload,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Record a single authenticated decision to recover a billed VALIDATING complexity check."""
+    project = uow.projects.get_by_id(project_id)
+    run = uow.orchestration_runs.get_by_id(run_id)
+    if project is None or run is None or run.project_id != project_id or not run.is_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active Run not found")
+    if run.current_stage.value != "VALIDATING":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Run is not in Validating stage"
+        )
+    details = dict(run.stop_details or {})
+    attempts = [a for a in (details.get("complexity_attempts") or []) if isinstance(a, dict)]
+    if payload.prior_attempt_id is not None and not any(
+        item.get("attempt_id") == payload.prior_attempt_id for item in attempts
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Validating complexity attempt does not match Run",
+        )
+    from minime.services.agent_runner import CliAgentRunner
+    from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+    from minime.services.worktree_manager import WorktreeManager
+
+    binding = uow.project_managed_repository_bindings.get_by_project_id(project_id)
+    if binding is None or not binding.managed_repository_root:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Verified managed repository binding is required",
+        )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=WorktreeManager(Path(binding.managed_repository_root), uow=uow),
+        agent_runner=CliAgentRunner(),
+    )
+    previous_assessment = details.get("complexity_assessment")
+    issue_number = int(details.get("issue_number") or 0)
+    provider = coordinator._configured_provider(project, "thinking")
+    if issue_number <= 0 or not provider:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run lacks authoritative Issue/provider binding",
+        )
+    action_request_id = payload.action_request_id or str(uuid4())
+    accepted = coordinator.register_recovery_authorization(
+        project_id=project_id,
+        run_id=run_id,
+        authorization_reference=action_request_id,
+        actor_identity=operator.email,
+        source_interface="api",
+        issue_number=issue_number,
+        provider=provider,
+        prior_attempt_id=payload.prior_attempt_id,
+        stage="validating",
+        context_hashes=(
+            previous_assessment.get("context_hashes")
+            if isinstance(previous_assessment, dict)
+            else None
+        ),
+        candidate_sha=(
+            (previous_assessment.get("candidate_sha") if isinstance(previous_assessment, dict) else None)
+            or run.current_candidate_sha
+        ),
+    )
+    if not accepted:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Validating recovery authorization was rejected",
         )
     return {"action_request_id": action_request_id, "run_id": run_id, "status": "ACCEPTED"}
 

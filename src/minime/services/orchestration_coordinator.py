@@ -493,7 +493,12 @@ class NativeOrchestrationCoordinator:
 
     @staticmethod
     def _resolve_opencode_stage_budget(
-        uow: Any, run: OrchestrationRun, *, role: str, stage: str
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        role: str,
+        stage: str,
+        recovery_authorization_id: str | None = None,
     ):
         """Build a native OpenCode stage's durable provider context or refusal reason."""
         from minime.adapters.provider_adapter import get_provider_adapter
@@ -532,6 +537,7 @@ class NativeOrchestrationCoordinator:
             billing_account_key=api_key,
             provider_base_url=provider_base_url,
             stage=stage,
+            recovery_authorization_id=recovery_authorization_id,
         )
 
     @staticmethod
@@ -549,6 +555,7 @@ class NativeOrchestrationCoordinator:
         provider: str,
         role: str,
         stage: str,
+        recovery_authorization_id: str | None = None,
     ) -> tuple[OrchestrationRun, Any, str | None]:
         """Refresh capacity, bind stage job, and resolve durable OpenCode stage budget."""
         if provider.strip().lower() != "opencode":
@@ -572,7 +579,11 @@ class NativeOrchestrationCoordinator:
                 provider=billing_provider or provider,
             )
             budget_ctx, budget_error = self._resolve_opencode_stage_budget(
-                uow, run, role=role, stage=stage
+                uow,
+                run,
+                role=role,
+                stage=stage,
+                recovery_authorization_id=recovery_authorization_id,
             )
             return run, budget_ctx, budget_error
         except Exception:
@@ -3720,6 +3731,35 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_runs.save(stored)
             uow.commit()
 
+    @staticmethod
+    def _completed_billed_complexity_attempts(run: OrchestrationRun) -> list[dict[str, Any]]:
+        """Return completed complexity attempts that represent a durable/billed execution."""
+        details = run.stop_details or {}
+        cost_settlement = details.get("complexity_cost_settlement")
+        settled_attempt_id = (
+            cost_settlement.get("attempt_id") if isinstance(cost_settlement, dict) else None
+        )
+        has_durable_validate_settlement = (
+            isinstance(cost_settlement, dict)
+            and cost_settlement.get("status") == "SETTLED"
+            and cost_settlement.get("stage") == "VALIDATE"
+        )
+        return [
+            attempt
+            for attempt in (details.get("complexity_attempts") or [])
+            if isinstance(attempt, dict)
+            and attempt.get("status") not in ("IN_PROGRESS", None)
+            and (
+                attempt.get("status") not in ("PREFLIGHT_FAILED", "EXECUTION_FAILED")
+                or bool(attempt.get("cost_evidence"))
+                or (
+                    settled_attempt_id is not None
+                    and attempt.get("attempt_id") == settled_attempt_id
+                )
+                or (has_durable_validate_settlement and attempt.get("exit_code") == 0)
+            )
+        ]
+
     def register_recovery_authorization(
         self,
         *,
@@ -3732,9 +3772,12 @@ class NativeOrchestrationCoordinator:
         provider: str,
         prior_attempt_id: str | None,
         stage: str,
+        context_hashes: dict[str, Any] | None = None,
+        candidate_sha: str | None = None,
+        reservation_id: str | None = None,
     ) -> bool:
         """Register one authenticated, Run-bound recovery decision for a native stage."""
-        if stage not in {"explore", "propose", "proposal_review", "code_review"}:
+        if stage not in {"explore", "propose", "validating", "proposal_review", "code_review"}:
             return False
         uow = self.uow_factory()
         run = (
@@ -3768,6 +3811,39 @@ class NativeOrchestrationCoordinator:
                 return False
             if prior_attempt_id is None and attempt is not None:
                 return False
+        elif stage == "validating":
+            if run.current_stage != OrchestrationStage.VALIDATING:
+                return False
+            if self._stored_complexity_assessment(run) is not None:
+                return False
+            completed_attempts = self._completed_billed_complexity_attempts(run)
+            if not completed_attempts:
+                return False
+            if prior_attempt_id is not None and not any(
+                item.get("attempt_id") == prior_attempt_id for item in completed_attempts
+            ):
+                return False
+            effective_prior_attempt_id = prior_attempt_id or completed_attempts[-1].get("attempt_id")
+            if not isinstance(effective_prior_attempt_id, str) or not effective_prior_attempt_id:
+                return False
+            consumed_attempts = list(details.get("validating_recovery_consumed_for_attempt_ids") or [])
+            if effective_prior_attempt_id in consumed_attempts:
+                return False
+            previous_assessment = details.get("complexity_assessment")
+            effective_context_hashes = context_hashes or (
+                previous_assessment.get("context_hashes")
+                if isinstance(previous_assessment, dict)
+                else None
+            )
+            effective_candidate_sha = candidate_sha or (
+                (previous_assessment.get("candidate_sha") if isinstance(previous_assessment, dict) else None)
+                or run.current_candidate_sha
+            )
+            if not isinstance(effective_context_hashes, dict) or not effective_context_hashes:
+                return False
+            if not isinstance(effective_candidate_sha, str) or not effective_candidate_sha.strip():
+                return False
+            prior_attempt_id = effective_prior_attempt_id
         elif stage == "proposal_review":
             if run.current_stage != OrchestrationStage.PROPOSAL_REVIEW:
                 return False
@@ -3791,6 +3867,17 @@ class NativeOrchestrationCoordinator:
         actions = getattr(uow, "operator_actions", None)
         if actions is None or actions.get_by_request_id(authorization_reference) is not None:
             return False
+        if stage == "validating" and hasattr(actions, "list_by_run"):
+            existing_actions = actions.list_by_run(run_id) or []
+            if any(
+                getattr(item, "status", None)
+                in {OperatorActionStatus.ACCEPTED, OperatorActionStatus.COMPLETED}
+                and (getattr(item, "parameters_json", None) or {}).get("stage") == "validating"
+                and (getattr(item, "parameters_json", None) or {}).get("prior_attempt_id")
+                == prior_attempt_id
+                for item in existing_actions
+            ):
+                return False
         action = OperatorActionRecord(
             action_request_id=authorization_reference,
             project_id=project_id,
@@ -3820,6 +3907,14 @@ class NativeOrchestrationCoordinator:
                         ),
                     }
                     if stage == "explore"
+                    else {}
+                ),
+                **(
+                    {
+                        "context_hashes": effective_context_hashes,
+                        "candidate_sha": effective_candidate_sha,
+                    }
+                    if stage == "validating"
                     else {}
                 ),
             },
@@ -3920,6 +4015,7 @@ class NativeOrchestrationCoordinator:
         operator_clarification: str | None = None,
         explore_recovery_authorization_id: str | None = None,
         propose_recovery_authorization_id: str | None = None,
+        validating_recovery_authorization_id: str | None = None,
         proposal_review_recovery_authorization_id: str | None = None,
         code_review_recovery_authorization_id: str | None = None,
         operator_action_id: str | None = None,
@@ -3936,6 +4032,7 @@ class NativeOrchestrationCoordinator:
             operator_clarification=operator_clarification,
             explore_recovery_authorization_id=explore_recovery_authorization_id,
             propose_recovery_authorization_id=propose_recovery_authorization_id,
+            validating_recovery_authorization_id=validating_recovery_authorization_id,
             proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
             code_review_recovery_authorization_id=code_review_recovery_authorization_id,
             operator_action_id=operator_action_id,
@@ -3958,6 +4055,7 @@ class NativeOrchestrationCoordinator:
                 operator_clarification=response,
                 explore_recovery_authorization_id=explore_recovery_authorization_id,
                 propose_recovery_authorization_id=propose_recovery_authorization_id,
+                validating_recovery_authorization_id=validating_recovery_authorization_id,
                 proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
                 code_review_recovery_authorization_id=code_review_recovery_authorization_id,
                 operator_action_id=action_id,
@@ -3977,6 +4075,7 @@ class NativeOrchestrationCoordinator:
         operator_clarification: str | None = None,
         explore_recovery_authorization_id: str | None = None,
         propose_recovery_authorization_id: str | None = None,
+        validating_recovery_authorization_id: str | None = None,
         proposal_review_recovery_authorization_id: str | None = None,
         code_review_recovery_authorization_id: str | None = None,
         operator_action_id: str | None = None,
@@ -5264,41 +5363,96 @@ class NativeOrchestrationCoordinator:
                     if isinstance(previous_assessment, dict)
                     else None
                 )
-                cost_settlement = (active_run.stop_details or {}).get("complexity_cost_settlement")
-                settled_attempt_id = (
-                    cost_settlement.get("attempt_id")
-                    if isinstance(cost_settlement, dict)
-                    else None
-                )
-                has_durable_validate_settlement = (
-                    isinstance(cost_settlement, dict)
-                    and cost_settlement.get("status") == "SETTLED"
-                    and cost_settlement.get("stage") == "VALIDATE"
-                )
-                completed_complexity_attempts = [
-                    attempt
-                    for attempt in (
-                        (active_run.stop_details or {}).get("complexity_attempts") or []
-                    )
-                    if isinstance(attempt, dict)
-                    and attempt.get("status") not in ("IN_PROGRESS", None)
-                    and (
-                        attempt.get("status") not in ("PREFLIGHT_FAILED", "EXECUTION_FAILED")
-                        or bool(attempt.get("cost_evidence"))
-                        or (
-                            settled_attempt_id is not None
-                            and attempt.get("attempt_id") == settled_attempt_id
-                        )
-                        or (has_durable_validate_settlement and attempt.get("exit_code") == 0)
-                    )
-                ]
+                completed_complexity_attempts = self._completed_billed_complexity_attempts(active_run)
+                validate_budget_ctx = None
                 if completed_complexity_attempts and previous_context == context_hashes:
-                    return OrchestrationCoordinationResult(
-                        status="PAUSED",
-                        run_id=active_run.run_id,
-                        current_stage=OrchestrationStage.VALIDATING,
-                        message="The same proposal and capability evidence were already assessed; no duplicate agent call was made.",
+                    if not validating_recovery_authorization_id:
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.VALIDATING,
+                            message="The same proposal and capability evidence were already assessed; no duplicate agent call was made.",
+                        )
+                    locked_run = (
+                        uow.orchestration_runs.get_for_update(active_run.run_id)
+                        if hasattr(uow.orchestration_runs, "get_for_update")
+                        else uow.orchestration_runs.get_by_id(active_run.run_id)
                     )
+                    if locked_run is not None:
+                        active_run = locked_run
+                    locked_attempts = self._completed_billed_complexity_attempts(active_run)
+                    latest_attempt_id = (
+                        locked_attempts[-1].get("attempt_id") if locked_attempts else None
+                    )
+                    consumed_attempt_ids = list(
+                        (active_run.stop_details or {}).get(
+                            "validating_recovery_consumed_for_attempt_ids"
+                        )
+                        or []
+                    )
+                    if (
+                        not isinstance(latest_attempt_id, str)
+                        or not latest_attempt_id
+                        or latest_attempt_id in consumed_attempt_ids
+                    ):
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.VALIDATING,
+                            message="VALIDATING recovery authorization was already consumed for this attempt.",
+                        )
+                    operator_actions = getattr(uow, "operator_actions", None)
+                    if operator_actions is None:
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.VALIDATING,
+                            message="Operator action repository is unavailable for VALIDATING recovery.",
+                        )
+                    consumed = operator_actions.consume_single_use(
+                        validating_recovery_authorization_id,
+                        run_id=active_run.run_id,
+                        action_type=OperatorActionType.RETRY,
+                        expected_parameters={
+                            "single_use": True,
+                            "stage": "validating",
+                            "prior_attempt_id": latest_attempt_id,
+                            "context_hashes": context_hashes,
+                            "candidate_sha": candidate_sha,
+                        },
+                    )
+                    if consumed is None:
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.VALIDATING,
+                            message="VALIDATING recovery authorization was missing, already consumed, or mismatched.",
+                        )
+                    updated_details = dict(active_run.stop_details or {})
+                    consumed_attempt_ids.append(latest_attempt_id)
+                    updated_details["validating_recovery_consumed_for_attempt_ids"] = (
+                        consumed_attempt_ids
+                    )
+                    active_run.stop_details = updated_details
+                    uow.orchestration_runs.save(active_run)
+                    uow.commit()
+                    active_run, validate_budget_ctx, validate_budget_err = (
+                        await self._prepare_opencode_stage_budget_context(
+                            uow,
+                            active_run,
+                            provider=thinker_provider,
+                            role="thinking",
+                            stage="VALIDATE",
+                            recovery_authorization_id=validating_recovery_authorization_id,
+                        )
+                    )
+                    if validate_budget_err:
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.VALIDATING,
+                            message=validate_budget_err,
+                        )
                 attempt_id = str(uuid4())
                 self._persist_complexity_assessment(
                     active_run,
@@ -5314,22 +5468,23 @@ class NativeOrchestrationCoordinator:
                 )
                 uow.orchestration_runs.save(active_run)
                 uow.commit()
-                active_run, validate_budget_ctx, validate_budget_err = (
-                    await self._prepare_opencode_stage_budget_context(
-                        uow,
-                        active_run,
-                        provider=thinker_provider,
-                        role="thinking",
-                        stage="VALIDATE",
+                if validate_budget_ctx is None:
+                    active_run, validate_budget_ctx, validate_budget_err = (
+                        await self._prepare_opencode_stage_budget_context(
+                            uow,
+                            active_run,
+                            provider=thinker_provider,
+                            role="thinking",
+                            stage="VALIDATE",
+                        )
                     )
-                )
-                if validate_budget_err:
-                    return OrchestrationCoordinationResult(
-                        status="PAUSED",
-                        run_id=active_run.run_id,
-                        current_stage=OrchestrationStage.VALIDATING,
-                        message=validate_budget_err,
-                    )
+                    if validate_budget_err:
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.VALIDATING,
+                            message=validate_budget_err,
+                        )
                 complexity_result = await self._assess_complexity(
                     worktree_path,
                     thinker_provider,
