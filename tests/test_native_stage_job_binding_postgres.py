@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from minime.adapters.provider_adapter import CapacityObservation
-from minime.config import AppConfig, ProviderConfig
+from minime.config import AppConfig, OpenCodeCapabilityConfig, ProjectConfig, ProviderConfig
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import (
     CapacitySignalSource,
@@ -512,7 +512,7 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
             )
             assert err1 is None
             assert ctx1 is not None
-            assert ctx1.budget.max_cost_usd == Decimal("1.6221446709999991")
+            assert ctx1.budget.max_cost_usd is None
 
             reloaded_run = uow.orchestration_runs.get_by_id(run_id)
             assert reloaded_run is not None
@@ -540,8 +540,22 @@ def test_opencode_budget_reuses_legacy_half_up_numeric_reservation(
     account = hashlib.sha256(api_key.encode()).hexdigest()
     monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
 
+    raw_budget = "1.6221446709999991"
+
     app_config = AppConfig(
-        projects={},
+        projects={
+            project_id: ProjectConfig(
+                repository="Pilopia/multiplo",
+                opencode=OpenCodeCapabilityConfig(
+                    enabled=True,
+                    provider="openrouter",
+                    model="openrouter/minimax/minimax-m4",
+                    api_key_env="OPENROUTER_API_KEY",
+                    roles=["thinking"],
+                    stage_max_cost_usd=Decimal(raw_budget),
+                ),
+            )
+        },
         providers={
             "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
             "openrouter": ProviderConfig(

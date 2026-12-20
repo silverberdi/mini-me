@@ -115,7 +115,7 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
             assert reason is None
             assert context is not None
             reservation_id = context.budget.reservation_id
-            assert context.budget.max_cost_usd == Decimal("1.00")
+            assert context.budget.max_cost_usd is None
             assert context.budget.max_requests is None
             assert context.budget.max_input_tokens is None
             assert context.budget.max_output_tokens is None
@@ -141,12 +141,16 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
                 amount_usd=Decimal("0.80"),
             )
             assert allowed is not None and allowed[0] is True and allowed[2] == 2
-            blocked = restarted.durable_reserver(
+            allowed_over_informational = restarted.durable_reserver(
                 input_tokens=100_000,
                 output_tokens=50_000,
                 amount_usd=Decimal("0.10"),
             )
-            assert blocked is not None and blocked[:2] == (False, "USD_LIMIT_EXCEEDED")
+            assert (
+                allowed_over_informational is not None
+                and allowed_over_informational[0] is True
+                and allowed_over_informational[2] == 3
+            )
 
         with Session() as session:
             persisted = PostgresBudgetReservationRepository(session).get_by_id(reservation_id)
@@ -154,8 +158,8 @@ def test_coordinator_opens_one_durable_stage_budget_and_reuses_it(
             assert persisted.max_requests is None
             assert persisted.max_input_tokens is None
             assert persisted.max_output_tokens is None
-            assert persisted.consumed_requests == 2
-            assert persisted.consumed_amount_usd == Decimal("0.91")
+            assert persisted.consumed_requests == 3
+            assert persisted.consumed_amount_usd == Decimal("1.01")
     finally:
         with engine.begin() as connection:
             connection.execute(

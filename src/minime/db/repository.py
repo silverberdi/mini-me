@@ -2498,7 +2498,10 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
             reason = "INPUT_TOKEN_LIMIT_EXCEEDED"
         elif reservation.max_output_tokens is not None and next_output > reservation.max_output_tokens:
             reason = "OUTPUT_TOKEN_LIMIT_EXCEEDED"
-        elif next_amount > _to_decimal(reservation.reserved_amount_usd):
+        elif (
+            _to_decimal(reservation.reserved_amount_usd) > 0
+            and next_amount > _to_decimal(reservation.reserved_amount_usd)
+        ):
             reason = "USD_LIMIT_EXCEEDED"
         if reason:
             return False, reason, None, reservation.consumed_input_tokens, reservation.consumed_output_tokens, _to_decimal(reservation.consumed_amount_usd)

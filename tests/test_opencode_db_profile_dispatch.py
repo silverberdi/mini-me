@@ -186,7 +186,7 @@ async def test_explore_resolves_db_profile_without_yaml_and_dispatches_via_gatew
         assert budget_context.budget.max_requests is None
         assert budget_context.budget.max_input_tokens is None
         assert budget_context.budget.max_output_tokens is None
-        assert budget_context.budget.max_cost_usd == Decimal("100.00")
+        assert budget_context.budget.max_cost_usd is None
         assert budget_context.provider_base_url == base_url
 
         # Bypass durable SQL row lock in unit test while exercising real OpenCodeBudgetGate + Unix-socket gateway.
@@ -486,7 +486,7 @@ async def test_openrouter_readonly_refresh_reconciles_catalog_and_pricing_for_db
     assert budget_context.budget.canonical_model == "openrouter/minimax/minimax-m4"
     assert budget_context.budget.wire_model == "openrouter/minimax/minimax-m4"
     assert budget_context.budget.upstream_model == "minimax/minimax-m4"
-    assert budget_context.budget.max_cost_usd == Decimal("1.6221446709999991")
+    assert budget_context.budget.max_cost_usd is None
     assert budget_context.budget.prompt_price_per_token == Decimal("0.0000008")
     assert budget_context.budget.output_price_per_token == Decimal("0.0000031")
 
@@ -646,3 +646,127 @@ async def test_openrouter_unlimited_key_falls_back_to_account_credits(
     assert obs.ordinary_usage_allowed is True
     assert obs.quota_scope == "openrouter_account_credits"
     assert obs.available_budget_usd == Decimal("16.577966271")
+
+
+@pytest.mark.asyncio
+async def test_opencode_without_explicit_cap_does_not_block_on_informational_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_key = "simulated-openrouter-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    account = hashlib.sha256(api_key.encode()).hexdigest()
+    now = datetime.now(UTC)
+    snapshot = OpenRouterPricingSnapshot(
+        snapshot_id="snap-no-cap",
+        canonical_model_identity="openrouter/minimax/minimax-m4",
+        routed_model_identity="openrouter/minimax/minimax-m4",
+        prompt_price_per_token=Decimal("0.0000008"),
+        output_price_per_token=Decimal("0.0000031"),
+        additional_cost_per_request=Decimal("0"),
+        source="openrouter_catalog_api",
+        provider="openrouter",
+        account_fingerprint=account,
+        billing_origin="openrouter",
+        observed_at=now,
+    )
+    saved_reservations: dict[str, object] = {}
+
+    class ReservationsRepo:
+        def get_by_idempotency_key(self, key: str):
+            return saved_reservations.get(key)
+
+        def save(self, reservation):
+            saved_reservations[reservation.idempotency_key] = reservation
+
+    project = SimpleNamespace(
+        project_id="multiplo",
+        agent_profiles={
+            "thinking": {
+                "agent_id": "opencode",
+                "provider_id": "openrouter",
+                "model_id": "openrouter/minimax/minimax-m4",
+            }
+        },
+    )
+    uow = SimpleNamespace(
+        projects=SimpleNamespace(get_by_id=lambda pid: project if pid == "multiplo" else None),
+        events=SimpleNamespace(
+            list_events=lambda **_kw: [
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id="multiplo",
+                    payload={
+                        "provider": "openrouter",
+                        "model": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": "provider_read_only_capacity",
+                        "source_invocation_id": "probe-1",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "available_budget_usd": "0.01",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+                    },
+                    timestamp=now,
+                )
+            ]
+        ),
+        pricing_snapshots=SimpleNamespace(list_by_model=lambda _m: [snapshot]),
+        budget_reservations=ReservationsRepo(),
+        session=SimpleNamespace(get_bind=lambda: object()),
+        commit=MagicMock(),
+    )
+    run = SimpleNamespace(
+        project_id="multiplo",
+        run_id="run-no-cap",
+        change_name="change-254",
+        active_job_id="job-no-cap",
+    )
+    budget_ctx, denial = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+        uow, run, role="thinking", stage="EXPLORE"
+    )
+    assert denial is None
+    assert budget_ctx is not None
+    assert budget_ctx.budget.max_cost_usd is None
+    assert saved_reservations["opencode-stage:run-no-cap:EXPLORE:thinking"].reserved_amount_usd == Decimal("0")
+
+    gate = OpenCodeBudgetGate(budget_ctx.budget)
+    decision, payload = await gate.reserve_before_send(
+        json.dumps(
+            {
+                "model": "openrouter/minimax/minimax-m4",
+                "messages": [{"role": "user", "content": "x" * 2000}],
+                "max_tokens": 32000,
+            }
+        ).encode()
+    )
+    assert decision.allowed is True
+    assert payload is not None
+
+    mismatch, _ = await gate.reserve_before_send(
+        json.dumps(
+            {
+                "model": "openrouter/other/model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        ).encode()
+    )
+    assert mismatch.allowed is False
+    assert mismatch.reason == "MODEL_IDENTITY_MISMATCH"
