@@ -27,8 +27,10 @@ from minime.domain.enums import (
     RetrySafety,
 )
 from minime.domain.models import (
+    BudgetReservation,
     Event,
     ExternalActionResult,
+    Job,
     OpenRouterPricingSnapshot,
     OrchestrationRun,
     Project,
@@ -186,7 +188,7 @@ async def test_native_explore_binds_job_and_dispatches_opencode_without_duplicat
                         "source": "provider_read_only_capacity",
                         "source_invocation_id": "simulated-probe",
                         "quota_scope": "openrouter_api_key_effective_budget",
-                        "available_budget_usd": "1.62",
+                        "available_budget_usd": "1.6221446709999991",
                         "observed_at": now.isoformat(),
                         "expires_at": (now + timedelta(seconds=60)).isoformat(),
                     },
@@ -484,7 +486,7 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
                         "source": "provider_read_only_capacity",
                         "source_invocation_id": "simulated-probe",
                         "quota_scope": "openrouter_api_key_effective_budget",
-                        "available_budget_usd": "1.62",
+                        "available_budget_usd": "1.6221446709999991",
                         "observed_at": now.isoformat(),
                         "expires_at": (now + timedelta(seconds=60)).isoformat(),
                     },
@@ -502,6 +504,7 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
                 is_active=True,
             )
             uow.orchestration_runs.save(run)
+            uow.flush()
             uow.commit()
 
             ctx1, err1 = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
@@ -509,6 +512,7 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
             )
             assert err1 is None
             assert ctx1 is not None
+            assert ctx1.budget.max_cost_usd == Decimal("1.622144")
 
             reloaded_run = uow.orchestration_runs.get_by_id(run_id)
             assert reloaded_run is not None
@@ -521,6 +525,157 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
             assert ctx2 is not None
             assert ctx2.budget.reservation_id == ctx1.budget.reservation_id
             assert len(uow.jobs.list_by_project(project_id)) == 1
+    finally:
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()
+
+
+def test_opencode_budget_reuses_legacy_half_up_numeric_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
+    api_key = "simulated-openrouter-key"
+    account = hashlib.sha256(api_key.encode()).hexdigest()
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Legacy Half-Up",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "provider_id": "openrouter",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                        }
+                    },
+                )
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="request-254-footer-svg",
+                    implementer_role="thinking",
+                )
+            )
+            uow.flush()
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity="openrouter/minimax/minimax-m4",
+                    routed_model_identity="openrouter/minimax/minimax-m4",
+                    prompt_price_per_token=Decimal("0.0000008"),
+                    output_price_per_token=Decimal("0.0000031"),
+                    additional_cost_per_request=Decimal("0"),
+                    source="openrouter_catalog_api",
+                    provider="openrouter",
+                    account_fingerprint=account,
+                    billing_origin="openrouter",
+                )
+            )
+            now = datetime.now(UTC)
+            raw_budget = "1.6221446709999991"
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="request-254-footer-svg",
+                    payload={
+                        "provider": "openrouter",
+                        "model": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": "provider_read_only_capacity",
+                        "source_invocation_id": "simulated-probe",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "available_budget_usd": raw_budget,
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+                    },
+                    timestamp=now,
+                )
+            )
+            run = OrchestrationRun(
+                run_id=run_id,
+                project_id=project_id,
+                change_name="request-254-footer-svg",
+                base_sha="main",
+                current_stage=OrchestrationStage.EXPLORING,
+                resumable_stage=OrchestrationStage.EXPLORING,
+                active_job_id=job_id,
+                is_active=True,
+            )
+            uow.orchestration_runs.save(run)
+            uow.flush()
+            raw_auth_id = hashlib.sha256(
+                f"{project_id}:{run_id}:EXPLORE:thinking:openrouter:{account}:"
+                f"openrouter/minimax/minimax-m4:{Decimal(raw_budget)}:None:None:None".encode()
+            ).hexdigest()
+            idem = f"opencode-stage:{run_id}:EXPLORE:thinking"
+            legacy_res = BudgetReservation(
+                project_id=project_id,
+                job_id=job_id,
+                run_id=run_id,
+                change_id="request-254-footer-svg",
+                role="thinking",
+                canonical_model_identity="openrouter/minimax/minimax-m4",
+                reserved_amount_usd=Decimal(raw_budget),
+                status="RESERVED",
+                pricing_snapshot_id=snapshot_id,
+                correlation_id=idem,
+                provider="openrouter",
+                account_fingerprint=account,
+                stage="EXPLORE",
+                billing_origin="openrouter",
+                authorization_id=raw_auth_id,
+                idempotency_key=idem,
+            )
+            uow.budget_reservations.save(legacy_res)
+            uow.commit()
+
+        with Session() as reopen_session:
+            reopen_uow = PostgresPersistenceUnitOfWork(reopen_session)
+            reopen_run = reopen_uow.orchestration_runs.get_by_id(run_id)
+            assert reopen_run is not None
+            ctx, err = NativeOrchestrationCoordinator._resolve_opencode_stage_budget(
+                reopen_uow, reopen_run, role="thinking", stage="EXPLORE"
+            )
+            assert err is None
+            assert ctx is not None
+            assert ctx.budget.reservation_id == legacy_res.reservation_id
+            allowed = ctx.durable_reserver(
+                input_tokens=10,
+                output_tokens=5,
+                amount_usd=Decimal("0.000024"),
+            )
+            assert allowed is not None
+            assert allowed[0] is True
     finally:
         _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
         engine.dispose()
