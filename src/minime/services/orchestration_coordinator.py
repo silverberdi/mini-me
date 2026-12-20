@@ -206,6 +206,7 @@ class ApplyOutcome:
     provider_used: str | None = None
     profile_used: str | None = None
     model_used: str | None = None
+    cost_evidence: dict[str, Any] | None = None
 
     def __bool__(self) -> bool:
         return self.status == "COMPLETE"
@@ -6055,6 +6056,7 @@ class NativeOrchestrationCoordinator:
                             "provider_used": outcome.provider_used or implementer_provider,
                             "profile_used": outcome.profile_used,
                             "model_used": outcome.model_used,
+                            "cost_evidence": outcome.cost_evidence,
                         },
                     )
                 except Exception as exc:
@@ -6409,11 +6411,6 @@ class NativeOrchestrationCoordinator:
                         ),
                         durable_budget_reserver=(
                             verify_budget_ctx.durable_reserver if verify_budget_ctx else None
-                        ),
-                        allow_insecure_local_provider=bool(
-                            verify_budget_ctx.allow_insecure_local_provider
-                            if verify_budget_ctx
-                            else False
                         ),
                     ),
                 )
@@ -11180,10 +11177,20 @@ class NativeOrchestrationCoordinator:
             durable_budget_reserver=durable_budget_reserver,
             allow_insecure_local_provider=allow_insecure_local_provider,
         )
+        cost_evidence = self._execution_cost_evidence(result)
         tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
         if not tasks_path.is_file():
             return ApplyOutcome(
-                "FAILED", (), (), None, (), None, None, "", error="tasks.md missing"
+                "FAILED",
+                (),
+                (),
+                None,
+                (),
+                None,
+                None,
+                "",
+                error="tasks.md missing",
+                cost_evidence=cost_evidence,
             )
         tasks_text = (
             tasks_path.read_text(encoding="utf-8", errors="replace") if tasks_path.is_file() else ""
@@ -11200,7 +11207,16 @@ class NativeOrchestrationCoordinator:
             branch = await self._git_run(worktree_path, ["branch", "--show-current"])
         except GitOperationError as exc:
             return ApplyOutcome(
-                "FAILED", completed_ids, tuple(pending), None, (), None, None, "", error=str(exc)
+                "FAILED",
+                completed_ids,
+                tuple(pending),
+                None,
+                (),
+                None,
+                None,
+                "",
+                error=str(exc),
+                cost_evidence=cost_evidence,
             )
         sha_text = sha.stdout if hasattr(sha, "stdout") else str(sha)
         diff_text = diff.stdout if hasattr(diff, "stdout") else str(diff)
@@ -11226,6 +11242,7 @@ class NativeOrchestrationCoordinator:
                 branch=branch_text.strip(),
                 worktree=str(worktree_path),
                 run_id=run_id,
+                cost_evidence=cost_evidence,
             )
         changed_files = tuple(
             sorted({line[3:].strip() for line in paths_text.splitlines() if len(line) > 3})
@@ -11280,6 +11297,7 @@ class NativeOrchestrationCoordinator:
                 provider_used=getattr(result, "provider_used", None) or provider,
                 profile_used=getattr(result, "profile_used", None),
                 model_used=getattr(result, "model_used", None),
+                cost_evidence=cost_evidence,
             )
         successful = self._execution_is_successful(result)
         # Truth resides in deterministic evidence: if execution succeeded and
@@ -11305,6 +11323,7 @@ class NativeOrchestrationCoordinator:
             provider_used=getattr(result, "provider_used", None) or provider,
             profile_used=getattr(result, "profile_used", None),
             model_used=getattr(result, "model_used", None),
+            cost_evidence=cost_evidence,
         )
 
     async def _git_changed_paths_for_tests(

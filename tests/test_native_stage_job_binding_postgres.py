@@ -2479,3 +2479,321 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
             conn.execute(text("delete from budget_reservations where project_id = :id"), {"id": project_id})
         _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
         engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="MINIME_TEST_DATABASE_URL is not configured")
+@pytest.mark.asyncio
+async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Real Postgres 17: _execute_project_request_once traverses APPLY -> VERIFY -> PR1 with budget & settlement."""
+    from minime.adapters.provider_adapter import get_provider_adapter
+    from minime.api.app import get_budget_usage
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    worktree = tmp_path / "wt"
+    subprocess.run(["git", "clone", "-q", str(bare), str(worktree)], check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=worktree, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=worktree, check=True)
+    (worktree / ".git" / "info" / "exclude").write_text(".minime/\n", encoding="utf-8")
+    change_dir = worktree / "openspec" / "changes" / "req-254-footer-svg"
+    change_dir.mkdir(parents=True, exist_ok=True)
+    (change_dir / "proposal.md").write_text("# Logo\n", encoding="utf-8")
+    (change_dir / "tasks.md").write_text("- [x] 1.1 Update footer logo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=worktree, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=worktree, check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD:main"], cwd=worktree, check=True)
+    subprocess.run(["git", "checkout", "-q", "-b", "feat/254"], cwd=worktree, check=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
+    api_key = "test-openrouter-key"
+    account_fingerprint = hashlib.sha256(api_key.encode()).hexdigest()
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", api_key)
+    app_config = AppConfig(
+        providers={
+            "openrouter": ProviderConfig(
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="TEST_OPENROUTER_API_KEY",
+            )
+        }
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Normal Dispatch",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                        },
+                        "execution": {
+                            "agent_id": "opencode",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                        },
+                    },
+                )
+            )
+            uow.flush()
+            uow.project_managed_repository_bindings.save(
+                ProjectManagedRepositoryBinding(
+                    project_id=project_id,
+                    canonical_repository_identity="github.com/pilopia/multiplo",
+                    managed_repository_root=str(worktree),
+                    worktree_parent_dir=str(tmp_path),
+                )
+            )
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="req-254-footer-svg",
+                    implementer_role="execution",
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity="openrouter/minimax/minimax-m4",
+                    routed_model_identity="openrouter/minimax/minimax-m4",
+                    prompt_price_per_token=Decimal("0.0000008"),
+                    output_price_per_token=Decimal("0.0000031"),
+                    source="operator_verified",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                )
+            )
+            now = datetime.now(UTC)
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="req-254-footer-svg",
+                    payload={
+                        "provider": "openrouter",
+                        "model": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account_fingerprint,
+                        "source_invocation_id": "cap-e2e-flow-1",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=60)).isoformat(),
+                        "source": get_provider_adapter("openrouter", app_config).capacity_source_signal.value,
+                        "ordinary_usage_allowed": True,
+                        "available_budget_usd": "10.00",
+                        "state": "AVAILABLE",
+                    },
+                    timestamp=now,
+                )
+            )
+            uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    issue_number=254,
+                    change_name="req-254-footer-svg",
+                    base_sha=base_sha,
+                    active_job_id=job_id,
+                    branch_name="feat/254",
+                    worktree_path=str(worktree),
+                    current_stage=OrchestrationStage.READY_TO_APPLY,
+                    stop_details={
+                        "complexity": "low",
+                        "issue_number": 254,
+                        "issue_title": "Logo",
+                        "request_normalization": {"normalized_body": "Update footer logo"},
+                    },
+                )
+            )
+            uow.commit()
+
+        runner = MagicMock(spec=CliAgentRunner)
+        runner.resolve_workflow.side_effect = lambda **kw: MagicMock(
+            dispatch_command=f"/openspec-{kw.get('operation', 'apply')}"
+        )
+        stages_seen: list[str] = []
+
+        async def _fake_stage_run(**kwargs):
+            assert kwargs["stage_budget"] is not None
+            assert kwargs["stage_eligibility"] is not None
+            assert kwargs["durable_budget_reserver"] is not None
+            assert kwargs.get("allow_insecure_local_provider", False) is False
+            op = kwargs["workflow"].dispatch_command
+            stages_seen.append(op)
+            if op == "/openspec-apply":
+                (worktree / "logo.svg").write_text("<svg/>\n", encoding="utf-8")
+                subprocess.run(["git", "add", "logo.svg"], cwd=worktree, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "feat: logo"], cwd=worktree, check=True)
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response="APPLY_COMPLETE",
+                    final_response_status="COMPLETE",
+                    final_response_source="stdout",
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0020"),
+                    usage_identity=f"usage:flow-apply-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=200,
+                    completion_tokens=40,
+                    total_tokens=240,
+                )
+            if op == "/openspec-verify":
+                out = kwargs["output_last_message_path"]
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text('{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}', encoding="utf-8")
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response='{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}',
+                    final_response_status="COMPLETE",
+                    final_response_source="structured_file",
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0015"),
+                    usage_identity=f"usage:flow-verify-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=150,
+                    completion_tokens=30,
+                    total_tokens=180,
+                )
+            out = kwargs["output_last_message_path"]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text('{"title":"feat: footer logo","body":"Refs #254"}', encoding="utf-8")
+            return AgentExecutionResult(
+                exit_code=0,
+                timed_out=False,
+                stdout=[],
+                stderr=[],
+                duration_ms=5,
+                final_response='{"title":"feat: footer logo","body":"Refs #254"}',
+                final_response_status="COMPLETE",
+                final_response_source="structured_file",
+                provider_used="openrouter",
+                model_used="openrouter/minimax/minimax-m4",
+                observed_cost_usd=Decimal("0.0005"),
+                usage_identity=f"usage:flow-pr-{run_id}",
+                observed_at=datetime.now(UTC),
+                cost_source="opencode-response",
+                cost_model="openrouter/minimax/minimax-m4",
+                cost_provider="openrouter",
+                prompt_tokens=50,
+                completion_tokens=10,
+                total_tokens=60,
+            )
+
+        runner.run = AsyncMock(side_effect=_fake_stage_run)
+        github = MagicMock()
+        github.get_issue = AsyncMock(
+            return_value=ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github",
+                data={"number": 254, "title": "Logo", "body": "Update footer logo", "state": "open"},
+            )
+        )
+        github.get_default_branch = AsyncMock(return_value="main")
+        github.create_pull_request = AsyncMock(
+            return_value=ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github",
+                data={
+                    "number": 99,
+                    "html_url": "https://github.com/Pilopia/multiplo/pull/99",
+                    "title": "feat: footer logo",
+                },
+            )
+        )
+        github.push_branch = MagicMock(
+            side_effect=lambda **kw: ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github",
+                data=kw["candidate_sha"],
+            )
+        )
+        wt_mgr = MagicMock(spec=WorktreeManager)
+        wt_info = WorktreeInfo(
+            path=worktree,
+            branch_name="feat/254",
+            base_sha=base_sha,
+        )
+        wt_mgr.ensure_worktree = AsyncMock(return_value=wt_info)
+        wt_mgr.create_request_worktree = AsyncMock(return_value=wt_info)
+        with Session() as coord_session:
+            coord_uow = PostgresPersistenceUnitOfWork(coord_session)
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: coord_uow,
+                github_adapter=github,
+                worktree_manager=wt_mgr,
+                agent_runner=runner,
+                semantic_pr_agent=True,
+            )
+            coordinator._run_automated_tests = AsyncMock(return_value=(True, "1 passed"))
+
+            final_res = None
+            for _ in range(5):
+                final_res = await coordinator._execute_project_request_once(
+                    project_id,
+                    target_run_id=run_id,
+                    thinker_provider="opencode",
+                    implementer_provider="opencode",
+                )
+                if (
+                    final_res.current_stage == OrchestrationStage.PR1_PENDING
+                    and github.create_pull_request.await_count >= 1
+                ):
+                    break
+
+        assert final_res is not None
+        assert github.create_pull_request.await_count == 1, (
+            f"final_res={final_res!r}, stages_seen={stages_seen!r}"
+        )
+        assert stages_seen == ["/openspec-apply", "/openspec-verify", "/openspec-pr_prepare"]
+
+        with Session() as read_session:
+            read_uow = PostgresPersistenceUnitOfWork(read_session)
+            payload = get_budget_usage(read_uow, project_id)
+            assert len(payload["ledger"]) == 3
+            row = payload["token_usage_by_model"]["openrouter/minimax/minimax-m4"]
+            assert row["call_count"] == 3
+            assert row["amount_usd"] == Decimal("0.004000")
+            assert row["total_tokens"] == 480
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
+            conn.execute(text("delete from budget_reservations where project_id = :id"), {"id": project_id})
+            conn.execute(
+                text("delete from project_managed_repository_bindings where project_id = :id"),
+                {"id": project_id},
+            )
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()
