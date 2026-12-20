@@ -9702,9 +9702,9 @@ class NativeOrchestrationCoordinator:
             '```json\n{"question":"...","question_es":"...","options":["..."],"options_es":["..."],'
             '"recommended_answer":"...","recommended_answer_es":"...",'
             '"deterministic":false,"requires_human_authorization":true,"requires_free_text":true}\n```\n'
-            "Otherwise summarize the Explore findings. "
-            "Do not emit a special success token; completion is determined from the successful "
-            "invocation and its final response. Mentions of historical gates are not current questions.\n"
+            "Otherwise summarize the Explore findings and end your final response with a single "
+            "standalone line containing ONLY COMPLETE (or HUMAN_REQUIRED followed by the JSON block above when a human decision is required). "
+            "Mentions of historical gates are not current questions.\n"
         )
 
         res = await self.agent_runner.run(
