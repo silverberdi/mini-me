@@ -1888,6 +1888,12 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
     )
     monkeypatch.setattr("minime.config.load_config", lambda: app_config)
     monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("vv\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
 
     Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     try:
@@ -2161,6 +2167,103 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
             ]
             assert len(pending_events) == 1
             assert pending_events[0].evidence_references["stage"] == "VALIDATE"
+
+            # UPDATE (_run_native_boolean_stage + _run_propose_correction) and PR_PREPARE also settle cost.
+            from minime.services.pr_preparer_service import PrPreparationInput
+
+            async def _fake_update_and_pr(**kwargs):
+                if kwargs.get("output_last_message_path") and "pr-preparer" in str(kwargs["output_last_message_path"]):
+                    out = kwargs["output_last_message_path"]
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text('{"title":"feat: footer logo","body":"Refs #254"}', encoding="utf-8")
+                    return AgentExecutionResult(
+                        exit_code=0,
+                        timed_out=False,
+                        stdout=[],
+                        stderr=[],
+                        duration_ms=5,
+                        final_response='{"title":"feat: footer logo","body":"Refs #254"}',
+                        final_response_status="COMPLETE",
+                        final_response_source="structured_file",
+                        provider_used="openrouter",
+                        model_used="openrouter/minimax/minimax-m4",
+                        observed_cost_usd=Decimal("0.0009"),
+                        usage_identity=f"usage:pr-prepare-{run_id}",
+                        observed_at=datetime.now(UTC),
+                        cost_source="opencode-response",
+                        cost_model="openrouter/minimax/minimax-m4",
+                        cost_provider="openrouter",
+                        prompt_tokens=90,
+                        completion_tokens=15,
+                        total_tokens=105,
+                    )
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response="UPDATED",
+                    final_response_status="COMPLETE",
+                    final_response_source="stdout",
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0008"),
+                    usage_identity=f"usage:update-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=80,
+                    completion_tokens=10,
+                    total_tokens=90,
+                )
+
+            runner.run = AsyncMock(side_effect=_fake_update_and_pr)
+            update_ok = await coordinator._run_native_boolean_stage(
+                uow,
+                run,
+                tmp_path,
+                "UPDATE",
+                lambda obs: coordinator._run_propose_correction(
+                    tmp_path,
+                    "opencode",
+                    "req-254-footer-svg",
+                    "err",
+                    project_id=project_id,
+                    process_start_observer=obs,
+                    run_id=run_id,
+                ),
+            )
+            assert update_ok is True
+            title, body = await coordinator._prepare_semantic_pr_content(
+                worktree_path=tmp_path,
+                provider="opencode",
+                project_id=project_id,
+                run_id=run_id,
+                pr_input=PrPreparationInput(
+                    pr_type="PR1",
+                    project_id=project_id,
+                    repository="Pilopia/multiplo",
+                    issue_number=254,
+                    issue_title="Logo",
+                    change_name="req-254-footer-svg",
+                    base_branch="main",
+                    candidate_branch="feat/254",
+                    candidate_sha="a" * 40,
+                    change_summary="summary",
+                    test_evidence="passed",
+                    complexity="low",
+                ),
+                request_body="body",
+                uow=uow,
+                run=run,
+            )
+            assert title == "feat: footer logo"
+            assert body == "Refs #254"
+            after_all = get_budget_usage(uow, project_id)
+            assert len(after_all["ledger"]) == 4
+            assert after_all["token_usage_by_model"]["openrouter/minimax/minimax-m4"]["amount_usd"] == Decimal("0.004400")
     finally:
         with engine.begin() as conn:
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})

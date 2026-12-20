@@ -3215,13 +3215,16 @@ class NativeOrchestrationCoordinator:
                 lambda: dispatch(self._observe_stage_process(uow, run, invocation)),
             )
             self._persist_agent_output_logs(uow, run, result)
-            complete = bool(result)
+            complete = bool(result.get("success") if isinstance(result, dict) else result)
             await self._finish_stage_invocation(
                 uow,
                 run,
                 invocation,
                 "COMPLETE" if complete else "FAILED",
-                {"observed_success": complete},
+                {
+                    "observed_success": complete,
+                    "cost_evidence": self._execution_cost_evidence(result),
+                },
             )
             return complete
         except Exception:
@@ -6817,6 +6820,8 @@ class NativeOrchestrationCoordinator:
                             run_id=active_run.run_id,
                             pr_input=prep_input,
                             request_body=issue_body,
+                            uow=uow,
+                            run=active_run,
                             stage_budget=(pr_budget_ctx.budget if pr_budget_ctx else None),
                             stage_eligibility=(
                                 pr_budget_ctx.eligibility if pr_budget_ctx else None
@@ -8959,6 +8964,8 @@ class NativeOrchestrationCoordinator:
         run_id: str,
         pr_input: PrPreparationInput,
         request_body: str,
+        uow: Any = None,
+        run: OrchestrationRun | None = None,
         stage_budget: Any = None,
         stage_eligibility: Any = None,
         provider_base_url: str | None = None,
@@ -9028,6 +9035,49 @@ class NativeOrchestrationCoordinator:
         body = payload["body"].strip()
         if not title or not body:
             raise ValueError("PR semantic agent returned empty content")
+        cost_evidence = self._execution_cost_evidence(result)
+        if uow is not None and run is not None and cost_evidence:
+            settlement = self._settle_stage_cost(
+                uow,
+                run,
+                "PR_PREPARE",
+                {"cost_evidence": cost_evidence},
+                role="thinking",
+            )
+            if (
+                settlement["status"] == "UNSETTLED"
+                and settlement.get("reason") == "ledger_commit_required"
+            ):
+                if callable(getattr(uow, "rollback", None)):
+                    uow.rollback()
+                self._save_stage_invocation_event(
+                    uow,
+                    run,
+                    "STAGE_COST_SETTLEMENT_PENDING",
+                    {"stage": "PR_PREPARE", "settlement": settlement},
+                    commit=False,
+                )
+            if callable(getattr(uow, "commit", None)):
+                try:
+                    uow.commit()
+                except Exception as exc:
+                    if callable(getattr(uow, "rollback", None)):
+                        uow.rollback()
+                    self._save_stage_invocation_event(
+                        uow,
+                        run,
+                        "STAGE_COST_SETTLEMENT_PENDING",
+                        {
+                            "stage": "PR_PREPARE",
+                            "settlement": {
+                                "status": "UNSETTLED",
+                                "reason": "ledger_commit_failed",
+                                "error": redact_secrets(str(exc))[:500],
+                                "usage_identity": cost_evidence.get("usage_identity"),
+                            },
+                        },
+                        commit=True,
+                    )
         return title, body
 
     @classmethod
@@ -10358,7 +10408,7 @@ class NativeOrchestrationCoordinator:
         provider_base_url: str | None = None,
         durable_budget_reserver: Any = None,
         allow_insecure_local_provider: bool = False,
-    ) -> bool:
+    ) -> dict[str, Any]:
         """Run the native OpenSpec update workflow for review findings."""
         wf = self.agent_runner.resolve_workflow(
             worktree_path=worktree_path,
@@ -10388,7 +10438,11 @@ class NativeOrchestrationCoordinator:
             allow_insecure_local_provider=allow_insecure_local_provider,
             durable_budget_reserver=durable_budget_reserver,
         )
-        return self._execution_is_successful(result)
+        return {
+            "success": self._execution_is_successful(result),
+            "execution": result,
+            "cost_evidence": self._execution_cost_evidence(result),
+        }
 
     async def _route_proposal_changes_required(
         self,
