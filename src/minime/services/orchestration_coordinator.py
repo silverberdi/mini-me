@@ -538,6 +538,44 @@ class NativeOrchestrationCoordinator:
             uow, run, role="execution", stage="APPLY"
         )
 
+    async def _prepare_opencode_stage_budget_context(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        provider: str,
+        role: str,
+        stage: str,
+    ) -> tuple[OrchestrationRun, Any, str | None]:
+        """Refresh capacity, bind stage job, and resolve durable OpenCode stage budget."""
+        if provider.strip().lower() != "opencode":
+            return run, None, None
+        try:
+            from minime.services.provider_health_service import ProviderHealthService
+
+            capability = self._resolve_opencode_capability(uow, run.project_id, role=role)
+            billing_provider = (getattr(capability, "provider", None) or "").strip()
+            if capability is not None and billing_provider:
+                await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
+                    billing_provider,
+                    model=capability.model,
+                    project_id=run.project_id,
+                )
+            run = self._ensure_native_stage_job_binding(
+                uow,
+                run,
+                role=role,
+                stage=stage,
+                provider=billing_provider or provider,
+            )
+            budget_ctx, budget_error = self._resolve_opencode_stage_budget(
+                uow, run, role=role, stage=stage
+            )
+            return run, budget_ctx, budget_error
+        except Exception:
+            logger.warning("OpenCode %s budget preflight failed", stage, exc_info=True)
+            return run, None, "OPENCODE_STAGE_BUDGET_PREFLIGHT_FAILED"
+
     @staticmethod
     def _safe_human_payload(payload: Any) -> dict[str, Any]:
         """Redact agent text once before it becomes durable or operator-visible."""
@@ -4632,35 +4670,15 @@ class NativeOrchestrationCoordinator:
                     "human_payload": self._safe_human_payload(stored_explore.get("human_payload")),
                 }
             else:
-                explore_budget_context = None
-                explore_budget_error = None
-                if thinker_provider.strip().lower() == "opencode":
-                    try:
-                        from minime.services.provider_health_service import ProviderHealthService
-
-                        capability = self._resolve_opencode_capability(
-                            uow, active_run.project_id, role="thinking"
-                        )
-                        billing_provider = (getattr(capability, "provider", None) or "").strip()
-                        if capability is not None and billing_provider:
-                            await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
-                                billing_provider,
-                                model=capability.model,
-                                project_id=active_run.project_id,
-                            )
-                        active_run = self._ensure_native_stage_job_binding(
-                            uow,
-                            active_run,
-                            role="thinking",
-                            stage="EXPLORE",
-                            provider=billing_provider or thinker_provider,
-                        )
-                        explore_budget_context, explore_budget_error = self._resolve_opencode_stage_budget(
-                            uow, active_run, role="thinking", stage="EXPLORE"
-                        )
-                    except Exception:
-                        logger.warning("OpenCode Explore budget preflight failed", exc_info=True)
-                        explore_budget_error = "OPENCODE_STAGE_BUDGET_PREFLIGHT_FAILED"
+                active_run, explore_budget_context, explore_budget_error = (
+                    await self._prepare_opencode_stage_budget_context(
+                        uow,
+                        active_run,
+                        provider=thinker_provider,
+                        role="thinking",
+                        stage="EXPLORE",
+                    )
+                )
                 if explore_budget_error:
                     return OrchestrationCoordinationResult(
                         status="PAUSED",
@@ -4923,6 +4941,22 @@ class NativeOrchestrationCoordinator:
                     worktree_path,
                     project_checks=getattr(proposal_project, "checks", None),
                 )
+                active_run, propose_budget_context, propose_budget_error = (
+                    await self._prepare_opencode_stage_budget_context(
+                        uow,
+                        active_run,
+                        provider=thinker_provider,
+                        role="thinking",
+                        stage="PROPOSE",
+                    )
+                )
+                if propose_budget_error:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.PROPOSING,
+                        message=propose_budget_error,
+                    )
                 propose_result = await self._run_native_dispatch(
                     uow,
                     active_run,
@@ -4947,6 +4981,17 @@ class NativeOrchestrationCoordinator:
                         ),
                         process_start_observer=process_observer,
                         pending_revision=bool(pending_revision),
+                        run_id=active_run.run_id,
+                        stage_budget=(propose_budget_context.budget if propose_budget_context else None),
+                        stage_eligibility=(
+                            propose_budget_context.eligibility if propose_budget_context else None
+                        ),
+                        provider_base_url=(
+                            propose_budget_context.provider_base_url if propose_budget_context else None
+                        ),
+                        durable_budget_reserver=(
+                            propose_budget_context.durable_reserver if propose_budget_context else None
+                        ),
                     ),
                     lambda result: result.get("status") in {"READY_TO_VALIDATE", "HUMAN_REQUIRED"},
                     worktree_path=worktree_path,
@@ -9044,6 +9089,18 @@ class NativeOrchestrationCoordinator:
                 ),
                 "execution": res,
             }
+        parsed_gate = self._parse_explore_human_payload(output, -1)
+        if parsed_gate is not None and parsed_gate.get("requires_human_authorization") is True:
+            return {
+                "status": "HUMAN_REQUIRED",
+                "human_payload": self._safe_human_payload(
+                    {
+                        **parsed_gate,
+                        "agent_output": output[:4000],
+                    }
+                ),
+                "execution": res,
+            }
         return {"status": "READY_TO_PROPOSE", "execution": res}
 
     @staticmethod
@@ -9292,6 +9349,12 @@ class NativeOrchestrationCoordinator:
         operator_clarification: str | None = None,
         process_start_observer: Any = None,
         pending_revision: bool = False,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> dict[str, Any]:
         """Dispatch native Propose, Continue, or Update for a proposal."""
         if pending_revision:
@@ -9398,6 +9461,12 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
         )
         report = getattr(res, "workflow_handoff", None)
         if (
