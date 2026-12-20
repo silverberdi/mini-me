@@ -390,27 +390,82 @@ def extract_execution_usage(
         if isinstance(payload, dict):
             records.append(payload)
 
-    def find_value(names: tuple[str, ...]) -> Any:
-        stack: list[Any] = list(reversed(records))
+    def find_in_item(item: dict[str, Any], names: tuple[str, ...]) -> Any:
+        stack: list[Any] = [item]
         while stack:
-            item = stack.pop()
-            if isinstance(item, dict):
+            cur = stack.pop()
+            if isinstance(cur, dict):
                 for name in names:
-                    if name in item and item[name] is not None:
-                        return item[name]
-                stack.extend(item.values())
-            elif isinstance(item, list):
-                stack.extend(item)
+                    if name in cur and cur[name] is not None:
+                        return cur[name]
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
         return None
 
-    input_tokens = _int_value(find_value(("input_tokens", "prompt_tokens", "input")))
-    output_tokens = _int_value(find_value(("output_tokens", "completion_tokens", "output")))
-    total_tokens = _int_value(find_value(("total_tokens",)))
+    def find_value(names: tuple[str, ...]) -> Any:
+        for item in reversed(records):
+            val = find_in_item(item, names)
+            if val is not None:
+                return val
+        return None
+
+    deduped_records: list[dict[str, Any]] = []
+    seen_gen_ids: dict[str, int] = {}
+    for item in records:
+        in_tok = _int_value(find_in_item(item, ("input_tokens", "prompt_tokens", "input")))
+        out_tok = _int_value(find_in_item(item, ("output_tokens", "completion_tokens", "output")))
+        tot_tok = _int_value(find_in_item(item, ("total_tokens",)))
+        cost_val = _decimal_value(
+            find_in_item(
+                item,
+                ("observed_cost_usd", "actual_cost_usd", "total_cost_usd", "cost_usd", "cost"),
+            )
+        )
+        if in_tok is None and out_tok is None and tot_tok is None and cost_val is None:
+            continue
+        raw_gen = item.get("generation_id") or item.get("id")
+        gen_key = str(raw_gen).strip() if isinstance(raw_gen, str) and raw_gen.strip() else None
+        if gen_key is not None and gen_key in seen_gen_ids:
+            deduped_records[seen_gen_ids[gen_key]] = item
+        else:
+            if gen_key is not None:
+                seen_gen_ids[gen_key] = len(deduped_records)
+            deduped_records.append(item)
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    observed_cost: Decimal | None = None
+    missing_cost_seen = False
+
+    for item in deduped_records:
+        in_tok = _int_value(find_in_item(item, ("input_tokens", "prompt_tokens", "input")))
+        out_tok = _int_value(find_in_item(item, ("output_tokens", "completion_tokens", "output")))
+        tot_tok = _int_value(find_in_item(item, ("total_tokens",)))
+        if tot_tok is None and in_tok is not None and out_tok is not None:
+            tot_tok = in_tok + out_tok
+        cost_val = _decimal_value(
+            find_in_item(
+                item,
+                ("observed_cost_usd", "actual_cost_usd", "total_cost_usd", "cost_usd", "cost"),
+            )
+        )
+        if in_tok is not None:
+            input_tokens = (input_tokens or 0) + in_tok
+        if out_tok is not None:
+            output_tokens = (output_tokens or 0) + out_tok
+        if tot_tok is not None:
+            total_tokens = (total_tokens or 0) + tot_tok
+        if cost_val is not None:
+            observed_cost = (observed_cost or Decimal("0")) + cost_val
+        else:
+            missing_cost_seen = True
+
+    if missing_cost_seen:
+        observed_cost = None
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
-    observed_cost = _decimal_value(
-        find_value(("observed_cost_usd", "actual_cost_usd", "total_cost_usd", "cost_usd", "cost"))
-    )
     session_id = find_value(("session_id", "sessionID", "thread_id", "threadId"))
     observed_at = _timestamp_value(find_value(("observed_at", "timestamp", "created_at", "createdAt")))
     provider_value = str(find_value(("cost_provider", "provider")) or provider).strip().lower()
@@ -806,8 +861,9 @@ class OpenCodeAdapter:
                 prompt_attachment.unlink(missing_ok=True)
         stdout = tuple(redact_secrets(line) for line in process.stdout.decode(errors="replace").splitlines())
         stderr = tuple(redact_secrets(line) for line in process.stderr.decode(errors="replace").splitlines())
+        gateway_usage_lines = gateway.observed_usage_lines()
         usage = extract_execution_usage(
-            stdout,
+            gateway_usage_lines or stdout,
             provider=self.config.provider or "opencode",
             model=self.config.model,
             identity_parts=(request.project_id, request.role, request.operation, request.candidate_sha, request.run_id or "", request.attempt_id or ""),
