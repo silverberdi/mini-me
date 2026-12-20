@@ -11,10 +11,12 @@ from psycopg import AsyncConnection
 from sqlalchemy import create_engine, delete, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
+from starlette.requests import Request
 
+from minime.api import app as api_module
 from minime.db.models import (
-    AuthSessionModel,
     AuthorizedOperatorModel,
+    AuthSessionModel,
     OrchestrationRunModel,
     ProjectModel,
 )
@@ -29,11 +31,9 @@ from minime.domain.enums import (
     OrchestrationStopOutcome,
 )
 from minime.domain.models import AuthorizedOperator, OrchestrationRun, Project
-from minime.api import app as api_module
+from minime.services.auth_service import SessionManager, hash_token
 from minime.services.event_broker import EventBroker
 from minime.services.postgres_run_event_listener import PostgresRunEventListener
-from minime.services.auth_service import SessionManager, hash_token
-from starlette.requests import Request
 
 DATABASE_URL = os.environ.get("MINIME_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(

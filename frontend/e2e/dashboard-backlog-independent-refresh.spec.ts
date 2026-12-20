@@ -100,24 +100,25 @@ test('local Dashboard renders while remote Requests are pending and navigation r
   await expect.poll(() => page.evaluate(() => (window as any).__testSseOpened === true)).toBe(true);
   await expect.poll(() => runQueryCounts.size).toBe(2);
   await page.waitForTimeout(100);
-  expect([...runQueryCounts.values()]).toEqual([1, 1]);
+  // Initial read plus the authoritative reconciliation on EventSource open.
+  expect([...runQueryCounts.values()]).toEqual([2, 2]);
   releaseRuns();
   await expect(page.getByTestId('active-change-name')).toHaveText(run.change_name);
   await expect(page.getByTestId('capacity-gauges-section')).toBeVisible();
   await expect(page.getByTestId('backlog-observation-loading')).toHaveCount(0);
-  await expect.poll(() => requestCount).toBe(1);
+  await expect.poll(() => requestCount).toBe(2);
   await expect.poll(() => runQueryCounts.size).toBe(2);
   await page.getByRole('link', { name: /Backlog/ }).click();
   await expect(page).toHaveURL(/\/backlog$/);
   await expect(page.getByTestId('backlog-observation-loading')).toBeVisible();
-  await expect.poll(() => requestCount).toBe(1);
+  await expect.poll(() => requestCount).toBe(2);
   await expect(page.getByText('No hay solicitudes pendientes en este proyecto')).toHaveCount(0);
 
   releaseRequests();
   await expect(page.getByText('Remote backlog item')).toBeVisible();
   expect(observedRequestStatus).toBe(200);
-  expect(requestCount).toBe(1);
-  expect([...runQueryCounts.values()]).toEqual([1, 1]);
+  expect(requestCount).toBe(2);
+  expect([...runQueryCounts.values()]).toEqual([2, 2]);
 });
 
 test('a failed remote Request query is shown as unavailable instead of an empty current Backlog', async ({ context, page }) => {
