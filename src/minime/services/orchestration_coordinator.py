@@ -5061,6 +5061,22 @@ class NativeOrchestrationCoordinator:
                 logger.info(
                     f"OpenSpec strict validation failed on attempt {attempt + 1}. Running correction pass..."
                 )
+                active_run, update_budget_ctx, update_budget_err = (
+                    await self._prepare_opencode_stage_budget_context(
+                        uow,
+                        active_run,
+                        provider=thinker_provider,
+                        role="thinking",
+                        stage="UPDATE",
+                    )
+                )
+                if update_budget_err:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.VALIDATING,
+                        message=update_budget_err,
+                    )
                 correction_ok = await self._run_native_boolean_stage(
                     uow,
                     active_run,
@@ -5073,6 +5089,17 @@ class NativeOrchestrationCoordinator:
                         val_res.get("stderr", ""),
                         project_id=project_id,
                         process_start_observer=observer,
+                        run_id=active_run.run_id,
+                        stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
+                        stage_eligibility=(
+                            update_budget_ctx.eligibility if update_budget_ctx else None
+                        ),
+                        provider_base_url=(
+                            update_budget_ctx.provider_base_url if update_budget_ctx else None
+                        ),
+                        durable_budget_reserver=(
+                            update_budget_ctx.durable_reserver if update_budget_ctx else None
+                        ),
                     ),
                 )
                 if not correction_ok:
@@ -5134,6 +5161,22 @@ class NativeOrchestrationCoordinator:
                 )
                 uow.orchestration_runs.save(active_run)
                 uow.commit()
+                active_run, validate_budget_ctx, validate_budget_err = (
+                    await self._prepare_opencode_stage_budget_context(
+                        uow,
+                        active_run,
+                        provider=thinker_provider,
+                        role="thinking",
+                        stage="VALIDATE",
+                    )
+                )
+                if validate_budget_err:
+                    return OrchestrationCoordinationResult(
+                        status="PAUSED",
+                        run_id=active_run.run_id,
+                        current_stage=OrchestrationStage.VALIDATING,
+                        message=validate_budget_err,
+                    )
                 complexity_result = await self._assess_complexity(
                     worktree_path,
                     thinker_provider,
@@ -5142,6 +5185,17 @@ class NativeOrchestrationCoordinator:
                     project_id,
                     attempt_id,
                     change_name=change_name,
+                    run_id=active_run.run_id,
+                    stage_budget=(validate_budget_ctx.budget if validate_budget_ctx else None),
+                    stage_eligibility=(
+                        validate_budget_ctx.eligibility if validate_budget_ctx else None
+                    ),
+                    provider_base_url=(
+                        validate_budget_ctx.provider_base_url if validate_budget_ctx else None
+                    ),
+                    durable_budget_reserver=(
+                        validate_budget_ctx.durable_reserver if validate_budget_ctx else None
+                    ),
                 )
                 self._persist_complexity_assessment(
                     active_run,
@@ -6620,6 +6674,17 @@ class NativeOrchestrationCoordinator:
                 )
                 if self.semantic_pr_agent:
                     try:
+                        active_run, pr_budget_ctx, pr_budget_err = (
+                            await self._prepare_opencode_stage_budget_context(
+                                uow,
+                                active_run,
+                                provider=thinker_provider,
+                                role="thinking",
+                                stage="PR_PREPARE",
+                            )
+                        )
+                        if pr_budget_err:
+                            raise ValueError(pr_budget_err)
                         semantic_title, semantic_body = await self._prepare_semantic_pr_content(
                             worktree_path=worktree_path,
                             provider=thinker_provider,
@@ -6627,6 +6692,16 @@ class NativeOrchestrationCoordinator:
                             run_id=active_run.run_id,
                             pr_input=prep_input,
                             request_body=issue_body,
+                            stage_budget=(pr_budget_ctx.budget if pr_budget_ctx else None),
+                            stage_eligibility=(
+                                pr_budget_ctx.eligibility if pr_budget_ctx else None
+                            ),
+                            provider_base_url=(
+                                pr_budget_ctx.provider_base_url if pr_budget_ctx else None
+                            ),
+                            durable_budget_reserver=(
+                                pr_budget_ctx.durable_reserver if pr_budget_ctx else None
+                            ),
                         )
                     except (NativeOpenSpecWorkflowUnavailable, ValueError, OSError) as exc:
                         if "codex_auth_expired" in str(exc):
@@ -8759,6 +8834,11 @@ class NativeOrchestrationCoordinator:
         run_id: str,
         pr_input: PrPreparationInput,
         request_body: str,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> tuple[str, str]:
         """Ask the configured agent for PR prose; never manufacture success prose."""
         workflow = self.agent_runner.resolve_workflow(
@@ -8780,6 +8860,12 @@ class NativeOrchestrationCoordinator:
             role="thinker",
             provider=provider,
             workflow=workflow,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
             output_schema={
                 "type": "object",
                 "properties": {
@@ -8863,6 +8949,12 @@ class NativeOrchestrationCoordinator:
         attempt_id: str | None = None,
         *,
         change_name: str | None = None,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> ComplexityAssessment:
         wf = self.agent_runner.resolve_workflow(
             worktree_path=worktree_path,
@@ -8899,6 +8991,12 @@ class NativeOrchestrationCoordinator:
             workflow=wf,
             output_schema=structured_schema if response_path else None,
             output_last_message_path=response_path,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
         )
         output = redact_secrets(getattr(result, "full_output", ""))[:4000]
         structured_output_raw = getattr(result, "response_output", "")
@@ -10122,6 +10220,12 @@ class NativeOrchestrationCoordinator:
         error_output: str,
         project_id: str | None = None,
         process_start_observer: Any = None,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> bool:
         """Run the native OpenSpec update workflow for review findings."""
         wf = self.agent_runner.resolve_workflow(
@@ -10145,6 +10249,12 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            run_id=run_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            allow_insecure_local_provider=allow_insecure_local_provider,
+            durable_budget_reserver=durable_budget_reserver,
         )
         return self._execution_is_successful(result)
 
@@ -10247,6 +10357,17 @@ class NativeOrchestrationCoordinator:
             if hasattr(uow, "commit"):
                 uow.commit()
 
+        run, update_budget_ctx, update_budget_err = (
+            await self._prepare_opencode_stage_budget_context(
+                uow,
+                run,
+                provider=thinker_provider,
+                role="thinking",
+                stage="UPDATE",
+            )
+        )
+        if update_budget_err:
+            raise RuntimeError(update_budget_err)
         correction_ok = await self._run_native_boolean_stage(
             uow,
             run,
@@ -10259,6 +10380,15 @@ class NativeOrchestrationCoordinator:
                 json.dumps(findings, ensure_ascii=False),
                 project_id=project_id,
                 process_start_observer=observer,
+                run_id=run.run_id,
+                stage_budget=(update_budget_ctx.budget if update_budget_ctx else None),
+                stage_eligibility=(update_budget_ctx.eligibility if update_budget_ctx else None),
+                provider_base_url=(
+                    update_budget_ctx.provider_base_url if update_budget_ctx else None
+                ),
+                durable_budget_reserver=(
+                    update_budget_ctx.durable_reserver if update_budget_ctx else None
+                ),
             ),
             allow_human_resume=True,
         )
@@ -11976,6 +12106,17 @@ class NativeOrchestrationCoordinator:
                     "\n\nAccepted operator response for the current gate (context only):\n"
                     + operator_response.strip()
                 )
+            doc_run, doc_budget_ctx, doc_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    run,
+                    provider=provider,
+                    role="thinking",
+                    stage=operation.upper(),
+                )
+            )
+            if doc_budget_err:
+                raise RuntimeError(doc_budget_err)
             try:
                 result = await self._run_claimed(
                     uow,
@@ -11987,7 +12128,18 @@ class NativeOrchestrationCoordinator:
                         role="thinker",
                         provider=provider,
                         workflow=workflow,
-                        process_start_observer=self._observe_stage_process(uow, run, invocation),
+                        process_start_observer=self._observe_stage_process(uow, doc_run, invocation),
+                        run_id=doc_run.run_id,
+                        stage_budget=(doc_budget_ctx.budget if doc_budget_ctx else None),
+                        stage_eligibility=(
+                            doc_budget_ctx.eligibility if doc_budget_ctx else None
+                        ),
+                        provider_base_url=(
+                            doc_budget_ctx.provider_base_url if doc_budget_ctx else None
+                        ),
+                        durable_budget_reserver=(
+                            doc_budget_ctx.durable_reserver if doc_budget_ctx else None
+                        ),
                     ),
                 )
                 handoff = getattr(result, "workflow_handoff", None)
