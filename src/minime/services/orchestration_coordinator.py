@@ -5267,8 +5267,11 @@ class NativeOrchestrationCoordinator:
                         (active_run.stop_details or {}).get("complexity_attempts") or []
                     )
                     if isinstance(attempt, dict)
-                    and attempt.get("status")
-                    not in ("IN_PROGRESS", "PREFLIGHT_FAILED", "EXECUTION_FAILED", None)
+                    and attempt.get("status") not in ("IN_PROGRESS", None)
+                    and (
+                        attempt.get("status") not in ("PREFLIGHT_FAILED", "EXECUTION_FAILED")
+                        or bool(attempt.get("cost_evidence"))
+                    )
                 ]
                 if completed_complexity_attempts and previous_context == context_hashes:
                     return OrchestrationCoordinationResult(
