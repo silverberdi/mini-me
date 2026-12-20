@@ -2128,6 +2128,39 @@ async def test_postgres_validate_and_verify_budget_and_cost_settlement(
             assert model_row["call_count"] == 2
             assert model_row["amount_usd"] == Decimal("0.002700")
             assert model_row["total_tokens"] == 300
+
+            # When VALIDATE ledger settlement fails, checkpoint stays intact and pending reason is recorded durably.
+            coordinator._persist_complexity_assessment(
+                run,
+                assessment,
+                attempt_id="att-val-1",
+                model_identity="openrouter/minimax/minimax-m4",
+                artifact_hashes={},
+                context_hashes={},
+                candidate_sha="a" * 40,
+            )
+            uow.orchestration_runs.save(run)
+            uow.commit()
+            real_save = uow.budget_ledger.save
+            uow.budget_ledger.save = MagicMock(side_effect=RuntimeError("ledger unavailable"))
+            pending = coordinator._settle_validate_cost_safely(
+                uow,
+                run,
+                "att-val-1",
+                {**assessment.cost_evidence, "usage_identity": f"usage:validate-pending-{run_id}"},
+            )
+            uow.budget_ledger.save = real_save
+            assert pending["status"] == "UNSETTLED"
+            assert pending["reason"] == "ledger_commit_required"
+            reloaded = uow.orchestration_runs.get_by_id(run_id)
+            assert reloaded.stop_details["complexity_assessment"]["status"] == "VALID"
+            assert reloaded.stop_details["complexity_cost_settlement"]["status"] == "UNSETTLED"
+            pending_events = [
+                e for e in uow.orchestration_stage_events.list_by_run(run_id)
+                if e.event_type == "STAGE_COST_SETTLEMENT_PENDING"
+            ]
+            assert len(pending_events) == 1
+            assert pending_events[0].evidence_references["stage"] == "VALIDATE"
     finally:
         with engine.begin() as conn:
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})

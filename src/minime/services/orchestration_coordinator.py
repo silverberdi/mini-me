@@ -1402,6 +1402,55 @@ class NativeOrchestrationCoordinator:
             "stage": stage,
         }
 
+    def _settle_validate_cost_safely(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        attempt_id: str,
+        cost_evidence: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Settle VALIDATE cost without rolling back or repeating the complexity checkpoint."""
+        settlement = self._settle_stage_cost(
+            uow,
+            run,
+            "VALIDATE",
+            {"cost_evidence": cost_evidence},
+            role="thinking",
+        )
+        if settlement["status"] == "UNSETTLED" and settlement.get("reason") == "ledger_commit_required":
+            if callable(getattr(uow, "rollback", None)):
+                uow.rollback()
+        else:
+            try:
+                run.stop_details = dict(run.stop_details or {})
+                run.stop_details["complexity_cost_settlement"] = settlement
+                uow.orchestration_runs.save(run)
+                if callable(getattr(uow, "commit", None)):
+                    uow.commit()
+                return settlement
+            except Exception as exc:
+                if callable(getattr(uow, "rollback", None)):
+                    uow.rollback()
+                settlement = {
+                    "status": "UNSETTLED",
+                    "reason": "ledger_commit_failed",
+                    "error": redact_secrets(str(exc))[:500],
+                    "usage_identity": cost_evidence.get("usage_identity"),
+                }
+        run.stop_details = dict(run.stop_details or {})
+        run.stop_details["complexity_cost_settlement"] = settlement
+        uow.orchestration_runs.save(run)
+        self._save_stage_invocation_event(
+            uow,
+            run,
+            "STAGE_COST_SETTLEMENT_PENDING",
+            {"stage": "VALIDATE", "attempt_id": attempt_id, "settlement": settlement},
+            commit=False,
+        )
+        if callable(getattr(uow, "commit", None)):
+            uow.commit()
+        return settlement
+
     async def _recover_dirty_documentation_invocation(
         self, uow: Any, run: OrchestrationRun, worktree_path: Path, stage: str,
         execution_identity: dict[str, str] | None = None,
@@ -5240,26 +5289,12 @@ class NativeOrchestrationCoordinator:
                     context_hashes=context_hashes,
                     candidate_sha=candidate_sha,
                 )
+                uow.orchestration_runs.save(active_run)
+                uow.commit()
                 if complexity_result.cost_evidence:
-                    settlement = self._settle_stage_cost(
-                        uow,
-                        active_run,
-                        "VALIDATE",
-                        {"cost_evidence": complexity_result.cost_evidence},
-                        role="thinking",
+                    self._settle_validate_cost_safely(
+                        uow, active_run, attempt_id, complexity_result.cost_evidence
                     )
-                    if (
-                        settlement["status"] == "UNSETTLED"
-                        and settlement.get("reason") == "ledger_commit_required"
-                        and callable(getattr(uow, "rollback", None))
-                    ):
-                        uow.rollback()
-                    elif callable(getattr(uow, "commit", None)):
-                        try:
-                            uow.commit()
-                        except Exception:
-                            if callable(getattr(uow, "rollback", None)):
-                                uow.rollback()
             if not complexity_result.is_valid:
                 if hasattr(uow, "orchestration_runs"):
                     uow.orchestration_runs.save(active_run)

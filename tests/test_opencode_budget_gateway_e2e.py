@@ -1795,7 +1795,7 @@ async def test_normal_coordinator_verify_uses_budget_gateway_and_settles(tmp_pat
 
             run = uow.orchestration_runs.get_by_id(run_id)
             run, verify_ctx, verify_err = await NativeOrchestrationCoordinator._prepare_opencode_stage_budget_context(
-                uow, run, provider="openrouter", role="execution", stage="VERIFY"
+                uow, run, provider="opencode", role="execution", stage="VERIFY"
             )
             assert verify_err is None and verify_ctx is not None
             reservation_id = verify_ctx.budget.reservation_id
