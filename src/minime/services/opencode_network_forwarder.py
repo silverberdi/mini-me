@@ -45,10 +45,13 @@ async def _run(port: int, command: list[str]) -> int:
     if not command:
         raise ValueError("confined command is required")
     control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    request = struct.pack("16sH14x", b"lo", 0)
-    flags = struct.unpack("16sH14x", fcntl.ioctl(control, 0x8913, request))[1]
-    fcntl.ioctl(control, 0x8914, struct.pack("16sH14x", b"lo", flags | 1))
-    control.close()
+    try:
+        request = struct.pack("16sH14x", b"lo", 0)
+        flags = struct.unpack("16sH14x", fcntl.ioctl(control, 0x8913, request))[1]
+        if not (flags & 1):
+            fcntl.ioctl(control, 0x8914, struct.pack("16sH14x", b"lo", flags | 1))
+    finally:
+        control.close()
     server = await asyncio.start_server(_relay, host="127.0.0.1", port=port)
     process = await asyncio.create_subprocess_exec(
         *command,
