@@ -1,13 +1,13 @@
 ## Why
 
-mini me already relays committed Run transitions and human-gate changes from PostgreSQL to authenticated SSE clients, but durable `budget_reservations` updates have no matching cross-process notification path. As a result, the UI can miss scheduler-side budget changes until another event or manual refresh; #731 should close that remaining gap and retain real browser evidence for the complete PostgreSQL → API → SSE → Angular path.
+Issue #731 is about making scheduler-originated state changes visible in Angular in real time across the PostgreSQL, API, and SSE process boundary, without requiring a page reload. The current base already has committed Run-stage and human-gate notifications plus browser reconnection coverage; budget-reservation changes still lack that notification path, so this Change closes the remaining gap and verifies the complete flow together.
 
 ## What Changes
 
-- Extend the existing bounded PostgreSQL notification path to signal committed changes to a Run's budget reservations without carrying monetary or other sensitive reservation details in the notification.
-- Relay reservation-change hints from the API listener through the existing authenticated SSE broker; refresh the affected authoritative budget usage projection and show the current Run's reservation status and recorded usage in Trabajo actual.
-- Preserve and verify the existing cross-process Run transition and same-stage human-gate behavior, including reconnect and listener-recovery reconciliation.
-- Add real PostgreSQL/API/Playwright coverage proving stage, gate, and reservation changes reach the UI without a page reload; verify listener recovery and bounded event behavior.
+- Ensure scheduler-originated Run-stage and same-stage human-gate changes reach authenticated Angular clients through PostgreSQL notifications and SSE, with authoritative refresh after reconnect or listener recovery.
+- Extend that same cross-process flow to committed changes in a Run's budget reservations, without putting amounts or sensitive reservation details in notifications.
+- Refresh the affected authoritative budget projection and show the active Run's reservation status and recorded usage in Trabajo actual.
+- Add real PostgreSQL/API/Playwright coverage proving stage, gate, and reservation changes reach the UI without a page reload, and verify listener recovery and bounded event behavior.
 
 ## Capabilities
 
