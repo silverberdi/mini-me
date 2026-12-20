@@ -874,6 +874,37 @@ def _clear_scheduler_preflight_error(uow_factory: Any, project_id: str | None) -
         pass
 
 
+def _is_project_paused(p: Any) -> bool:
+    """Return True when a project is paused by status or execution policy."""
+    if not getattr(p, "is_active", True) or getattr(p, "status", "ACTIVE") == "PAUSED":
+        return True
+    policy = getattr(p, "execution_policy", None)
+    if not policy:
+        return False
+    if isinstance(policy, dict):
+        return bool(policy.get("global_pause") or policy.get("effective_pause"))
+    return bool(
+        getattr(policy, "global_pause", False)
+        or getattr(policy, "effective_pause", False)
+    )
+
+
+def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> list[Any]:
+    """Select eligible non-paused projects with active runs, or next rotation project."""
+    from minime.services.project_rotation_selector import ProjectRotationSelector
+
+    eligible_projects = [p for p in projects if not _is_project_paused(p)]
+    active_run_projects = [
+        p
+        for p in eligible_projects
+        if runs_repo.list_runs(project_id=p.project_id, is_active=True)
+    ]
+    if active_run_projects:
+        return active_run_projects
+    selected_project = ProjectRotationSelector().choose(eligible_projects, runs_repo)
+    return [selected_project] if selected_project else []
+
+
 @scheduler_app.command("run")
 def scheduler_run_cmd(
     poll_interval: int = typer.Option(30, "--interval", "-i", help="Poll interval in seconds"),
@@ -893,7 +924,6 @@ def scheduler_run_cmd(
     from minime.services.capacity_lifecycle_service import CapacityLifecycleService
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.scheduler_wakeup import SchedulerWakeupBridge
-    from minime.services.project_rotation_selector import ProjectRotationSelector
     from minime.services.watchdog_service import WatchdogObservationService
     from minime.services.worktree_manager import WorktreeManager
 
@@ -956,32 +986,7 @@ def scheduler_run_cmd(
 
                 uow = uow_factory()
                 projects = uow.projects.list_all()
-                def _is_project_paused(p: Any) -> bool:
-                    if not getattr(p, "is_active", True) or getattr(p, "status", "ACTIVE") == "PAUSED":
-                        return True
-                    policy = getattr(p, "execution_policy", None)
-                    if not policy:
-                        return False
-                    if isinstance(policy, dict):
-                        return bool(policy.get("global_pause") or policy.get("effective_pause"))
-                    return bool(
-                        getattr(policy, "global_pause", False)
-                        or getattr(policy, "effective_pause", False)
-                    )
-
-                active_run_projects = [
-                    p for p in projects
-                    if uow.orchestration_runs.list_runs(project_id=p.project_id, is_active=True)
-                ]
-                if active_run_projects:
-                    # Recovery has priority over fresh admission.  A restart
-                    # must reconcile the existing Run before selecting a turn.
-                    active_projects = active_run_projects
-                else:
-                    selected_project = ProjectRotationSelector().choose(
-                        projects, uow.orchestration_runs
-                    )
-                    active_projects = [selected_project] if selected_project else []
+                active_projects = _select_active_scheduler_projects(projects, uow.orchestration_runs)
 
                 if not active_projects:
                     wakeup.wait(poll_interval)

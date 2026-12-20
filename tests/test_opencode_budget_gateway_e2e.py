@@ -2017,7 +2017,7 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                                 "index": 0,
                                 "delta": {
                                     "role": "assistant",
-                                    "content": '{"complexity":"low","evidence":"single SVG asset"}\nCOMPLETE',
+                                    "content": '{"complexity":"low","evidence":"single SVG asset"}',
                                 },
                                 "finish_reason": None,
                             }
@@ -2077,7 +2077,7 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                                 "index": 0,
                                 "delta": {
                                     "role": "assistant",
-                                    "content": '{"title":"feat: footer logo","body":"Refs #254"}\nCOMPLETE',
+                                    "content": '{"title":"feat: footer logo","body":"Refs #254"}',
                                 },
                                 "finish_reason": None,
                             }

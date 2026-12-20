@@ -224,7 +224,45 @@ async def _review_permission_config_for(
     return _review_permission_config(output)
 
 
-def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
+def _is_explicit_json_result(payload: Any, valid_results: set[str], *, operation: str | None = None) -> bool:
+    """Validate structured terminal JSON payloads against the active operation schema."""
+    if not isinstance(payload, dict):
+        return False
+    status = str(payload.get("status", "")).upper()
+    verdict = str(payload.get("verdict", "")).upper()
+    if status in valid_results or verdict in valid_results:
+        return True
+    if (
+        isinstance(payload.get("question"), str)
+        and payload["question"].strip()
+        and payload.get("requires_human_authorization") is True
+    ):
+        return True
+    op = (operation or "").strip().lower()
+    if op in {"propose", "validate"}:
+        complexity = payload.get("complexity")
+        evidence = payload.get("evidence")
+        if (
+            isinstance(complexity, str)
+            and complexity.strip().lower() in {"low", "moderate", "high"}
+            and isinstance(evidence, str)
+            and bool(evidence.strip())
+        ):
+            return True
+    if op == "pr_prepare":
+        title = payload.get("title")
+        body = payload.get("body")
+        if (
+            isinstance(title, str)
+            and bool(title.strip())
+            and isinstance(body, str)
+            and bool(body.strip())
+        ):
+            return True
+    return False
+
+
+def _has_explicit_result(stdout: tuple[str, ...], *, operation: str | None = None) -> bool:
     """Require an explicit terminal result at the end of CLI output."""
     valid_results = {"COMPLETE", "INCOMPLETE", "HUMAN_REQUIRED", "READY_TO_MERGE", "CHANGES_REQUIRED"}
     heading_pattern = re.compile(
@@ -243,11 +281,8 @@ def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
         return True
     try:
         payload = json.loads(last_line)
-        if isinstance(payload, dict):
-            status = str(payload.get("status", "")).upper()
-            verdict = str(payload.get("verdict", "")).upper()
-            if status in valid_results or verdict in valid_results:
-                return True
+        if _is_explicit_json_result(payload, valid_results, operation=operation):
+            return True
     except (TypeError, json.JSONDecodeError):
         pass
 
@@ -257,17 +292,8 @@ def _has_explicit_result(stdout: tuple[str, ...]) -> bool:
     if terminal_block:
         try:
             payload = json.loads(terminal_block.group(1))
-            if isinstance(payload, dict):
-                status = str(payload.get("status", "")).upper()
-                verdict = str(payload.get("verdict", "")).upper()
-                if status in valid_results or verdict in valid_results:
-                    return True
-                if (
-                    isinstance(payload.get("question"), str)
-                    and payload["question"].strip()
-                    and payload.get("requires_human_authorization") is True
-                ):
-                    return True
+            if _is_explicit_json_result(payload, valid_results, operation=operation):
+                return True
         except Exception:
             pass
 
@@ -906,7 +932,7 @@ class OpenCodeAdapter:
         success = (
             process.returncode == 0
             and not process.timed_out
-            and _has_explicit_result(stdout)
+            and _has_explicit_result(stdout, operation=operation)
         )
         evidence = self._evidence(
             request, executable_sha256=executable_sha, workflow_path=workflow[0],

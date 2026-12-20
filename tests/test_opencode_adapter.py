@@ -2036,3 +2036,177 @@ def test_cost_without_reliable_generation_or_session_id_is_not_attributable():
     )
     assert mixed["observed_cost_usd"] is None
     assert mixed["usage_identity"] is None
+
+
+def test_has_explicit_result_accepts_operation_specific_json_schemas_and_rejects_mismatches():
+    from minime.services.opencode_adapter import _has_explicit_result
+
+    validate_json = ('{"complexity":"low","evidence":"single SVG asset"}',)
+    assert _has_explicit_result(validate_json, operation="propose")
+    assert _has_explicit_result(validate_json, operation="validate")
+    assert not _has_explicit_result(validate_json, operation="apply")
+    assert not _has_explicit_result(('{"complexity":"low"}',), operation="propose")
+    assert not _has_explicit_result(('{"complexity":"extreme","evidence":"x"}',), operation="propose")
+
+    pr_json = ('{"title":"feat: footer logo","body":"Refs #254"}',)
+    assert _has_explicit_result(pr_json, operation="pr_prepare")
+    assert not _has_explicit_result(pr_json, operation="verify")
+    assert not _has_explicit_result(('{"title":"feat: footer logo"}',), operation="pr_prepare")
+
+
+@pytest.mark.asyncio
+async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import Job, OrchestrationRun, Project
+    from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+    from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+    wt = tmp_path / "wt"
+    (wt / "openspec" / "changes" / "chg-1").mkdir(parents=True)
+    (wt / "openspec" / "changes" / "chg-1" / "proposal.md").write_text("# Logo\n", encoding="utf-8")
+    (wt / "openspec" / "changes" / "chg-1" / "tasks.md").write_text("- [ ] 1.1 SVG\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=wt, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=wt, check=True)
+    subprocess.run(["git", "add", "."], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=wt, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+
+    issue_hash = hashlib.sha256(b"Logo\nUpdate footer logo").hexdigest()
+    run_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "change_name": "chg-1",
+                "base_sha": "main",
+                "provider": "opencode",
+                "candidate_sha": sha,
+                "model_identity": "openrouter/minimax/minimax-m4",
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    run = OrchestrationRun(
+        run_id="run-billed-preflight-1",
+        project_id="multiplo",
+        issue_number=254,
+        change_name="chg-1",
+        base_sha=sha,
+        active_job_id="job-1",
+        current_stage=OrchestrationStage.VALIDATING,
+        stop_details={
+            "issue_number": 254,
+            "issue_title": "Logo",
+            "request_normalization": {"normalized_body": "Update footer logo"},
+            "complexity_assessment": {
+                "status": "PREFLIGHT_FAILED",
+                "context_hashes": {"issue": issue_hash, "run": run_hash},
+                "cost_evidence": {"observed_cost_usd": "0.05", "usage_identity": "usage:1"},
+            },
+            "complexity_attempts": [
+                {
+                    "attempt_id": "att-1",
+                    "status": "PREFLIGHT_FAILED",
+                    "context_hashes": {"issue": issue_hash, "run": run_hash},
+                    "cost_evidence": {"observed_cost_usd": "0.05", "usage_identity": "usage:1"},
+                }
+            ],
+        },
+    )
+    proj = Project(
+        project_id="multiplo",
+        display_name="multiplo",
+        repository="Pilopia/multiplo",
+        agent_profiles={"thinking": {"agent_id": "opencode", "model_id": "openrouter/minimax/minimax-m4"}},
+    )
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = proj
+    uow.project_managed_repository_bindings.get_by_project_id.return_value = SimpleNamespace(
+        canonical_repository_identity="github.com/pilopia/multiplo",
+        managed_repository_root=str(wt),
+    )
+    uow.orchestration_runs.list_runs.return_value = [run]
+    uow.orchestration_runs.get_by_id.return_value = run
+    uow.orchestration_runs.get_for_update.return_value = run
+    uow.orchestration_runs.update_active_job.return_value = run
+    uow.jobs.get_by_id.return_value = Job(
+        job_id="job-1", project_id="multiplo", change_name="chg-1", implementer_role="execution"
+    )
+    uow.events.list_events.return_value = []
+
+    runner = MagicMock()
+    runner.run = AsyncMock()
+    wt_mgr = MagicMock(spec=WorktreeManager)
+    wt_mgr.create_request_worktree = AsyncMock(
+        return_value=WorktreeInfo(path=wt, branch_name="feat/254", base_sha=sha)
+    )
+    openspec = MagicMock()
+    openspec.planning_status.return_value = {"status": "PASS", "isPlanningComplete": True}
+    openspec.validate_change_strict.return_value = {"status": "PASS"}
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=wt_mgr,
+        agent_runner=runner,
+        openspec_adapter=openspec,
+    )
+    exact_ctx = coordinator._classification_context_hashes(run, 254, "Logo", "Update footer logo")
+    run.stop_details["complexity_assessment"]["context_hashes"] = exact_ctx
+    run.stop_details["complexity_attempts"][0]["context_hashes"] = exact_ctx
+    res = await coordinator._execute_project_request_once(
+        "multiplo", target_run_id="run-billed-preflight-1", thinker_provider="opencode", implementer_provider="opencode"
+    )
+    assert res.status == "PAUSED"
+    assert res.current_stage == OrchestrationStage.VALIDATING
+    assert "already assessed" in res.message
+    assert runner.run.await_count == 0
+
+
+def test_scheduler_skips_paused_project_even_with_active_run():
+    from unittest.mock import MagicMock
+
+    from minime.cli.main import _select_active_scheduler_projects
+    from minime.domain.models import OrchestrationRun, Project
+
+    paused_proj = Project(
+        project_id="multiplo",
+        display_name="multiplo",
+        repository="Pilopia/multiplo",
+        status="PAUSED",
+        execution_policy={"effective_pause": True},
+    )
+    active_proj = Project(
+        project_id="other",
+        display_name="other",
+        repository="Pilopia/other",
+        status="ACTIVE",
+        execution_policy={"effective_pause": False},
+    )
+    active_run = OrchestrationRun(
+        run_id="run-paused-1",
+        project_id="multiplo",
+        change_name="chg-1",
+        base_sha="main",
+        is_active=True,
+    )
+    active_run_other = OrchestrationRun(
+        run_id="run-other-1",
+        project_id="other",
+        change_name="chg-2",
+        base_sha="main",
+        is_active=True,
+    )
+    runs_repo = MagicMock()
+    runs_repo.list_runs.side_effect = lambda *, project_id, is_active=True: (
+        [active_run]
+        if project_id == "multiplo" and is_active
+        else ([active_run_other] if project_id == "other" and is_active else [])
+    )
+
+    selected = _select_active_scheduler_projects([paused_proj, active_proj], runs_repo)
+    assert [p.project_id for p in selected] == ["other"]
+    assert _select_active_scheduler_projects([paused_proj], runs_repo) == []
