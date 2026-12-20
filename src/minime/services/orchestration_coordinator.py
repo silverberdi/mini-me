@@ -1418,6 +1418,8 @@ class NativeOrchestrationCoordinator:
             {"cost_evidence": cost_evidence},
             role="thinking",
         )
+        settlement = dict(settlement)
+        settlement["attempt_id"] = attempt_id
         if settlement["status"] == "UNSETTLED" and settlement.get("reason") == "ledger_commit_required":
             if callable(getattr(uow, "rollback", None)):
                 uow.rollback()
@@ -1437,6 +1439,7 @@ class NativeOrchestrationCoordinator:
                     "reason": "ledger_commit_failed",
                     "error": redact_secrets(str(exc))[:500],
                     "usage_identity": cost_evidence.get("usage_identity"),
+                    "attempt_id": attempt_id,
                 }
         run.stop_details = dict(run.stop_details or {})
         run.stop_details["complexity_cost_settlement"] = settlement
@@ -5261,6 +5264,17 @@ class NativeOrchestrationCoordinator:
                     if isinstance(previous_assessment, dict)
                     else None
                 )
+                cost_settlement = (active_run.stop_details or {}).get("complexity_cost_settlement")
+                settled_attempt_id = (
+                    cost_settlement.get("attempt_id")
+                    if isinstance(cost_settlement, dict)
+                    else None
+                )
+                has_durable_validate_settlement = (
+                    isinstance(cost_settlement, dict)
+                    and cost_settlement.get("status") == "SETTLED"
+                    and cost_settlement.get("stage") == "VALIDATE"
+                )
                 completed_complexity_attempts = [
                     attempt
                     for attempt in (
@@ -5271,6 +5285,11 @@ class NativeOrchestrationCoordinator:
                     and (
                         attempt.get("status") not in ("PREFLIGHT_FAILED", "EXECUTION_FAILED")
                         or bool(attempt.get("cost_evidence"))
+                        or (
+                            settled_attempt_id is not None
+                            and attempt.get("attempt_id") == settled_attempt_id
+                        )
+                        or (has_durable_validate_settlement and attempt.get("exit_code") == 0)
                     )
                 ]
                 if completed_complexity_attempts and previous_context == context_hashes:
@@ -5391,6 +5410,7 @@ class NativeOrchestrationCoordinator:
                     # scope is unchanged, so it stays high).
                     details.pop("complexity_attempts", None)
                     details.pop("complexity_assessment", None)
+                    details.pop("complexity_cost_settlement", None)
                     details.pop("complexity", None)
                     details.pop("complexity_evidence", None)
                     details["pending_proposal_revision"] = {
@@ -8961,6 +8981,11 @@ class NativeOrchestrationCoordinator:
             "consumption": "unknown",
             "context_hashes": context_hashes,
             "candidate_sha": candidate_sha,
+            "cost_evidence": (
+                json.loads(json.dumps(assessment.cost_evidence, default=str))
+                if assessment.cost_evidence
+                else None
+            ),
             "structured_output": assessment.structured_output,
             "diagnostic_output": assessment.diagnostic_output,
             "output_truncated": assessment.output_truncated,

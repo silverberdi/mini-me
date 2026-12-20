@@ -2055,8 +2055,8 @@ def test_has_explicit_result_accepts_operation_specific_json_schemas_and_rejects
 
 
 @pytest.mark.asyncio
-async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_path):
-    import hashlib
+async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_path, monkeypatch):
+    from decimal import Decimal
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
@@ -2076,19 +2076,6 @@ async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_p
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=wt, check=True)
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
 
-    issue_hash = hashlib.sha256(b"Logo\nUpdate footer logo").hexdigest()
-    run_hash = hashlib.sha256(
-        json.dumps(
-            {
-                "change_name": "chg-1",
-                "base_sha": "main",
-                "provider": "opencode",
-                "candidate_sha": sha,
-                "model_identity": "openrouter/minimax/minimax-m4",
-            },
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
     run = OrchestrationRun(
         run_id="run-billed-preflight-1",
         project_id="multiplo",
@@ -2101,19 +2088,6 @@ async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_p
             "issue_number": 254,
             "issue_title": "Logo",
             "request_normalization": {"normalized_body": "Update footer logo"},
-            "complexity_assessment": {
-                "status": "PREFLIGHT_FAILED",
-                "context_hashes": {"issue": issue_hash, "run": run_hash},
-                "cost_evidence": {"observed_cost_usd": "0.05", "usage_identity": "usage:1"},
-            },
-            "complexity_attempts": [
-                {
-                    "attempt_id": "att-1",
-                    "status": "PREFLIGHT_FAILED",
-                    "context_hashes": {"issue": issue_hash, "run": run_hash},
-                    "cost_evidence": {"observed_cost_usd": "0.05", "usage_identity": "usage:1"},
-                }
-            ],
         },
     )
     proj = Project(
@@ -2136,9 +2110,32 @@ async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_p
         job_id="job-1", project_id="multiplo", change_name="chg-1", implementer_role="execution"
     )
     uow.events.list_events.return_value = []
+    uow.budget_ledger.get_by_usage_identity.return_value = None
+    uow.budget_ledger.add.side_effect = lambda entry: entry
 
     runner = MagicMock()
-    runner.run = AsyncMock()
+    runner.run = AsyncMock(
+        return_value=SimpleNamespace(
+            preflight_error="NON_AUTHORITATIVE_PROCESS_RESULT",
+            exit_code=0,
+            timed_out=False,
+            full_output='{"complexity": "low"}',
+            response_output="",
+            diagnostic_output=[],
+            output_truncated=False,
+            structured_output_missing=False,
+            structured_output_too_large=False,
+            observed_cost_usd=Decimal("0.05"),
+            usage_identity="usage:real-1",
+            observed_at="2026-12-20T10:00:00+00:00",
+            cost_provider="openrouter",
+            cost_model="openrouter/minimax/minimax-m4",
+            cost_source="openrouter_usage",
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+        )
+    )
     wt_mgr = MagicMock(spec=WorktreeManager)
     wt_mgr.create_request_worktree = AsyncMock(
         return_value=WorktreeInfo(path=wt, branch_name="feat/254", base_sha=sha)
@@ -2154,16 +2151,32 @@ async def test_validating_does_not_reinvoke_after_billed_preflight_failure(tmp_p
         agent_runner=runner,
         openspec_adapter=openspec,
     )
-    exact_ctx = coordinator._classification_context_hashes(run, 254, "Logo", "Update footer logo")
-    run.stop_details["complexity_assessment"]["context_hashes"] = exact_ctx
-    run.stop_details["complexity_attempts"][0]["context_hashes"] = exact_ctx
-    res = await coordinator._execute_project_request_once(
+    monkeypatch.setattr(
+        coordinator,
+        "_prepare_opencode_stage_budget_context",
+        AsyncMock(return_value=(run, None, None)),
+    )
+
+    first = await coordinator._execute_project_request_once(
         "multiplo", target_run_id="run-billed-preflight-1", thinker_provider="opencode", implementer_provider="opencode"
     )
-    assert res.status == "PAUSED"
-    assert res.current_stage == OrchestrationStage.VALIDATING
-    assert "already assessed" in res.message
-    assert runner.run.await_count == 0
+    assert first.status == "PAUSED"
+    assert first.current_stage == OrchestrationStage.VALIDATING
+    assert "agent preflight failed" in first.message
+    assert runner.run.await_count == 1
+    persisted_attempts = run.stop_details["complexity_attempts"]
+    assert len(persisted_attempts) == 2
+    assert persisted_attempts[-1]["status"] == "PREFLIGHT_FAILED"
+    assert persisted_attempts[-1]["cost_evidence"]["usage_identity"] == "usage:real-1"
+    assert run.stop_details["complexity_cost_settlement"]["attempt_id"] == persisted_attempts[-1]["attempt_id"]
+
+    second = await coordinator._execute_project_request_once(
+        "multiplo", target_run_id="run-billed-preflight-1", thinker_provider="opencode", implementer_provider="opencode"
+    )
+    assert second.status == "PAUSED"
+    assert second.current_stage == OrchestrationStage.VALIDATING
+    assert "already assessed" in second.message
+    assert runner.run.await_count == 1
 
 
 def test_scheduler_skips_paused_project_even_with_active_run():
