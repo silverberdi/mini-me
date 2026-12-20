@@ -1451,3 +1451,253 @@ async def test_agent_runner_dispatches_opencode_thinking_authorized(tmp_path, mo
     )
     assert res.exit_code == 0
     assert res.preflight_error is None
+
+
+@pytest.mark.asyncio
+async def test_explore_heading_human_required_with_repo_quota_stderr_preserves_decision(
+    tmp_path, monkeypatch
+):
+    """Redacted #254 Explore output: heading HUMAN_REQUIRED is accepted and repo stderr 'quota' is ignored."""
+    sha = _git_worktree(tmp_path)
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Skill explore\n")
+
+    class ExploreHumanRequiredConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            return AgentProcessResult(
+                returncode=0,
+                stdout=(
+                    b"## Explore \xe2\x80\x94 Request #254 (solo lectura; sin artefactos ni cambios)\n"
+                    b"## HUMAN_REQUIRED \xe2\x80\x94 no procede Propose\n"
+                    b"```json\n"
+                    b'{"question":"Issue #254 is marked disabled/paused. Lift pause?","options":[],"requires_human_authorization":true}\n'
+                    b"```\n"
+                ),
+                stderr=b"-> Read docs/ROADMAP.md\nquota: 50 requests/day in historical docs\nexit:0\n",
+            )
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["thinking"], provider="openrouter", model="openrouter/minimax/minimax-m4"
+        ),
+        project_id="multiplo",
+        managed_worktree_path=tmp_path,
+        confinement_factory=ExploreHumanRequiredConfinement,
+    )
+    outcome = await adapter.dispatch(_budget_request("multiplo", "thinking", "explore", tmp_path, sha))
+    assert outcome.accepted is True
+    assert outcome.evidence.failure_reason is None
+
+
+@pytest.mark.asyncio
+async def test_exit_zero_without_explicit_marker_and_repo_quota_stderr_is_not_quota_failure(
+    tmp_path, monkeypatch
+):
+    """Exit 0 without terminal marker stays NON_AUTHORITATIVE_PROCESS_RESULT even if repo stderr mentions quota."""
+    sha = _git_worktree(tmp_path)
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Skill explore\n")
+
+    class UnmarkedExitZeroConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            return AgentProcessResult(
+                returncode=0,
+                stdout=b"Some prose output without any explicit terminal marker.\n",
+                stderr=b"-> Read docs/ROADMAP.md\nquota: 50 requests/day\n",
+            )
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["thinking"], provider="openrouter", model="openrouter/minimax/minimax-m4"
+        ),
+        project_id="multiplo",
+        managed_worktree_path=tmp_path,
+        confinement_factory=UnmarkedExitZeroConfinement,
+    )
+    outcome = await adapter.dispatch(_budget_request("multiplo", "thinking", "explore", tmp_path, sha))
+    assert outcome.accepted is False
+    assert outcome.evidence.failure_reason == "NON_AUTHORITATIVE_PROCESS_RESULT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stdout_bytes",
+    [
+        (
+            b"> ## HUMAN_REQUIRED \xe2\x80\x94 quoted in evidence\n"
+            b"> ```json\n"
+            b'> {"question":"Quoted?","options":[],"requires_human_authorization":true}\n'
+            b"> ```\n"
+        ),
+        (
+            b"## HUMAN_REQUIRED \xe2\x80\x94 earlier section\n"
+            b'{"question":"Quoted earlier?","options":[],"requires_human_authorization":true}\n'
+            b"Trailing incomplete prose without a terminal marker.\n"
+        ),
+    ],
+)
+async def test_quoted_or_mid_evidence_human_required_is_not_accepted_as_terminal(
+    tmp_path, monkeypatch, stdout_bytes
+):
+    """Quoted headings or fields cited mid-evidence must not be accepted as terminal results."""
+    sha = _git_worktree(tmp_path)
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Skill explore\n")
+
+    class QuotedEvidenceConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            return AgentProcessResult(returncode=0, stdout=stdout_bytes, stderr=b"")
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["thinking"], provider="openrouter", model="openrouter/minimax/minimax-m4"
+        ),
+        project_id="multiplo",
+        managed_worktree_path=tmp_path,
+        confinement_factory=QuotedEvidenceConfinement,
+    )
+    outcome = await adapter.dispatch(_budget_request("multiplo", "thinking", "explore", tmp_path, sha))
+    assert outcome.accepted is False
+    assert outcome.evidence.failure_reason == "NON_AUTHORITATIVE_PROCESS_RESULT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "returncode,stderr_bytes",
+    [
+        (1, b"HTTP 402 Payment Required: insufficient balance"),
+        (1, b"HTTP 429 Too Many Requests"),
+        (0, b'{"type":"error","error":"HTTP 429 Too Many Requests"}\n'),
+    ],
+)
+async def test_real_provider_402_and_429_still_classify_as_quota_or_rate_limit(
+    tmp_path, monkeypatch, returncode, stderr_bytes
+):
+    """Real provider 402/429 failures still classify as PROVIDER_QUOTA_OR_RATE_LIMIT."""
+    sha = _git_worktree(tmp_path)
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Skill explore\n")
+
+    class RealQuotaFailureConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            return AgentProcessResult(returncode=returncode, stdout=b"", stderr=stderr_bytes)
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["thinking"], provider="openrouter", model="openrouter/minimax/minimax-m4"
+        ),
+        project_id="multiplo",
+        managed_worktree_path=tmp_path,
+        confinement_factory=RealQuotaFailureConfinement,
+    )
+    outcome = await adapter.dispatch(_budget_request("multiplo", "thinking", "explore", tmp_path, sha))
+    assert outcome.accepted is False
+    assert outcome.evidence.failure_reason == "PROVIDER_QUOTA_OR_RATE_LIMIT"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_run_explore_with_captured_e59c6686_output_returns_human_required_without_propose(
+    tmp_path, monkeypatch
+):
+    """Coordinator terminates Explore in HUMAN_REQUIRED with the real question and does not trigger Propose."""
+    from types import SimpleNamespace
+
+    from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+
+    sha = _git_worktree(tmp_path)
+    skill_dir = tmp_path / ".agents" / "skills" / "openspec-explore"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Skill explore\n")
+
+    captured_stdout = (
+        b"## Explore \xe2\x80\x94 Request #254 (solo lectura; sin artefactos ni cambios)\n\n"
+        b"## HUMAN_REQUIRED \xe2\x80\x94 no procede Propose\n\n"
+        b"```json\n"
+        b'{"question":"Issue #254 is marked disabled/paused. Is explicit human authorization granted to lift the pause and proceed to Propose?","question_es":"\xc2\xbfSe concede autorizaci\xc3\xb3n humana expl\xc3\xadcita para levantar la pausa y pasar a Propose?","options":[],"options_es":[],"recommended_answer":"Keep #254 paused","recommended_answer_es":"Mantener #254 en pausa","deterministic":false,"requires_human_authorization":true,"requires_free_text":true}\n'
+        b"```\n"
+    )
+
+    class CapturedExploreConfinement(FakeConfinement):
+        async def run_confined_async_subprocess(self, command, **kwargs):
+            if command[-1] == "--version":
+                return AgentProcessResult(returncode=0, stdout=b"1.19.5\n", stderr=b"")
+            return AgentProcessResult(
+                returncode=0,
+                stdout=captured_stdout,
+                stderr=b"-> Read docs/ROADMAP.md\nquota: 50 requests/day\n",
+            )
+
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["thinking"], provider="openrouter", model="openrouter/minimax/minimax-m4"
+        ),
+        project_id="multiplo",
+        managed_worktree_path=tmp_path,
+        confinement_factory=CapturedExploreConfinement,
+    )
+    outcome = await adapter.dispatch(_budget_request("multiplo", "thinking", "explore", tmp_path, sha))
+    assert outcome.accepted is True
+
+    runner_calls = []
+
+    class _FakeRunner:
+        def resolve_workflow(self, **kwargs):
+            del kwargs
+            return SimpleNamespace(
+                workflow_path=str(skill_dir / "SKILL.md"),
+                workflow_sha256=outcome.evidence.workflow_sha256,
+                dispatch_command="opencode run --explore",
+            )
+
+        async def run(self, **kwargs):
+            runner_calls.append(kwargs.get("prompt_context", ""))
+            return SimpleNamespace(
+                exit_code=0,
+                stdout="\n".join(outcome.evidence.stdout),
+                stderr="\n".join(outcome.evidence.stderr),
+                response_output="\n".join(outcome.evidence.stdout),
+                final_response_status="COMPLETE",
+                final_response_source="stdout",
+                workflow=SimpleNamespace(workflow_sha256=outcome.evidence.workflow_sha256),
+                duration_ms=100,
+                timed_out=False,
+                provider_outcome=outcome,
+                preflight_error=None,
+            )
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: SimpleNamespace(),
+        github_adapter=None,
+        worktree_manager=SimpleNamespace(),
+        agent_runner=_FakeRunner(),
+    )
+    res = await coordinator._run_explore(
+        worktree_path=tmp_path,
+        provider="opencode",
+        issue_number=254,
+        issue_title="[Pilopia] Usar el SVG oficial",
+        issue_body="**En pausa (`disabled`).**",
+        operator_clarification=None,
+        project_id="multiplo",
+    )
+    assert len(runner_calls) == 1
+    assert "Official OpenSpec Explore" in runner_calls[0] or "OpenSpec Explore" in runner_calls[0]
+    assert res["status"] == "HUMAN_REQUIRED"
+    assert "disabled/paused" in res["human_payload"]["question"]
