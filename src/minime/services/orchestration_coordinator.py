@@ -10659,7 +10659,7 @@ class NativeOrchestrationCoordinator:
                     ),
                     operator_response=operator_clarification,
                 ),
-                allow_human_resume=bool(operator_clarification and operator_clarification.strip()),
+                allow_human_resume=True,
             )
         except NativeStageHumanRequired as handoff:
             return OrchestrationCoordinationResult(
