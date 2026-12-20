@@ -147,7 +147,7 @@ def test_authenticated_provider_diagnostic_e2e_over_local_http_fixture(
     assert response.status_code == 200
     payload = response.json()
     assert payload["provider"] == "openrouter"
-    assert payload["status"] == "success"
+    assert payload["status"] == "success", payload
     assert payload["code"] == "credentials_accepted"
     assert payload["latency_ms"] >= 0
     assert "diagnostic-test-token" not in response.text
@@ -173,7 +173,7 @@ def test_provider_rejection_is_sanitized_and_does_not_read_or_return_body(
     response = diagnostic_api.client.post("/api/v1/admin/providers/openrouter/test")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "failure"
+    assert response.json()["status"] == "failure", response.json()
     assert response.json()["code"] == "credentials_rejected"
     assert response.json()["detail"] == "The provider rejected the configured credentials."
     assert "diagnostic-test-token" not in response.text
@@ -189,7 +189,7 @@ def test_provider_timeout_is_reported_with_safe_diagnostic_code(
     response = diagnostic_api.client.post("/api/v1/admin/providers/openrouter/test")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "failure"
+    assert response.json()["status"] == "failure", response.json()
     assert response.json()["code"] == "provider_timeout"
     assert "diagnostic-test-token" not in response.text
 
@@ -200,7 +200,7 @@ def test_transport_failure_is_reported_without_exception_text(diagnostic_api):
     response = diagnostic_api.client.post("/api/v1/admin/providers/openrouter/test")
 
     assert response.status_code == 200
-    assert response.json()["status"] == "failure"
+    assert response.json()["status"] == "failure", response.json()
     assert response.json()["code"] == "provider_unreachable"
     assert "diagnostic-test-token" not in response.text
 

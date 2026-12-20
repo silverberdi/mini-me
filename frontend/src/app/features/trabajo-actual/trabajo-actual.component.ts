@@ -82,6 +82,18 @@ interface RunWatchdogData {
 
       <!-- Run Content -->
       <div *ngIf="targetRun()" class="space-y-6">
+        <section *ngIf="runReservations().length" aria-label="Reservas de presupuesto del Run"
+                 class="rounded-xl border border-slate-700 bg-slate-800/40 p-4" data-testid="run-budget-reservations">
+          <h2 class="font-semibold text-white">Presupuesto registrado</h2>
+          <div class="mt-3 grid gap-3 sm:grid-cols-2">
+            <article *ngFor="let reservation of runReservations()" class="rounded-lg bg-slate-900/70 p-3 text-sm">
+              <div class="flex justify-between gap-3"><span class="text-slate-400">{{ reservation['role'] || reservation['stage'] || 'Reserva' }}</span><strong>{{ reservation['status'] }}</strong></div>
+              <div class="mt-2 text-xs text-slate-300">Autorizado: {{ reservation['reserved_amount_usd'] ?? '—' }} USD</div>
+              <div class="text-xs text-slate-300">Registrado: {{ reservation['consumed_amount_usd'] ?? '—' }} USD</div>
+              <div class="text-xs text-slate-400">Tokens registrados: {{ reservation['consumed_input_tokens'] ?? 0 }} entrada · {{ reservation['consumed_output_tokens'] ?? 0 }} salida</div>
+            </article>
+          </div>
+        </section>
         <!-- Consolidated Run Summary and Pipeline -->
         <section class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-4"
                  aria-label="Resumen y pipeline del Run" data-testid="run-summary-pipeline">
@@ -591,6 +603,15 @@ export class TrabajoActualComponent implements OnDestroy {
     }
     // Default only to current work; historical runs require explicit selection.
     return runs.find(r => r.is_active) || null;
+  });
+
+  readonly runReservations = computed(() => {
+    const runId = this.targetRun()?.run_id;
+    const raw = this.refresh.budgetUsage()?.['reservations'];
+    if (!runId || !Array.isArray(raw)) return [];
+    return raw.filter((item): item is Record<string, unknown> =>
+      !!item && typeof item === 'object' && (item as Record<string, unknown>)['run_id'] === runId
+    );
   });
 
   stageIllustrationPath(): string | null {

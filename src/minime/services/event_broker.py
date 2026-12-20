@@ -55,7 +55,7 @@ class EventBroker:
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
-                if event_type == "run.transition":
+                if event_type in {"run.transition", "projection.changed", "state.resync"}:
                     self._reconnect_required.add(queue)
 
 

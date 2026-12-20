@@ -8,19 +8,30 @@ import sys
 import time
 
 from sqlalchemy import create_engine, delete, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from minime.db.models import (
-    AuthSessionModel,
     AuthorizedOperatorModel,
+    AuthSessionModel,
+    BudgetReservationModel,
+    JobModel,
+    OpenRouterPricingSnapshotModel,
     OrchestrationRunModel,
     ProjectModel,
+    WatchdogDiagnosisModel,
 )
-from minime.db.repository import PostgresOrchestrationRunRepository, PostgresPersistenceUnitOfWork
+from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome
-from minime.domain.models import AuthorizedOperator, OrchestrationRun, Project
-from minime.services.auth_service import SessionManager, hash_token
+from minime.domain.models import (
+    AuthorizedOperator,
+    BudgetLedgerEntry,
+    BudgetReservation,
+    Job,
+    OpenRouterPricingSnapshot,
+    OrchestrationRun,
+    Project,
+)
+from minime.services.auth_service import SessionManager
 
 
 def _engine():
@@ -133,6 +144,86 @@ def main() -> None:
                 run_id, None, None, None, details, is_active=True
             )
             uow.commit()
+        elif command == "budget-create":
+            job_id = f"{run_id}-job"
+            snapshot_id = f"{run_id}-snapshot"
+            uow.jobs.save(Job(
+                job_id=job_id,
+                project_id=project_id,
+                change_name="issue-731-e2e",
+                implementer_role="implementer",
+            ))
+            uow.pricing_snapshots.save(OpenRouterPricingSnapshot(
+                snapshot_id=snapshot_id,
+                canonical_model_identity="e2e-model",
+                routed_model_identity="e2e-model",
+                prompt_price_per_token="0.000001",
+                output_price_per_token="0.000001",
+            ))
+            session.flush()
+            reservation = BudgetReservation(
+                project_id=project_id,
+                job_id=job_id,
+                run_id=run_id,
+                change_id="issue-731-e2e",
+                role="implementer",
+                canonical_model_identity="e2e-model",
+                reserved_amount_usd="1.25",
+                status="reserved",
+                pricing_snapshot_id=snapshot_id,
+            )
+            uow.budget_reservations.save(reservation)
+            uow.commit()
+            print(reservation.reservation_id)
+        elif command == "budget-consume":
+            reservation = uow.budget_reservations.list_by_project(project_id)[0]
+            if reservation.run_id != run_id:
+                raise RuntimeError("E2E reservation was not found for the expected Run")
+            reservation.status = "consumed"
+            reservation.consumed_input_tokens = 170
+            reservation.consumed_output_tokens = 31
+            reservation.consumed_amount_usd = "0.42"
+            uow.budget_reservations.save(reservation)
+            uow.commit()
+        elif command == "ledger-create":
+            reservation = uow.budget_reservations.list_by_project(project_id)[0]
+            uow.budget_ledger.save(BudgetLedgerEntry(
+                project_id=project_id,
+                job_id=reservation.job_id,
+                change_id=reservation.change_id,
+                reservation_id=reservation.reservation_id,
+                provider="openrouter",
+                billing_origin="openrouter",
+                role="implementer",
+                canonical_model_identity="e2e-model",
+                amount_usd="0.42",
+                entry_type="SETTLEMENT",
+                usage_identity=f"issue731-e2e:{run_id}",
+                source="isolated-e2e",
+            ))
+            uow.commit()
+        elif command == "project-rename":
+            project = uow.projects.get_by_id(project_id)
+            if project is None:
+                raise RuntimeError("E2E project was not found")
+            project.display_name = "Project changed by independent writer"
+            uow.projects.save(project)
+            uow.commit()
+        elif command == "diagnosis-create":
+            uow.watchdog.save_diagnosis({
+                "project_id": project_id,
+                "run_id": run_id,
+                "change_name": "issue-731-e2e",
+                "stage": "IMPLEMENTING",
+                "candidate_generation": 1,
+                "status": "observed",
+                "root_cause": "reactive-e2e",
+                "affected_component": "Mejora Continua",
+                "summary": "Diagnosis delivered by the independent writer process",
+                "improvement_suggestion": "Revisar el comportamiento reactivo.",
+                "evidence": {"source": "isolated-e2e"},
+            })
+            uow.commit()
         elif command == "recover-listener":
             with engine.begin() as connection:
                 pid = connection.execute(
@@ -154,6 +245,18 @@ def main() -> None:
             session.rollback()
             session.execute(
                 delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id)
+            )
+            session.execute(
+                delete(BudgetReservationModel).where(BudgetReservationModel.project_id == project_id)
+            )
+            session.execute(delete(JobModel).where(JobModel.project_id == project_id))
+            session.execute(
+                delete(OpenRouterPricingSnapshotModel).where(
+                    OpenRouterPricingSnapshotModel.id.like(f"{run_id}-%")
+                )
+            )
+            session.execute(
+                delete(WatchdogDiagnosisModel).where(WatchdogDiagnosisModel.project_id == project_id)
             )
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
             session.execute(

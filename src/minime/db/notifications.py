@@ -9,8 +9,26 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 RUN_TRANSITION_CHANNEL = "minime_run_transition"
+PROJECTION_CHANGED_CHANNEL = "minime_projection_changed"
+PROJECTION_CHANGED_MAX_PAYLOAD_BYTES = 512
 SCHEDULER_WAKEUP_CHANNEL = "minime_scheduler_wakeup"
 SCHEDULER_WAKEUP_MAX_PAYLOAD_BYTES = 512
+
+
+def _execute_pg_notify(session: Session, channel: str, payload: str) -> None:
+    """Queue a notification only when backed by a PostgreSQL session."""
+    get_bind = getattr(session, "get_bind", None)
+    if callable(get_bind):
+        bind = get_bind()
+        if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+            return
+    execute = getattr(session, "execute", None)
+    if not callable(execute):
+        return
+    execute(
+        text("SELECT pg_notify(:channel, :payload)"),
+        {"channel": channel, "payload": payload},
+    )
 
 
 def notify_scheduler_wakeup(
@@ -26,10 +44,7 @@ def notify_scheduler_wakeup(
     serialized = json.dumps(payload, separators=(",", ":"))
     if len(serialized.encode("utf-8")) > SCHEDULER_WAKEUP_MAX_PAYLOAD_BYTES:
         raise ValueError("Scheduler wake-up notification payload exceeds 512 bytes")
-    session.execute(
-        text("SELECT pg_notify(:channel, :payload)"),
-        {"channel": SCHEDULER_WAKEUP_CHANNEL, "payload": serialized},
-    )
+    _execute_pg_notify(session, SCHEDULER_WAKEUP_CHANNEL, serialized)
 
 
 def notify_run_transition(
@@ -45,7 +60,26 @@ def notify_run_transition(
     if len(serialized.encode("utf-8")) > 512:
         raise ValueError("Run transition notification payload exceeds 512 bytes")
 
-    session.execute(
-        text("SELECT pg_notify(:channel, :payload)"),
-        {"channel": RUN_TRANSITION_CHANNEL, "payload": serialized},
-    )
+    _execute_pg_notify(session, RUN_TRANSITION_CHANNEL, serialized)
+
+
+def notify_projection_changed(
+    session: Session,
+    *,
+    project_id: str,
+    projection: str,
+    run_id: str | None = None,
+    reservation_id: str | None = None,
+) -> None:
+    """Queue a scoped invalidation hint in the writer's transaction."""
+    if projection not in {"budget", "improvement", "projects"}:
+        raise ValueError("Unsupported projection notification")
+    identity = {"project_id": project_id, "projection": projection}
+    if run_id is not None:
+        identity["run_id"] = run_id
+    if reservation_id is not None:
+        identity["reservation_id"] = reservation_id
+    payload = json.dumps(identity, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > PROJECTION_CHANGED_MAX_PAYLOAD_BYTES:
+        raise ValueError("Projection notification payload exceeds 512 bytes")
+    _execute_pg_notify(session, PROJECTION_CHANGED_CHANNEL, payload)

@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, signal } from '@angular/core';
+import { Component, OnDestroy, OnInit, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
 import { RefreshService } from '../../core/refresh.service';
@@ -75,7 +75,7 @@ interface WatchdogSuggestion {
     </main>
   `
 })
-export class MejoraContinuaComponent implements OnInit {
+export class MejoraContinuaComponent implements OnInit, OnDestroy {
   readonly items = signal<WatchdogSuggestion[]>([]);
   readonly recurrences = signal<Record<string, number>>({});
   readonly message = signal('');
@@ -83,10 +83,16 @@ export class MejoraContinuaComponent implements OnInit {
   readonly loading = signal(false);
   projectFilter = '';
   statusFilter: '' | WatchdogSuggestion['suggestion_status'] = '';
+  private improvementFeedSubscription: { unsubscribe(): void } | null = null;
 
   constructor(private readonly api: ApiService, public readonly refresh: RefreshService) {}
 
-  ngOnInit(): void { void this.load(); }
+  ngOnInit(): void {
+    this.improvementFeedSubscription = this.refresh.improvementFeedChanges.subscribe(() => void this.load());
+    void this.load();
+  }
+
+  ngOnDestroy(): void { this.improvementFeedSubscription?.unsubscribe(); }
 
   async load(): Promise<void> {
     this.loading.set(true);

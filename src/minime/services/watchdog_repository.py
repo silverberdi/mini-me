@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from minime.db.models import WatchdogDiagnosisModel, WatchdogSettingsModel
+from minime.db.notifications import notify_projection_changed
 
 
 class PostgresWatchdogRepository:
@@ -76,6 +77,7 @@ class PostgresWatchdogRepository:
             )
             .with_for_update()
         )
+        visible_changed = row is None
         if row is None:
             row = WatchdogDiagnosisModel(
                 id=uuid4().hex,
@@ -107,6 +109,14 @@ class PostgresWatchdogRepository:
                 raise ValueError(
                     "Watchdog diagnosis identity changed for an existing event"
                 )
+            visible_changed = (
+                row.status != str(values["status"])
+                or row.root_cause != str(values["root_cause"])
+                or row.affected_component != str(values["affected_component"])
+                or row.summary != str(values["summary"])
+                or bool(values.get("improvement_suggestion"))
+                and row.improvement_suggestion != values.get("improvement_suggestion")
+            )
             row.status = str(values["status"])
             row.root_cause = str(values["root_cause"])
             row.summary = str(values["summary"])
@@ -120,6 +130,10 @@ class PostgresWatchdogRepository:
                 row.improvement_suggestion = values["improvement_suggestion"]
             row.updated_at = datetime.now(UTC)
         self.session.flush()
+        if visible_changed:
+            notify_projection_changed(
+                self.session, project_id=row.project_id, projection="improvement"
+            )
         return self._diagnosis_payload(row)
 
     def get_by_run_stage_generation(
@@ -144,11 +158,24 @@ class PostgresWatchdogRepository:
         row = self.session.get(WatchdogDiagnosisModel, diagnosis_id)
         if row is None:
             return None
+        visible_fields = {
+            "status", "root_cause", "affected_component", "summary",
+            "improvement_suggestion", "suggestion_status", "evidence",
+        }
+        visible_changed = any(
+            key in visible_fields and getattr(row, key) != value
+            for key, value in updates.items()
+            if hasattr(row, key)
+        )
         for key, value in updates.items():
             if hasattr(row, key):
                 setattr(row, key, value)
         row.updated_at = datetime.now(UTC)
         self.session.flush()
+        if visible_changed:
+            notify_projection_changed(
+                self.session, project_id=row.project_id, projection="improvement"
+            )
         return self._diagnosis_payload(row)
 
     def list_diagnoses(
@@ -204,6 +231,9 @@ class PostgresWatchdogRepository:
             return None
         if row.suggestion_status == "pending":
             row.suggestion_status = value
+            notify_projection_changed(
+                self.session, project_id=row.project_id, projection="improvement"
+            )
             row.updated_at = datetime.now(UTC)
         elif row.suggestion_status != value:
             raise ValueError("Suggestion was already handled")
