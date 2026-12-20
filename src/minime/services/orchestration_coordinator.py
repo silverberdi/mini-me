@@ -1297,6 +1297,8 @@ class NativeOrchestrationCoordinator:
         """Return only explicit provider-reported monetary evidence."""
         if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
             return dict(result["cost_evidence"])
+        if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
+            return dict(result["cost_evidence"])
         execution = result.get("execution") if isinstance(result, dict) else result
         if execution is None:
             return None
@@ -1337,6 +1339,26 @@ class NativeOrchestrationCoordinator:
                 "reason": "provider_cost_evidence_incomplete",
                 "usage_identity": identity,
             }
+        stage_upper = stage.strip().upper()
+        if stage_upper in {
+            "EXPLORE",
+            "EXPLORING",
+            "PROPOSE",
+            "PROPOSING",
+            "VALIDATE",
+            "VALIDATING",
+            "UPDATE",
+            "UPDATING",
+            "PR_PREPARE",
+            "DOC_SYNC",
+            "DOC_ARCHIVE",
+            "DOC_CLOSING",
+        }:
+            settlement_role = "thinking"
+        elif stage_upper in {"REVIEW", "REVIEWING", "INDEPENDENT_REVIEW"}:
+            settlement_role = "independent_review"
+        else:
+            settlement_role = "execution"
         try:
             entry = ObservedCostSettlementService(uow).settle(
                 ObservedCost(
@@ -1349,7 +1371,7 @@ class NativeOrchestrationCoordinator:
                     usage_identity=str(identity),
                     observed_at=observed_at,
                     source=str(evidence.get("source") or "provider"),
-                    role="execution",
+                    role=settlement_role,
                     prompt_tokens=evidence.get("prompt_tokens"),
                     completion_tokens=evidence.get("completion_tokens"),
                     total_tokens=evidence.get("total_tokens"),
@@ -3153,6 +3175,8 @@ class NativeOrchestrationCoordinator:
         repository = getattr(uow, "job_logs", None)
         if not job_id or repository is None:
             return
+        if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
+            return dict(result["cost_evidence"])
         execution = result.get("execution") if isinstance(result, dict) else result
         if execution is not None:
             BoundedJobLogCapture(job_id, repository).flush_result(execution)

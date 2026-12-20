@@ -1588,12 +1588,19 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
             read_uow = PostgresPersistenceUnitOfWork(read_session)
             payload = get_budget_usage(read_uow, project_id)
             assert len(payload["ledger"]) == 1
+            ledger_row = payload["ledger"][0]
+            assert ledger_row["provider"] == "openrouter"
+            assert ledger_row["canonical_model_identity"] == "minimax/minimax-m4"
+            assert ledger_row["role"] == "thinking"
+            assert ledger_row["change_id"] == "req-254-footer-svg"
             by_model = payload["token_usage_by_model"]
-            assert sum(row["prompt_tokens"] for row in by_model.values()) == 300
-            assert sum(row["completion_tokens"] for row in by_model.values()) == 70
-            assert sum(row["total_tokens"] for row in by_model.values()) == 370
-            assert sum(row["amount_usd"] for row in by_model.values()) == Decimal("0.003500")
-            assert sum(row["call_count"] for row in by_model.values()) == 1
+            assert "minimax/minimax-m4" in by_model
+            row = by_model["minimax/minimax-m4"]
+            assert row["prompt_tokens"] == 300
+            assert row["completion_tokens"] == 70
+            assert row["total_tokens"] == 370
+            assert row["amount_usd"] == Decimal("0.003500")
+            assert row["call_count"] == 1
     finally:
         server.shutdown()
         server.server_close()

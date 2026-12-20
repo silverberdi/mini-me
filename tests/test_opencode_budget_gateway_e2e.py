@@ -351,22 +351,34 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             assert reservation.max_input_tokens is None
             assert reservation.max_output_tokens is None
             assert reservation.consumed_amount_usd > 0
-            # Normal coordinator settlement -> budget API/chart query -> repeat terminal settlement is idempotent.
+            # Automatic settlement occurred inside _finish_stage_invocation during _run_native_dispatch:
+            # verify ledger & budget API BEFORE any manual _settle_stage_cost replay.
             from minime.api.app import get_budget_usage
 
-            first_settlement = coordinator._settle_stage_cost(uow, run, "EXPLORE", result)
-            assert first_settlement["status"] == "SETTLED"
-            uow.commit()
-            second_settlement = coordinator._settle_stage_cost(uow, run, "EXPLORE", result)
-            assert second_settlement["status"] == "SETTLED"
-            assert second_settlement["entry_id"] == first_settlement["entry_id"]
-            uow.commit()
+            expected_model = budget_context.budget.upstream_model or model
             budget_payload = get_budget_usage(uow, project_id)
             assert len(budget_payload["ledger"]) == 1
+            ledger_row = budget_payload["ledger"][0]
+            assert ledger_row["provider"] == provider
+            assert ledger_row["canonical_model_identity"] == expected_model
+            assert ledger_row["role"] == "thinking"
+            assert ledger_row["change_id"] == "issue-718-e2e"
+            assert Decimal(str(ledger_row["amount_usd"])) == Decimal("0.002100")
+            assert ledger_row["total_tokens"] == 48
             by_model = budget_payload["token_usage_by_model"]
-            assert sum(row["call_count"] for row in by_model.values()) == 1
-            assert sum(row["amount_usd"] for row in by_model.values()) == Decimal("0.002100")
-            assert sum(row["total_tokens"] for row in by_model.values()) == 48
+            assert expected_model in by_model
+            assert by_model[expected_model]["call_count"] == 1
+            assert by_model[expected_model]["amount_usd"] == Decimal("0.002100")
+            assert by_model[expected_model]["total_tokens"] == 48
+
+            # Repeating terminal settlement is idempotent and returns the same entry_id.
+            replay = coordinator._settle_stage_cost(uow, run, "EXPLORE", result)
+            assert replay["status"] == "SETTLED"
+            assert replay["entry_id"] == ledger_row["entry_id"]
+            uow.commit()
+            after_replay = get_budget_usage(uow, project_id)
+            assert len(after_replay["ledger"]) == 1
+            assert after_replay["token_usage_by_model"][expected_model]["call_count"] == 1
     finally:
         receiver.shutdown()
         receiver.server_close()
