@@ -2400,6 +2400,8 @@ class PostgresBudgetReservationRepository(BudgetReservationRepositoryInterface):
         existing = self.session.get(BudgetReservationModel, reservation.reservation_id)
         if existing:
             existing.status = reservation.status
+            existing.reserved_amount_usd = reservation.reserved_amount_usd
+            existing.authorization_id = reservation.authorization_id
             existing.updated_at = reservation.updated_at
             return
         self.session.add(

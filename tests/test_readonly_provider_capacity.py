@@ -78,8 +78,6 @@ async def test_openrouter_capacity_uses_key_budget_and_exact_catalog_model(monke
 @pytest.mark.parametrize(
     "key_payload,catalog_payload",
     [
-        ({"data": {"limit_remaining": None}}, {"data": [{"id": "model"}]}),
-        ({"data": {"effective_budget": {"remaining_usd": None}}}, {"data": [{"id": "model"}]}),
         ({"data": {"effective_budget": {"remaining_usd": 5}}}, {"data": [{"id": "other"}]}),
     ],
 )
@@ -120,6 +118,65 @@ async def test_openrouter_capacity_fails_closed_without_finite_budget_or_exact_m
     )
     assert observation.ordinary_usage_allowed is None
     assert observation.expires_at == observation.observed_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_payload,credits_status,credits_payload,expected_budget",
+    [
+        ({"data": {"limit_remaining": None}}, 500, {}, None),
+        ({"data": {"limit_remaining": None}}, 200, {"data": {"total_credits": 10, "total_usage": 10}}, Decimal("0")),
+        ({"data": {"effective_budget": {"remaining_usd": None}}}, None, {}, None),
+        ({"data": {"limit_remaining": 0}}, 200, {}, Decimal("0")),
+    ],
+)
+async def test_openrouter_capacity_allows_absent_zero_or_failed_credits_when_model_verified(
+    monkeypatch, key_payload, credits_status, credits_payload, expected_budget
+):
+    from minime.adapters import provider_adapter
+    from minime.adapters.provider_adapter import OpenRouterProviderAdapter
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+
+    class Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, path, headers):
+            del headers
+            if path == "/key":
+                return Response(200, key_payload)
+            if path == "/models":
+                return Response(
+                    200,
+                    {"data": [{"id": "minimax/minimax-m4", "pricing": {"prompt": "0.0000008", "completion": "0.0000031"}}]},
+                )
+            if credits_status is None:
+                raise provider_adapter.httpx.ConnectError("credits endpoint down")
+            return Response(credits_status, credits_payload)
+
+    monkeypatch.setattr(provider_adapter.httpx, "AsyncClient", Client)
+    observation = await OpenRouterProviderAdapter().read_capacity_observation(
+        selected_model="openrouter/minimax/minimax-m4"
+    )
+    assert observation.ordinary_usage_allowed is True
+    assert observation.available_budget_usd == expected_budget
+    assert observation.prompt_price_per_token == Decimal("0.0000008")
+    assert observation.output_price_per_token == Decimal("0.0000031")
 
 
 @pytest.mark.asyncio

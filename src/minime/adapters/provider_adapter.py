@@ -1640,33 +1640,36 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
                     else key_data.get("limit_remaining")
                 )
                 quota_scope = "openrouter_api_key_effective_budget"
+                remaining: Decimal | None = None
                 if raw_remaining is None:
-                    credits_response = await client.get("/credits", headers=headers)
-                    if credits_response.status_code != 200:
-                        return unknown
-                    credits_data = credits_response.json().get("data")
-                    if not isinstance(credits_data, dict):
-                        return unknown
-                    raw_total = credits_data.get("total_credits")
-                    raw_usage = credits_data.get("total_usage", 0)
-                    if raw_total is None or raw_usage is None:
-                        return unknown
+                    quota_scope = "openrouter_account_credits_unavailable"
                     try:
-                        remaining = Decimal(str(raw_total)) - Decimal(str(raw_usage))
-                    except (InvalidOperation, ValueError, TypeError):
-                        return unknown
-                    quota_scope = "openrouter_account_credits"
+                        credits_response = await client.get("/credits", headers=headers)
+                        if credits_response.status_code == 200:
+                            credits_data = credits_response.json().get("data")
+                            if isinstance(credits_data, dict):
+                                raw_total = credits_data.get("total_credits")
+                                raw_usage = credits_data.get("total_usage", 0)
+                                if raw_total is not None and raw_usage is not None:
+                                    parsed_remaining = Decimal(str(raw_total)) - Decimal(str(raw_usage))
+                                    if parsed_remaining.is_finite() and parsed_remaining >= 0:
+                                        remaining = parsed_remaining
+                                        quota_scope = "openrouter_account_credits"
+                    except (httpx.HTTPError, InvalidOperation, ValueError, TypeError):
+                        remaining = None
                 else:
                     try:
-                        remaining = Decimal(str(raw_remaining))
+                        parsed_remaining = Decimal(str(raw_remaining))
+                        if parsed_remaining.is_finite() and parsed_remaining >= 0:
+                            remaining = parsed_remaining
                     except (InvalidOperation, ValueError, TypeError):
                         return unknown
-                if not remaining.is_finite() or remaining < 0:
-                    return unknown
+                    if remaining is None:
+                        return unknown
                 parsed_pricing = self._parse_catalog_pricing(matched_row)
                 return CapacityObservation(
                     provider=self.provider_name,
-                    ordinary_usage_allowed=remaining > 0,
+                    ordinary_usage_allowed=True,
                     observed_at=observed_at,
                     expires_at=observed_at + timedelta(seconds=60),
                     source_signal=self.capacity_source_signal,

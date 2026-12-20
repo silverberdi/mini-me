@@ -279,12 +279,17 @@ def prepare_authorized_opencode_stage_budget(
             and isinstance(event.payload.get("model"), str)
             and event.payload["model"].strip().lower() == canonical_model.lower()
             and event.payload.get("account_fingerprint") == account_fingerprint
-            and event.payload.get("state") == "AVAILABLE"
-            and event.payload.get("ordinary_usage_allowed") is True
             and event.payload.get("source") in valid_capacity_sources
             and event.payload.get("source_invocation_id")
-            and event.payload.get("quota_scope")
             and _fresh_capacity_event(event.payload, now)
+            and (
+                configured_max_cost is None
+                or (
+                    event.payload.get("state") == "AVAILABLE"
+                    and event.payload.get("ordinary_usage_allowed") is True
+                    and event.payload.get("quota_scope")
+                )
+            )
         ),
         None,
     )
@@ -372,25 +377,40 @@ def prepare_authorized_opencode_stage_budget(
         )
         reservation_repo.save(reservation)
         uow.commit()
-    elif not (
-        reservation.status == "RESERVED"
-        and reservation.project_id == run.project_id
-        and reservation.job_id == job_id
-        and reservation.run_id == run.run_id
-        and reservation.change_id == run.change_name
-        and reservation.role == role
-        and reservation.provider == provider
-        and reservation.account_fingerprint == account_fingerprint
-        and reservation.canonical_model_identity == canonical_model
-        and reservation.pricing_snapshot_id == snapshot.snapshot_id
-        and reservation.authorization_id == authorization_id
-        and reservation.stage == normalized_stage
-        and reservation.max_requests == max_requests
-        and reservation.max_input_tokens == max_input
-        and reservation.max_output_tokens == max_output
-        and reservation.reserved_amount_usd in accepted_amounts
-    ):
-        return None, "OPENCODE_STAGE_BUDGET_RESERVATION_CONFLICT"
+    else:
+        same_identity_and_limits = (
+            reservation.status == "RESERVED"
+            and reservation.project_id == run.project_id
+            and reservation.job_id == job_id
+            and reservation.run_id == run.run_id
+            and reservation.change_id == run.change_name
+            and reservation.role == role
+            and reservation.provider == provider
+            and reservation.account_fingerprint == account_fingerprint
+            and reservation.canonical_model_identity == canonical_model
+            and reservation.pricing_snapshot_id == snapshot.snapshot_id
+            and reservation.stage == normalized_stage
+            and reservation.max_requests == max_requests
+            and reservation.max_input_tokens == max_input
+            and reservation.max_output_tokens == max_output
+        )
+        if (
+            same_identity_and_limits
+            and configured_max_cost is None
+            and reservation.reserved_amount_usd > 0
+        ):
+            # Migrate a pre-change informational reservation in-place so the
+            # same Run/stage resumes with preserved counters and no duplicates.
+            reservation.reserved_amount_usd = Decimal("0")
+            reservation.authorization_id = authorization_id
+            reservation_repo.save(reservation)
+            uow.commit()
+        elif not (
+            same_identity_and_limits
+            and reservation.authorization_id == authorization_id
+            and reservation.reserved_amount_usd in accepted_amounts
+        ):
+            return None, "OPENCODE_STAGE_BUDGET_RESERVATION_CONFLICT"
 
     identity = StageExecutionIdentity(
         role=role,
@@ -398,7 +418,7 @@ def prepare_authorized_opencode_stage_budget(
         billing_provider=provider,
         billing_account=account_fingerprint,
         canonical_model=canonical_model,
-        quota_scope=str(capacity.payload["quota_scope"]),
+        quota_scope=str(capacity.payload.get("quota_scope") or "openrouter_informational_unbounded"),
     )
     observed_at = datetime.fromisoformat(capacity.payload["observed_at"])
     eligibility = evaluate_stage_eligibility(
