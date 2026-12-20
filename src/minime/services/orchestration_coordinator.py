@@ -4473,6 +4473,48 @@ class NativeOrchestrationCoordinator:
             gate_pending = False
             pending_gate = None
             accepted_checkpoint_recovery_response = True
+        if (
+            gate_pending
+            and isinstance(pending_gate, dict)
+            and pending_gate.get("gate") == "watchdog_escalation"
+            and entry_stage == OrchestrationStage.EXPLORING
+            and (explore_recovery_authorization_id or operator_action_id)
+        ):
+            eff_explore_id = explore_recovery_authorization_id or operator_action_id
+            action_repo = getattr(uow, "operator_actions", None)
+            explore_action = (
+                action_repo.get_by_request_id(eff_explore_id)
+                if action_repo is not None and eff_explore_id
+                else None
+            )
+            is_valid_explore_recovery = bool(explore_recovery_authorization_id) or (
+                explore_action is not None
+                and getattr(explore_action, "status", None) == OperatorActionStatus.ACCEPTED
+                and getattr(explore_action, "action_type", None) == OperatorActionType.RETRY
+                and (getattr(explore_action, "parameters_json", None) or {}).get("stage")
+                == "explore"
+            )
+            if is_valid_explore_recovery:
+                self._clear_current_human_gate(
+                    uow,
+                    active_run,
+                    response_text="Autorización explícita de recuperación de Explore.",
+                    commit=True,
+                )
+                watchdog_repo = getattr(uow, "watchdog", None)
+                if watchdog_repo is not None:
+                    diagnosis = watchdog_repo.get_by_run_stage_generation(
+                        active_run.run_id,
+                        OrchestrationStage.EXPLORING.value,
+                        int(active_run.current_generation or 1),
+                    )
+                    if diagnosis:
+                        watchdog_repo.update_diagnosis(
+                            diagnosis["id"],
+                            {"status": "RESOLVED", "action": "explore_recovery_authorized"},
+                        )
+                gate_pending = False
+                pending_gate = None
         if gate_pending and not accepted_response and not operator_ack:
             if isinstance(pending_gate, dict):
                 return OrchestrationCoordinationResult(
