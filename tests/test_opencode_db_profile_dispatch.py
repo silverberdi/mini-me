@@ -573,3 +573,76 @@ async def test_openrouter_readonly_refresh_reconciles_catalog_and_pricing_for_db
     )
     assert ctx_missing is None
     assert err_missing == "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_unlimited_key_falls_back_to_account_credits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "simulated-unlimited-key")
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.adapters.provider_adapter.load_config", lambda: app_config)
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_client_factory(**kwargs):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/key"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "limit": None,
+                            "limit_remaining": None,
+                            "usage": 13.422033729,
+                            "effective_budget": None,
+                        }
+                    },
+                )
+            if request.url.path.endswith("/models"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "minimax/minimax-m4",
+                                "pricing": {"prompt": "0.0000008", "completion": "0.0000031"},
+                            }
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/credits"):
+                return httpx.Response(
+                    200,
+                    json={"data": {"total_credits": 30, "total_usage": 13.422033729}},
+                )
+            return httpx.Response(404)
+
+        return real_async_client(
+            base_url=kwargs.get("base_url", "https://openrouter.ai/api/v1"),
+            transport=httpx.MockTransport(handler),
+        )
+
+    monkeypatch.setattr("minime.adapters.provider_adapter.httpx.AsyncClient", _mock_client_factory)
+
+    from minime.adapters.provider_adapter import get_provider_adapter
+
+    adapter = get_provider_adapter("openrouter", config=app_config)
+    obs = await adapter.read_capacity_observation(
+        timeout_seconds=10.0, selected_model="openrouter/minimax/minimax-m4"
+    )
+    assert obs.ordinary_usage_allowed is True
+    assert obs.quota_scope == "openrouter_account_credits"
+    assert obs.available_budget_usd == Decimal("16.577966271")
