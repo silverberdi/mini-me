@@ -12748,7 +12748,9 @@ class NativeOrchestrationCoordinator:
                 (
                     f"Execute ONLY the official OpenSpec Sync workflow for '{change_name}'.\n"
                     f"Dispatch: {sync_wf.dispatch_command}\n"
-                    "Return evidence of the resulting synced specs."
+                    "Return evidence of the resulting synced specs.\n\n"
+                    "End your final response with a single standalone line containing ONLY one of: "
+                    "COMPLETE, INCOMPLETE, or HUMAN_REQUIRED."
                 ),
                 postcondition=sync_effect_observed,
                 allow_doc_sync_replay=sync_replay_required,
@@ -12762,7 +12764,9 @@ class NativeOrchestrationCoordinator:
             "The delta specs have already been synced in the prior step. Archive the change "
             "with the native CLI options `--yes --skip-specs` so it does not sync the deltas "
             "a second time.\n"
-            "Return evidence of the resulting archive."
+            "Return evidence of the resulting archive.\n\n"
+            "End your final response with a single standalone line containing ONLY one of: "
+            "COMPLETE, INCOMPLETE, or HUMAN_REQUIRED."
         )
         if operator_response and operator_response.strip():
             archive_prompt += (
