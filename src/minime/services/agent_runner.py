@@ -475,21 +475,15 @@ class CliAgentRunner:
                 )
                 check_parts = (".agent", ".agent/workflows", ".agents", ".agents/workflows")
         elif prov == "opencode":
-            # F9 scopes OpenCode to execution and independent_review; the
-            # minime-request-normalizer and minime-pr-preparer skills are
-            # thinking-role responsibilities and are not authorized here.
-            if op in {"normalize", "pr_prepare"}:
-                raise NativeOpenSpecWorkflowUnavailable(
-                    f"OpenCode does not support the '{op}' thinking workflow "
-                    "(F9 authorizes execution and independent_review only)."
-                )
             op_to_skill = {
+                "normalize": "minime-request-normalizer",
                 "explore": "openspec-explore",
                 "propose": "openspec-propose",
                 "update": "openspec-update-change",
                 "apply": "openspec-apply-change",
                 "continue": "openspec-continue-change",
                 "verify": "openspec-verify-change",
+                "pr_prepare": "minime-pr-preparer",
                 "sync": "openspec-sync-specs",
                 "archive": "openspec-archive-change",
             }

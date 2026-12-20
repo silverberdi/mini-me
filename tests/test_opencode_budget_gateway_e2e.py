@@ -1910,10 +1910,17 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
     subprocess.run(["git", "clone", "-q", str(bare), str(worktree)], check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=worktree, check=True)
     subprocess.run(["git", "config", "user.name", "T"], cwd=worktree, check=True)
-    (worktree / ".git" / "info" / "exclude").write_text(".minime/\n", encoding="utf-8")
+    (worktree / ".git" / "info" / "exclude").write_text(
+        ".minime/\n.pytest_cache/\n__pycache__/\n*.pyc\n", encoding="utf-8"
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
-    for skill_name in ("openspec-propose", "openspec-apply-change", "openspec-verify-change"):
+    for skill_name in (
+        "openspec-propose",
+        "openspec-apply-change",
+        "openspec-verify-change",
+        "minime-pr-preparer",
+    ):
         src_skill = repo_root / ".agents" / "skills" / skill_name / "SKILL.md"
         if not src_skill.is_file():
             src_skill = repo_root / ".agent" / "skills" / skill_name / "SKILL.md"
@@ -1949,6 +1956,7 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
     subprocess.run(["git", "add", "."], cwd=worktree, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=worktree, check=True)
     subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD:main"], cwd=worktree, check=True)
+    subprocess.run(["git", "branch", "-f", "main", "HEAD"], cwd=worktree, check=True)
     subprocess.run(["git", "checkout", "-q", "-b", "feat/254"], cwd=worktree, check=True)
     base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
 
@@ -2054,6 +2062,36 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                         "usage": usage,
                     },
                 )
+            elif "minime-pr-preparer" in prompt_blob:
+                gen_id = f"gen-pr-{ordinal}"
+                usage = {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60, "cost": 0.0004}
+                billed_generations.append({"stage": "PR_PREPARE", "id": gen_id, **usage})
+                chunks = (
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": '{"title":"feat: footer logo","body":"Refs #254"}\nCOMPLETE',
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": gen_id,
+                        "object": "chat.completion.chunk",
+                        "created": ordinal,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    },
+                )
             elif tool_result_present:
                 gen_id = f"gen-apply-{ordinal}"
                 usage = {"prompt_tokens": 110, "completion_tokens": 30, "total_tokens": 140, "cost": 0.0010}
@@ -2080,10 +2118,18 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                 usage = {"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100, "cost": 0.0009}
                 billed_generations.append({"stage": "APPLY_TOOL", "id": gen_id, **usage})
                 cmd = (
-                    "printf '<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">"
-                    "<circle cx=\"12\" cy=\"12\" r=\"10\"/></svg>\\n' > footer-logo.svg && "
+                    "mkdir -p tests && "
+                    "cat <<'SVG' > footer-logo.svg\n"
+                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>\n'
+                    "SVG\n"
+                    "cat <<'PYTEST' > tests/test_footer_svg.py\n"
+                    "from pathlib import Path\n\n"
+                    "def test_footer_logo_svg():\n"
+                    "    svg = Path('footer-logo.svg').read_text(encoding='utf-8').strip()\n"
+                    "    assert svg == '<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\"/></svg>'\n"
+                    "PYTEST\n"
                     f"sed -i 's/- \\[ \\]/- [x]/' openspec/changes/{change_name}/tasks.md && "
-                    f"git add footer-logo.svg openspec/changes/{change_name}/tasks.md && "
+                    f"git add footer-logo.svg tests/test_footer_svg.py openspec/changes/{change_name}/tasks.md && "
                     "git commit -q -m 'feat: add footer-logo.svg'"
                 )
                 chunks = (
@@ -2309,9 +2355,8 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                 github_adapter=github,
                 worktree_manager=wt_mgr,
                 agent_runner=runner,
-                semantic_pr_agent=False,
+                semantic_pr_agent=True,
             )
-            coordinator._run_automated_tests = AsyncMock(return_value=(True, "1 passed"))
 
             final_res = None
             for _ in range(6):
@@ -2331,7 +2376,9 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
         assert final_res.current_stage == OrchestrationStage.PR1_PENDING, (
             f"final_res={final_res!r}, billed={billed_generations!r}"
         )
-        assert github.create_pull_request.await_count == 1
+        assert github.create_pull_request.await_count == 1, (
+            f"final_res={final_res!r}, billed={billed_generations!r}"
+        )
 
         # 1. Verify SVG exists in the committed candidate HEAD.
         svg_in_head = subprocess.check_output(
@@ -2343,22 +2390,23 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
         simulated_total = sum(Decimal(str(g["cost"])) for g in billed_generations).quantize(
             Decimal("0.000001")
         )
-        assert simulated_total == Decimal("0.004000")
+        assert simulated_total == Decimal("0.004500")
         assert [g["stage"] for g in billed_generations if g["stage"] not in {"TITLE", "APPLY_TOOL"}] == [
             "VALIDATE",
             "APPLY",
             "VERIFY",
+            "PR_PREPARE",
         ]
         expected_tokens = sum(int(g["total_tokens"]) for g in billed_generations)
 
         with Session() as read_session:
             read_uow = PostgresPersistenceUnitOfWork(read_session)
             ledger_payload = get_budget_usage(read_uow, project_id)
-            assert len(ledger_payload["ledger"]) == 3
+            assert len(ledger_payload["ledger"]) == 4
             ledger_total = sum(
                 Decimal(str(row["amount_usd"])) for row in ledger_payload["ledger"]
             ).quantize(Decimal("0.000001"))
-            assert ledger_total == simulated_total == Decimal("0.004000")
+            assert ledger_total == simulated_total == Decimal("0.004500")
 
             app.dependency_overrides[get_uow] = lambda: read_uow
             app.dependency_overrides[get_current_operator] = lambda: AuthorizedOperator(
@@ -2371,7 +2419,7 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                 api_usage = client.get(f"/budget/usage?project_id={project_id}")
                 assert api_usage.status_code == 200
                 api_model_row = api_usage.json()["token_usage_by_model"][model]
-                assert Decimal(str(api_model_row["amount_usd"])) == Decimal("0.004000")
+                assert Decimal(str(api_model_row["amount_usd"])) == Decimal("0.004500")
                 assert api_model_row["total_tokens"] == expected_tokens
 
                 ui_overview = client.get(f"/api/v1/dashboard/overview?project_id={project_id}")
@@ -2379,11 +2427,11 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                 cost_chart = ui_overview.json()["cost"]
                 assert cost_chart["status"] == "available"
                 assert cost_chart["providers"][0]["provider"] == "openrouter"
-                assert Decimal(cost_chart["providers"][0]["amount_usd"]) == Decimal("0.004000")
+                assert Decimal(cost_chart["providers"][0]["amount_usd"]) == Decimal("0.004500")
                 series_total = sum(
                     Decimal(p["amount_usd"]) for p in cost_chart["series"]
                 ).quantize(Decimal("0.000001"))
-                assert series_total == Decimal("0.004000")
+                assert series_total == Decimal("0.004500")
 
                 keep_trace_file = os.environ.get("MINIME_E2E_KEEP_TRACE_FILE")
                 if keep_trace_file:

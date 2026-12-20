@@ -32,7 +32,32 @@ from minime.services.stage_eligibility import StageEligibilityResult
 
 _STAGE_BUDGET_GATES: dict[str, OpenCodeBudgetGate] = {}
 
-SUPPORTED_OPERATIONS = frozenset({"explore", "propose", "apply", "verify"})
+SUPPORTED_OPERATIONS = frozenset(
+    {
+        "normalize",
+        "explore",
+        "propose",
+        "update",
+        "continue",
+        "apply",
+        "verify",
+        "pr_prepare",
+        "sync",
+        "archive",
+    }
+)
+_NATIVE_SKILL_MAP: dict[str, str] = {
+    "normalize": "minime-request-normalizer",
+    "explore": "openspec-explore",
+    "propose": "openspec-propose",
+    "update": "openspec-update-change",
+    "continue": "openspec-continue-change",
+    "apply": "openspec-apply-change",
+    "verify": "openspec-verify-change",
+    "pr_prepare": "minime-pr-preparer",
+    "sync": "openspec-sync-specs",
+    "archive": "openspec-archive-change",
+}
 SUPPORTED_ROLES = frozenset({"thinking", "execution", "independent_review"})
 
 
@@ -130,14 +155,10 @@ def _git_head(worktree: Path) -> str | None:
 
 def _native_workflow(worktree: Path, operation: str) -> tuple[str, str] | None:
     """Locate the installed agent workflow, without executing or reimplementing it."""
-    skill_name = {
-        "explore": "openspec-explore",
-        "propose": "openspec-propose",
-        "apply": "openspec-apply-change",
-        "verify": "openspec-verify-change",
-    }[operation]
+    skill_name = _NATIVE_SKILL_MAP[operation]
     candidates = (
         worktree / ".agents" / "skills" / skill_name / "SKILL.md",
+        worktree / ".agent" / "skills" / skill_name / "SKILL.md",
         worktree / ".agent" / "workflows" / f"opsx-{operation}.md",
     )
     for candidate in candidates:
@@ -677,12 +698,7 @@ class OpenCodeAdapter:
                 if not model_str.startswith(f"{self.config.provider}/"):
                     model_str = f"{self.config.provider}/{model_str}"
                 args.extend(["--model", model_str])
-        skill_name = {
-            "explore": "openspec-explore",
-            "propose": "openspec-propose",
-            "apply": "openspec-apply-change",
-            "verify": "openspec-verify-change",
-        }[operation]
+        skill_name = _NATIVE_SKILL_MAP[operation]
         workflow_dispatch_cmd = "$" + skill_name
         workflow_instruction = (
             f"Execute official native OpenSpec workflow for '{operation}' "
