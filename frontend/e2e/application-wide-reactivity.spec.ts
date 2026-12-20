@@ -114,8 +114,13 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     await page.goto('/proyectos');
     await waitForAppMounted(page);
     await expect(page.getByText('Realtime SSE E2E')).toBeVisible();
+    await page.getByText('Realtime SSE E2E').click();
+    await page.getByRole('button', { name: /Editar Modelos & Ajustes/ }).click();
+    const projectNameDraft = page.locator('input[name="display_name"]');
+    await projectNameDraft.fill('Unsaved project form draft');
     fixture('project-rename', projectId, runId);
-    await expect(page.getByText('Project changed by independent writer')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Project changed by independent writer', exact: true })).toBeVisible();
+    await expect(projectNameDraft).toHaveValue('Unsaved project form draft');
 
     await page.goto('/dashboard');
     await waitForAppMounted(page);
