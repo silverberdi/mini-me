@@ -2384,23 +2384,44 @@ async def test_real_opencode_validating_to_pr1_and_ui_cost_reconciliation(
                     Decimal(p["amount_usd"]) for p in cost_chart["series"]
                 ).quantize(Decimal("0.000001"))
                 assert series_total == Decimal("0.004000")
+
+                keep_trace_file = os.environ.get("MINIME_E2E_KEEP_TRACE_FILE")
+                if keep_trace_file:
+                    candidate_sha = subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+                    ).strip()
+                    Path(keep_trace_file).write_text(
+                        json.dumps(
+                            {
+                                "project_id": project_id,
+                                "run_id": run_id,
+                                "candidate_sha": candidate_sha,
+                                "svg_in_head": svg_in_head.strip(),
+                                "ledger_total_usd": str(ledger_total),
+                                "api_amount_usd": str(api_model_row["amount_usd"]),
+                                "ui_overview_amount_usd": str(cost_chart["providers"][0]["amount_usd"]),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
             finally:
                 app.dependency_overrides.clear()
     finally:
         receiver.shutdown()
         receiver.server_close()
         thread.join(timeout=2)
-        with engine.begin() as conn:
-            conn.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
-            conn.execute(text("delete from budget_reservations where project_id=:id"), {"id": project_id})
-            conn.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
-            conn.execute(text("delete from events where project_id=:id"), {"id": project_id})
-            conn.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
-            conn.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
-            conn.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
-            conn.execute(
-                text("delete from project_managed_repository_bindings where project_id=:id"),
-                {"id": project_id},
-            )
-            conn.execute(text("delete from projects where id=:id"), {"id": project_id})
+        if not os.environ.get("MINIME_E2E_KEEP_TRACE_FILE"):
+            with engine.begin() as conn:
+                conn.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from budget_reservations where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
+                conn.execute(text("delete from events where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
+                conn.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
+                conn.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
+                conn.execute(
+                    text("delete from project_managed_repository_bindings where project_id=:id"),
+                    {"id": project_id},
+                )
+                conn.execute(text("delete from projects where id=:id"), {"id": project_id})
         engine.dispose()
