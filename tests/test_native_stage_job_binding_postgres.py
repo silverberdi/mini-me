@@ -1786,6 +1786,75 @@ async def test_postgres_finish_stage_invocation_preserves_outcome_when_ledger_fa
             session.expire_all()
             assert uow.claims.get_by_key(claim.claim_key).released_at is not None
             assert uow.budget_ledger.list_by_project(project_id) == []
+
+        # Case C: claim superseded before rollback re-validation -> stale fence rejects terminal in both paths.
+        for path_kind in ("ledger_commit_required", "ledger_commit_failed"):
+            with Session() as session:
+                uow = PostgresPersistenceUnitOfWork(session)
+                acquired = uow.claims.acquire_or_reacquire(
+                    claim_key=f"stage-invocation:{run_id}:EXPLORE:cand-{path_kind}",
+                    owner_instance_id="test-instance",
+                    lease_seconds=60,
+                )
+                claim = RecoveryClaimContext(
+                    claim_key=acquired.claim_key,
+                    owner_instance_id=acquired.owner_instance_id,
+                    fence_token=acquired.fence_token,
+                    lease_expires_at=acquired.lease_expires_at,
+                )
+                uow.commit()
+                invocation = StageInvocation(
+                    attempt_id=f"att-{path_kind}-{uuid4().hex[:6]}",
+                    claim=claim,
+                    claim_key=claim.claim_key,
+                    candidate={"fingerprint": f"cand-{path_kind}"},
+                    recovery_count=0,
+                    started_monotonic=0.0,
+                )
+                coordinator._save_stage_invocation_event(
+                    uow,
+                    run,
+                    "STAGE_INVOCATION_STARTED",
+                    {"attempt_id": invocation.attempt_id, "execution_role": "thinking"},
+                    commit=True,
+                )
+                real_validate = uow.claims.validate_cas
+                validate_calls = {"count": 0}
+
+                def _supersede_on_rollback(key, owner, fence, _real=real_validate, _calls=validate_calls):
+                    _calls["count"] += 1
+                    if _calls["count"] == 1:
+                        return _real(key, owner, fence)
+                    return False
+
+                uow.claims.validate_cas = _supersede_on_rollback
+                if path_kind == "ledger_commit_required":
+                    uow.budget_ledger.save = MagicMock(side_effect=RuntimeError("ledger write error"))
+                else:
+                    real_commit = uow.commit
+                    commit_calls = {"count": 0}
+
+                    def _fail_first(_real=real_commit, _c=commit_calls):
+                        _c["count"] += 1
+                        if _c["count"] == 1:
+                            raise RuntimeError("ledger commit failure")
+                        _real()
+
+                    uow.commit = _fail_first
+                with pytest.raises(RuntimeError, match="stale fence"):
+                    await coordinator._finish_stage_invocation(
+                        uow,
+                        run,
+                        invocation,
+                        "COMPLETE",
+                        {"status": "COMPLETE", "cost_evidence": cost_evidence},
+                    )
+                terminal_events = [
+                    e for e in uow.orchestration_stage_events.list_by_run(run_id)
+                    if (e.evidence_references or {}).get("attempt_id") == invocation.attempt_id
+                    and e.event_type != "STAGE_INVOCATION_STARTED"
+                ]
+                assert terminal_events == []
     finally:
         with engine.begin() as conn:
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})

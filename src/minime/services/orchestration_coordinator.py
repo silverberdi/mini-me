@@ -2914,9 +2914,13 @@ class NativeOrchestrationCoordinator:
         if (
             settlement["status"] == "UNSETTLED"
             and settlement.get("reason") == "ledger_commit_required"
-            and callable(getattr(uow, "rollback", None))
         ):
-            uow.rollback()
+            if callable(getattr(uow, "rollback", None)):
+                uow.rollback()
+            if not uow.claims.validate_cas(
+                claim.claim_key, claim.owner_instance_id, claim.fence_token
+            ):
+                raise RuntimeError("Stage invocation result rejected by stale fence")
         terminal_evidence = {
             "attempt_id": invocation.attempt_id,
             "claim_key": invocation.claim_key,
