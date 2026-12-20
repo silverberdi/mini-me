@@ -5278,8 +5278,12 @@ class NativeOrchestrationCoordinator:
             for attempt in range(self.max_correction_attempts):
                 val_res = self.openspec_adapter.validate_change_strict(change_name, worktree_path)
                 if val_res.get("status") == "PASS":
-                    validate_pass = True
-                    break
+                    scope_err = self._validate_tasks_md_scope(worktree_path, change_name)
+                    if scope_err:
+                        val_res = {"status": "FAIL", "stderr": scope_err}
+                    else:
+                        validate_pass = True
+                        break
                 # Correction pass
                 logger.info(
                     f"OpenSpec strict validation failed on attempt {attempt + 1}. Running correction pass..."
@@ -10061,7 +10065,10 @@ class NativeOrchestrationCoordinator:
         prompt += (
             "\nScope rule for tasks.md:\n"
             "- Include ONLY tasks executable and verifiable inside Apply / Verify pre-PR "
-            "(including preparing staging E2E support, connecting it to npm run test:e2e:staging / CI, and running local E2E).\n"
+            "(including preparing staging E2E support, connecting it to npm run test:e2e:staging / CI, and running Change-scoped local E2E).\n"
+            "- Every verification task in tasks.md MUST scope its test/E2E commands strictly to the files or specs requested in this Change "
+            "(e.g., `npm --prefix frontend run test:e2e -- <spec>`, `node --test <file>`, `pytest tests/test_<module>.py`). "
+            "NEVER declare unscoped repository-wide test suites (`npm run test:e2e`, `npm run test`, `npm test`, or bare `pytest`).\n"
             "- NEVER include orchestrator post-Apply stages (CODE_REVIEW, PR1 creation/merge, "
             "post-merge POST_PR1_E2E_PENDING execution, or DOC_CLOSING / doc-close) as tasks.md checkboxes.\n"
         )
@@ -10149,6 +10156,48 @@ class NativeOrchestrationCoordinator:
                 )[:1000],
             }
         return {"status": "READY_TO_VALIDATE", "workflow": wf, "execution": res}
+
+    @staticmethod
+    def _validate_tasks_md_scope(worktree_path: Path, change_name: str) -> str | None:
+        """Reject unscoped repository-wide test commands inside tasks.md checklists."""
+        tasks_path = worktree_path / "openspec" / "changes" / change_name / "tasks.md"
+        if not tasks_path.is_file():
+            return None
+        content = tasks_path.read_text(encoding="utf-8", errors="ignore")
+        violations: list[str] = []
+        npm_unscoped = re.compile(
+            r"\b(?:npm|pnpm|yarn)(?:\s+--prefix\s+\S+)?\s+(?:run\s+)?(test:e2e|e2e|test)\b(?![^\n]*--[ \t]+\S)"
+        )
+        pytest_line = re.compile(r"\bpytest\b([^\n]*)")
+        playwright_unscoped = re.compile(r"\bnpx\s+playwright\s+test\b(?![^\n]*(?:\.(?:spec|test)\.[jt]sx?|\btests?/))")
+        for lineno, line in enumerate(content.splitlines(), 1):
+            if not re.match(r"^\s*[-*]\s*\[[ xX]\]", line):
+                continue
+            for match in npm_unscoped.finditer(line):
+                # Allow staging script references (e.g. test:e2e:staging) which have a colon suffix.
+                end_pos = match.end(1)
+                if end_pos < len(line) and line[end_pos] == ":":
+                    continue
+                violations.append(
+                    f"line {lineno}: unscoped '{match.group(0)}' (must target specific Change files/specs after '--')"
+                )
+            for match in pytest_line.finditer(line):
+                tail = match.group(1)
+                if not re.search(r"(?:\.py\b|tests?/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|-k\s+\S)", tail):
+                    violations.append(
+                        f"line {lineno}: unscoped 'pytest' (must target specific Change test file(s))"
+                    )
+            if playwright_unscoped.search(line):
+                violations.append(
+                    f"line {lineno}: unscoped 'npx playwright test' (must target specific Change spec file(s))"
+                )
+        if not violations:
+            return None
+        return (
+            "tasks.md violates Change-scoped E2E/test policy; replace repository-wide test suites "
+            "with commands scoped strictly to the files/specs of this Change:\n- "
+            + "\n- ".join(violations)
+        )
 
     @staticmethod
     def _related_openspec_spec_paths(
@@ -11437,8 +11486,9 @@ class NativeOrchestrationCoordinator:
         prompt = (
             f"You are the implementer agent. Execute official OpenSpec Apply for change '{change_name}'.\n"
             f"Workflow command: {wf.dispatch_command}\n\n"
-            f"Implement all pending tasks specified in tasks.md, write unit and E2E tests, "
-            f"ensure relevant automated tests pass with exit code 0, and mark implementation tasks [x] as soon as their work is present in the active worktree and passing relevant tests support completion. "
+            f"Implement all pending tasks specified in tasks.md, write unit and E2E tests scoped strictly to what was requested in this Change, "
+            f"ensure those Change-scoped automated tests pass with exit code 0 (do NOT run full-repository regression suites during initial Apply), "
+            f"and mark implementation tasks [x] as soon as their work is present in the active worktree and passing relevant tests support completion. "
             "E2E tests must write runtime screenshots/artifacts only to a unique path under the OS temp directory (e.g., os.tmpdir() with process.pid), never overwriting tracked files under openspec/changes/ or fixed shared /tmp paths; whenever a validator or schema contract changes, update any affected test fixtures in the same Apply pass. "
             "Do not wait for the coordinator to consolidate the candidate or provide its final immutable candidate SHA; that SHA is established after Apply and binds evidence during Verify and independent review. "
             "For immutable external assets or intentionally untracked fixtures, a deterministic check against the expected SHA-256 plus passing relevant local tests is valid Apply evidence; do not require a Git commit for a file intentionally excluded from Git. "
@@ -12106,7 +12156,7 @@ class NativeOrchestrationCoordinator:
             "Stop if the worktree HEAD differs from this SHA or is dirty; do not verify another candidate.\n\n"
             "Use `openspec validate --type change --strict <change-name>` only for structural CLI validation. "
             "There is no `openspec verify` CLI command; execute Verify through the resolved native provider workflow above.\n\n"
-            "Verify that all tasks and requirements are implemented and verified with green tests. "
+            "Verify that all tasks and requirements are implemented and verified with green tests scoped strictly to what was requested in this Change (do NOT run full-repository regression suites during initial Verify). "
             "Pending post-merge operator reviews or human visual confirmation documented for the PR are NOT discrepancies or findings; do not block READY_TO_MERGE for them.\n"
             "Do NOT require, audit, or flag embedded commit SHA strings inside markdown evidence files (a file committed in HEAD cannot contain HEAD's own SHA); verify the candidate directly against git rev-parse HEAD.\n\n"
             "After completing the native Verify workflow, return exactly one JSON object in the "

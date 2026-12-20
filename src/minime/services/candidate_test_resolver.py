@@ -228,7 +228,9 @@ class CandidateTestResolver:
         # 2. Root Node / JavaScript / TypeScript project
         root_package_json = worktree_path / "package.json"
         if root_package_json.is_file():
-            node_plan = cls._declared_node_plan(root_package_json, worktree_path)
+            node_plan = cls._declared_node_plan(
+                root_package_json, worktree_path, changed_paths=changed_paths
+            )
             if node_plan:
                 return node_plan
 
@@ -240,7 +242,12 @@ class CandidateTestResolver:
                 if p.startswith("frontend/") or p.startswith("openspec/") or p.endswith(".md")
             }
             if frontend_changes == changed_paths and any(p.startswith("frontend/") for p in changed_paths):
-                node_plan = cls._declared_node_plan(frontend_package_json, worktree_path, prefix="frontend")
+                node_plan = cls._declared_node_plan(
+                    frontend_package_json,
+                    worktree_path,
+                    prefix="frontend",
+                    changed_paths=changed_paths,
+                )
                 if node_plan:
                     return node_plan
 
@@ -356,8 +363,42 @@ class CandidateTestResolver:
         return discovered
 
     @classmethod
+    def _discover_changed_node_tests(
+        cls, worktree_path: Path, changed_paths: set[str] | None, *, prefix: str = ""
+    ) -> list[str]:
+        """Return changed JS/TS test files scoped to the active Change."""
+        if not changed_paths:
+            return []
+        suffixes = (
+            ".test.mjs", ".test.js", ".test.cjs", ".test.ts", ".test.tsx",
+            ".spec.mjs", ".spec.js", ".spec.cjs", ".spec.ts", ".spec.tsx",
+        )
+        ignored = {"node_modules", ".git", ".minime"}
+        prefix_slash = f"{prefix.rstrip('/')}/" if prefix else ""
+        scoped: list[str] = []
+        for rel in sorted(changed_paths):
+            if prefix_slash:
+                if not rel.startswith(prefix_slash):
+                    continue
+                target_rel = rel[len(prefix_slash):]
+            else:
+                target_rel = rel
+            if any(part in ignored for part in Path(rel).parts):
+                continue
+            if target_rel.endswith(suffixes) and (worktree_path / rel).is_file():
+                scoped.append(target_rel)
+                if len(scoped) >= cls.INVENTORY_COMMAND_LIMIT:
+                    break
+        return scoped
+
+    @classmethod
     def _declared_node_plan(
-        cls, manifest_path: Path, worktree_path: Path, *, prefix: str = ""
+        cls,
+        manifest_path: Path,
+        worktree_path: Path,
+        *,
+        prefix: str = "",
+        changed_paths: set[str] | None = None,
     ) -> CandidateTestPlan | None:
         raw_manifest = cls._read_candidate_manifest(manifest_path, worktree_path)
         if raw_manifest is None:
@@ -388,15 +429,41 @@ class CandidateTestResolver:
             )
         if not selected:
             return None
+        scoped_tests = cls._discover_changed_node_tests(worktree_path, changed_paths, prefix=prefix)
         command = ["npm"]
         if prefix:
             command.extend(["--prefix", prefix])
-        command.extend(["run", selected])
+        if scoped_tests:
+            native_unit_suffixes = (".test.js", ".test.mjs", ".test.cjs")
+            selected_script = str(scripts.get(selected, "")).lower()
+            if (
+                selected in ("test:e2e", "e2e")
+                and "playwright" in selected_script
+                and all(p.endswith(native_unit_suffixes) for p in scoped_tests)
+            ):
+                if isinstance(scripts.get("test"), str) and scripts["test"].strip():
+                    command.extend(["run", "test", "--", *scoped_tests])
+                elif not prefix:
+                    return CandidateTestPlan(
+                        kind=CandidateTestStrategyKind.NODE_TEST,
+                        is_executable=True,
+                        command=["node", "--test", *scoped_tests],
+                        cwd=worktree_path,
+                        selected_tests=scoped_tests,
+                        diagnostic=f"Change-scoped node --test files: {', '.join(scoped_tests)}",
+                    )
+                else:
+                    command.extend(["run", selected, "--", *scoped_tests])
+            else:
+                command.extend(["run", selected, "--", *scoped_tests])
+        else:
+            command.extend(["run", selected])
         return CandidateTestPlan(
             kind=CandidateTestStrategyKind.NODE_SUBDIRECTORY if prefix else CandidateTestStrategyKind.NODE_ROOT,
             is_executable=True,
             command=command,
             cwd=worktree_path,
+            selected_tests=scoped_tests,
         )
 
     @classmethod
