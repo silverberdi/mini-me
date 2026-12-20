@@ -709,6 +709,45 @@ def request_cancel_cmd(
         typer.echo(f"Run {run_id} cancelled. Workspace cleanup: {result['workspace_cleanup']}.")
 
 
+@request_app.command("reconcile-orphan")
+def request_reconcile_orphan_cmd(
+    project_id: str = typer.Argument(..., help="Target project ID"),
+    run_id: str = typer.Option(..., "--run-id", help="Exact active Run ID to reconcile"),
+    reason: str = typer.Option(..., "--reason", help="Why the operator is reconciling this Run"),
+    idempotency_key: str | None = typer.Option(
+        None, "--idempotency-key", help="Stable key to safely repeat the same reconciliation"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit output as JSON"),
+) -> None:
+    """Reconcile an orphaned stage invocation (dead process, expired claim, stale job) so cancellation can proceed."""
+    try:
+        with db_manager.session() as session:
+            result = RunCancellationService(
+                PostgresPersistenceUnitOfWork(session)
+            ).reconcile_orphaned_stage_invocation(
+                project_id=project_id,
+                run_id=run_id,
+                reason=reason,
+                actor_identity=getpass.getuser(),
+                source_interface="cli",
+                idempotency_key=idempotency_key or str(uuid4()),
+            )
+    except RunCancellationError as exc:
+        typer.echo(f"Orphan reconciliation rejected: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"Orphan reconciliation failed: {type(exc).__name__}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result, indent=2))
+    else:
+        typer.echo(
+            f"Run {run_id} reconciled: abandoned={len(result['abandoned_attempts'])}, "
+            f"released_claims={len(result['released_claims'])}, unbound_job={result['unbound_job_id']}."
+        )
+
+
 def _resolve_watchdog_worktree_path(uow: Any, active_run: Any) -> str | None:
     """Resolve an existing worktree or managed repo path for F3 and legacy runs."""
     owner_repo = getattr(uow, "orchestration_worktree_ownerships", None)
