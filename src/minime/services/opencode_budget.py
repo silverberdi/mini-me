@@ -89,7 +89,7 @@ class OpenCodeBudgetGate:
             + Decimal(output_tokens) * self.budget.output_price_per_token
             + self.budget.additional_cost_per_request
         )
-        if not request_cost.is_finite() or request_cost <= 0:
+        if not request_cost.is_finite() or request_cost < 0:
             return BudgetGateDecision(False, "VERIFIED_PRICE_INVALID"), None
 
         async with self._lock:
