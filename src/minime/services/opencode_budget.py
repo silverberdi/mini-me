@@ -7,7 +7,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Awaitable, Callable
 
 from sqlalchemy.orm import sessionmaker
@@ -291,14 +291,12 @@ def prepare_authorized_opencode_stage_budget(
     if available_budget is None:
         if configured_max_cost is None:
             return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
-        raw_max_cost = configured_max_cost
+        max_cost = configured_max_cost
     else:
         if available_budget <= 0:
             return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
-        raw_max_cost = configured_max_cost if configured_max_cost is not None else available_budget
-    cost_quantum = Decimal("0.000001")
-    max_cost = raw_max_cost.quantize(cost_quantum, rounding=ROUND_DOWN)
-    if raw_max_cost <= 0 or max_cost <= 0:
+        max_cost = configured_max_cost if configured_max_cost is not None else available_budget
+    if max_cost <= 0:
         return None, "OPENCODE_STAGE_BUDGET_LIMITS_INVALID"
     if available_budget is not None and available_budget < max_cost:
         return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"
@@ -335,20 +333,14 @@ def prepare_authorized_opencode_stage_budget(
     normalized_stage = stage.strip().upper()
     if not normalized_stage:
         return None, "OPENCODE_STAGE_IDENTITY_MISSING"
-    def _authorization_for_cost(cost_value: Decimal) -> str:
-        return hashlib.sha256(
-            f"{run.project_id}:{run.run_id}:{normalized_stage}:{role}:{provider}:{account_fingerprint}:"
-            f"{canonical_model}:{cost_value}:{max_requests}:{max_input}:{max_output}".encode()
-        ).hexdigest()
-
-    authorization_id = _authorization_for_cost(max_cost)
-    raw_authorization_id = _authorization_for_cost(raw_max_cost)
+    authorization_id = hashlib.sha256(
+        f"{run.project_id}:{run.run_id}:{normalized_stage}:{role}:{provider}:{account_fingerprint}:"
+        f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}".encode()
+    ).hexdigest()
     accepted_amounts = {
         max_cost,
-        raw_max_cost,
-        raw_max_cost.quantize(cost_quantum, rounding=ROUND_HALF_UP),
+        max_cost.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
     }
-    accepted_auth_ids = {authorization_id, raw_authorization_id}
     idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}"
     reservation_repo = getattr(uow, "budget_reservations")
     reservation = reservation_repo.get_by_idempotency_key(idempotency_key)
@@ -387,7 +379,7 @@ def prepare_authorized_opencode_stage_budget(
         and reservation.account_fingerprint == account_fingerprint
         and reservation.canonical_model_identity == canonical_model
         and reservation.pricing_snapshot_id == snapshot.snapshot_id
-        and reservation.authorization_id in accepted_auth_ids
+        and reservation.authorization_id == authorization_id
         and reservation.stage == normalized_stage
         and reservation.max_requests == max_requests
         and reservation.max_input_tokens == max_input

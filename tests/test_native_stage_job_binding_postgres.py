@@ -512,7 +512,7 @@ def test_ensure_native_stage_job_binding_reuses_valid_binding_across_retries(
             )
             assert err1 is None
             assert ctx1 is not None
-            assert ctx1.budget.max_cost_usd == Decimal("1.622144")
+            assert ctx1.budget.max_cost_usd == Decimal("1.6221446709999991")
 
             reloaded_run = uow.orchestration_runs.get_by_id(run_id)
             assert reloaded_run is not None
