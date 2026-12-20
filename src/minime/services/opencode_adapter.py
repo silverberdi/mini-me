@@ -475,7 +475,7 @@ def extract_execution_usage(
     session_id = find_value(("session_id", "sessionID", "thread_id", "threadId"))
     observed_at = _timestamp_value(find_value(("observed_at", "timestamp", "created_at", "createdAt")))
     provider_value = str(find_value(("cost_provider", "provider")) or provider).strip().lower()
-    model_value = str(find_value(("cost_model", "model")) or model or "").strip() or None
+    model_value = str(model or find_value(("cost_model", "model")) or "").strip() or None
     result: dict[str, Any] = {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
@@ -871,7 +871,7 @@ class OpenCodeAdapter:
         usage = extract_execution_usage(
             gateway_usage_lines,
             provider=self.config.provider or "opencode",
-            model=self.config.model,
+            model=self.config.model or (request.stage_budget.canonical_model if request.stage_budget else None),
             identity_parts=(request.project_id, request.role, request.operation, request.candidate_sha, request.run_id or "", request.attempt_id or ""),
         )
         artifacts = _git_artifacts(worktree)

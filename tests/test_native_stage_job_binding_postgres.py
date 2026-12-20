@@ -1573,13 +1573,17 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
             uow.orchestration_runs.save(run)
             uow.flush()
 
-            first = coordinator._settle_stage_cost(uow, run, "EXPLORE", {"execution": execution_result})
+            first = coordinator._settle_stage_cost(
+                uow, run, "EXPLORE", {"execution": execution_result}, role="thinking"
+            )
             assert first["status"] == "SETTLED"
             uow.commit()
 
         with Session() as retry_session:
             retry_uow = PostgresPersistenceUnitOfWork(retry_session)
-            second = coordinator._settle_stage_cost(retry_uow, run, "EXPLORE", {"execution": execution_result})
+            second = coordinator._settle_stage_cost(
+                retry_uow, run, "EXPLORE", {"execution": execution_result}, role="thinking"
+            )
             assert second["status"] == "SETTLED"
             assert second["entry_id"] == first["entry_id"]
             retry_uow.commit()
@@ -1590,12 +1594,12 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
             assert len(payload["ledger"]) == 1
             ledger_row = payload["ledger"][0]
             assert ledger_row["provider"] == "openrouter"
-            assert ledger_row["canonical_model_identity"] == "minimax/minimax-m4"
+            assert ledger_row["canonical_model_identity"] == "openrouter/minimax/minimax-m4"
             assert ledger_row["role"] == "thinking"
             assert ledger_row["change_id"] == "req-254-footer-svg"
             by_model = payload["token_usage_by_model"]
-            assert "minimax/minimax-m4" in by_model
-            row = by_model["minimax/minimax-m4"]
+            assert "openrouter/minimax/minimax-m4" in by_model
+            row = by_model["openrouter/minimax/minimax-m4"]
             assert row["prompt_tokens"] == 300
             assert row["completion_tokens"] == 70
             assert row["total_tokens"] == 370

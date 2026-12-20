@@ -355,30 +355,29 @@ async def test_normal_coordinator_explore_uses_budget_gateway_for_registered_pro
             # verify ledger & budget API BEFORE any manual _settle_stage_cost replay.
             from minime.api.app import get_budget_usage
 
-            expected_model = budget_context.budget.upstream_model or model
             budget_payload = get_budget_usage(uow, project_id)
             assert len(budget_payload["ledger"]) == 1
             ledger_row = budget_payload["ledger"][0]
             assert ledger_row["provider"] == provider
-            assert ledger_row["canonical_model_identity"] == expected_model
+            assert ledger_row["canonical_model_identity"] == model
             assert ledger_row["role"] == "thinking"
             assert ledger_row["change_id"] == "issue-718-e2e"
             assert Decimal(str(ledger_row["amount_usd"])) == Decimal("0.002100")
             assert ledger_row["total_tokens"] == 48
             by_model = budget_payload["token_usage_by_model"]
-            assert expected_model in by_model
-            assert by_model[expected_model]["call_count"] == 1
-            assert by_model[expected_model]["amount_usd"] == Decimal("0.002100")
-            assert by_model[expected_model]["total_tokens"] == 48
+            assert model in by_model
+            assert by_model[model]["call_count"] == 1
+            assert by_model[model]["amount_usd"] == Decimal("0.002100")
+            assert by_model[model]["total_tokens"] == 48
 
             # Repeating terminal settlement is idempotent and returns the same entry_id.
-            replay = coordinator._settle_stage_cost(uow, run, "EXPLORE", result)
+            replay = coordinator._settle_stage_cost(uow, run, "EXPLORE", result, role="thinking")
             assert replay["status"] == "SETTLED"
             assert replay["entry_id"] == ledger_row["entry_id"]
             uow.commit()
             after_replay = get_budget_usage(uow, project_id)
             assert len(after_replay["ledger"]) == 1
-            assert after_replay["token_usage_by_model"][expected_model]["call_count"] == 1
+            assert after_replay["token_usage_by_model"][model]["call_count"] == 1
     finally:
         receiver.shutdown()
         receiver.server_close()

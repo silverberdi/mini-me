@@ -1297,8 +1297,6 @@ class NativeOrchestrationCoordinator:
         """Return only explicit provider-reported monetary evidence."""
         if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
             return dict(result["cost_evidence"])
-        if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
-            return dict(result["cost_evidence"])
         execution = result.get("execution") if isinstance(result, dict) else result
         if execution is None:
             return None
@@ -1324,8 +1322,31 @@ class NativeOrchestrationCoordinator:
             "total_tokens": getattr(execution, "total_tokens", None),
         }
 
+    @staticmethod
+    def _invocation_execution_role(
+        uow: Any, run: OrchestrationRun, invocation: StageInvocation
+    ) -> str | None:
+        """Read the execution_role already recorded on STAGE_INVOCATION_STARTED."""
+        repository = getattr(uow, "orchestration_stage_events", None)
+        if repository is None or not callable(getattr(repository, "list_by_run", None)):
+            return None
+        for event in reversed(repository.list_by_run(run.run_id)):
+            if event.event_type != "STAGE_INVOCATION_STARTED":
+                continue
+            refs = event.evidence_references or {}
+            if refs.get("attempt_id") == invocation.attempt_id:
+                role = refs.get("execution_role")
+                return str(role) if isinstance(role, str) and role.strip() else None
+        return None
+
     def _settle_stage_cost(
-        self, uow: Any, run: OrchestrationRun, stage: str, result: Any
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        stage: str,
+        result: Any,
+        *,
+        role: str | None = None,
     ) -> dict[str, Any]:
         evidence = self._execution_cost_evidence(result)
         if not evidence:
@@ -1339,26 +1360,7 @@ class NativeOrchestrationCoordinator:
                 "reason": "provider_cost_evidence_incomplete",
                 "usage_identity": identity,
             }
-        stage_upper = stage.strip().upper()
-        if stage_upper in {
-            "EXPLORE",
-            "EXPLORING",
-            "PROPOSE",
-            "PROPOSING",
-            "VALIDATE",
-            "VALIDATING",
-            "UPDATE",
-            "UPDATING",
-            "PR_PREPARE",
-            "DOC_SYNC",
-            "DOC_ARCHIVE",
-            "DOC_CLOSING",
-        }:
-            settlement_role = "thinking"
-        elif stage_upper in {"REVIEW", "REVIEWING", "INDEPENDENT_REVIEW"}:
-            settlement_role = "independent_review"
-        else:
-            settlement_role = "execution"
+        settlement_role = str(role or evidence.get("role") or "execution")
         try:
             entry = ObservedCostSettlementService(uow).settle(
                 ObservedCost(
@@ -2902,6 +2904,7 @@ class NativeOrchestrationCoordinator:
             run,
             invocation.stage if hasattr(invocation, "stage") else run.current_stage,
             result,
+            role=self._invocation_execution_role(uow, run, invocation),
         )
         settlement_failed = (
             settlement["status"] == "UNSETTLED"
@@ -3175,8 +3178,6 @@ class NativeOrchestrationCoordinator:
         repository = getattr(uow, "job_logs", None)
         if not job_id or repository is None:
             return
-        if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
-            return dict(result["cost_evidence"])
         execution = result.get("execution") if isinstance(result, dict) else result
         if execution is not None:
             BoundedJobLogCapture(job_id, repository).flush_result(execution)
