@@ -846,7 +846,10 @@ async def request_run_watchdog_diagnosis(
         payload = WatchdogDiagnosisRequest(force=False)
     elif payload is None:
         payload = WatchdogDiagnosisRequest()
-    from minime.services.watchdog_service import WatchdogObservationService
+    from minime.services.watchdog_service import (
+        WatchdogObservationService,
+        fetch_pr1_state_for_watchdog,
+    )
 
     run = uow.orchestration_runs.get_by_id(run_id)
     if run is None or run.project_id != project_id:
@@ -872,7 +875,8 @@ async def request_run_watchdog_diagnosis(
     events = uow.orchestration_stage_events.list_by_run(run_id)
     logs = uow.job_logs.list_by_job(run.active_job_id, limit=500) if run.active_job_id and getattr(uow, "job_logs", None) else []
     service = WatchdogObservationService()
-    result = service.observe(run, events, job_logs=logs, threshold_minutes=threshold, force=forced)
+    pr_state = fetch_pr1_state_for_watchdog(uow, run, github_adapter_registry)
+    result = service.observe(run, events, job_logs=logs, threshold_minutes=threshold, force=forced, pr_state=pr_state)
     if result is None:
         return {"status": "completed", "result": "no_stall_observed", "run_id": run_id}
     details = getattr(run, "stop_details", None) or {}
