@@ -6,13 +6,13 @@ Execute end-to-end implementation and automated test verification through offici
 ## Requirements
 
 ### Requirement: Full End-to-End OpenSpec Apply Execution
-The system SHALL dynamically resolve the official OpenSpec Apply workflow for the configured implementer agent based on the workflows installed in the worktree (`.agent/workflows/opsx-apply.md` for Antigravity or `.agents/skills/openspec-apply-change/SKILL.md` for Codex) using the resolution mechanics in `native_openspec_apply.py`. The configured implementer agent SHALL recover the exact candidate branch, worktree, and Change name, SHALL invoke the resolved workflow, and SHALL complete implementation from beginning to end without artificial pauses or requesting continuation OKs for partial deliverables. Coordinator code SHALL NOT emulate task execution via string replacements or synthetic file edits.
+The system SHALL dynamically resolve and invoke the official OpenSpec Apply workflow for the configured implementer integration from workflow instructions verified as installed in the candidate worktree. This includes the existing Antigravity `.agent/workflows/opsx-apply.md` and Codex `.agents/skills/openspec-apply-change/SKILL.md` paths, and SHALL include OpenCode only when its official native Apply workflow, required CLI behavior, editing tools, and execution controls have been verified. The configured implementer SHALL recover the exact candidate branch, worktree, and Change name, SHALL invoke the resolved workflow, and SHALL complete implementation from beginning to end without artificial pauses or requesting continuation OKs for partial deliverables. Coordinator code SHALL NOT emulate task execution via string replacements or synthetic file edits.
 
 #### Scenario: Implementer executes complete task set end-to-end
 - **GIVEN** a candidate change in `READY TO APPLY` status in an isolated worktree
 - **AND** the implementer agent has verified native Apply workflow installed in the project worktree
 - **WHEN** mini me dispatches the configured implementer agent via `CliAgentRunner` without synthetic task emulations
-- **THEN** the implementer executes the native Apply workflow
+- **THEN** the implementer executes the native OpenSpec Apply workflow
 - **AND** modifies the project files as specified in `tasks.md`
 - **AND** preserves the commit history and branch identity.
 
@@ -21,6 +21,13 @@ The system SHALL dynamically resolve the official OpenSpec Apply workflow for th
 - **WHEN** implementation reveals that the approved specification requires substantive architectural or contract modifications
 - **THEN** the system halts Apply immediately
 - **AND** routes the change back to the native Propose/Validate loop instead of permitting silent or unreviewed spec modifications.
+
+#### Scenario: OpenCode Apply requires verified native workflow and controls
+- **GIVEN** OpenCode is configured as the execution primary for a stage
+- **WHEN** the installed OpenCode integration is checked for native OpenSpec Apply, file editing, tool permissions, candidate confinement, timeout, and output limits
+- **THEN** OpenCode is eligible only if every required capability is observed and verified
+- **AND** a catalog entry, text-only API, or successful Explore call alone SHALL NOT enable Apply
+- **AND** a missing or unverifiable capability SHALL block before invocation with a specific reason
 
 ### Requirement: Mandatory Real Unit and E2E Test Execution
 During Apply/Verify, the system SHALL execute real automated tests selected for the candidate change, based on files changed by that change and tests added or modified for it, within the candidate project's actual technological test conventions. If the project configuration defines deterministic verification commands in `project.checks`, the system SHALL prioritize executing those commands. In the absence of explicit project checks, the system SHALL dynamically detect the project's native test harness (such as root or subproject `package.json` with `npm test`, `Cargo.toml` with `cargo test`, `go.mod` with `go test`, or Python test configurations with `pytest`). When the candidate changeset creates or modifies one or more files under `alembic/versions/`, Apply/Verify SHALL execute `alembic upgrade head --sql` in the candidate worktree and SHALL require exit code 0, with the exact invocation, output, exit code, duration, and candidate SHA preserved as evidence. Tests executable in the current stage SHALL execute and pass with exit code 0 before that stage advances, with coordinator-observed evidence containing the exact command, exit code, duration, output, environment, and candidate SHA. A test that cannot execute in the current stage solely because it requires unavailable, non-reproducible external infrastructure MAY remain pending for the corresponding project's GitHub Actions check on the implementation PR, only when the same test is configured to run there and the check result can be verified against the exact candidate head SHA. Such a test SHALL remain pending and SHALL NOT be represented as passed until that check succeeds; the workflow SHALL wait automatically for a conclusive result before implementation PR merge and SHALL not create a human gate merely to request that the test be run. Missing test-database configuration, unsafe database targeting, absent CI coverage, unavailable CI evidence, failed checks, or failed offline Alembic generation SHALL NOT qualify for deferral or passing. The system SHALL reject skipped, mocked-out/vacuous, failed, or empty test execution as a passing result. When test selection or discovery cannot identify a supported test suite, the diagnostic failure SHALL accurately report the technology inspectable in the candidate worktree and SHALL NOT falsely report that Python or `pytest` was expected or omitted.
