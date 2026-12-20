@@ -9,6 +9,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 RUN_TRANSITION_CHANNEL = "minime_run_transition"
+PROJECTION_CHANGED_CHANNEL = "minime_projection_changed"
+PROJECTION_CHANGED_MAX_PAYLOAD_BYTES = 512
 SCHEDULER_WAKEUP_CHANNEL = "minime_scheduler_wakeup"
 SCHEDULER_WAKEUP_MAX_PAYLOAD_BYTES = 512
 
@@ -48,4 +50,21 @@ def notify_run_transition(
     session.execute(
         text("SELECT pg_notify(:channel, :payload)"),
         {"channel": RUN_TRANSITION_CHANNEL, "payload": serialized},
+    )
+
+
+def notify_projection_changed(
+    session: Session, *, project_id: str, projection: str
+) -> None:
+    """Queue a scoped invalidation hint in the writer's transaction."""
+    if projection not in {"budget", "improvement"}:
+        raise ValueError("Unsupported projection notification")
+    payload = json.dumps(
+        {"project_id": project_id, "projection": projection}, separators=(",", ":")
+    )
+    if len(payload.encode("utf-8")) > PROJECTION_CHANGED_MAX_PAYLOAD_BYTES:
+        raise ValueError("Projection notification payload exceeds 512 bytes")
+    session.execute(
+        text("SELECT pg_notify(:channel, :payload)"),
+        {"channel": PROJECTION_CHANGED_CHANNEL, "payload": payload},
     )

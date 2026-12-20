@@ -52,6 +52,8 @@ export class RefreshService implements OnDestroy {
   readonly projectRequestsById = signal<Record<string, RequestItem[]>>({});
   readonly requestObservationState = signal<Record<string, 'unknown' | 'loading' | 'available' | 'error'>>({});
   readonly quotas = signal<QuotaObservation[]>([]);
+  readonly budgetUsage = signal<Record<string, unknown> | null>(null);
+  readonly improvementFeedRevision = signal(0);
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
   readonly telemetryWindowDays = signal<7 | 14 | 30 | 90>(30);
@@ -319,6 +321,43 @@ export class RefreshService implements OnDestroy {
     }
   }
 
+  async refreshBudgetUsage(): Promise<void> {
+    const projectId = this.activeProject()?.project_id || this.selectedProjectId();
+    if (!projectId) return;
+    try {
+      const res = await this.api.get<Record<string, unknown>>(
+        `/budget/usage?project_id=${encodeURIComponent(projectId)}`
+      );
+      if (res.ok && res.data && projectId === (this.activeProject()?.project_id || this.selectedProjectId())) {
+        this.budgetUsage.set(res.data);
+      }
+    } catch {
+      // Preserve the last authoritative snapshot on transient background errors.
+    }
+  }
+
+  async refreshDashboard(): Promise<void> {
+    const projectId = this.activeProject()?.project_id || this.selectedProjectId();
+    const query = projectId
+      ? `?project_id=${encodeURIComponent(projectId)}&window_days=${this.telemetryWindowDays()}`
+      : `?window_days=${this.telemetryWindowDays()}`;
+    try {
+      const res = await this.api.get<{
+        cost: DashboardCost;
+        temporal_telemetry?: Record<string, TemporalTelemetryProjection>;
+      }>(`/api/v1/dashboard/overview${query}`);
+      if (res.ok && res.data?.cost && projectId === (this.activeProject()?.project_id || this.selectedProjectId())) {
+        this.cost.set(res.data.cost);
+        if (res.data.temporal_telemetry) this.temporalTelemetry.set(res.data.temporal_telemetry);
+        this.lastDashboardFetchTime = Date.now();
+      }
+      const quotas = await this.api.get<{ providers: QuotaObservation[] }>("/api/v1/providers/quotas");
+      if (quotas.ok && quotas.data?.providers) this.quotas.set(quotas.data.providers);
+    } catch {
+      // Keep the last complete dashboard snapshot on transient background errors.
+    }
+  }
+
   /**
    * Update the temporal telemetry projection window (e.g. 7, 14, 30, 90 days)
    * and fetch updated telemetry projections across all dimensions.
@@ -421,6 +460,23 @@ export class RefreshService implements OnDestroy {
     this.events.addEventListener('request.reactivated', handleRunEvent);
 
     this.events.addEventListener('project.pause_changed', handleProjectEvent);
+    this.events.addEventListener('projection.changed', (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data);
+        const projectId = this.activeProject()?.project_id || this.selectedProjectId();
+        if (!data || (data.project_id && projectId && data.project_id !== projectId)) return;
+        if (data.projection === 'budget') {
+          void this.refreshBudgetUsage();
+          void this.refreshDashboard();
+        }
+        if (data.projection === 'improvement') this.improvementFeedRevision.update(value => value + 1);
+      } catch {
+        // Ignore malformed browser events; reconnect will reconcile state.
+      }
+    });
+    this.events.addEventListener('state.resync', () => {
+      void this.read(true).then(() => this.refreshBudgetUsage());
+    });
 
     this.events.addEventListener('app.version', (event: MessageEvent) => {
       try {
@@ -443,7 +499,7 @@ export class RefreshService implements OnDestroy {
     });
 
     this.events.onopen = () => {
-      void this.refreshRuns().then(() => {
+      void this.read(true).then(() => this.refreshBudgetUsage()).then(() => {
         if (this.events?.readyState === EventSource.OPEN) {
           this.isConnected.set(true);
           requestUpdateCheck();

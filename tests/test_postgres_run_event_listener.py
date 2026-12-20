@@ -35,6 +35,31 @@ async def test_listener_relays_only_valid_run_transition_payloads():
 
 
 @pytest.mark.asyncio
+async def test_listener_validates_and_relays_scoped_projection_notifications():
+    published = []
+
+    async def publish(event_type, data):
+        published.append((event_type, data))
+
+    listener = PostgresRunEventListener("postgresql://unused", publish)
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": "project-a", "projection": "budget"}),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": "project-a", "projection": "unknown"}),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": "project-a", "projection": "improvement", "secret": "x"}),
+    )
+    assert published == [
+        ("projection.changed", {"project_id": "project-a", "projection": "budget"})
+    ]
+
+
+@pytest.mark.asyncio
 async def test_transition_queue_overflow_disconnects_only_slow_subscriber():
     broker = EventBroker(queue_size=1, keepalive_seconds=0.01)
     slow = broker.subscribe()
@@ -58,3 +83,23 @@ async def test_transition_queue_overflow_disconnects_only_slow_subscriber():
         await anext(slow)
     assert len(broker._subscribers) == 1
     await healthy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_projection_queue_overflow_reconnects_only_slow_subscriber():
+    broker = EventBroker(queue_size=1, keepalive_seconds=0.01)
+    slow, healthy = broker.subscribe(), broker.subscribe()
+    slow_initial = asyncio.create_task(anext(slow))
+    healthy_initial = asyncio.create_task(anext(healthy))
+    await asyncio.sleep(0)
+    await broker.publish("projection.changed", {"project_id": "p1", "projection": "budget"})
+    await slow_initial
+    await healthy_initial
+    await broker.publish("projection.changed", {"project_id": "p1", "projection": "budget"})
+    await anext(healthy)
+    await broker.publish("projection.changed", {"project_id": "p1", "projection": "budget"})
+    assert "event: projection.changed" in await anext(healthy)
+    assert len(broker._reconnect_required) == 1
+    assert next(iter(broker._reconnect_required)) in broker._subscribers
+    await healthy.aclose()
+    await slow.aclose()

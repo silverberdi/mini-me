@@ -8,7 +8,7 @@ import ipaddress
 import json
 import logging
 import os
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -175,6 +175,19 @@ def _should_publish_run_notification(uow: Any, result: Any) -> bool:
     return True
 
 
+async def _publish_quota_observations() -> None:
+    """Observe external provider capacity independently of scheduler activity."""
+    while True:
+        try:
+            snapshot = await quota_telemetry.snapshot()
+            await event_broker.publish("quota.update", {"providers": snapshot})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Provider quota observation unavailable: %s", type(exc).__name__)
+        await asyncio.sleep(quota_telemetry.ttl_seconds)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     github_adapter_registry.start()
@@ -269,17 +282,25 @@ async def lifespan(app: FastAPI):
         if sess:
             sess.close()
     listener = None
+    quota_observer = None
     try:
         database_url = db_manager.engine.url.set(drivername="postgresql").render_as_string(
             hide_password=False
         )
         listener = PostgresRunEventListener(database_url, event_broker.publish)
         await listener.start()
+        quota_observer = asyncio.create_task(
+            _publish_quota_observations(), name="provider-quota-observer"
+        )
     except Exception as exc:
         logger.warning("PostgreSQL Run event listener could not start: %s", type(exc).__name__)
     try:
         yield
     finally:
+        if quota_observer is not None:
+            quota_observer.cancel()
+            with suppress(asyncio.CancelledError):
+                await quota_observer
         if listener is not None:
             await listener.stop()
         await asyncio.to_thread(github_adapter_registry.close_all)

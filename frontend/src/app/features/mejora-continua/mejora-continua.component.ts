@@ -1,5 +1,5 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, signal } from '@angular/core';
+import { Component, OnInit, effect, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
 import { RefreshService } from '../../core/refresh.service';
@@ -84,7 +84,11 @@ export class MejoraContinuaComponent implements OnInit {
   projectFilter = '';
   statusFilter: '' | WatchdogSuggestion['suggestion_status'] = '';
 
-  constructor(private readonly api: ApiService, public readonly refresh: RefreshService) {}
+  constructor(private readonly api: ApiService, public readonly refresh: RefreshService) {
+    effect(() => {
+      if (this.refresh.improvementFeedRevision() > 0) void this.load();
+    });
+  }
 
   ngOnInit(): void { void this.load(); }
 
