@@ -24,7 +24,7 @@ See `proposal.md` and the application-wide requirement in `specs/pwa-app-shell-a
    | Visible projection | Authoritative writer | Immediate update path | Cross-process reconciliation |
    | --- | --- | --- | --- |
    | Run stage, gate, activity and Requests in Trabajo / Trabajo actual / Backlog | API and orchestration repositories | API mutation result plus existing Run/Request SSE events | PostgreSQL Run transition listener; `run.resync` after listener or stream recovery |
-   | Project catalog and execution pause in Proyectos / Trabajo | Project API and project repository | API mutation response | `project.pause_changed`; full catalog refresh after SSE reconnect |
+   | Project catalog and execution pause in Proyectos / Trabajo | Project API and project repository | API mutation response | `projection.changed:projects` for committed catalog edits, `project.pause_changed` for pause state; full catalog refresh after SSE reconnect |
    | Reservation status, authorized and recorded consumption in Trabajo actual | Budget reservation repository, including the atomic pre-request reservation update | API response when initiated by the current client | Transaction-bound `projection.changed:budget`; fetch `/budget/usage` |
    | Dashboard cost and token series | Budget ledger and telemetry projections | API response or explicit refresh | `projection.changed:budget` refreshes Dashboard projections |
    | Provider quota and capacity observations in Dashboard | External provider observation adapters | Latest successful observation | API lifespan observer emits `quota.update` at the telemetry cache interval, independently of scheduler work |

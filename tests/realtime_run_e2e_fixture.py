@@ -24,6 +24,7 @@ from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome
 from minime.domain.models import (
     AuthorizedOperator,
+    BudgetLedgerEntry,
     BudgetReservation,
     Job,
     OpenRouterPricingSnapshot,
@@ -183,6 +184,30 @@ def main() -> None:
             reservation.consumed_output_tokens = 31
             reservation.consumed_amount_usd = "0.42"
             uow.budget_reservations.save(reservation)
+            uow.commit()
+        elif command == "ledger-create":
+            reservation = uow.budget_reservations.list_by_project(project_id)[0]
+            uow.budget_ledger.save(BudgetLedgerEntry(
+                project_id=project_id,
+                job_id=reservation.job_id,
+                change_id=reservation.change_id,
+                reservation_id=reservation.reservation_id,
+                provider="openrouter",
+                billing_origin="openrouter",
+                role="implementer",
+                canonical_model_identity="e2e-model",
+                amount_usd="0.42",
+                entry_type="SETTLEMENT",
+                usage_identity=f"issue731-e2e:{run_id}",
+                source="isolated-e2e",
+            ))
+            uow.commit()
+        elif command == "project-rename":
+            project = uow.projects.get_by_id(project_id)
+            if project is None:
+                raise RuntimeError("E2E project was not found")
+            project.display_name = "Project changed by independent writer"
+            uow.projects.save(project)
             uow.commit()
         elif command == "diagnosis-create":
             uow.watchdog.save_diagnosis({

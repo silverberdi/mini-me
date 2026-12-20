@@ -916,6 +916,38 @@ class PostgresProjectRepository(ProjectRepositoryInterface):
     def save(self, project: Project) -> None:
         existing = self.session.get(ProjectModel, project.project_id)
         if existing:
+            changed = any((
+                existing.display_name != project.display_name,
+                existing.repository != project.repository,
+                existing.project_type != project.project_type.value,
+                existing.provider_connections != project.provider_connections,
+                existing.agent_profiles != project.agent_profiles,
+                existing.execution_policy != project.execution_policy,
+                existing.onboarding_checkpoint != project.onboarding_checkpoint,
+                existing.base_branch != project.base_branch,
+                existing.openspec_path != project.openspec_path,
+                existing.implementer != project.implementer,
+                existing.reviewer != project.reviewer,
+                existing.checks != project.checks,
+                existing.test_database != (
+                    project.test_database.model_dump(mode="json")
+                    if project.test_database is not None
+                    else None
+                ),
+                existing.external_providers_allowed != project.external_providers_allowed,
+                existing.independent_audit_required != project.independent_audit_required,
+                existing.strict_validation_required != project.strict_validation_required,
+                existing.verify_gate_required != project.verify_gate_required,
+                existing.sync_gate_required != project.sync_gate_required,
+                existing.archive_gate_required != project.archive_gate_required,
+                existing.deployment_preview != project.deployment_preview,
+                existing.deployment_production != project.deployment_production,
+                existing.status != project.status.value,
+                existing.onboarding_status != project.onboarding_status.value,
+                existing.onboarding_reasons != project.onboarding_reasons,
+            ))
+            if not changed:
+                return
             existing.display_name = project.display_name
             existing.repository = project.repository
             existing.project_type = project.project_type.value
@@ -945,6 +977,9 @@ class PostgresProjectRepository(ProjectRepositoryInterface):
             existing.onboarding_reasons = project.onboarding_reasons
             existing.status = project.status.value
             existing.updated_at = project.updated_at
+            notify_projection_changed(
+                self.session, project_id=project.project_id, projection="projects"
+            )
         else:
             model = ProjectModel(
                 id=project.project_id,
@@ -980,6 +1015,9 @@ class PostgresProjectRepository(ProjectRepositoryInterface):
                 updated_at=project.updated_at,
             )
             self.session.add(model)
+            notify_projection_changed(
+                self.session, project_id=project.project_id, projection="projects"
+            )
 
     def get_by_id(self, project_id: str) -> Project | None:
         model = self.session.get(ProjectModel, project_id)

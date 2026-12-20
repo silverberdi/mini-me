@@ -91,7 +91,7 @@ class PostgresRunEventListener:
                 projection = data["projection"]
                 if (
                     not isinstance(project_id, str) or not project_id or len(project_id) > 128
-                    or projection not in {"budget", "improvement"}
+                    or projection not in {"budget", "improvement", "projects"}
                 ):
                     raise ValueError("invalid projection identity")
                 await self._publish(

@@ -83,6 +83,26 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     expect(JSON.stringify(await diagnosisSnapshot.json())).toContain('Diagnosis delivered by the independent writer process');
     await expect.poll(() => diagnosisResponseStatuses.length).toBeGreaterThan(diagnosesBeforeWriter);
     await expect(page.getByText('Diagnosis delivered by the independent writer process')).toBeVisible();
+
+    await page.goto('/proyectos');
+    await waitForAppMounted(page);
+    await expect(page.getByText('Realtime SSE E2E')).toBeVisible();
+    fixture('project-rename', projectId, runId);
+    await expect(page.getByText('Project changed by independent writer')).toBeVisible();
+
+    await page.goto('/dashboard');
+    await waitForAppMounted(page);
+    const dashboardResponses: number[] = [];
+    page.on('response', (response) => {
+      if (new URL(response.url()).pathname === '/api/v1/dashboard/overview') dashboardResponses.push(response.status());
+    });
+    await expect.poll(() => dashboardResponses.length).toBeGreaterThan(0);
+    await page.getByRole('button', { name: /Costo liquidado/ }).click();
+    const dashboardReadsBeforeLedger = dashboardResponses.length;
+    fixture('ledger-create', projectId, runId);
+    await expect.poll(() => dashboardResponses.length).toBeGreaterThan(dashboardReadsBeforeLedger);
+    expect(dashboardResponses.at(-1)).toBe(200);
+    await expect(page.getByTestId('temporal-telemetry-chart')).toContainText('0.42');
   } finally {
     if (page) await page.close();
     await context.close();

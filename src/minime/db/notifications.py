@@ -57,7 +57,7 @@ def notify_projection_changed(
     session: Session, *, project_id: str, projection: str
 ) -> None:
     """Queue a scoped invalidation hint in the writer's transaction."""
-    if projection not in {"budget", "improvement"}:
+    if projection not in {"budget", "improvement", "projects"}:
         raise ValueError("Unsupported projection notification")
     payload = json.dumps(
         {"project_id": project_id, "projection": projection}, separators=(",", ":")

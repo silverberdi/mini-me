@@ -471,6 +471,7 @@ export class RefreshService implements OnDestroy {
           void this.refreshBudgetUsage();
           void this.refreshDashboard();
         }
+        if (data.projection === 'projects') void this.refreshProjects();
         if (data.projection === 'improvement') this.improvementFeedChanged.next();
       } catch {
         // Ignore malformed browser events; reconnect will reconcile state.
