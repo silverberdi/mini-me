@@ -20,7 +20,7 @@ class OpenCodeStageBudget:
     max_requests: int | None
     max_input_tokens: int | None
     max_output_tokens: int | None
-    max_cost_usd: Decimal
+    max_cost_usd: Decimal | None
     prompt_price_per_token: Decimal
     output_price_per_token: Decimal
     wire_model: str | None = None
@@ -133,7 +133,10 @@ class OpenCodeBudgetGate:
                 and self._output_tokens + output_tokens > self.budget.max_output_tokens
             ):
                 return BudgetGateDecision(False, "OUTPUT_TOKEN_LIMIT_EXCEEDED"), None
-            if self._cost + request_cost > self.budget.max_cost_usd:
+            if (
+                self.budget.max_cost_usd is not None
+                and self._cost + request_cost > self.budget.max_cost_usd
+            ):
                 return BudgetGateDecision(False, "USD_LIMIT_EXCEEDED"), None
             # Commit the conservative reservation while holding one lock and
             # before the caller can invoke the transport.
@@ -276,30 +279,36 @@ def prepare_authorized_opencode_stage_budget(
             and isinstance(event.payload.get("model"), str)
             and event.payload["model"].strip().lower() == canonical_model.lower()
             and event.payload.get("account_fingerprint") == account_fingerprint
-            and event.payload.get("state") == "AVAILABLE"
-            and event.payload.get("ordinary_usage_allowed") is True
             and event.payload.get("source") in valid_capacity_sources
             and event.payload.get("source_invocation_id")
-            and event.payload.get("quota_scope")
             and _fresh_capacity_event(event.payload, now)
+            and (
+                configured_max_cost is None
+                or (
+                    event.payload.get("state") == "AVAILABLE"
+                    and event.payload.get("ordinary_usage_allowed") is True
+                    and event.payload.get("quota_scope")
+                )
+            )
         ),
         None,
     )
     if capacity is None:
         return None, "OPENCODE_MODEL_CAPACITY_EVIDENCE_MISSING_OR_STALE"
     available_budget = parse_decimal(capacity.payload.get("available_budget_usd"))
-    if available_budget is None:
-        if configured_max_cost is None:
+    if configured_max_cost is not None:
+        if available_budget is None:
             return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
-        max_cost = configured_max_cost
-    else:
         if available_budget <= 0:
             return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_UNAVAILABLE"
-        max_cost = configured_max_cost if configured_max_cost is not None else available_budget
-    if max_cost <= 0:
-        return None, "OPENCODE_STAGE_BUDGET_LIMITS_INVALID"
-    if available_budget is not None and available_budget < max_cost:
-        return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"
+        max_cost: Decimal | None = configured_max_cost
+        if max_cost <= 0:
+            return None, "OPENCODE_STAGE_BUDGET_LIMITS_INVALID"
+        if available_budget < max_cost:
+            return None, "OPENCODE_PROVIDER_REPORTED_BUDGET_BELOW_STAGE_LIMIT"
+    else:
+        max_cost = None
+    persisted_reserved_amount = max_cost if max_cost is not None else Decimal("0")
 
     snapshots = getattr(uow, "pricing_snapshots").list_by_model(capacity.payload["model"])
     snapshot = next(
@@ -338,8 +347,8 @@ def prepare_authorized_opencode_stage_budget(
         f"{canonical_model}:{max_cost}:{max_requests}:{max_input}:{max_output}".encode()
     ).hexdigest()
     accepted_amounts = {
-        max_cost,
-        max_cost.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
+        persisted_reserved_amount,
+        persisted_reserved_amount.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
     }
     idempotency_key = f"opencode-stage:{run.run_id}:{normalized_stage}:{role}"
     reservation_repo = getattr(uow, "budget_reservations")
@@ -352,7 +361,7 @@ def prepare_authorized_opencode_stage_budget(
             change_id=run.change_name,
             role=role,
             canonical_model_identity=canonical_model,
-            reserved_amount_usd=max_cost,
+            reserved_amount_usd=persisted_reserved_amount,
             status="RESERVED",
             pricing_snapshot_id=snapshot.snapshot_id,
             correlation_id=idempotency_key,
@@ -368,25 +377,40 @@ def prepare_authorized_opencode_stage_budget(
         )
         reservation_repo.save(reservation)
         uow.commit()
-    elif not (
-        reservation.status == "RESERVED"
-        and reservation.project_id == run.project_id
-        and reservation.job_id == job_id
-        and reservation.run_id == run.run_id
-        and reservation.change_id == run.change_name
-        and reservation.role == role
-        and reservation.provider == provider
-        and reservation.account_fingerprint == account_fingerprint
-        and reservation.canonical_model_identity == canonical_model
-        and reservation.pricing_snapshot_id == snapshot.snapshot_id
-        and reservation.authorization_id == authorization_id
-        and reservation.stage == normalized_stage
-        and reservation.max_requests == max_requests
-        and reservation.max_input_tokens == max_input
-        and reservation.max_output_tokens == max_output
-        and reservation.reserved_amount_usd in accepted_amounts
-    ):
-        return None, "OPENCODE_STAGE_BUDGET_RESERVATION_CONFLICT"
+    else:
+        same_identity_and_limits = (
+            reservation.status == "RESERVED"
+            and reservation.project_id == run.project_id
+            and reservation.job_id == job_id
+            and reservation.run_id == run.run_id
+            and reservation.change_id == run.change_name
+            and reservation.role == role
+            and reservation.provider == provider
+            and reservation.account_fingerprint == account_fingerprint
+            and reservation.canonical_model_identity == canonical_model
+            and reservation.pricing_snapshot_id == snapshot.snapshot_id
+            and reservation.stage == normalized_stage
+            and reservation.max_requests == max_requests
+            and reservation.max_input_tokens == max_input
+            and reservation.max_output_tokens == max_output
+        )
+        if (
+            same_identity_and_limits
+            and configured_max_cost is None
+            and reservation.reserved_amount_usd > 0
+        ):
+            # Migrate a pre-change informational reservation in-place so the
+            # same Run/stage resumes with preserved counters and no duplicates.
+            reservation.reserved_amount_usd = Decimal("0")
+            reservation.authorization_id = authorization_id
+            reservation_repo.save(reservation)
+            uow.commit()
+        elif not (
+            same_identity_and_limits
+            and reservation.authorization_id == authorization_id
+            and reservation.reserved_amount_usd in accepted_amounts
+        ):
+            return None, "OPENCODE_STAGE_BUDGET_RESERVATION_CONFLICT"
 
     identity = StageExecutionIdentity(
         role=role,
@@ -394,7 +418,7 @@ def prepare_authorized_opencode_stage_budget(
         billing_provider=provider,
         billing_account=account_fingerprint,
         canonical_model=canonical_model,
-        quota_scope=str(capacity.payload["quota_scope"]),
+        quota_scope=str(capacity.payload.get("quota_scope") or "openrouter_informational_unbounded"),
     )
     observed_at = datetime.fromisoformat(capacity.payload["observed_at"])
     eligibility = evaluate_stage_eligibility(
