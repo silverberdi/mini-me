@@ -13,7 +13,7 @@
 - Higiene de workspace y re-ejecución idempotente: al completar o cancelar un run, limpiar worktree y registro de propiedad; observar el estado antes de repetir una etapa.
 - Primer PR de implementación con merge automático tras revisión independiente aprobada (sin pausas por acuses informativos sintéticos). PR de sync/archive documental se fusiona automáticamente. Cierre remoto de ticket únicamente tras el segundo merge. Despliegue fuera de mini me, por CI/CD del proyecto.
 - POO, SOLID, DRY, KISS, YAGNI, clases pequeñas, interfaces mínimas, eliminar código/DB muerto pertinente mediante migraciones conservadoras; evidencia real E2E.
-- En la redacción de `tasks.md`, las tareas de verificación deben acotar su ejecución a la suite o archivos pertinentes al Change (ej. `npm --prefix frontend run test:e2e -- <spec>`, `pytest tests/test_<modulo>.py`). No declarar suites completas del repositorio para Changes verticales acotados.
+- En la redacción de `tasks.md` y en toda E2E inicial de implementación (`APPLY` / `VERIFY`), las tareas y ejecuciones de verificación deben acotar su ejecución únicamente a la suite, specs o archivos solicitados en el Change (ej. `npm --prefix frontend run test:e2e -- <spec>`, `node --test <archivo>`, `pytest tests/test_<modulo>.py`). No declarar ni ejecutar suites completas del repositorio durante la implementación inicial.
 - No ejecutar acciones pagas, reiniciar scheduler, migrar/desplegar ni cerrar tickets históricos por el mero hecho de aprobar documentos.
 
 ## Orden operativo
