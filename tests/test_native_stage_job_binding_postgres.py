@@ -1860,3 +1860,277 @@ async def test_postgres_finish_stage_invocation_preserves_outcome_when_ledger_fa
             conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
         _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
         engine.dispose()
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="MINIME_TEST_DATABASE_URL is not configured")
+@pytest.mark.asyncio
+async def test_postgres_validate_and_verify_budget_and_cost_settlement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Real Postgres 17: VALIDATE and APPLY->VERIFY wire stage_budget/eligibility and settle cost automatically."""
+    from minime.adapters.provider_adapter import get_provider_adapter
+    from minime.api.app import get_budget_usage
+    from minime.services.orchestration_coordinator import RecoveryClaimContext, StageInvocation
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    project_id = f"multiplo-{uuid4().hex[:8]}"
+    snapshot_id, run_id, job_id = (str(uuid4()) for _ in range(3))
+    api_key = "test-openrouter-key"
+    account_fingerprint = hashlib.sha256(api_key.encode()).hexdigest()
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", api_key)
+    app_config = AppConfig(
+        providers={
+            "openrouter": ProviderConfig(
+                base_url="https://openrouter.ai/api/v1",
+                api_key_env="TEST_OPENROUTER_API_KEY",
+            )
+        }
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Multiplo Validate Verify",
+                    repository="Pilopia/multiplo",
+                    agent_profiles={
+                        "thinking": {
+                            "agent_id": "opencode",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                        },
+                        "execution": {
+                            "agent_id": "opencode",
+                            "model_id": "openrouter/minimax/minimax-m4",
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                        },
+                    },
+                )
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="req-254-footer-svg",
+                    implementer_role="thinking",
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity="openrouter/minimax/minimax-m4",
+                    routed_model_identity="openrouter/minimax/minimax-m4",
+                    prompt_price_per_token=Decimal("0.0000008"),
+                    output_price_per_token=Decimal("0.0000031"),
+                    source="operator_verified",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                )
+            )
+            now = datetime.now(UTC)
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="req-254-footer-svg",
+                    payload={
+                        "provider": "openrouter",
+                        "model": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account_fingerprint,
+                        "source_invocation_id": "cap-vv-1",
+                        "quota_scope": "openrouter_api_key_effective_budget",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=45)).isoformat(),
+                        "source": get_provider_adapter("openrouter", app_config).capacity_source_signal.value,
+                        "ordinary_usage_allowed": True,
+                        "available_budget_usd": "10.00",
+                        "state": "AVAILABLE",
+                    },
+                    timestamp=now,
+                )
+            )
+            run = OrchestrationRun(
+                run_id=run_id,
+                project_id=project_id,
+                issue_number=254,
+                change_name="req-254-footer-svg",
+                base_sha="a" * 40,
+                active_job_id=job_id,
+                current_stage=OrchestrationStage.VALIDATING,
+            )
+            uow.orchestration_runs.save(run)
+            uow.commit()
+
+        runner = MagicMock(spec=CliAgentRunner)
+        runner.resolve_workflow.return_value = MagicMock(dispatch_command="/openspec-verify")
+
+        async def _fake_run(**kwargs):
+            assert kwargs["stage_budget"] is not None
+            assert kwargs["stage_eligibility"] is not None
+            assert kwargs["durable_budget_reserver"] is not None
+            if kwargs["role"] in {"thinker", "thinking"}:
+                out_path = kwargs["output_last_message_path"]
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text('{"complexity":"low","evidence":"single svg change"}', encoding="utf-8")
+                return AgentExecutionResult(
+                    exit_code=0,
+                    timed_out=False,
+                    stdout=[],
+                    stderr=[],
+                    duration_ms=5,
+                    final_response='{"complexity":"low","evidence":"single svg change"}',
+                    final_response_status="COMPLETE",
+                    final_response_source="structured_file",
+                    provider_used="openrouter",
+                    model_used="openrouter/minimax/minimax-m4",
+                    observed_cost_usd=Decimal("0.0012"),
+                    usage_identity=f"usage:validate-{run_id}",
+                    observed_at=datetime.now(UTC),
+                    cost_source="opencode-response",
+                    cost_model="openrouter/minimax/minimax-m4",
+                    cost_provider="openrouter",
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    total_tokens=120,
+                )
+            out_path = kwargs["output_last_message_path"]
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text('{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}', encoding="utf-8")
+            return AgentExecutionResult(
+                exit_code=0,
+                timed_out=False,
+                stdout=[],
+                stderr=[],
+                duration_ms=5,
+                final_response='{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}',
+                final_response_status="COMPLETE",
+                final_response_source="structured_file",
+                provider_used="openrouter",
+                model_used="openrouter/minimax/minimax-m4",
+                observed_cost_usd=Decimal("0.0015"),
+                usage_identity=f"usage:verify-{run_id}",
+                observed_at=datetime.now(UTC),
+                cost_source="opencode-response",
+                cost_model="openrouter/minimax/minimax-m4",
+                cost_provider="openrouter",
+                prompt_tokens=150,
+                completion_tokens=30,
+                total_tokens=180,
+            )
+
+        runner.run = AsyncMock(side_effect=_fake_run)
+        coordinator = NativeOrchestrationCoordinator(
+            uow_factory=MagicMock(),
+            github_adapter=MagicMock(),
+            worktree_manager=MagicMock(spec=WorktreeManager),
+            agent_runner=runner,
+        )
+
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            run = uow.orchestration_runs.get_by_id(run_id)
+            run, val_ctx, val_err = await coordinator._prepare_opencode_stage_budget_context(
+                uow, run, provider="opencode", role="thinking", stage="VALIDATE"
+            )
+            assert val_err is None and val_ctx is not None
+            assessment = await coordinator._assess_complexity(
+                tmp_path,
+                "opencode",
+                "Logo",
+                "Body",
+                project_id,
+                "att-val-1",
+                change_name="req-254-footer-svg",
+                run_id=run_id,
+                stage_budget=val_ctx.budget,
+                stage_eligibility=val_ctx.eligibility,
+                provider_base_url=val_ctx.provider_base_url,
+                durable_budget_reserver=val_ctx.durable_reserver,
+            )
+            assert assessment.status == "VALID", (assessment.reason, assessment.structured_output)
+            assert assessment.cost_evidence is not None
+            val_settled = coordinator._settle_stage_cost(
+                uow, run, "VALIDATE", {"cost_evidence": assessment.cost_evidence}, role="thinking"
+            )
+            assert val_settled["status"] == "SETTLED"
+            uow.commit()
+
+            run, ver_ctx, ver_err = await coordinator._prepare_opencode_stage_budget_context(
+                uow, run, provider="opencode", role="execution", stage="VERIFY"
+            )
+            assert ver_err is None and ver_ctx is not None
+            acquired = uow.claims.acquire_or_reacquire(
+                claim_key=f"stage-invocation:{run_id}:VERIFY:cand-1",
+                owner_instance_id="test-instance",
+                lease_seconds=60,
+            )
+            claim = RecoveryClaimContext(
+                claim_key=acquired.claim_key,
+                owner_instance_id=acquired.owner_instance_id,
+                fence_token=acquired.fence_token,
+                lease_expires_at=acquired.lease_expires_at,
+            )
+            uow.commit()
+            invocation = StageInvocation(
+                attempt_id="att-ver-1",
+                claim=claim,
+                claim_key=claim.claim_key,
+                candidate={"fingerprint": "cand-1"},
+                recovery_count=0,
+                started_monotonic=0.0,
+            )
+            coordinator._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {"attempt_id": invocation.attempt_id, "execution_role": "execution"},
+                commit=True,
+            )
+            verify_outcome = await coordinator._run_verify(
+                tmp_path,
+                "opencode",
+                "req-254-footer-svg",
+                project_id=project_id,
+                candidate_sha="a" * 40,
+                attempt_id=invocation.attempt_id,
+                run_id=run_id,
+                stage_budget=ver_ctx.budget,
+                stage_eligibility=ver_ctx.eligibility,
+                provider_base_url=ver_ctx.provider_base_url,
+                durable_budget_reserver=ver_ctx.durable_reserver,
+            )
+            assert verify_outcome.status == "COMPLETE"
+            assert verify_outcome.cost_evidence is not None
+            await coordinator._finish_stage_invocation(
+                uow,
+                run,
+                invocation,
+                verify_outcome.status,
+                {"summary": verify_outcome.summary, "cost_evidence": verify_outcome.cost_evidence},
+            )
+
+            budget_payload = get_budget_usage(uow, project_id)
+            assert len(budget_payload["ledger"]) == 2
+            roles = {row["role"]: Decimal(str(row["amount_usd"])) for row in budget_payload["ledger"]}
+            assert roles == {"thinking": Decimal("0.001200"), "execution": Decimal("0.001500")}
+            model_row = budget_payload["token_usage_by_model"]["openrouter/minimax/minimax-m4"]
+            assert model_row["call_count"] == 2
+            assert model_row["amount_usd"] == Decimal("0.002700")
+            assert model_row["total_tokens"] == 300
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("delete from budget_ledger where project_id = :id"), {"id": project_id})
+            conn.execute(text("delete from budget_reservations where project_id = :id"), {"id": project_id})
+        _cleanup_postgres_rows(engine, project_id=project_id, run_id=run_id, snapshot_id=snapshot_id)
+        engine.dispose()

@@ -1630,3 +1630,247 @@ def test_opencode_stage_budget_requires_provider_budget_to_cover_stage_cap(
     )
     assert result is None
     assert reason == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_normal_coordinator_verify_uses_budget_gateway_and_settles(tmp_path: Path, monkeypatch):
+    """Run coordinator's native _run_verify through real OpenCode + gateway + automatic settlement."""
+    if sys.platform != "linux" or not shutil.which("opencode") or not shutil.which("bwrap"):
+        pytest.skip("requires real OpenCode and Bubblewrap inside isolated Linux")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("MINIME_TEST_DATABASE_URL must target isolated PostgreSQL")
+
+    from minime.api.app import get_budget_usage
+    from minime.services.orchestration_coordinator import RecoveryClaimContext, StageInvocation
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id, job_id, snapshot_id, run_id = (str(uuid4()) for _ in range(4))
+    account_key = "simulated-verify-key"
+    account_fingerprint = hashlib.sha256(account_key.encode()).hexdigest()
+
+    class SimulatedVerifyProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            chunks = (
+                {
+                    "id": "verify-simulated-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": payload.get("model"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "content": '{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}',
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "verify-simulated-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": payload.get("model"),
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015},
+                },
+            )
+            body = b"".join(
+                f"data: {json.dumps(c)}\n\n".encode("utf-8") for c in chunks
+            ) + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    receiver = ThreadingHTTPServer(("127.0.0.1", 0), SimulatedVerifyProvider)
+    thread = threading.Thread(target=receiver.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("TEST_OPENROUTER_API_KEY", account_key)
+    app_config = AppConfig(
+        providers={
+            "openrouter": ProviderConfig(
+                base_url=f"http://127.0.0.1:{receiver.server_port}/v1",
+                api_key_env="TEST_OPENROUTER_API_KEY",
+            )
+        }
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr("minime.services.agent_runner.load_config", lambda: app_config)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("verify\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+
+    capacity_adapter = get_provider_adapter("openrouter", app_config)
+    now = datetime.now(UTC)
+    model = "openrouter/minimax/minimax-m4"
+    reservation_id = None
+    try:
+        with Session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(
+                Project(
+                    project_id=project_id,
+                    display_name="Simulated Verify E2E",
+                    repository="simulated/verify",
+                    agent_profiles={
+                        "execution": {
+                            "agent_id": "opencode",
+                            "model_id": model,
+                            "provider_id": "openrouter",
+                            "harness_id": "opencode",
+                            "route": "openrouter",
+                            "workflows": ["$openspec-verify"],
+                            "skills": ["openspec-verify"],
+                        }
+                    },
+                )
+            )
+            uow.flush()
+            uow.jobs.save(
+                Job(
+                    job_id=job_id,
+                    project_id=project_id,
+                    change_name="issue-718-verify-e2e",
+                    implementer_role="execution",
+                )
+            )
+            uow.pricing_snapshots.save(
+                OpenRouterPricingSnapshot(
+                    snapshot_id=snapshot_id,
+                    canonical_model_identity=model,
+                    routed_model_identity=model,
+                    prompt_price_per_token=Decimal("0.000001"),
+                    output_price_per_token=Decimal("0.000002"),
+                    source="operator_verified",
+                    provider="openrouter",
+                    account_fingerprint=account_fingerprint,
+                    billing_origin="openrouter",
+                )
+            )
+            uow.events.save(
+                Event(
+                    event_type=EventType.PROVIDER_CAPACITY_OBSERVED,
+                    project_id=project_id,
+                    change_id="issue-718-verify-e2e",
+                    payload={
+                        "provider": "openrouter",
+                        "model": model,
+                        "account_fingerprint": account_fingerprint,
+                        "state": "AVAILABLE",
+                        "ordinary_usage_allowed": True,
+                        "source": capacity_adapter.capacity_source_signal.value,
+                        "source_invocation_id": "simulated-cap-verify",
+                        "quota_scope": f"simulated:openrouter:{model}",
+                        "available_budget_usd": "100.00",
+                        "observed_at": now.isoformat(),
+                        "expires_at": (now + timedelta(seconds=45)).isoformat(),
+                    },
+                    timestamp=now,
+                )
+            )
+            uow.orchestration_runs.save(
+                OrchestrationRun(
+                    run_id=run_id,
+                    project_id=project_id,
+                    change_name="issue-718-verify-e2e",
+                    base_sha=sha,
+                    active_job_id=job_id,
+                    current_stage=OrchestrationStage.VERIFYING,
+                )
+            )
+            uow.commit()
+
+            run = uow.orchestration_runs.get_by_id(run_id)
+            run, verify_ctx, verify_err = await NativeOrchestrationCoordinator._prepare_opencode_stage_budget_context(
+                uow, run, provider="openrouter", role="execution", stage="VERIFY"
+            )
+            assert verify_err is None and verify_ctx is not None
+            reservation_id = verify_ctx.budget.reservation_id
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: PostgresPersistenceUnitOfWork(Session()),
+                github_adapter=object(),
+                worktree_manager=object(),
+                agent_runner=CliAgentRunner(),
+            )
+            acquired = uow.claims.acquire_or_reacquire(
+                claim_key=f"stage-invocation:{run_id}:VERIFY:{sha}",
+                owner_instance_id="e2e-verify",
+                lease_seconds=60,
+            )
+            claim = RecoveryClaimContext(
+                claim_key=acquired.claim_key,
+                owner_instance_id=acquired.owner_instance_id,
+                fence_token=acquired.fence_token,
+                lease_expires_at=acquired.lease_expires_at,
+            )
+            invocation = StageInvocation(
+                attempt_id=f"att-ver-{uuid4().hex[:6]}",
+                claim=claim,
+                claim_key=claim.claim_key,
+                candidate={"sha": sha},
+                recovery_count=0,
+                started_monotonic=0.0,
+            )
+            coordinator._save_stage_invocation_event(
+                uow,
+                run,
+                "STAGE_INVOCATION_STARTED",
+                {"attempt_id": invocation.attempt_id, "execution_role": "execution"},
+                commit=True,
+            )
+            verify_outcome = await coordinator._run_verify(
+                tmp_path,
+                "opencode",
+                "issue-718-verify-e2e",
+                project_id=project_id,
+                candidate_sha=sha,
+                attempt_id=invocation.attempt_id,
+                run_id=run_id,
+                stage_budget=verify_ctx.budget,
+                stage_eligibility=verify_ctx.eligibility,
+                provider_base_url=verify_ctx.provider_base_url,
+                durable_budget_reserver=verify_ctx.durable_reserver,
+                allow_insecure_local_provider=True,
+            )
+            assert verify_outcome.status == "COMPLETE"
+            await coordinator._finish_stage_invocation(
+                uow,
+                run,
+                invocation,
+                verify_outcome.status,
+                {"summary": verify_outcome.summary, "cost_evidence": verify_outcome.cost_evidence},
+            )
+            budget_payload = get_budget_usage(uow, project_id)
+            assert len(budget_payload["ledger"]) == 1
+            row = budget_payload["ledger"][0]
+            assert row["role"] == "execution"
+            assert row["canonical_model_identity"] == model
+            assert Decimal(str(row["amount_usd"])) == Decimal("0.001500")
+    finally:
+        receiver.shutdown()
+        receiver.server_close()
+        thread.join(timeout=2)
+        with engine.begin() as conn:
+            conn.execute(text("delete from budget_ledger where project_id=:id"), {"id": project_id})
+            if reservation_id:
+                conn.execute(text("delete from budget_reservations where id=:id"), {"id": reservation_id})
+            conn.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
+            conn.execute(text("delete from events where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
+            conn.execute(text("delete from jobs where project_id=:id"), {"id": project_id})
+            conn.execute(text("delete from openrouter_pricing_snapshots where id=:id"), {"id": snapshot_id})
+            conn.execute(text("delete from projects where id=:id"), {"id": project_id})
+        engine.dispose()

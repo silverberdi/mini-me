@@ -220,6 +220,7 @@ class VerifyOutcome:
     human_question_es: str | None = None
     human_options_es: tuple[str, ...] = ()
     findings: tuple[dict[str, Any], ...] = ()
+    cost_evidence: dict[str, Any] | None = None
 
     def __bool__(self) -> bool:
         return self.status == "COMPLETE"
@@ -273,6 +274,7 @@ class ComplexityAssessment:
     structured_output_missing: bool = False
     structured_output_too_large: bool = False
     feasibility_status: str | None = None
+    cost_evidence: dict[str, Any] | None = None
     task_feasibility: tuple[dict[str, Any], ...] = ()
     scenario_coverage: tuple[dict[str, Any], ...] = ()
     feasibility_blockers: tuple[str, ...] = ()
@@ -5238,6 +5240,26 @@ class NativeOrchestrationCoordinator:
                     context_hashes=context_hashes,
                     candidate_sha=candidate_sha,
                 )
+                if complexity_result.cost_evidence:
+                    settlement = self._settle_stage_cost(
+                        uow,
+                        active_run,
+                        "VALIDATE",
+                        {"cost_evidence": complexity_result.cost_evidence},
+                        role="thinking",
+                    )
+                    if (
+                        settlement["status"] == "UNSETTLED"
+                        and settlement.get("reason") == "ledger_commit_required"
+                        and callable(getattr(uow, "rollback", None))
+                    ):
+                        uow.rollback()
+                    elif callable(getattr(uow, "commit", None)):
+                        try:
+                            uow.commit()
+                        except Exception:
+                            if callable(getattr(uow, "rollback", None)):
+                                uow.rollback()
             if not complexity_result.is_valid:
                 if hasattr(uow, "orchestration_runs"):
                     uow.orchestration_runs.save(active_run)
@@ -6188,6 +6210,25 @@ class NativeOrchestrationCoordinator:
                 and not current_status.stdout.strip()
             )
             # Step 8: Verify Stage (Executed by implementer)
+            active_run, verify_budget_ctx, verify_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    active_run,
+                    provider=implementer_provider,
+                    role="execution",
+                    stage="VERIFY",
+                )
+            )
+            if verify_budget_err:
+                if watchdog_recovery_claim is not None and getattr(uow, "claims", None):
+                    uow.claims.release_claim(watchdog_recovery_claim)
+                    uow.commit()
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=active_run.run_id,
+                    current_stage=OrchestrationStage.VERIFYING,
+                    message=verify_budget_err,
+                )
             invocation = await self._begin_stage_invocation(
                 uow,
                 active_run,
@@ -6274,6 +6315,22 @@ class NativeOrchestrationCoordinator:
                         process_start_observer=self._observe_stage_process(
                             uow, active_run, invocation
                         ),
+                        run_id=active_run.run_id,
+                        stage_budget=(verify_budget_ctx.budget if verify_budget_ctx else None),
+                        stage_eligibility=(
+                            verify_budget_ctx.eligibility if verify_budget_ctx else None
+                        ),
+                        provider_base_url=(
+                            verify_budget_ctx.provider_base_url if verify_budget_ctx else None
+                        ),
+                        durable_budget_reserver=(
+                            verify_budget_ctx.durable_reserver if verify_budget_ctx else None
+                        ),
+                        allow_insecure_local_provider=bool(
+                            verify_budget_ctx.allow_insecure_local_provider
+                            if verify_budget_ctx
+                            else False
+                        ),
                     ),
                 )
                 await self._finish_stage_invocation(
@@ -6286,6 +6343,7 @@ class NativeOrchestrationCoordinator:
                         "human_question": verify_outcome.human_question,
                         "human_options": list(verify_outcome.human_options),
                         "findings": list(verify_outcome.findings),
+                        "cost_evidence": verify_outcome.cost_evidence,
                     },
                 )
             except Exception as exc:
@@ -9039,6 +9097,7 @@ class NativeOrchestrationCoordinator:
         output_truncated = bool(getattr(result, "output_truncated", False))
         structured_output_missing = bool(getattr(result, "structured_output_missing", False))
         structured_output_too_large = bool(getattr(result, "structured_output_too_large", False))
+        cost_evidence = self._execution_cost_evidence(result)
         if getattr(result, "preflight_error", None):
             return ComplexityAssessment(
                 status="PREFLIGHT_FAILED",
@@ -9051,6 +9110,7 @@ class NativeOrchestrationCoordinator:
                 diagnostic_output=diagnostic_output,
                 output_truncated=output_truncated,
                 structured_output_missing=structured_output_missing,
+                cost_evidence=cost_evidence,
             )
         if not self._execution_is_successful(result):
             return ComplexityAssessment(
@@ -9063,6 +9123,7 @@ class NativeOrchestrationCoordinator:
                 diagnostic_output=diagnostic_output,
                 output_truncated=output_truncated,
                 structured_output_missing=structured_output_missing,
+                cost_evidence=cost_evidence,
             )
         if structured_output_missing or structured_output_too_large:
             return ComplexityAssessment(
@@ -9078,6 +9139,7 @@ class NativeOrchestrationCoordinator:
                 diagnostic_output=diagnostic_output,
                 output_truncated=output_truncated,
                 structured_output_missing=structured_output_missing,
+                cost_evidence=cost_evidence,
             )
         payload = self._parse_json_object(structured_output_raw)
         if not payload or payload.get("complexity") not in {"low", "moderate", "high"}:
@@ -9088,6 +9150,7 @@ class NativeOrchestrationCoordinator:
                 output=output,
                 structured_output=structured_output,
                 diagnostic_output=diagnostic_output,
+                cost_evidence=cost_evidence,
             )
         if not isinstance(payload.get("evidence"), str) or not payload["evidence"].strip():
             return ComplexityAssessment(
@@ -9097,6 +9160,7 @@ class NativeOrchestrationCoordinator:
                 output=output,
                 structured_output=structured_output,
                 diagnostic_output=diagnostic_output,
+                cost_evidence=cost_evidence,
             )
         return ComplexityAssessment(
             status="VALID",
@@ -9106,6 +9170,7 @@ class NativeOrchestrationCoordinator:
             output=output,
             structured_output=structured_output,
             diagnostic_output=diagnostic_output,
+            cost_evidence=cost_evidence,
         )
 
     async def _run_explore(
@@ -11519,6 +11584,12 @@ class NativeOrchestrationCoordinator:
         process_start_observer: Any = None,
         operator_response: str | None = None,
         attempt_id: str | None = None,
+        run_id: str | None = None,
+        stage_budget: Any = None,
+        stage_eligibility: Any = None,
+        provider_base_url: str | None = None,
+        durable_budget_reserver: Any = None,
+        allow_insecure_local_provider: bool = False,
     ) -> VerifyOutcome:
         """Dispatch the SAME implementer agent to execute native OpenSpec Verify workflow."""
         wf = self.agent_runner.resolve_workflow(
@@ -11562,6 +11633,13 @@ class NativeOrchestrationCoordinator:
             provider=provider,
             workflow=wf,
             process_start_observer=process_start_observer,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            stage_budget=stage_budget,
+            stage_eligibility=stage_eligibility,
+            provider_base_url=provider_base_url,
+            durable_budget_reserver=durable_budget_reserver,
+            allow_insecure_local_provider=allow_insecure_local_provider,
             output_schema={
                 "type": "object",
                 "properties": {
@@ -11595,6 +11673,7 @@ class NativeOrchestrationCoordinator:
             },
             output_last_message_path=response_path,
         )
+        cost_evidence = self._execution_cost_evidence(res)
         handoff = getattr(res, "workflow_handoff", None)
         if (
             getattr(res, "workflow_handoff_required", False)
@@ -11608,13 +11687,14 @@ class NativeOrchestrationCoordinator:
                 human_options=tuple(handoff.pending),
                 human_question_es=getattr(handoff, "summary_es", None),
                 human_options_es=tuple(getattr(handoff, "pending_es", ())),
+                cost_evidence=cost_evidence,
             )
         if not self._execution_is_successful(res):
-            return VerifyOutcome("FAILED", "Native Verify execution failed.")
+            return VerifyOutcome("FAILED", "Native Verify execution failed.", cost_evidence=cost_evidence)
         if getattr(res, "structured_output_missing", False) or getattr(
             res, "structured_output_too_large", False
         ):
-            return VerifyOutcome("FAILED", "Native Verify structured result is missing.")
+            return VerifyOutcome("FAILED", "Native Verify structured result is missing.", cost_evidence=cost_evidence)
         try:
             parsed = parse_review_verdict(res.response_output)
             actionable_findings = tuple(
@@ -11641,9 +11721,14 @@ class NativeOrchestrationCoordinator:
                 "COMPLETE" if is_complete else "FAILED",
                 parsed.summary,
                 findings=actionable_findings,
+                cost_evidence=cost_evidence,
             )
         except MalformedReviewOutputError:
-            return VerifyOutcome("FAILED", "Native Verify returned an invalid structured result.")
+            return VerifyOutcome(
+                "FAILED",
+                "Native Verify returned an invalid structured result.",
+                cost_evidence=cost_evidence,
+            )
 
     async def _code_review_input(
         self, worktree_path: Path, diff_range: str
