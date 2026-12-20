@@ -147,7 +147,7 @@ def test_authenticated_provider_diagnostic_e2e_over_local_http_fixture(
     assert response.status_code == 200
     payload = response.json()
     assert payload["provider"] == "openrouter"
-    assert payload["status"] == "success"
+    assert payload["status"] == "success", payload
     assert payload["code"] == "credentials_accepted"
     assert payload["latency_ms"] >= 0
     assert "diagnostic-test-token" not in response.text
