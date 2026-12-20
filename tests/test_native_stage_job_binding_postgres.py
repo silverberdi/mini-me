@@ -1377,15 +1377,18 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
     from minime.services.opencode_budget import OpenCodeStageBudget
     from minime.services.stage_eligibility import StageEligibilityResult, StageExecutionIdentity
 
+    provider_calls = {"count": 0}
+
     class _SimulatedProvider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return
 
         def do_POST(self):
             _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            provider_calls["count"] += 1
             body = json.dumps(
                 {
-                    "id": "gen-pg-settlement-1",
+                    "id": f"gen-pg-settlement-{provider_calls['count']}",
                     "model": "minimax/minimax-m4",
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": "COMPLETE"}}],
                     "usage": {
@@ -1492,8 +1495,8 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
         def _reserve_request(*, input_tokens: int, output_tokens: int, amount_usd: Decimal):
             return (True, "RESERVED_BEFORE_SEND", 1, input_tokens, output_tokens, amount_usd)
 
-        outcome = await adapter.dispatch(
-            OpenCodeRequest(
+        def _build_request() -> OpenCodeRequest:
+            return OpenCodeRequest(
                 project_id=project_id,
                 role="thinking",
                 operation="explore",
@@ -1501,7 +1504,7 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
                 candidate_sha=sha,
                 prompt="explore",
                 run_id=run_id,
-                attempt_id="att-pg-1",
+                attempt_id=None,
                 provider_base_url=f"http://127.0.0.1:{server.server_port}/v1",
                 allow_insecure_local_provider=True,
                 stage_budget=stage_budget,
@@ -1514,28 +1517,36 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
                 ),
                 durable_budget_reserver=_reserve_request,
             )
-        )
-        assert outcome.accepted is True, outcome.evidence.failure_reason
-        assert outcome.evidence.observed_cost_usd == Decimal("0.0035")
 
-        execution_result = AgentExecutionResult(
-            exit_code=0,
-            timed_out=False,
-            stdout=list(outcome.evidence.stdout),
-            stderr=list(outcome.evidence.stderr),
-            duration_ms=10,
-            provider_used="openrouter",
-            model_used="openrouter/minimax/minimax-m4",
-            observed_cost_usd=outcome.evidence.observed_cost_usd,
-            usage_identity=outcome.evidence.usage_identity,
-            observed_at=outcome.evidence.observed_at,
-            cost_source=outcome.evidence.cost_source,
-            cost_model=outcome.evidence.cost_model,
-            cost_provider=outcome.evidence.cost_provider,
-            prompt_tokens=outcome.evidence.input_tokens,
-            completion_tokens=outcome.evidence.output_tokens,
-            total_tokens=outcome.evidence.total_tokens,
-        )
+        outcome = await adapter.dispatch(_build_request())
+        second_outcome = await adapter.dispatch(_build_request())
+        assert outcome.accepted is True, outcome.evidence.failure_reason
+        assert second_outcome.accepted is True, second_outcome.evidence.failure_reason
+        assert outcome.evidence.observed_cost_usd == Decimal("0.0035")
+        assert outcome.evidence.usage_identity != second_outcome.evidence.usage_identity
+
+        def _exec_result(ev) -> AgentExecutionResult:
+            return AgentExecutionResult(
+                exit_code=0,
+                timed_out=False,
+                stdout=list(ev.stdout),
+                stderr=list(ev.stderr),
+                duration_ms=10,
+                provider_used="openrouter",
+                model_used="openrouter/minimax/minimax-m4",
+                observed_cost_usd=ev.observed_cost_usd,
+                usage_identity=ev.usage_identity,
+                observed_at=ev.observed_at,
+                cost_source=ev.cost_source,
+                cost_model=ev.cost_model,
+                cost_provider=ev.cost_provider,
+                prompt_tokens=ev.input_tokens,
+                completion_tokens=ev.output_tokens,
+                total_tokens=ev.total_tokens,
+            )
+
+        execution_result = _exec_result(outcome.evidence)
+        second_execution_result = _exec_result(second_outcome.evidence)
 
         coordinator = NativeOrchestrationCoordinator(
             uow_factory=MagicMock(),
@@ -1577,21 +1588,26 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
                 uow, run, "EXPLORE", {"execution": execution_result}, role="thinking"
             )
             assert first["status"] == "SETTLED"
+            second_call = coordinator._settle_stage_cost(
+                uow, run, "EXPLORE", {"execution": second_execution_result}, role="thinking"
+            )
+            assert second_call["status"] == "SETTLED"
+            assert second_call["entry_id"] != first["entry_id"]
             uow.commit()
 
         with Session() as retry_session:
             retry_uow = PostgresPersistenceUnitOfWork(retry_session)
-            second = coordinator._settle_stage_cost(
+            replay = coordinator._settle_stage_cost(
                 retry_uow, run, "EXPLORE", {"execution": execution_result}, role="thinking"
             )
-            assert second["status"] == "SETTLED"
-            assert second["entry_id"] == first["entry_id"]
+            assert replay["status"] == "SETTLED"
+            assert replay["entry_id"] == first["entry_id"]
             retry_uow.commit()
 
         with Session() as read_session:
             read_uow = PostgresPersistenceUnitOfWork(read_session)
             payload = get_budget_usage(read_uow, project_id)
-            assert len(payload["ledger"]) == 1
+            assert len(payload["ledger"]) == 2
             ledger_row = payload["ledger"][0]
             assert ledger_row["provider"] == "openrouter"
             assert ledger_row["canonical_model_identity"] == "openrouter/minimax/minimax-m4"
@@ -1600,11 +1616,11 @@ async def test_postgres_idempotent_usage_settlement_and_chart_breakdown(
             by_model = payload["token_usage_by_model"]
             assert "openrouter/minimax/minimax-m4" in by_model
             row = by_model["openrouter/minimax/minimax-m4"]
-            assert row["prompt_tokens"] == 300
-            assert row["completion_tokens"] == 70
-            assert row["total_tokens"] == 370
-            assert row["amount_usd"] == Decimal("0.003500")
-            assert row["call_count"] == 1
+            assert row["prompt_tokens"] == 600
+            assert row["completion_tokens"] == 140
+            assert row["total_tokens"] == 740
+            assert row["amount_usd"] == Decimal("0.007000")
+            assert row["call_count"] == 2
     finally:
         server.shutdown()
         server.server_close()

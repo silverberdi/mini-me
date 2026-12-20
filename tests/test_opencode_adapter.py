@@ -1978,3 +1978,30 @@ async def test_gateway_empty_200_alongside_cost_prevents_partial_settlement(tmp_
     assert usage["output_tokens"] == 20
     assert usage["observed_cost_usd"] is None
     assert usage["usage_identity"] is None
+
+
+def test_distinct_provider_generations_produce_distinct_usage_identities_without_session_or_attempt():
+    """Two billed invocations on same operation/candidate/run without session/attempt must not collide."""
+    from minime.services.opencode_adapter import extract_execution_usage
+
+    parts = ("multiplo", "execution", "verify", "sha-same", "run-same", "")
+    first = extract_execution_usage(
+        (json.dumps({"generation_id": "gen-verify-1", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    second = extract_execution_usage(
+        (json.dumps({"generation_id": "gen-verify-2", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    replay_first = extract_execution_usage(
+        (json.dumps({"generation_id": "gen-verify-1", "model": "minimax/minimax-m4", "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50, "cost": 0.0015}}),),
+        provider="openrouter",
+        model="openrouter/minimax/minimax-m4",
+        identity_parts=parts,
+    )
+    assert first["usage_identity"] != second["usage_identity"]
+    assert first["usage_identity"] == replay_first["usage_identity"]

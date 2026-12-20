@@ -488,9 +488,17 @@ def extract_execution_usage(
         "session_id": str(session_id).strip() if session_id is not None else None,
     }
     if observed_cost is not None:
-        identity_seed = ":".join(
-            ("minime:usage:v1", provider_value, model_value or "", str(session_id or ""), *identity_parts)
-        )
+        gen_identity = ",".join(sorted(seen_gen_ids))
+        seed_parts = [
+            "minime:usage:v1",
+            provider_value,
+            model_value or "",
+            str(session_id or ""),
+        ]
+        if gen_identity:
+            seed_parts.append(gen_identity)
+        seed_parts.extend(identity_parts)
+        identity_seed = ":".join(seed_parts)
         result["usage_identity"] = "usage:" + hashlib.sha256(identity_seed.encode("utf-8")).hexdigest()
     else:
         result["usage_identity"] = None
