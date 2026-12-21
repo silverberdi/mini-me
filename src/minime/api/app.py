@@ -40,6 +40,7 @@ from minime.config import load_config
 from minime.db.models import (
     MCPConnectionModel,
     OrchestrationStageEventModel,
+    OrchestrationRunModel,
     RecoveryClaimModel,
 )
 from minime.db.notifications import notify_scheduler_wakeup
