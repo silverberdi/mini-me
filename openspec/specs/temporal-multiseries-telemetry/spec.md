@@ -166,3 +166,12 @@ The system SHALL start a comparable autonomy/time series only from Runs whose pe
 - **WHEN** an observation uses a different measurement definition or incompatible source coverage from the selected series
 - **THEN** it is not silently combined with the existing aggregate
 - **AND** the projection identifies the incompatible or unavailable measurement coverage
+
+### Requirement: Settled cost telemetry sums unique ledger entries without averaging
+The `cost` temporal telemetry dimension SHALL aggregate unique settled `budget_ledger` charges in USD with decimal precision preserved until presentation, rather than averaging values or summing averages. It SHALL expose consistent range totals, selectable breakdown by project or effective provider/model, and run/stage/retry detail preserving period and project filters, without provider, model, executor, or project-name special cases.
+
+#### Scenario: Period aggregation sums unique settled charges
+- **GIVEN** multiple unique settled ledger charges within the same time bucket, including retry charges and failed or cancelled runs
+- **WHEN** the system projects the `cost` dimension for that period
+- **THEN** each bucket reports the exact decimal sum of unique settled charges in USD rather than an average
+- **AND** no synthetic zero is emitted when no settled charge exists in scope
