@@ -3302,6 +3302,23 @@ def get_dashboard_configuration_comparison(
     )
 
 
+@app.get(
+    "/api/v1/dashboard/stage-bottlenecks",
+    tags=["dashboard"],
+)
+def get_dashboard_stage_bottlenecks(
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+    window_days: int = Query(30, ge=1, le=365),
+    project_id: str | None = None,
+) -> Any:
+    """Return the independent stage bottleneck and wait breakdown projection."""
+    return OperationsDashboardService(uow).get_stage_bottlenecks(
+        window_days=window_days,
+        project_id=project_id or None,
+    )
+
+
 
 
 

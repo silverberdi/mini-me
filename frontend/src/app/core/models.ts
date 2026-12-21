@@ -285,6 +285,52 @@ export interface ConfigurationComparisonProjection {
   coverage_limitations: string[];
 }
 
+export interface StageBottleneckInterval {
+  category: string;
+  category_label: string;
+  start_at: string;
+  end_at: string;
+  duration_minutes: number;
+  source: string;
+}
+
+export interface StageBottleneckRunContribution {
+  run_id: string;
+  project_id: string;
+  project_label: string;
+  change_name: string;
+  total_minutes: number;
+  intervals: StageBottleneckInterval[];
+}
+
+export interface StageBottleneckStage {
+  stage_key: string;
+  stage_label: string;
+  effective_work_min: number;
+  capacity_wait_min: number;
+  human_approval_wait_min: number;
+  other_observed_wait_min: number;
+  uncovered_span_min: number;
+  total_min: number;
+  measured_run_count: number;
+  unmeasured_run_count: number;
+  coverage_pct: number;
+  contributions: StageBottleneckRunContribution[];
+}
+
+export interface StageBottleneckProjection {
+  window_days: number;
+  project_id?: string | null;
+  unit: string;
+  total_runs_in_scope: number;
+  measured_runs: number;
+  unmeasured_runs: number;
+  contradictory_intervals_excluded: number;
+  stages: StageBottleneckStage[];
+  project_options: ConfigurationComparisonOption[];
+  coverage_limitations: string[];
+}
+
 export interface UserSession {
   authenticated: boolean;
   user?: {

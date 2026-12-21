@@ -12,7 +12,7 @@ import {
   getStagePanelClass,
   PIPELINE_STAGES,
 } from '../../shared/pipeline-stage-presentation';
-import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
+import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, SettledCostDetail, StageBottleneckStage, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
 
 @Component({
   selector: 'app-dashboard',
@@ -192,19 +192,26 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                 data-testid="tab-config-comparison">
                 4. Comparación (Dispersión)
               </button>
+              <button
+                (click)="selectedDimension.set('bottlenecks')"
+                [ngClass]="selectedDimension() === 'bottlenecks' ? 'bg-rose-500 text-white shadow' : 'text-slate-400 hover:text-slate-200'"
+                class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer"
+                data-testid="tab-stage-bottlenecks">
+                5. Cuellos de Botella (Etapas)
+              </button>
             </div>
           </div>
         </div>
 
         <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3" data-testid="temporal-telemetry-chart">
-          <div *ngIf="selectedDimension() !== 'comparison'" class="flex items-center justify-between text-xs font-mono">
+          <div *ngIf="selectedDimension() !== 'comparison' && selectedDimension() !== 'bottlenecks'" class="flex items-center justify-between text-xs font-mono">
             <span class="text-slate-300 font-semibold flex items-center gap-2">
               <span class="w-2.5 h-2.5 rounded-full" [style.background-color]="selectedSeriesColor"></span>
               {{ currentDimensionTitle }}
             </span>
             <span class="text-slate-400 font-mono">Unidad: {{ currentProjection?.units || currentDimensionUnit }}</span>
           </div>
-          <ng-container *ngIf="selectedDimension() !== 'comparison'">
+          <ng-container *ngIf="selectedDimension() !== 'comparison' && selectedDimension() !== 'bottlenecks'">
             <p *ngFor="let limitation of currentProjection?.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-3 py-2 text-xs text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
               Cobertura limitada: {{ limitation }}
             </p>
@@ -527,7 +534,114 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
             </ng-template>
           </div>
 
-          <div *ngIf="selectedDimension() !== 'comparison'" class="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-900 font-mono">
+          <div *ngIf="selectedDimension() === 'bottlenecks'" class="space-y-4" data-testid="stage-bottlenecks-section">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 class="text-sm font-semibold text-white">Cuellos de Botella y Esperas por Etapa (min-run)</h3>
+                <p class="text-xs text-slate-400">Desglose de trabajo efectivo, espera por capacidad, aprobación humana, otras esperas y lapsos sin cobertura. Vista independiente.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  aria-label="Filtrar cuellos de botella por período"
+                  [value]="bottleneckWindowDays()"
+                  (change)="onBottleneckWindowChange($any($event.target).value)"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  data-testid="stage-bottlenecks-window-filter"
+                >
+                  <option value="7">7d</option>
+                  <option value="14">14d</option>
+                  <option value="30">30d</option>
+                  <option value="90">90d</option>
+                </select>
+                <select
+                  aria-label="Filtrar cuellos de botella por proyecto"
+                  [value]="bottleneckProjectFilter()"
+                  (change)="onBottleneckProjectChange($any($event.target).value)"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  data-testid="stage-bottlenecks-project-filter"
+                >
+                  <option value="">Todos los proyectos</option>
+                  <option *ngFor="let opt of bottleneckProjection()?.project_options || []" [value]="opt.key">{{ opt.label }}</option>
+                </select>
+              </div>
+            </div>
+
+            <ng-container *ngIf="bottleneckProjection() as bn; else loadingBottlenecks">
+              <div class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200" role="note" data-testid="stage-bottlenecks-min-run-note">
+                Agregados expresados en <span class="font-mono font-bold">minutos-run (min-run)</span>: no equivalen a tiempo de reloj entre ejecuciones paralelas.
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs" data-testid="stage-bottlenecks-summary">
+                <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                  <div class="text-slate-400">Runs con medición</div>
+                  <div class="font-mono text-base font-bold text-emerald-300">{{ bn.measured_runs }} / {{ bn.total_runs_in_scope }}</div>
+                </div>
+                <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                  <div class="text-slate-400">Sin medición (fuera del total)</div>
+                  <div class="font-mono text-base font-bold text-amber-300">{{ bn.unmeasured_runs }}</div>
+                </div>
+                <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                  <div class="text-slate-400">Tramos contradictorios excluidos</div>
+                  <div class="font-mono text-base font-bold text-rose-300">{{ bn.contradictory_intervals_excluded }}</div>
+                </div>
+              </div>
+
+              <div *ngIf="bottleneckChartLabels().length > 0; else noBottlenecks">
+                <app-stacked-bar-chart
+                  [labels]="bottleneckChartLabels()"
+                  [datasets]="bottleneckChartDatasets()"
+                  [selectedBucket]="selectedBottleneckStageLabel()"
+                  (bucketSelected)="onBottleneckStageSelected($event)"
+                  valueMode="minutes_run"
+                  selectionLabel="Seleccionar etapa"
+                  axisHeader="Etapa"
+                  ariaLabel="Cuellos de botella y esperas por etapa en minutos-run"
+                ></app-stacked-bar-chart>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2" data-testid="stage-bottlenecks-stage-cards">
+                  <div *ngFor="let st of bn.stages" class="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5 text-xs space-y-1">
+                    <div class="flex items-center justify-between">
+                      <span class="font-semibold text-white">{{ st.stage_label }}</span>
+                      <span class="font-mono text-slate-300">{{ st.total_min }} min-run</span>
+                    </div>
+                    <div class="text-[11px] font-mono text-slate-400">
+                      Medidos: {{ st.measured_run_count }} · Sin medición: {{ st.unmeasured_run_count }} · Cobertura {{ st.coverage_pct }}%
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <ng-template #noBottlenecks>
+                <div class="h-40 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1 rounded-xl border border-slate-800 bg-slate-950/40" role="status">
+                  <span class="text-sm font-medium text-slate-400">Sin mediciones verificables por etapa</span>
+                  <span class="text-xs font-mono">No se imputan duraciones sin marca de tiempo de inicio y fin.</span>
+                </div>
+              </ng-template>
+
+              <div *ngIf="selectedBottleneckStage() as selStage" class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3 space-y-2 text-xs" data-testid="stage-bottlenecks-selected-detail">
+                <div class="flex items-center justify-between font-mono text-rose-200">
+                  <span>Detalle de etapa: {{ selStage.stage_label }} ({{ selStage.total_min }} min-run)</span>
+                  <button type="button" (click)="selectedBottleneckStageLabel.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
+                </div>
+                <div *ngIf="selStage.contributions.length === 0" class="text-slate-400">Sin intervalos medidos en esta etapa (runs marcados como sin medición: {{ selStage.unmeasured_run_count }}).</div>
+                <div *ngFor="let contrib of selStage.contributions" class="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5 space-y-1">
+                  <div class="flex items-center justify-between font-mono text-slate-200">
+                    <span>{{ contrib.run_id }} · {{ contrib.project_label }} ({{ contrib.change_name }})</span>
+                    <span class="text-amber-300">{{ contrib.total_minutes }} min-run</span>
+                  </div>
+                  <ul class="space-y-0.5 text-[11px] text-slate-400 font-mono">
+                    <li *ngFor="let iv of contrib.intervals">
+                      {{ iv.category_label }}: {{ iv.duration_minutes }} min ({{ iv.start_at }} → {{ iv.end_at }}) · fuente: {{ iv.source }}
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </ng-container>
+            <ng-template #loadingBottlenecks>
+              <div class="h-32 flex items-center justify-center text-xs font-mono text-slate-500">Cargando cuellos de botella por etapa...</div>
+            </ng-template>
+          </div>
+
+          <div *ngIf="selectedDimension() !== 'comparison' && selectedDimension() !== 'bottlenecks'" class="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-900 font-mono">
             <span>{{ currentProjection?.no_data ? 'Sin observaciones verificables' : (currentProjection?.axis?.length || 0) + ' buckets temporales; ' + visibleSeries.length + ' series visibles' }}</span>
             <span>Métricas duraderas calculadas sin simulación ni interpolación</span>
           </div>
@@ -595,8 +709,11 @@ export class DashboardComponent implements OnInit {
     if (!this.refresh.configurationComparison()) {
       void this.reloadComparison();
     }
+    if (!this.refresh.stageBottlenecks()) {
+      void this.reloadBottlenecks();
+    }
   }
-  readonly selectedDimension = signal<'autonomy' | 'time' | 'cost' | 'comparison'>('autonomy');
+  readonly selectedDimension = signal<'autonomy' | 'time' | 'cost' | 'comparison' | 'bottlenecks'>('autonomy');
   readonly selectedAutonomyTimestamp = signal<string | null>(null);
   readonly selectedTimeTimestamp = signal<string | null>(null);
   readonly costBreakdownMode = signal<'by_project' | 'by_model'>('by_project');
@@ -900,6 +1017,7 @@ export class DashboardComponent implements OnInit {
       case 'time': return 'Tiempos del Run (trabajo efectivo, tiempo total y espera observada)';
       case 'cost': return 'Costo liquidado por proveedor / modelo';
       case 'comparison': return 'Comparación de Configuraciones (Dispersión)';
+      case 'bottlenecks': return 'Cuellos de Botella y Esperas por Etapa';
     }
   }
 
@@ -909,12 +1027,13 @@ export class DashboardComponent implements OnInit {
       case 'time': return 'min';
       case 'cost': return 'USD';
       case 'comparison': return 'USD / min';
+      case 'bottlenecks': return 'min-run';
     }
   }
 
   get currentProjection(): TemporalTelemetryProjection | null {
     const dim = this.selectedDimension();
-    if (dim === 'comparison') return null;
+    if (dim === 'comparison' || dim === 'bottlenecks') return null;
     return this.refresh.temporalTelemetry()[dim] ?? null;
   }
 
@@ -1017,6 +1136,53 @@ export class DashboardComponent implements OnInit {
       projectId: this.comparisonProjectFilter() || null,
       configKey: this.comparisonConfigFilter() || null,
       cohortId: this.comparisonCohortFilter() || null,
+    });
+  }
+
+  readonly bottleneckWindowDays = signal<number>(30);
+  readonly bottleneckProjectFilter = signal<string>('');
+  readonly selectedBottleneckStageLabel = signal<string | null>(null);
+
+  readonly bottleneckProjection = computed(() => this.refresh.stageBottlenecks());
+  readonly bottleneckChartLabels = computed(() =>
+    (this.bottleneckProjection()?.stages ?? []).map(s => s.stage_label)
+  );
+  readonly bottleneckChartDatasets = computed((): StackedBarDataset[] => {
+    const stages = this.bottleneckProjection()?.stages ?? [];
+    return [
+      { label: 'Trabajo efectivo', data: stages.map(s => s.effective_work_min), backgroundColor: '#34d399' },
+      { label: 'Espera por capacidad', data: stages.map(s => s.capacity_wait_min), backgroundColor: '#f59e0b' },
+      { label: 'Espera por aprobación humana', data: stages.map(s => s.human_approval_wait_min), backgroundColor: '#38bdf8' },
+      { label: 'Otras esperas observadas', data: stages.map(s => s.other_observed_wait_min), backgroundColor: '#a78bfa' },
+      { label: 'Lapso sin cobertura', data: stages.map(s => s.uncovered_span_min), backgroundColor: '#64748b' },
+    ];
+  });
+  readonly selectedBottleneckStage = computed((): StageBottleneckStage | null => {
+    const label = this.selectedBottleneckStageLabel();
+    const stages = this.bottleneckProjection()?.stages ?? [];
+    if (!stages.length) return null;
+    return (label ? stages.find(s => s.stage_label === label) : null) ?? stages[0];
+  });
+
+  onBottleneckStageSelected(label: string | null): void {
+    this.selectedBottleneckStageLabel.set(label);
+  }
+
+  onBottleneckWindowChange(raw: string): void {
+    this.bottleneckWindowDays.set(Number(raw) || 30);
+    void this.reloadBottlenecks();
+  }
+
+  onBottleneckProjectChange(value: string): void {
+    this.bottleneckProjectFilter.set(value);
+    void this.reloadBottlenecks();
+  }
+
+  private reloadBottlenecks(): Promise<void> {
+    this.selectedBottleneckStageLabel.set(null);
+    return this.refresh.loadStageBottlenecks({
+      windowDays: this.bottleneckWindowDays(),
+      projectId: this.bottleneckProjectFilter() || null,
     });
   }
 
