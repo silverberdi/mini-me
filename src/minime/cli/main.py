@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import getpass
 import json
+import os
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -929,6 +930,7 @@ def scheduler_run_cmd(
         fetch_pr1_state_for_watchdog,
     )
     from minime.services.worktree_manager import WorktreeManager
+    from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 
     iterations = 0
     shutdown_requested = Event()
@@ -969,6 +971,7 @@ def scheduler_run_cmd(
         atexit.unregister(close_scheduler_runtime)
         raise
     typer.echo(f"Autonomous SDLC scheduler started (poll_interval={poll_interval}s).")
+    scheduler_owner = f"cli-scheduler:{os.getpid()}"
 
     while True:
         if shutdown_requested.is_set():
@@ -988,6 +991,15 @@ def scheduler_run_cmd(
                     return PostgresPersistenceUnitOfWork(session)
 
                 uow = uow_factory()
+                recovered = DurableSequentialDispatcher(session).reconcile_pending(
+                    owner_instance_id=scheduler_owner
+                )
+                session.commit()
+                recovered_leases = {
+                    observation.run_id: observation.lease
+                    for observation in recovered
+                    if observation.status == "DISPATCH" and observation.lease is not None
+                }
                 projects = uow.projects.list_all()
                 active_projects = _select_active_scheduler_projects(projects, uow.orchestration_runs)
 
@@ -1011,6 +1023,7 @@ def scheduler_run_cmd(
                     accepted_recovery_action = None
                     if active_runs:
                         active_run = active_runs[0]
+                        dispatch_lease = recovered_leases.get(active_run.run_id)
                         watchdog_repo = getattr(uow, "watchdog", None)
                         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
                         if watchdog_repo is not None and stage_events_repo is not None:
@@ -1264,6 +1277,19 @@ def scheduler_run_cmd(
                                     continue
                             continue
 
+                    if active_runs and dispatch_lease is None:
+                        decision = DurableSequentialDispatcher(session).take(
+                            run_id=active_run.run_id,
+                            stage=active_run.current_stage.value,
+                            generation=active_run.current_generation or 1,
+                            candidate_sha=active_run.current_candidate_sha,
+                            owner_instance_id=scheduler_owner,
+                        )
+                        session.commit()
+                        if decision.status != "DISPATCH":
+                            continue
+                        dispatch_lease = decision.lease
+
                     repo_root = Path(binding.managed_repository_root)
                     try:
                         agent_runner = CliAgentRunner.for_project_profiles(
@@ -1299,6 +1325,7 @@ def scheduler_run_cmd(
                             worktree_manager=wt_manager,
                             agent_runner=agent_runner,
                             semantic_pr_agent=True,
+                            dispatch_lease=dispatch_lease,
                             watchdog_mechanical_remediation=bool(
                                 watchdog_settings
                                 and watchdog_settings.get("mode") == "mechanical_remediation"

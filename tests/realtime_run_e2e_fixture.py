@@ -33,6 +33,7 @@ from minime.domain.models import (
     Project,
 )
 from minime.services.auth_service import SessionManager
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 
 
 def _engine():
@@ -104,11 +105,21 @@ def main() -> None:
             run.current_stage = stage
             run.resumable_stage = stage
             uow.orchestration_runs.save(run)
-            session.add(OrchestrationStageEventModel(
-                id=run_id, run_id=run_id, to_stage=stage.value,
-                event_type="DISPATCH_COMPLETED", actor="reconnect-fixture",
-                evidence_references={"dispatch_status": "PAUSED", "attempt_number": 2},
-            ))
+            decision = DurableSequentialDispatcher(session).take(
+                run_id=run_id,
+                stage=stage.value,
+                generation=run.current_generation or 1,
+                candidate_sha=run.current_candidate_sha,
+                owner_instance_id=f"reconnect-fixture:{run_id}",
+            )
+            if decision.lease is None:
+                raise RuntimeError(f"Fixture could not durably admit dispatch: {decision.reason}")
+            DurableSequentialDispatcher(session).complete(
+                decision.lease,
+                status="PAUSED",
+                evidence={"fixture": "browser-reconnect", "observed": True},
+            )
+            DurableSequentialDispatcher(session).release(decision.lease)
             uow.commit()
         elif command == "gate-create":
             run = uow.orchestration_runs.get_by_id(run_id)

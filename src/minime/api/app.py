@@ -237,7 +237,13 @@ async def _durable_reconciliation_loop() -> None:
 
 def _durable_dispatch_projection(session: Any, run_id: str) -> dict[str, Any] | None:
     """Project only persisted dispatch evidence; absent facts stay absent."""
-    events = session.scalars(
+    run = session.get(OrchestrationRunModel, run_id)
+    if run is None:
+        return None
+    current_stage = getattr(run.current_stage, "value", run.current_stage)
+    current_generation = run.current_generation or 1
+    current_candidate = run.current_candidate_sha
+    event_query = (
         select(OrchestrationStageEventModel)
         .where(OrchestrationStageEventModel.run_id == run_id)
         .where(OrchestrationStageEventModel.event_type.in_(
@@ -247,8 +253,15 @@ def _durable_dispatch_projection(session: Any, run_id: str) -> dict[str, Any] | 
                 "DISPATCH_EXTERNAL_RECONCILED",
             ]
         ))
-        .order_by(OrchestrationStageEventModel.created_at.desc())
-    ).all()
+        .where(OrchestrationStageEventModel.evidence_references["stage"].as_string() == current_stage)
+        .where(OrchestrationStageEventModel.evidence_references["generation"].as_integer() == current_generation)
+    )
+    candidate_expression = OrchestrationStageEventModel.evidence_references["candidate_sha"].as_string()
+    event_query = event_query.where(
+        candidate_expression.is_(None) if current_candidate is None
+        else candidate_expression == current_candidate
+    ).order_by(OrchestrationStageEventModel.created_at.desc())
+    events = session.scalars(event_query).all()
     if not events:
         return None
     event = events[0]
@@ -1976,13 +1989,19 @@ async def _execute_request_in_fresh_session(
             _accepted_operations.pop((project_id, intent_key), None)
 
 
-def _schedule_request_worker(project_id: str, body: ProjectRequestRunPayload, intent_key: str) -> str:
+def _schedule_request_worker(
+    project_id: str,
+    body: ProjectRequestRunPayload,
+    intent_key: str,
+    dispatch_lease: DispatchLease | None = None,
+) -> str:
     task = asyncio.create_task(
         _execute_request_in_fresh_session(
             project_id,
             body,
             intent_key,
             target_run_id=body.target_run_id,
+            dispatch_lease=dispatch_lease,
         )
     )
     _run_tasks.add(task)
@@ -2546,7 +2565,29 @@ async def run_project_request(
     operation_id = _accepted_operations.get((project_id, intent_key))
     newly_scheduled = operation_id is None
     if operation_id is None:
-        operation_id = _schedule_request_worker(project_id, body, intent_key)
+        dispatch_lease = None
+        if active_run_id is not None:
+            decision = DurableSequentialDispatcher(uow.session).take(
+                run_id=active_run_id,
+                stage=active_runs[0].current_stage.value,
+                generation=active_runs[0].current_generation or 1,
+                candidate_sha=active_runs[0].current_candidate_sha,
+                owner_instance_id=f"api-request:{intent_key}",
+            )
+            uow.commit()
+            if decision.status != "DISPATCH":
+                await event_broker.publish(
+                    "run.dispatch_waiting",
+                    {"project_id": project_id, "run_id": active_run_id, "reason": decision.reason},
+                )
+                operation_id = f"dispatch-wait:{active_run_id}"
+            else:
+                dispatch_lease = decision.lease
+                operation_id = _schedule_request_worker(project_id, body, intent_key, dispatch_lease)
+        else:
+            # The coordinator creates the first durable Run identity. Its
+            # StageDelivery admits that bootstrap stage before native I/O.
+            operation_id = _schedule_request_worker(project_id, body, intent_key)
         # The map is deliberately bounded to active intent identities; terminal
         # state remains authoritative in PostgreSQL and recovery can reconcile it.
         _accepted_operations[(project_id, intent_key)] = operation_id

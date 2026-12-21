@@ -223,7 +223,9 @@ class DurableSequentialDispatcher:
         self._event(lease.run_id, lease.stage, "DISPATCH_COMPLETED", {
             "dispatch_status": status, "claim_key": lease.claim_key,
             "fence_token": lease.fence_token, "attempt_id": lease.attempt_id,
-            "attempt_number": lease.attempt_number, **evidence,
+            "attempt_number": lease.attempt_number, "stage": lease.stage,
+            "generation": lease.generation, "candidate_sha": lease.candidate_sha,
+            **evidence,
         })
 
     def mark_ambiguous(self, lease: DispatchLease, *, evidence: dict[str, Any]) -> None:
