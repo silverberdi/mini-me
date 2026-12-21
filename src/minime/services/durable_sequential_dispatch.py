@@ -92,7 +92,7 @@ class DurableSequentialDispatcher:
         if run is None or not run.is_active:
             return DispatchDecision("WAIT", "run_inactive")
 
-        if (run.current_stage, run.current_generation, run.current_candidate_sha) != (
+        if (run.current_stage, run.current_generation or 1, run.current_candidate_sha) != (
                 stage, generation, candidate_sha):
             return DispatchDecision("WAIT", "run_identity_changed")
         if self._completed_identity(run_id, stage, generation, candidate_sha):
