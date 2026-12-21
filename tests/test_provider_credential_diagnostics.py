@@ -124,6 +124,9 @@ def diagnostic_api(provider_http_server, monkeypatch, tmp_path):
     monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
     monkeypatch.setenv("OPENROUTER_TEST_API_KEY", "diagnostic-test-token")
     with TestClient(api_module.app) as client:
+        # The application lifespan may register a default provider adapter. The
+        # diagnostic must construct its adapter from this fixture's config.
+        provider_adapter._ADAPTER_REGISTRY.clear()
         yield SimpleNamespace(
             client=client,
             engine=engine,
@@ -183,6 +186,7 @@ def test_provider_rejection_is_sanitized_and_does_not_read_or_return_body(
 def test_provider_timeout_is_reported_with_safe_diagnostic_code(
     diagnostic_api, monkeypatch
 ):
+    monkeypatch.setenv("OPENROUTER_TEST_API_KEY", "diagnostic-test-token")
     diagnostic_api.state["delay"] = 0.2
     monkeypatch.setattr(provider_adapter, "PROVIDER_DIAGNOSTIC_TIMEOUT_SECONDS", 0.02)
 
