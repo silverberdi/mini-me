@@ -35,6 +35,7 @@ from minime.domain.models import (
     Project,
     ProjectManagedRepositoryBinding,
 )
+from minime.services.durable_sequential_dispatch import DispatchLease, DurableSequentialDispatcher
 from minime.services.orchestration_coordinator import (
     ApplyOutcome,
     ComplexityAssessment,
@@ -134,10 +135,10 @@ def test_persisted_current_gate_reaches_operator_response_api(monkeypatch, tmp_p
         operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
         app.dependency_overrides[get_uow] = lambda: run_uow
         app.dependency_overrides[get_current_operator] = lambda: operator
-        scheduled: list[tuple[str, object, str]] = []
+        scheduled: list[tuple[str, object, str, DispatchLease]] = []
 
-        def record_schedule(project_id_arg, body, intent_key):
-            scheduled.append((project_id_arg, body, intent_key))
+        def record_schedule(project_id_arg, body, intent_key, dispatch_lease):
+            scheduled.append((project_id_arg, body, intent_key, dispatch_lease))
             return "operation-human-gate-e2e"
 
         monkeypatch.setattr("minime.api.app._schedule_request_worker", record_schedule)
@@ -178,6 +179,7 @@ def test_persisted_current_gate_reaches_operator_response_api(monkeypatch, tmp_p
         assert scheduled[0][0] == project_id
         assert scheduled[0][1].operator_clarification == "Pedir corrección y nueva revisión"
         assert scheduled[0][1].idempotency_key
+        assert scheduled[0][3].run_id == run_id
         accepted_actions = run_uow.operator_actions.list_by_run(run_id)
         assert len(accepted_actions) == 1
         assert accepted_actions[0].action_type.value == "RESOLVE_GATE"
@@ -221,6 +223,8 @@ def test_persisted_current_gate_reaches_operator_response_api(monkeypatch, tmp_p
     finally:
         app.dependency_overrides.clear()
         if run_uow is not None:
+            run_uow.session.rollback()
+            DurableSequentialDispatcher(run_uow.session).release_run(run_id)
             run_uow.session.execute(
                 text("delete from orchestration_runs where id = :run_id"), {"run_id": run_id}
             )

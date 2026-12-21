@@ -65,6 +65,7 @@ from minime.domain.models import (
     Event,
     OperatorActionRecord,
     OperatorIdentityDTO,
+    OrchestrationRun,
     ProjectConfigurationInput,
     ProjectConfigurationPatch,
     ProviderHealth,
@@ -120,6 +121,7 @@ from minime.services.provider_registry import (
 from minime.services.quota_telemetry import quota_telemetry
 from minime.services.run_cancellation_service import RunCancellationError, RunCancellationService
 from minime.services.durable_sequential_dispatch import (
+    DispatchDecision,
     DispatchLease,
     DurableSequentialDispatcher,
 )
@@ -2453,6 +2455,27 @@ def complete_gate_response(uow: Any, action_request_id: str, result: Any) -> Non
                 uow.orchestration_runs.save(run)
 
 
+def _take_request_dispatch(
+    uow: PersistenceUnitOfWork, run: OrchestrationRun, intent_key: str
+) -> DispatchDecision:
+    session = getattr(uow, "session", None)
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Durable dispatch persistence is unavailable.",
+        )
+    decision = DurableSequentialDispatcher(session).take(
+        run_id=run.run_id,
+        stage=run.current_stage.value,
+        generation=run.current_generation or 1,
+        candidate_sha=run.current_candidate_sha,
+        owner_instance_id=f"api-request:{intent_key}",
+        process_identity=local_process_identity(),
+    )
+    uow.commit()
+    return decision
+
+
 @app.post("/api/v1/projects/{project_id}/requests/run", status_code=status.HTTP_202_ACCEPTED, tags=["requests"])
 async def run_project_request(
     project_id: str,
@@ -2569,15 +2592,7 @@ async def run_project_request(
     if operation_id is None:
         dispatch_lease = None
         if active_run_id is not None:
-            decision = DurableSequentialDispatcher(uow.session).take(
-                run_id=active_run_id,
-                stage=active_runs[0].current_stage.value,
-                generation=active_runs[0].current_generation or 1,
-                candidate_sha=active_runs[0].current_candidate_sha,
-                owner_instance_id=f"api-request:{intent_key}",
-                process_identity=local_process_identity(),
-            )
-            uow.commit()
+            decision = _take_request_dispatch(uow, active_runs[0], intent_key)
             if decision.status != "DISPATCH":
                 await event_broker.publish(
                     "run.dispatch_waiting",
@@ -3306,9 +3321,14 @@ def list_orchestration_runs(
         is_active=is_active,
     )
     results: list[dict[str, Any]] = []
+    dispatch_session = getattr(uow, "session", None)
     for r in runs:
         d = r.model_dump()
-        dispatch_projection = _durable_dispatch_projection(uow.session, r.run_id)
+        dispatch_projection = (
+            _durable_dispatch_projection(dispatch_session, r.run_id)
+            if dispatch_session is not None
+            else None
+        )
         if dispatch_projection is not None:
             d["dispatch"] = dispatch_projection
         stop_details = d.get("stop_details") or {}
