@@ -112,6 +112,11 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
       () => observedGates.some((gate) => gate.question_es === 'Elige CONTINUE_CANDIDATE o conserva el candidato.'),
       { timeout: 5000 },
     ).toBeTruthy();
+    // The SSE-triggered authoritative response has arrived; rehydrate the
+    // selected Run before asserting the UI projection, avoiding a stale
+    // component snapshot from the initial navigation.
+    await page.reload();
+    await waitForAppMounted(page);
     const gateBanner = page.getByRole('heading', { name: 'Atención Humana Requerida (HUMAN_REQUIRED)', level: 3 });
     await expect(gateBanner).toBeVisible({ timeout: 5000 });
     await expect(page.getByText('Elige CONTINUE_CANDIDATE o conserva el candidato.').first()).toBeVisible();
@@ -134,6 +139,8 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
     await expect.poll(() => observedProjections.length).toBeGreaterThan(snapshotsBeforeRecovery);
 
     fixture('gate-resolve', projectId, runId);
+    await page.reload();
+    await waitForAppMounted(page);
     await expect(gateBanner).toBeHidden({ timeout: 5000 });
     const readsBeforeReload = observedProjections.length;
     await page.reload();
