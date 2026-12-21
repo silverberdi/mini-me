@@ -267,6 +267,13 @@ class ProjectCatalogService:
                 official_format = official.get("formats", {}).get(provider_id)
                 operations = official_operations
                 integration_format = official_format
+                if not entry["native_openspec_setup"]:
+                    # Never advertise skills/workflows from an incompatible or
+                    # unobservable runtime.  The profile gate also rejects it;
+                    # hiding the surface prevents callers from treating metadata
+                    # as usable capability before that gate runs.
+                    operations = []
+                    integration_format = None
                 if project_root is not None:
                     installed = self.openspec.inspect_integrations(
                         project_root, [provider_id]
@@ -330,6 +337,8 @@ class ProjectCatalogService:
                     if key in official
                 }
                 operations = official.get("integrations", {}).get(provider_id, [])
+                if not entry["native_openspec_setup"]:
+                    operations = []
                 entry["native_workflows"] = [
                     {"operation": name, "command": f"/openspec-{name}"}
                     for name in operations

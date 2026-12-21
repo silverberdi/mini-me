@@ -523,6 +523,23 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             "harness",
         }
         sanitized = {key: evidence[key] for key in sorted(allowed) if key in evidence}
+        if evidence.get("pilot_status") == "PASS":
+            required_pilot_fields = {
+                "active_agent",
+                "integrations",
+                "skills",
+                "workflows",
+                "schemas",
+                "provider",
+                "model",
+                "harness",
+            }
+            missing = sorted(required_pilot_fields.difference(sanitized))
+            if missing:
+                raise ValueError(
+                    "PASS pilot evidence is incomplete; missing identity fields: "
+                    + ", ".join(missing)
+                )
         event = Event(
             event_type=EventType.EVIDENCE_DIAGNOSTIC_RECORDED,
             project_id=project_id,

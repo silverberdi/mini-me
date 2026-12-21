@@ -163,3 +163,21 @@ def test_runtime_evidence_uses_existing_event_ledger_and_allowlist():
         "harness": "codex-exec",
         "version": "2.4.1",
     }
+
+
+def test_pass_pilot_evidence_requires_observed_identity_fields():
+    class Events:
+        def save(self, event):
+            self.event = event
+
+    class Uow:
+        def __init__(self):
+            self.events = Events()
+
+    with pytest.raises(ValueError, match="identity fields"):
+        OpenSpecAdapter.record_runtime_evidence(
+            Uow(),
+            project_id="project-1",
+            workspace="/managed/project-1",
+            evidence={"pilot_status": "PASS", "runtime_compatible": True},
+        )

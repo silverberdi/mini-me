@@ -244,6 +244,8 @@ def test_catalog_distinguishes_incomplete_openspec_configuration(monkeypatch):
     assert agent["native_openspec_setup"] is False
     assert agent["native_openspec_setup_status"] == "CONFIGURATION_INCOMPLETE"
     assert agent["native_openspec_setup_error"] == "delivery=both is required"
+    assert agent["native_workflows"] == []
+    assert agent["available_skills"] == []
 
 
 def test_target_workspace_catalog_requires_the_full_official_integration_set(monkeypatch):

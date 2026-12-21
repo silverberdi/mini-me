@@ -280,6 +280,7 @@ class CapabilityManifestService:
             project_type == "GREENFIELD"
             and capability_evidence.get("count", 0) > 0
             and official_openspec.get("complete") is True
+            and official_openspec.get("runtime_compatible") is True
             and profiles_observed
             and worktree_identity_verified
             and confinement_verified
@@ -290,6 +291,7 @@ class CapabilityManifestService:
             "project_type": project_type,
             "capabilities_observed": capability_evidence.get("count", 0),
             "official_openspec_observed": official_openspec.get("complete") is True,
+            "openspec_runtime_compatible": official_openspec.get("runtime_compatible") is True,
             "profiles_observed": profiles_observed,
             "worktree_identity_verified": worktree_identity_verified,
             "confinement_verified": confinement_verified,

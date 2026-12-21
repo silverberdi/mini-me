@@ -521,7 +521,7 @@ def test_greenfield_capability_manifest_is_idempotent_and_preserves_conflicts(tm
     assert (
         service.validate_f5_readiness(
             second,
-            {"complete": True},
+            {"complete": True, "runtime_compatible": True},
             project_type="GREENFIELD",
             profiles_observed=True,
             worktree_identity_verified=True,
