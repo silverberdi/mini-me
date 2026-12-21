@@ -124,7 +124,7 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == second_run_id))
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
-    
+
 
 def test_late_owner_is_rejected_after_fencing_successor():
     suffix = uuid4().hex
