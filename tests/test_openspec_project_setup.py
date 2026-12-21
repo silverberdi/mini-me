@@ -28,6 +28,7 @@ def test_open_spec_cli_reports_version_and_native_agent_setup_support():
     assert evidence["available"] is True
     assert evidence["version"]
     assert evidence["init_tools_supported"] is True
+    assert isinstance(evidence["project_scope_supported"], bool)
 
 
 def test_official_init_installs_complete_codex_and_antigravity_integrations(tmp_path, monkeypatch):
@@ -42,18 +43,22 @@ def test_official_init_installs_complete_codex_and_antigravity_integrations(tmp_
     assert evidence["agents"] == ["antigravity", "codex"]
     assert (project / "openspec/config.yaml").is_file()
     codex_skills = list((project / ".agents/skills").glob("openspec-*/SKILL.md"))
-    workflow_root = OpenSpecAdapter._workflow_integration_root(project)
-    agy_workflows = list((project / workflow_root).glob("opsx-*.md"))
     assert len(codex_skills) >= 8
-    assert len(agy_workflows) >= 8
     codex_names = {path.parent.name.removeprefix("openspec-") for path in codex_skills}
-    assert {name.removesuffix("-change").removesuffix("-specs") for name in codex_names} == {
-        path.stem.removeprefix("opsx-") for path in agy_workflows
-    }
     assert evidence["integrations"]["codex"] == sorted(codex_names)
-    assert evidence["integrations"]["antigravity"] == sorted(
-        path.stem.removeprefix("opsx-") for path in agy_workflows
-    )
+    if evidence["formats"]["antigravity"] == "skills":
+        assert evidence["integrations"]["antigravity"] == sorted(codex_names)
+    else:
+        codex_aliases = {
+            "apply-change": "apply",
+            "continue-change": "continue",
+            "update-change": "update",
+            "verify-change": "verify",
+            "sync-specs": "sync",
+            "archive-change": "archive",
+        }
+        normalized_codex = {codex_aliases.get(name, name) for name in codex_names}
+        assert set(evidence["integrations"]["antigravity"]).issubset(normalized_codex)
     assert OpenSpecAdapter.inspect_integrations(
         project, ["codex", "antigravity"]
     )["complete"] is True
@@ -72,7 +77,13 @@ def test_official_init_preserves_existing_project_instructions(tmp_path, monkeyp
     OpenSpecAdapter().install_official_integrations(project, ["codex", "antigravity"])
 
     assert (project / "AGENTS.md").read_text(encoding="utf-8") == instructions
-    assert (project / "openspec/config.yaml").read_text(encoding="utf-8") == config
+    saved_config = (project / "openspec/config.yaml").read_text(encoding="utf-8")
+    assert "schema: spec-driven" in saved_config
+    assert "context: existing-context.md" in saved_config
+    if OpenSpecAdapter().inspect_cli()["project_scope_supported"]:
+        assert "skillsScope: project" in saved_config
+    else:
+        assert saved_config == config
     assert (project / "existing-context.md").read_text(encoding="utf-8") == "Approved context.\n"
 
 
@@ -114,6 +125,87 @@ def test_native_integration_inspection_fails_closed_when_extended_lifecycle_is_m
 
     assert evidence["complete"] is False
     assert "verify-change" in evidence["required_operations"]["codex"]
+
+
+def test_native_integration_inspection_accepts_complete_official_global_codex_scope(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "openspec").mkdir()
+    (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+    global_root = tmp_path / "operator-home"
+    names = {
+        "propose",
+        "apply-change",
+        "continue-change",
+        "verify-change",
+        "explore",
+        "sync-specs",
+        "update-change",
+        "archive-change",
+    }
+    for name in names:
+        skill = global_root / ".agents/skills" / f"openspec-{name}" / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text(f"name: openspec-{name}\n", encoding="utf-8")
+
+    evidence = OpenSpecAdapter.inspect_integrations(
+        project, ["codex"], global_agents_root=global_root
+    )
+
+    assert evidence["complete"] is True
+    assert evidence["scopes"]["codex"] == "global"
+    assert evidence["integrations"]["codex"] == sorted(names)
+
+
+def test_native_integration_inspection_does_not_combine_partial_project_and_global_codex_scopes(
+    tmp_path,
+):
+    project = tmp_path / "project"
+    (project / "openspec").mkdir(parents=True)
+    (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+    local = project / ".agents/skills/openspec-propose/SKILL.md"
+    local.parent.mkdir(parents=True)
+    local.write_text("name: openspec-propose\n", encoding="utf-8")
+    global_root = tmp_path / "operator-home"
+    names = {
+        "propose",
+        "apply-change",
+        "continue-change",
+        "verify-change",
+        "explore",
+        "sync-specs",
+        "update-change",
+        "archive-change",
+    }
+    for name in names:
+        skill = global_root / ".agents/skills" / f"openspec-{name}" / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text(f"name: openspec-{name}\n", encoding="utf-8")
+
+    evidence = OpenSpecAdapter.inspect_integrations(
+        project, ["codex"], global_agents_root=global_root
+    )
+
+    assert evidence["complete"] is False
+    assert evidence["scopes"]["codex"] == "project"
+
+
+def test_native_integration_inspection_keeps_legacy_antigravity_workflow_format(tmp_path):
+    project = tmp_path / "project"
+    workflows = project / ".agent/workflows"
+    workflows.mkdir(parents=True)
+    (project / "openspec").mkdir()
+    (project / "openspec/config.yaml").write_text("schema: spec-driven\n")
+    names = {"propose", "apply", "continue", "update", "verify", "sync", "archive"}
+    for name in names:
+        (workflows / f"opsx-{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+
+    evidence = OpenSpecAdapter.inspect_integrations(project, ["antigravity"])
+
+    assert evidence["complete"] is True
+    assert evidence["formats"]["antigravity"] == "workflows"
+    assert evidence["scopes"]["antigravity"] == "project"
+    assert evidence["integrations"]["antigravity"] == sorted(names)
 
 
 def test_official_setup_rejects_symlinked_integration_targets_before_init(tmp_path, monkeypatch):

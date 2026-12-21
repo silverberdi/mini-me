@@ -154,6 +154,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             "available": version.returncode == 0 and init_help.returncode == 0,
             "version": version.stdout.strip() if version.returncode == 0 else None,
             "init_tools_supported": "--tools" in output,
+            "project_scope_supported": "--scope" in output,
             "no_animation_supported": "--no-animation" in output,
             "help": output,
         }
@@ -207,6 +208,8 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             "version": capabilities["version"],
             "agents": selected,
             "integrations": installed["integrations"],
+            "scopes": installed["scopes"],
+            "formats": installed["formats"],
             "stdout": "Official initializer output omitted",
             "stderr": "",
         }
@@ -218,7 +221,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
         paths: list[Path] = []
         for agent in selected:
             names = reference.get("integrations", {}).get(agent, [])
-            if agent == "codex":
+            if agent == "codex" or reference.get("formats", {}).get(agent) == "skills":
                 paths.extend(
                     Path(".agents/skills") / f"openspec-{name}" / "SKILL.md" for name in names
                 )
@@ -267,6 +270,8 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
     ) -> None:
         """Invoke only the verified, installed CLI initializer with advertised options."""
         args = [self.cli_command, "init", str(root), "--tools", ",".join(selected)]
+        if capabilities.get("project_scope_supported"):
+            args.extend(["--scope", "project"])
         if capabilities["no_animation_supported"]:
             args.append("--no-animation")
         result = subprocess.run(
@@ -292,7 +297,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             if (root / relative).is_symlink():
                 raise ValueError("OpenSpec integration target contains a symlink")
         selected = set(agents)
-        if "codex" in selected:
+        if selected:
             skills = root / ".agents/skills"
             if skills.is_dir():
                 for skill in skills.glob("openspec-*"):
@@ -313,7 +318,12 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             return self.install_official_integrations(project_root, agents)
 
     @staticmethod
-    def inspect_integrations(project_root: str | Path, agents: list[str]) -> dict[str, Any]:
+    def inspect_integrations(
+        project_root: str | Path,
+        agents: list[str],
+        *,
+        global_agents_root: str | Path | None = None,
+    ) -> dict[str, Any]:
         """Report native OpenSpec artifacts actually installed for selected agents.
 
         The official initializer is responsible for choosing the complete set for
@@ -330,6 +340,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             raise ValueError("OpenSpec integration inspection supports Codex and Antigravity")
 
         integrations: dict[str, list[str]] = {}
+        scopes: dict[str, str | None] = {}
         required = {
             "codex": {
                 "propose",
@@ -350,56 +361,164 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                 "archive",
             },
         }
-        # OpenSpec 1.9 shipped the extended lifecycle skills, while newer
-        # official releases keep the lifecycle commands in the CLI and install
-        # a smaller Codex skill set.  The report remains explicit about the
-        # extended lifecycle contract; completeness accepts the official
-        # minimum set emitted by the installed release as well.
-        official_minimum = {
-            "codex": {
-                "propose",
-                "apply-change",
-                "explore",
-                "sync-specs",
-                "update-change",
-                "archive-change",
-            },
-            # A provider advertised by the CLI is not enough.  Antigravity
-            # must have native workflow files before F3 may dispatch it.
-            "antigravity": required["antigravity"],
+        codex_skill_operations = {
+            "apply-change": "apply",
+            "continue-change": "continue",
+            "update-change": "update",
+            "verify-change": "verify",
+            "sync-specs": "sync",
+            "archive-change": "archive",
+        }
+        required_operations = {"propose", "apply", "continue", "update", "verify", "sync", "archive"}
+        # Earlier official Codex integrations exposed the lifecycle commands
+        # through the installed CLI without separate Continue/Verify skill files.
+        codex_cli_minimum_operations = {"propose", "apply", "update", "sync", "archive"}
+        antigravity_skill_minimum = {
+            "propose",
+            "apply-change",
+            "continue-change",
+            "update-change",
+            "verify-change",
+            "sync-specs",
+            "archive-change",
         }
         complete = not requested_root.is_symlink()
+        formats: dict[str, str | None] = {}
         try:
             OpenSpecAdapter._assert_integration_paths_are_not_symlinks(root, selected)
         except ValueError:
             complete = False
         for agent in selected:
             if agent == "codex":
-                files = sorted((root / ".agents/skills").glob("openspec-*/SKILL.md"))
-                names = {
+                project_skills = root / ".agents/skills"
+                project_files = sorted(project_skills.glob("openspec-*/SKILL.md"))
+                project_names = {
                     path.parent.name.removeprefix("openspec-")
-                    for path in files
+                    for path in project_files
                     if path.is_file() and not path.is_symlink()
                 }
+                project_operations = {
+                    codex_skill_operations.get(name, name) for name in project_names
+                }
+                project_complete = (
+                    required_operations.issubset(project_operations)
+                    or codex_cli_minimum_operations.issubset(project_operations)
+                )
+                if project_complete:
+                    names = project_names
+                    scopes[agent] = "project"
+                    formats[agent] = "skills"
+                elif project_files:
+                    # A partial project installation can contain deliberate edits or
+                    # version conflicts; never fill it in using unrelated global files.
+                    names = project_names
+                    scopes[agent] = "project"
+                    formats[agent] = "skills"
+                else:
+                    machine_root = (
+                        Path(global_agents_root).expanduser()
+                        if global_agents_root
+                        else Path.home()
+                    )
+                    global_skills = machine_root / ".agents/skills"
+                    global_files = sorted(global_skills.glob("openspec-*/SKILL.md"))
+                    global_names = {
+                        path.parent.name.removeprefix("openspec-")
+                        for path in global_files
+                        if path.is_file() and not path.is_symlink()
+                    }
+                    if (
+                        not global_skills.is_symlink()
+                        and required_operations.issubset(
+                            codex_skill_operations.get(name, name) for name in global_names
+                        )
+                        or (
+                            not global_skills.is_symlink()
+                            and codex_cli_minimum_operations.issubset(
+                                codex_skill_operations.get(name, name) for name in global_names
+                            )
+                        )
+                    ):
+                        names = global_names
+                        scopes[agent] = "global"
+                        formats[agent] = "skills"
+                    else:
+                        names = project_names
+                        scopes[agent] = None
+                        formats[agent] = "skills"
             else:
                 workflow_root = OpenSpecAdapter._workflow_integration_root(root)
                 files = sorted((root / workflow_root).glob("opsx-*.md"))
-                names = {
+                workflow_names = {
                     path.stem.removeprefix("opsx-")
                     for path in files
                     if path.is_file() and not path.is_symlink()
                 }
+                if required[agent].issubset(workflow_names):
+                    names = workflow_names
+                    formats[agent] = "workflows"
+                    scopes[agent] = "project"
+                else:
+                    project_skills = root / ".agents/skills"
+                    project_files = sorted(project_skills.glob("openspec-*/SKILL.md"))
+                    project_names = {
+                        path.parent.name.removeprefix("openspec-")
+                        for path in project_files
+                        if path.is_file() and not path.is_symlink()
+                    }
+                    project_complete = antigravity_skill_minimum.issubset(project_names)
+                    if project_complete:
+                        names = project_names
+                        formats[agent] = "skills"
+                        scopes[agent] = "project"
+                    elif project_files or workflow_names:
+                        names = workflow_names or project_names
+                        formats[agent] = "workflows" if workflow_names else "skills"
+                        scopes[agent] = "project"
+                    else:
+                        machine_root = (
+                            Path(global_agents_root).expanduser()
+                            if global_agents_root
+                            else Path.home()
+                        )
+                        global_skills = machine_root / ".agents/skills"
+                        global_files = sorted(global_skills.glob("openspec-*/SKILL.md"))
+                        global_names = {
+                            path.parent.name.removeprefix("openspec-")
+                            for path in global_files
+                            if path.is_file() and not path.is_symlink()
+                        }
+                        if (
+                            not global_skills.is_symlink()
+                            and antigravity_skill_minimum.issubset(global_names)
+                        ):
+                            names = global_names
+                            formats[agent] = "skills"
+                            scopes[agent] = "global"
+                        else:
+                            names = workflow_names
+                            formats[agent] = "workflows"
+                            scopes[agent] = None
             integrations[agent] = sorted(names)
-            complete = complete and (
-                required[agent].issubset(names)
-                or official_minimum[agent].issubset(names)
-            )
+            if agent == "codex":
+                operations = {codex_skill_operations.get(name, name) for name in names}
+                agent_complete = (
+                    required_operations.issubset(operations)
+                    or codex_cli_minimum_operations.issubset(operations)
+                )
+            elif formats.get(agent) == "skills":
+                agent_complete = antigravity_skill_minimum.issubset(names)
+            else:
+                agent_complete = required[agent].issubset(names)
+            complete = complete and agent_complete
 
         config = root / "openspec/config.yaml"
         complete = complete and config.is_file() and not config.is_symlink()
         return {
             "complete": complete,
             "integrations": integrations,
+            "scopes": scopes,
+            "formats": formats,
             "required_operations": {agent: sorted(required[agent]) for agent in selected},
             "config_present": config.is_file() and not config.is_symlink(),
         }
