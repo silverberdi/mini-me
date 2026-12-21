@@ -29,14 +29,6 @@ Every PWA-visible authoritative change SHALL update affected views automatically
 - **THEN** the affected project views update automatically
 - **AND** active forms and unrelated views retain their local interaction state
 
-#### Scenario: Official agent skills are installed in the machine-wide scope
-- **GIVEN** the installed OpenSpec CLI reports Codex or Antigravity skills under the official machine-wide `~/.agents/skills` scope
-- **AND** the selected project has a valid OpenSpec configuration
-- **WHEN** an operator saves project agent profiles
-- **THEN** profile validation recognizes the complete official integration for each selected agent in its effective global scope
-- **AND** it does not reject the save merely because the project has no duplicate `.agents/skills` copy
-- **AND** an incomplete project-local integration still fails closed rather than being combined with global files
-
 #### Scenario: Provider administration state changes in another process
 - **WHEN** a provider/model catalog entry, role binding, or Watchdog setting changes outside the connected browser process
 - **THEN** the Administración view reloads the affected authoritative catalog or setting automatically
