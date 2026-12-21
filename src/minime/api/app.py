@@ -3281,6 +3281,27 @@ def get_dashboard_telemetry(
     }
 
 
+@app.get(
+    "/api/v1/dashboard/configuration-comparison",
+    tags=["dashboard"],
+)
+def get_dashboard_configuration_comparison(
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+    window_days: int = Query(30, ge=1, le=365),
+    project_id: str | None = None,
+    config_key: str | None = None,
+    cohort_id: str | None = None,
+) -> Any:
+    """Return the independent configuration comparison scatter projection."""
+    return OperationsDashboardService(uow).get_configuration_comparison(
+        window_days=window_days,
+        project_id=project_id or None,
+        config_key=config_key or None,
+        cohort_id=cohort_id or None,
+    )
+
+
 
 
 

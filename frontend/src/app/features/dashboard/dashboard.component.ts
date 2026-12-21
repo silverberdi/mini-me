@@ -1,22 +1,23 @@
-import { Component, computed, signal } from '@angular/core';
+import { Component, OnInit, computed, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { RefreshService } from '../../core/refresh.service';
 import { AnalogGaugeComponent } from '../../shared/analog-gauge.component';
 import { LineChartComponent, type LineChartDataset } from '../../shared/line-chart/line-chart.component';
 import { StackedBarChartComponent, type StackedBarDataset } from '../../shared/stacked-bar-chart/stacked-bar-chart.component';
+import { ScatterChartComponent } from '../../shared/scatter-chart/scatter-chart.component';
 import {
   getStageBadgeClass,
   getStageIllustrationPath,
   getStagePanelClass,
   PIPELINE_STAGES,
 } from '../../shared/pipeline-stage-presentation';
-import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
+import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
 
 @Component({
   selector: 'app-dashboard',
   standalone: true,
-  imports: [CommonModule, RouterModule, AnalogGaugeComponent, LineChartComponent, StackedBarChartComponent],
+  imports: [CommonModule, RouterModule, AnalogGaugeComponent, LineChartComponent, StackedBarChartComponent, ScatterChartComponent],
   template: `
     <div class="space-y-6">
 
@@ -425,10 +426,168 @@ import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTel
           </app-analog-gauge>
         </div>
       </div>
+
+      <!-- Independent Configuration Comparison Scatter View (#767) -->
+      <section class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-4" aria-labelledby="config-comparison-heading" data-testid="config-comparison-scatter-section">
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h2 id="config-comparison-heading" class="text-base font-semibold text-white">Comparación de Configuraciones (Dispersión)</h2>
+            <p class="text-xs text-slate-400">Duración total observada (X) vs costo liquidado en USD (Y) y resultado real de Verificación. Vista independiente de Costos, Tiempos y Autonomía.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              aria-label="Filtrar comparación por período"
+              [value]="comparisonWindowDays()"
+              (change)="onComparisonWindowChange($any($event.target).value)"
+              class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+              data-testid="config-comparison-window-filter"
+            >
+              <option value="7">7d</option>
+              <option value="14">14d</option>
+              <option value="30">30d</option>
+              <option value="90">90d</option>
+            </select>
+            <select
+              aria-label="Filtrar comparación por proyecto"
+              [value]="comparisonProjectFilter()"
+              (change)="onComparisonProjectChange($any($event.target).value)"
+              class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+              data-testid="config-comparison-project-filter"
+            >
+              <option value="">Todos los proyectos</option>
+              <option *ngFor="let opt of comparisonProjection()?.project_options || []" [value]="opt.key">{{ opt.label }}</option>
+            </select>
+            <select
+              aria-label="Filtrar por configuración efectiva"
+              [value]="comparisonConfigFilter()"
+              (change)="onComparisonConfigChange($any($event.target).value)"
+              class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+              data-testid="config-comparison-config-filter"
+            >
+              <option value="">Todas las configuraciones</option>
+              <option *ngFor="let opt of comparisonProjection()?.config_options || []" [value]="opt.key">{{ opt.label }}</option>
+            </select>
+            <select
+              aria-label="Filtrar por cohorte comparable"
+              [value]="comparisonCohortFilter()"
+              (change)="onComparisonCohortChange($any($event.target).value)"
+              class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+              data-testid="config-comparison-cohort-filter"
+            >
+              <option value="">Exploración (todas las cohortes)</option>
+              <option *ngFor="let opt of comparisonProjection()?.cohort_options || []" [value]="opt.key">{{ opt.label }}</option>
+            </select>
+          </div>
+        </div>
+
+        <ng-container *ngIf="comparisonProjection() as cmp; else loadingComparison">
+          <div *ngIf="!cmp.ranking_allowed && cmp.ranking_disabled_reason" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200" role="status" data-testid="config-comparison-no-ranking-notice">
+            {{ cmp.ranking_disabled_reason }}
+          </div>
+
+          <div *ngIf="cmp.groups.length > 0" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5" data-testid="config-comparison-groups">
+            <div *ngFor="let grp of cmp.groups" class="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-white truncate" [title]="grp.config_label">{{ grp.config_label }}</span>
+                <span *ngIf="grp.is_mixed" class="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-mono text-[10px] shrink-0">Mixta</span>
+              </div>
+              <div class="font-mono text-slate-300">n = {{ grp.plotted_count }} / {{ grp.total_runs }} · cobertura {{ grp.coverage_pct }}%</div>
+              <div class="text-[11px] text-slate-400">
+                1ª: {{ grp.verdict_counts['approved_first_pass'] || 0 }} · Retrabajo: {{ grp.verdict_counts['approved_after_rework'] || 0 }} · No aprobó: {{ grp.verdict_counts['rejected'] || 0 }} · Sin veredicto: {{ grp.verdict_counts['no_verdict'] || 0 }}
+              </div>
+            </div>
+          </div>
+
+          <div *ngIf="cmp.points.length > 0; else noComparisonPoints">
+            <app-scatter-chart
+              [points]="cmp.points"
+              [selectedRunId]="selectedComparisonRunId()"
+              (runSelected)="selectedComparisonRunId.set($event)"
+            ></app-scatter-chart>
+          </div>
+          <ng-template #noComparisonPoints>
+            <div class="h-40 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1 rounded-xl border border-slate-800 bg-slate-950/40" role="status">
+              <span class="text-sm font-medium text-slate-400">Sin ejecuciones graficables para estos filtros</span>
+              <span class="text-xs font-mono">Solo se grafican ejecuciones con duración observada y costo liquidado en ledger.</span>
+            </div>
+          </ng-template>
+
+          <div *ngIf="selectedComparisonPoint() as sel" class="rounded-lg border border-sky-500/30 bg-sky-950/20 p-3 text-xs space-y-1" data-testid="config-comparison-selected-detail">
+            <div class="flex items-center justify-between font-mono text-sky-300">
+              <span>Run seleccionado: {{ sel.run_id }} ({{ sel.change_name }})</span>
+              <button type="button" (click)="selectedComparisonRunId.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
+            </div>
+            <div class="text-slate-300">
+              <span class="font-semibold">Configuración:</span> {{ sel.config_label }}
+              <span *ngIf="sel.is_mixed && sel.constituent_configs.length"> ({{ sel.constituent_configs.join(', ') }})</span>
+              · <span class="font-semibold">Duración:</span> {{ sel.duration_minutes }} min
+              · <span class="font-semibold">Costo:</span> &#36;{{ sel.cost_usd_text }} USD
+              · <span class="font-semibold">Veredicto:</span> {{ sel.verdict_label }}
+            </div>
+          </div>
+
+          <div *ngIf="cmp.unplotted.length > 0" class="rounded-xl border border-slate-800 bg-slate-900/50 p-3 space-y-2" data-testid="config-comparison-unplotted">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold text-amber-300">No graficados ({{ cmp.unplotted.length }})</span>
+              <span class="text-slate-400">Excluidos por falta de costo liquidado o duración confiable (no se ubican en 0,0)</span>
+            </div>
+            <ul class="space-y-1 text-xs text-slate-300 font-mono">
+              <li *ngFor="let item of cmp.unplotted" class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/60 pt-1">
+                <span>{{ item.run_id }} · {{ item.config_label }} · {{ item.verdict_label }}</span>
+                <span class="text-amber-300">{{ item.reason_label }}</span>
+              </li>
+            </ul>
+          </div>
+
+          <div *ngIf="cmp.points.length > 0" class="overflow-x-auto rounded-lg border border-slate-800" data-testid="config-comparison-table">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-900/80 text-slate-400 font-mono">
+                <tr>
+                  <th class="px-3 py-2">Run</th>
+                  <th class="px-3 py-2">Configuración efectiva</th>
+                  <th class="px-3 py-2">Cohorte</th>
+                  <th class="px-3 py-2 text-right">Duración</th>
+                  <th class="px-3 py-2 text-right">Costo USD</th>
+                  <th class="px-3 py-2">Veredicto</th>
+                  <th class="px-3 py-2">Evidencia</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-800/70">
+                <tr *ngFor="let row of cmp.points" class="hover:bg-slate-900/40" [ngClass]="selectedComparisonRunId() === row.run_id ? 'bg-sky-950/30' : ''">
+                  <td class="px-3 py-2 font-mono text-slate-200">
+                    {{ row.run_id }}
+                    <span class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{{ row.run_status }}</span>
+                  </td>
+                  <td class="px-3 py-2 font-mono text-slate-300">
+                    {{ row.config_label }}
+                    <span *ngIf="row.is_mixed && row.constituent_configs.length" class="block text-[10px] text-purple-300">{{ row.constituent_configs.join(', ') }}</span>
+                  </td>
+                  <td class="px-3 py-2 text-slate-300">{{ row.cohort_label }}</td>
+                  <td class="px-3 py-2 text-right font-mono text-slate-300">{{ row.duration_minutes }} min</td>
+                  <td class="px-3 py-2 text-right font-mono text-amber-300">&#36;{{ row.cost_usd_text }}</td>
+                  <td class="px-3 py-2 text-slate-200">{{ row.verdict_label }}</td>
+                  <td class="px-3 py-2">
+                    <a *ngIf="row.evidence_url.startsWith('http')" [href]="row.evidence_url" target="_blank" rel="noopener noreferrer" class="text-sky-400 underline">Ver PR</a>
+                    <a *ngIf="!row.evidence_url.startsWith('http')" [routerLink]="['/trabajo-actual']" [queryParams]="{ run: row.run_id, project: row.project_id }" class="text-sky-400 underline">Ver Run</a>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </ng-container>
+        <ng-template #loadingComparison>
+          <div class="h-32 flex items-center justify-center text-xs font-mono text-slate-500">Cargando comparación de configuraciones...</div>
+        </ng-template>
+      </section>
     </div>
   `
 })
-export class DashboardComponent {
+export class DashboardComponent implements OnInit {
+  ngOnInit(): void {
+    if (!this.refresh.configurationComparison()) {
+      void this.reloadComparison();
+    }
+  }
   readonly selectedDimension = signal<'autonomy' | 'time' | 'cost'>('autonomy');
   readonly selectedAutonomyTimestamp = signal<string | null>(null);
   readonly selectedTimeTimestamp = signal<string | null>(null);
@@ -803,6 +962,50 @@ export class DashboardComponent {
       return sum;
     }, {});
     return this.autonomyOutcomeSummary(totals);
+  }
+
+  readonly comparisonWindowDays = signal<number>(30);
+  readonly comparisonProjectFilter = signal<string>('');
+  readonly comparisonConfigFilter = signal<string>('');
+  readonly comparisonCohortFilter = signal<string>('');
+  readonly selectedComparisonRunId = signal<string | null>(null);
+
+  readonly comparisonProjection = computed(() => this.refresh.configurationComparison());
+  readonly selectedComparisonPoint = computed((): ConfigurationComparisonPoint | null => {
+    const id = this.selectedComparisonRunId();
+    if (!id) return null;
+    return this.comparisonProjection()?.points.find(p => p.run_id === id) || null;
+  });
+
+  onComparisonWindowChange(raw: string): void {
+    const parsed = Number(raw) || 30;
+    this.comparisonWindowDays.set(parsed);
+    void this.reloadComparison();
+  }
+
+  onComparisonProjectChange(value: string): void {
+    this.comparisonProjectFilter.set(value);
+    void this.reloadComparison();
+  }
+
+  onComparisonConfigChange(value: string): void {
+    this.comparisonConfigFilter.set(value);
+    void this.reloadComparison();
+  }
+
+  onComparisonCohortChange(value: string): void {
+    this.comparisonCohortFilter.set(value);
+    void this.reloadComparison();
+  }
+
+  private reloadComparison(): Promise<void> {
+    this.selectedComparisonRunId.set(null);
+    return this.refresh.loadConfigurationComparison({
+      windowDays: this.comparisonWindowDays(),
+      projectId: this.comparisonProjectFilter() || null,
+      configKey: this.comparisonConfigFilter() || null,
+      cohortId: this.comparisonCohortFilter() || null,
+    });
   }
 
 }

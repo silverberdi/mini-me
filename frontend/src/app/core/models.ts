@@ -201,6 +201,90 @@ export interface TemporalTelemetryProjection {
   comparable_since?: string | null;
 }
 
+export type VerificationVerdict =
+  | 'approved_first_pass'
+  | 'approved_after_rework'
+  | 'rejected'
+  | 'no_verdict';
+
+export interface ConfigurationComparisonPoint {
+  run_id: string;
+  project_id: string;
+  project_label: string;
+  change_name: string;
+  run_status: string;
+  duration_minutes: number;
+  cost_usd: number;
+  cost_usd_text: string;
+  verdict: VerificationVerdict;
+  verdict_label: string;
+  config_key: string;
+  config_label: string;
+  executor?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  is_mixed: boolean;
+  constituent_configs: string[];
+  cohort_id?: string | null;
+  cohort_label: string;
+  cohort_source?: string | null;
+  observed_at: string;
+  evidence_url: string;
+}
+
+export interface ConfigurationComparisonUnplotted {
+  run_id: string;
+  project_id: string;
+  project_label: string;
+  change_name: string;
+  run_status: string;
+  config_key: string;
+  config_label: string;
+  is_mixed: boolean;
+  verdict: VerificationVerdict;
+  verdict_label: string;
+  cohort_id?: string | null;
+  cohort_label: string;
+  reason_code: string;
+  reason_label: string;
+  evidence_url: string;
+}
+
+export interface ConfigurationComparisonGroup {
+  config_key: string;
+  config_label: string;
+  executor?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  is_mixed: boolean;
+  total_runs: number;
+  plotted_count: number;
+  unplotted_count: number;
+  coverage_pct: number;
+  verdict_counts: Record<string, number>;
+}
+
+export interface ConfigurationComparisonOption {
+  key: string;
+  label: string;
+}
+
+export interface ConfigurationComparisonProjection {
+  window_days: number;
+  project_id?: string | null;
+  config_key?: string | null;
+  cohort_id?: string | null;
+  ranking_allowed: boolean;
+  ranking_disabled_reason?: string | null;
+  points: ConfigurationComparisonPoint[];
+  unplotted: ConfigurationComparisonUnplotted[];
+  groups: ConfigurationComparisonGroup[];
+  project_options: ConfigurationComparisonOption[];
+  config_options: ConfigurationComparisonOption[];
+  cohort_options: ConfigurationComparisonOption[];
+  coverage_limitations: string[];
+}
+
 export interface UserSession {
   authenticated: boolean;
   user?: {
