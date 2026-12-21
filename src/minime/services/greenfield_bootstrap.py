@@ -1571,7 +1571,13 @@ class GreenfieldBootstrapCoordinator:
                     "openspec/specs/.gitkeep",
                 }
                 or generated_context_path_allowed(path)
-                or path.startswith((".agents/skills/openspec-", ".agent/workflows/opsx-"))
+                or path.startswith(
+                    (
+                        ".agents/skills/openspec-",
+                        ".agents/skills/openspec/",
+                        ".agent/workflows/opsx-",
+                    )
+                )
             )
         unrelated = sorted(path for path in paths if path and not allowed(path))
         if unrelated:
