@@ -46,9 +46,11 @@ test('ProyectosComponent isolates lifecycle and isolates project mutations', () 
   assert.match(proyectosSrc, /toggleProjectPause[\s\S]*?await this\.refresh\.refreshProjects\(\);/);
 });
 
-test('AdminModelsComponent loads models on demand without background polling interference', () => {
-  // AdminModelsComponent does not inject RefreshService to prevent signal cascade resets
-  assert.doesNotMatch(adminModelsSrc, /RefreshService/);
+test('AdminModelsComponent reloads committed admin projections without resetting dirty watchdog edits', () => {
+  assert.match(adminModelsSrc, /providerAdminChanges\.subscribe/);
+  assert.match(adminModelsSrc, /operatorNotificationsChanges\.subscribe/);
+  assert.match(adminModelsSrc, /watchdogFormDirty\(\)/);
+  assert.doesNotMatch(adminModelsSrc, /setInterval\s*\(/);
   assert.match(adminModelsSrc, /ngOnInit/);
   assert.match(adminModelsSrc, /\/api\/v1\/admin\/providers\/catalog/);
   assert.match(adminModelsSrc, /toggleModel/);

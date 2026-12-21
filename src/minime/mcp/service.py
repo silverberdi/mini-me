@@ -7,7 +7,6 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
@@ -17,8 +16,14 @@ from minime.db.models import (
     OrchestrationRunModel,
     OrchestrationStageEventModel,
 )
-from minime.mcp.protocol import HTTPMCPTransport, MCPProtocolError, StdioMCPTransport, handshake_and_discover
+from minime.db.notifications import notify_projection_changed
 from minime.mcp.auth import OAuthClient, validate_token_credentials
+from minime.mcp.protocol import (
+    HTTPMCPTransport,
+    MCPProtocolError,
+    StdioMCPTransport,
+    handshake_and_discover,
+)
 from minime.mcp.security import CredentialCipher, redact
 
 
@@ -114,6 +119,7 @@ class MCPConnectionService:
         row.encrypted_credentials = self.cipher.encrypt({"_oauth": credentials})
         row.oauth_state_hash = hashlib.sha256(state.encode()).hexdigest()
         row.oauth_state_expires_at = expires_at
+        notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
         self.session.commit()
         self.session.refresh(row)
         return row
@@ -140,6 +146,7 @@ class MCPConnectionService:
             row.status = "ERROR"
             row.diagnostic_code = "MCP_VALIDATION_FAILED"
             row.diagnostic_summary = str(redact(str(exc)))[:500]
+        notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
         self.session.commit()
         self.session.refresh(row)
         return row
@@ -162,8 +169,10 @@ class MCPConnectionService:
         except Exception as exc:
             row.status, row.diagnostic_code = "ERROR", "MCP_REFRESH_FAILED"
             row.diagnostic_summary = str(redact(str(exc)))[:500]
+            notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
             self.session.commit()
             raise MCPProtocolError("MCP credential refresh failed") from exc
+        notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
         self.session.commit()
         self.session.refresh(row)
         return row
@@ -207,6 +216,7 @@ class MCPConnectionService:
             discovery = self.discover(row)
             self._replace_capabilities(row, discovery.tools, discovery.resources)
             row.status, row.diagnostic_code, row.diagnostic_summary = "ACTIVE", None, None
+            notify_projection_changed(self.session, project_id=row.project_id, projection="mcp_connections", entity_id=row.id)
             self.session.commit()
         except Exception:
             self.session.rollback()
@@ -262,6 +272,7 @@ class MCPConnectionService:
         row.encrypted_credentials = self.cipher.encrypt(tokens)
         row.access_token_expires_at = self._expires_at(tokens)
         row.status, row.diagnostic_code, row.diagnostic_summary = "ACTIVE", None, None
+        notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
         self.session.commit()
         self.session.refresh(row)
         return row
@@ -269,10 +280,14 @@ class MCPConnectionService:
     def _transport(self, row: MCPConnectionModel):
         credentials = self.cipher.decrypt(row.encrypted_credentials or b"") if self.cipher else {}
         headers = {}
-        if row.auth_type == "bearer": headers["Authorization"] = f"Bearer {credentials.get('token', '')}"
-        if row.auth_type == "api_key": headers[credentials.get("header", "X-API-Key")] = credentials.get("key", "")
-        if row.auth_type == "oauth2": headers["Authorization"] = f"Bearer {credentials.get('access_token', '')}"
-        if row.transport in ("http", "sse"): return HTTPMCPTransport(row.endpoint, headers)
+        if row.auth_type == "bearer":
+            headers["Authorization"] = f"Bearer {credentials.get('token', '')}"
+        if row.auth_type == "api_key":
+            headers[credentials.get("header", "X-API-Key")] = credentials.get("key", "")
+        if row.auth_type == "oauth2":
+            headers["Authorization"] = f"Bearer {credentials.get('access_token', '')}"
+        if row.transport in ("http", "sse"):
+            return HTTPMCPTransport(row.endpoint, headers)
         return StdioMCPTransport(credentials.get("command", []))
 
     def discover(self, row: MCPConnectionModel):
@@ -432,22 +447,28 @@ class MCPConnectionService:
         for kind, values in (("tool", tools), ("resource", resources)):
             for value in values:
                 name = str(value.get("name", "")).strip()
-                if not name: continue
+                if not name:
+                    continue
                 self.session.add(MCPCapabilityModel(id=str(uuid4()), connection_id=row.id, kind=kind, name=name, description=str(value.get("description", ""))[:1000], metadata_json=redact({k: v for k, v in value.items() if k not in {"name", "description"}})))
 
     def revoke(self, project_id: str, connection_id: str) -> bool:
         row = self.get_accessible(project_id, connection_id)
-        if not row: return False
-        if row.status == "REVOKED": return True
+        if not row:
+            return False
+        if row.status == "REVOKED":
+            return True
         row.encrypted_credentials = None
         row.status = "REVOKED"
         self.session.execute(delete(MCPCapabilityModel).where(MCPCapabilityModel.connection_id == row.id))
+        notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
         self.session.commit()
         return True
 
     def delete(self, project_id: str, connection_id: str) -> bool:
         row = self.get_accessible(project_id, connection_id)
-        if not row: return False
+        if not row:
+            return False
+        notify_projection_changed(self.session, project_id=project_id, projection="mcp_connections", entity_id=row.id)
         self.session.delete(row)
         self.session.commit()
         return True

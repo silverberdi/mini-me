@@ -38,6 +38,13 @@ class PostgresWatchdogRepository:
             .where(WatchdogSettingsModel.settings_id == "global")
             .with_for_update()
         )
+        changed = row is None or any((
+            row.provider_id != values.get("provider_id"),
+            row.harness_id != values.get("harness_id"),
+            row.canonical_model_id != values.get("canonical_model_id"),
+            row.inactivity_threshold_minutes != int(values["inactivity_threshold_minutes"]),
+            row.mode != str(values["mode"]),
+        ))
         if row is None:
             row = WatchdogSettingsModel(settings_id="global")
             self.session.add(row)
@@ -48,6 +55,8 @@ class PostgresWatchdogRepository:
         row.mode = str(values["mode"])
         row.updated_at = datetime.now(UTC)
         self.session.flush()
+        if changed:
+            notify_projection_changed(self.session, project_id=None, projection="providers", entity_id="watchdog-settings")
         return self._settings_payload(row)
 
     def save_diagnosis(self, values: dict[str, Any]) -> dict[str, Any]:

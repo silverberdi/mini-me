@@ -1,8 +1,9 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, OnDestroy, OnInit, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
 import { RefreshService } from '../../core/refresh.service';
+import { Subscription } from 'rxjs';
 
 interface MCPCapability {
   kind: string;
@@ -547,7 +548,7 @@ const PRESETS: Preset[] = [
     </section>
   `
 })
-export class McpConnectionsComponent implements OnInit {
+export class McpConnectionsComponent implements OnInit, OnDestroy {
   connections = signal<MCPConnection[]>([]);
   loading = false;
   error = '';
@@ -594,6 +595,7 @@ export class McpConnectionsComponent implements OnInit {
   };
 
   public readonly refresh = inject(RefreshService);
+  private eventSubscription?: Subscription;
 
   constructor(private readonly api: ApiService) {}
 
@@ -607,10 +609,15 @@ export class McpConnectionsComponent implements OnInit {
   }
 
   ngOnInit(): void {
+    this.eventSubscription = this.refresh.mcpConnectionsChanges.subscribe(() => void this.load());
     if (typeof window !== 'undefined' && window.location.search.includes('status=connected')) {
       this.notice = '¡Conexión autorizada y activada con éxito!';
     }
     this.load();
+  }
+
+  ngOnDestroy(): void {
+    this.eventSubscription?.unsubscribe();
   }
 
   toggleForm(): void {

@@ -82,6 +82,44 @@ async def test_listener_validates_and_relays_scoped_projection_notifications():
 
 
 @pytest.mark.asyncio
+async def test_listener_relays_global_and_project_mcp_projection_invalidations_safely():
+    published = []
+
+    async def publish(event_type, data):
+        published.append((event_type, data))
+
+    listener = PostgresRunEventListener("postgresql://unused", publish)
+    for projection in ("providers", "notices"):
+        await listener._handle_notification(
+            "minime_projection_changed",
+            json.dumps({"project_id": None, "projection": projection}),
+        )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": None, "projection": "operator_notifications", "entity_id": "operator-a"}),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": "project-a", "projection": "mcp_connections", "entity_id": "connection-a"}),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": None, "projection": "budget"}),
+    )
+    await listener._handle_notification(
+        "minime_projection_changed",
+        json.dumps({"project_id": "project-a", "projection": "notices", "secret": "must-not-relay"}),
+    )
+
+    assert published == [
+        ("projection.changed", {"project_id": None, "projection": "providers"}),
+        ("projection.changed", {"project_id": None, "projection": "notices"}),
+        ("projection.changed", {"project_id": None, "projection": "operator_notifications", "entity_id": "operator-a"}),
+        ("projection.changed", {"project_id": "project-a", "projection": "mcp_connections", "entity_id": "connection-a"}),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_transition_queue_overflow_disconnects_only_slow_subscriber():
     broker = EventBroker(queue_size=1, keepalive_seconds=0.01)
     slow = broker.subscribe()
