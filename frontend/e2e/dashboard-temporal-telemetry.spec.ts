@@ -57,7 +57,7 @@ test('renders the real temporal projection and preserves active work', async ({ 
   expect(new Set(timeSeries.map(series => series.measure_id))).toEqual(new Set(['effective_work', 'total_elapsed', 'observed_wait']));
   expect(timeSeries.every(series => series.points?.every(point => point.source_coverage === 'internal_run_linked_only'))).toBe(true);
   await expect(page.getByTestId('temporal-measure-definitions')).toContainText('trabajo efectivo');
-  await expect(page.getByTestId('telemetry-coverage-limitation')).toContainText('ayudas externas no registradas');
+  await expect(page.getByTestId('chart-card-time').getByTestId('telemetry-coverage-limitation')).toContainText('internas vinculadas al Run');
   const effectiveWorkToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Trabajo efectivo/ });
   const elapsedToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Tiempo total transcurrido/ });
   await expect(effectiveWorkToggle).toBeVisible({ timeout: 20000 });
@@ -104,7 +104,7 @@ test('renders the no-data UI state for a projection with no eligible stage evide
     });
     await page.goto('/dashboard');
     await waitForAppMounted(page);
-    await expect(page.getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('chart-card-autonomy').getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
   } finally {
     runFixture('cleanup');
   }

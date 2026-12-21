@@ -129,7 +129,6 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
       if (new URL(response.url()).pathname === '/api/v1/dashboard/overview') dashboardResponses.push(response.status());
     });
     await expect.poll(() => dashboardResponses.length).toBeGreaterThan(0);
-    await page.getByRole('button', { name: /Costo liquidado/ }).click();
     const dashboardReadsBeforeLedger = dashboardResponses.length;
     fixture('ledger-create', projectId, runId);
     await expect.poll(() => dashboardResponses.length).toBeGreaterThan(dashboardReadsBeforeLedger);

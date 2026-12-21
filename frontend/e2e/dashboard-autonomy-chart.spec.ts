@@ -31,7 +31,7 @@ test('Dashboard Calidad / Autonomía renders with Chart.js 4 preserving parity a
 
     await expect(page.getByTestId('autonomy-line-chart-panel')).toBeVisible();
     await expect(page.getByTestId('autonomy-line-chart-panel').locator('canvas')).toBeVisible();
-    await expect(page.getByTestId('telemetry-coverage-limitation')).toBeVisible();
+    await expect(page.getByTestId('chart-card-time').getByTestId('telemetry-coverage-limitation')).toBeVisible();
     await page.getByTestId('open-autonomy-modal-btn').click();
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('Sin rescate interno registrado:');
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('autorización de gobernanza: 1');
