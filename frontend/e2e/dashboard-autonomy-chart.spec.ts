@@ -36,6 +36,7 @@ test('Dashboard Calidad / Autonomía renders with Chart.js 4 preserving parity a
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('Sin rescate interno registrado:');
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('autorización de gobernanza: 1');
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('Runs incompletos o con evidencia ambigua excluidos:');
+    await page.getByRole('dialog', { name: 'Desglose de Calidad / Autonomía' }).getByRole('button', { name: 'Cerrar' }).click();
 
     // Verify accessible textual table keeps missing periods as "Sin datos" instead of 0%
     await expect(page.getByTestId('autonomy-line-chart-panel').locator('table.sr-only')).toContainText('Sin datos');
