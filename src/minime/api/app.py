@@ -1985,6 +1985,17 @@ async def _execute_request_in_fresh_session(
             except Exception as push_err:
                 logger.debug("Failed sending run.failed push: %s", push_err)
     finally:
+        if dispatch_lease is not None:
+            try:
+                session.rollback()
+                DurableSequentialDispatcher(session).release(dispatch_lease)
+                session.commit()
+            except Exception as release_err:
+                session.rollback()
+                logger.warning(
+                    "Unable to release asynchronous dispatch lease: %s",
+                    type(release_err).__name__,
+                )
         adapter_leases.close()
         session.close()
         if intent_key is not None:
