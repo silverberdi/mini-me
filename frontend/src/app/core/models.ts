@@ -129,6 +129,40 @@ export interface DashboardCost {
   series: DashboardCostSeriesPoint[];
 }
 
+export interface SettledCostSeries {
+  key: string;
+  label: string;
+  total_usd: string;
+  buckets: Record<string, string>;
+}
+
+export interface SettledCostDetail {
+  entry_id: string;
+  project_id: string;
+  project_label: string;
+  run_id?: string | null;
+  change_name?: string | null;
+  stage: string;
+  effective_model: string;
+  run_status: string;
+  is_retry: boolean;
+  amount_usd: string;
+  observed_at: string;
+  bucket: string;
+}
+
+export interface DashboardSettledCost {
+  status: 'available' | 'no_data';
+  window_days: number;
+  granularity: 'daily' | 'weekly' | string;
+  total_usd: string;
+  has_unattributed: boolean;
+  axis: string[];
+  by_project: SettledCostSeries[];
+  by_model: SettledCostSeries[];
+  details: SettledCostDetail[];
+}
+
 export interface TemporalTelemetryPoint {
   timestamp: string;
   value: number;

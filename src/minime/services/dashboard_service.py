@@ -43,6 +43,10 @@ from minime.logging import redact_secrets
 from minime.services.capacity_lifecycle_service import CapacityLifecycleService
 from minime.services.efficiency_telemetry_service import EfficiencyTelemetryService
 from minime.services.provider_health_service import ProviderHealthService
+from minime.services.settled_cost_projection import (
+    DashboardSettledCostDTO,
+    SettledCostProjectionService,
+)
 from minime.services.systemd_scheduler_observer import (
     SystemdSchedulerObserver,
 )
@@ -379,6 +383,7 @@ class DashboardOverviewResponse(BaseModel):
     cost: DashboardCostDTO = Field(
         default_factory=lambda: DashboardCostDTO(status="no_data")
     )
+    settled_cost: DashboardSettledCostDTO = Field(default_factory=DashboardSettledCostDTO)
     temporal_telemetry: dict[str, TemporalTelemetryProjectionDTO] = Field(default_factory=dict)
 
 
@@ -961,6 +966,7 @@ class OperationsDashboardService:
             recent_completions=recent_completions,
             changes=change_summaries,
             cost=self.get_cost_projection(project_id),
+            settled_cost=SettledCostProjectionService(self.uow).project(window_days=window_days),
             temporal_telemetry={
                 dimension: TemporalMultiseriesTelemetryService(self.uow).project(
                     dimension=dimension,

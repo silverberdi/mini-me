@@ -1,6 +1,6 @@
 import { Injectable, signal, computed, OnDestroy } from "@angular/core";
 import { ApiService } from "./api.service";
-import { ApiResponse, DashboardCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
+import { ApiResponse, DashboardCost, DashboardSettledCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
 import { InFlightGetRegistry } from "./in-flight-get-registry";
 import { Subject } from "rxjs";
 
@@ -65,6 +65,7 @@ export class RefreshService implements OnDestroy {
   private readonly operatorNotificationsChanged = new Subject<void>();
   readonly operatorNotificationsChanges = this.operatorNotificationsChanged.asObservable();
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
+  readonly settledCost = signal<DashboardSettledCost | null>(null);
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
   readonly telemetryWindowDays = signal<7 | 14 | 30 | 90>(30);
   readonly syncState = signal<'idle' | 'syncing' | 'error'>('idle');
@@ -354,10 +355,12 @@ export class RefreshService implements OnDestroy {
     try {
       const res = await this.api.get<{
         cost: DashboardCost;
+        settled_cost?: DashboardSettledCost;
         temporal_telemetry?: Record<string, TemporalTelemetryProjection>;
       }>(`/api/v1/dashboard/overview${query}`);
       if (res.ok && res.data?.cost && projectId === (this.activeProject()?.project_id || this.selectedProjectId())) {
         this.cost.set(res.data.cost);
+        if (res.data.settled_cost) this.settledCost.set(res.data.settled_cost);
         if (res.data.temporal_telemetry) this.temporalTelemetry.set(res.data.temporal_telemetry);
         this.lastDashboardFetchTime = Date.now();
       }
@@ -374,6 +377,7 @@ export class RefreshService implements OnDestroy {
    */
   async setTelemetryWindowDays(days: 7 | 14 | 30 | 90): Promise<void> {
     this.telemetryWindowDays.set(days);
+    await this.refreshDashboard();
     try {
       const res = await this.api.get<Record<string, TemporalTelemetryProjection>>(
         `/api/v1/dashboard/telemetry?window_days=${days}`
