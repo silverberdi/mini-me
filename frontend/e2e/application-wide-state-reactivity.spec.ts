@@ -47,6 +47,10 @@ test('committed provider, MCP, notice, and operator preference changes reach the
     await waitForAppMounted(page);
     await waitForEvents(page);
 
+    const watchdogThresholdInput = page.getByLabel('Umbral de inactividad (minutos)');
+    await expect(watchdogThresholdInput).toBeVisible();
+    await watchdogThresholdInput.fill('42');
+
     const catalogResponses: unknown[] = [];
     page.on('response', async response => {
       if (response.request().method() !== 'GET' || new URL(response.url()).pathname !== '/api/v1/admin/providers/catalog') return;
@@ -57,6 +61,7 @@ test('committed provider, MCP, notice, and operator preference changes reach the
     await expect.poll(() => catalogResponses.some((value: any) =>
       value?.models?.some((model: any) => model.provider_id === `e2e-${projectId}` && model.canonical_model_id === 'realtime-model')
     )).toBeTruthy();
+    await expect(watchdogThresholdInput).toHaveValue('42');
 
     await page.goto('/conexiones-mcp');
     await waitForAppMounted(page);
