@@ -29,4 +29,4 @@
 - [x] 5.2 Add heartbeat renewal, durable successor attempt numbering and fencing checks around every authoritative Run mutation; prove late-owner rejection after an executor interruption.
 - [x] 5.3 Rediscover `DISPATCH_WAITING` work in FIFO order when capacity becomes available and reconcile external effects before successor delivery, preserving confirmed references and ambiguous outcomes.
 - [x] 5.4 Replace synthetic notification-only coverage with PostgreSQL commit/rollback, reconnect and lost-wake-up integration evidence; extend the browser assertion to the durable dispatch projection.
-- [ ] 5.5 Re-run the scoped PostgreSQL suite, affected browser spec and native Verify against the new immutable candidate SHA; do not run full-repository suites or billable providers.
+- [x] 5.5 Re-run the scoped PostgreSQL suite, affected browser spec and native Verify against the new immutable candidate SHA; do not run full-repository suites or billable providers.
