@@ -105,6 +105,7 @@ def main() -> None:
             run.current_stage = stage
             run.resumable_stage = stage
             uow.orchestration_runs.save(run)
+            session.flush()
             decision = DurableSequentialDispatcher(session).take(
                 run_id=run_id,
                 stage=stage.value,
