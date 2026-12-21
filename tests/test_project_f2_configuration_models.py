@@ -131,6 +131,7 @@ async def test_profile_validation_requires_live_model_and_role_evidence(monkeypa
                     "capability_status": "OBSERVED_READ_ONLY",
                     "models": {"gpt-5.6-luna": ["medium"]},
                     "native_openspec_setup": True,
+                    "openspec_runtime": {"runtime_compatible": True},
                 },
                 {
                     "id": "antigravity",
@@ -141,6 +142,7 @@ async def test_profile_validation_requires_live_model_and_role_evidence(monkeypa
                     "capability_status": "OBSERVED_READ_ONLY",
                     "models": {"claude-sonnet-5-5-medium": ["medium"]},
                     "native_openspec_setup": True,
+                    "openspec_runtime": {"runtime_compatible": True},
                 },
             ]
         }
@@ -1721,6 +1723,7 @@ async def test_openrouter_models_share_transport_without_self_review(monkeypatch
             "capability_status": "OBSERVED_READ_ONLY",
             "models": {m4: None, deepseek: None, author_variant: None},
             "native_openspec_setup": True,
+            "openspec_runtime": {"runtime_compatible": True},
         }]}
 
     catalog = ProjectCatalogService()

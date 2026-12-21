@@ -222,6 +222,7 @@ def test_official_setup_rejects_symlinked_integration_targets_before_init(tmp_pa
         lambda: {
             "available": True,
             "version": "test-version",
+            "runtime_compatible": True,
             "init_tools_supported": True,
             "no_animation_supported": True,
         },
@@ -247,6 +248,7 @@ def test_official_setup_rejects_symlinked_skill_directory_before_init(tmp_path, 
         lambda: {
             "available": True,
             "version": "test-version",
+            "runtime_compatible": True,
             "init_tools_supported": True,
             "no_animation_supported": True,
         },
@@ -271,6 +273,7 @@ def test_official_setup_rejects_symlinked_agent_instruction_before_init(tmp_path
         lambda: {
             "available": True,
             "version": "test-version",
+            "runtime_compatible": True,
             "init_tools_supported": True,
             "no_animation_supported": True,
         },

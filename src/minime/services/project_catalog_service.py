@@ -231,6 +231,7 @@ class ProjectCatalogService:
                 "model_routes": capabilities.get("model_routes", {}),
                 "native_openspec_setup": False,
                 "native_openspec_setup_status": "UNOBSERVED",
+                "openspec_runtime": {},
             }
             if provider_id in {"codex", "antigravity"}:
                 official: dict[str, Any] = {}
@@ -245,12 +246,34 @@ class ProjectCatalogService:
                 except (OSError, RuntimeError, TimeoutError, ValueError):
                     entry["native_openspec_setup_status"] = "UNAVAILABLE"
                     official = {}
-                entry["native_openspec_setup"] = bool(official)
+                runtime = {
+                    key: official.get(key)
+                    for key in (
+                        "cli_path",
+                        "node_path",
+                        "version",
+                        "node_version",
+                        "runtime_compatible",
+                        "compatibility_reason",
+                    )
+                    if key in official
+                }
+                entry["openspec_runtime"] = runtime
+                entry["native_openspec_setup"] = bool(
+                    official and official.get("runtime_compatible") is True
+                )
                 entry["openspec_version"] = official.get("version")
                 official_operations = official.get("integrations", {}).get(provider_id, [])
                 official_format = official.get("formats", {}).get(provider_id)
                 operations = official_operations
                 integration_format = official_format
+                if not entry["native_openspec_setup"]:
+                    # Never advertise skills/workflows from an incompatible or
+                    # unobservable runtime.  The profile gate also rejects it;
+                    # hiding the surface prevents callers from treating metadata
+                    # as usable capability before that gate runs.
+                    operations = []
+                    integration_format = None
                 if project_root is not None:
                     installed = self.openspec.inspect_integrations(
                         project_root, [provider_id]
@@ -258,6 +281,8 @@ class ProjectCatalogService:
                     installed_operations = installed.get("integrations", {}).get(provider_id, [])
                     installed_format = installed.get("formats", {}).get(provider_id)
                     installed["complete"] = bool(installed.get("complete")) and (
+                        entry["native_openspec_setup"]
+                        and
                         self._has_required_openspec_operations(
                             provider_id, installed_format, set(installed_operations)
                         )
@@ -290,51 +315,45 @@ class ProjectCatalogService:
                 if project_root is None:
                     entry["installed_integrations"] = None
             elif provider_id == "opencode":
-                entry["native_openspec_setup"] = True
-                entry["native_openspec_setup_status"] = "OBSERVED"
-                entry["openspec_version"] = "1.19.5"
+                official: dict[str, Any] = {}
+                try:
+                    official = self.openspec.discover_official_integrations([provider_id])
+                    entry["native_openspec_setup_status"] = (
+                        "OBSERVED" if official.get("runtime_compatible") else "INCOMPATIBLE"
+                    )
+                except (OSError, RuntimeError, TimeoutError, ValueError):
+                    entry["native_openspec_setup_status"] = "UNAVAILABLE"
+                entry["native_openspec_setup"] = bool(official.get("runtime_compatible"))
+                entry["openspec_version"] = official.get("version")
+                entry["openspec_runtime"] = {
+                    key: official.get(key)
+                    for key in (
+                        "cli_path",
+                        "node_path",
+                        "node_version",
+                        "runtime_compatible",
+                        "compatibility_reason",
+                    )
+                    if key in official
+                }
+                operations = official.get("integrations", {}).get(provider_id, [])
+                if not entry["native_openspec_setup"]:
+                    operations = []
                 entry["native_workflows"] = [
-                    {"operation": "explore", "command": "$openspec-explore"},
-                    {"operation": "propose", "command": "$openspec-propose"},
-                    {"operation": "apply", "command": "$openspec-apply-change"},
-                    {"operation": "update", "command": "$openspec-update-change"},
-                    {"operation": "continue", "command": "$openspec-continue-change"},
-                    {"operation": "verify", "command": "$openspec-verify-change"},
-                    {"operation": "sync", "command": "$openspec-sync-specs"},
-                    {"operation": "archive", "command": "$openspec-archive-change"},
+                    {"operation": name, "command": f"/openspec-{name}"}
+                    for name in operations
                 ]
-                entry["available_skills"] = [
-                    "openspec-explore",
-                    "openspec-propose",
-                    "openspec-apply-change",
-                    "openspec-update-change",
-                    "openspec-continue-change",
-                    "openspec-verify-change",
-                    "openspec-sync-specs",
-                    "openspec-archive-change",
-                ]
+                entry["available_skills"] = [f"openspec-{name}" for name in operations]
                 if project_root is not None:
-                    entry["installed_integrations"] = {
-                        "complete": True,
-                        "integrations": {
-                            "opencode": [
-                                "explore",
-                                "propose",
-                                "apply",
-                                "apply-change",
-                                "update",
-                                "update-change",
-                                "continue",
-                                "continue-change",
-                                "verify",
-                                "verify-change",
-                                "sync",
-                                "sync-specs",
-                                "archive",
-                                "archive-change",
-                            ]
-                        },
-                    }
+                    installed = self.openspec.inspect_integrations(project_root, [provider_id])
+                    installed["complete"] = bool(installed.get("complete")) and bool(
+                        official.get("runtime_compatible")
+                    ) and self._has_required_openspec_operations(
+                        provider_id, installed.get("formats", {}).get(provider_id), set(
+                            installed.get("integrations", {}).get(provider_id, [])
+                        )
+                    )
+                    entry["installed_integrations"] = installed
                 else:
                     entry["installed_integrations"] = None
             agents.append(entry)
@@ -392,6 +411,13 @@ class ProjectCatalogService:
             if provider_id in {"codex", "antigravity"} and not agent["native_openspec_setup"]:
                 raise ValueError(
                     f"Selected agent '{provider_id}' has no verified official OpenSpec setup"
+                )
+            runtime = agent.get("openspec_runtime")
+            if provider_id in {"codex", "antigravity", "opencode"} and (
+                not isinstance(runtime, dict) or runtime.get("runtime_compatible") is not True
+            ):
+                raise ValueError(
+                    f"Selected agent '{provider_id}' has no compatible observed OpenSpec runtime"
                 )
             installed = agent.get("installed_integrations")
             if project_root is not None and (
