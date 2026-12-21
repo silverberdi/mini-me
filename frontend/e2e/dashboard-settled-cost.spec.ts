@@ -39,20 +39,19 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     await page.goto('/dashboard');
     await waitForAppMounted(page);
 
-    await page.getByRole('button', { name: /Costo liquidado/ }).click();
     await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
 
     // Create reservation and settled ledger charge from separate writer process
     fixture('budget-create', projectId, runId);
     fixture('ledger-create', projectId, runId);
-    await expect(page.getByTestId('settled-cost-details')).toContainText('0.42');
+    await expect(page.getByLabel('Filtrar costo por proyecto').locator(`option[value="${projectId}"]`)).toHaveCount(1);
     await page.getByLabel('Filtrar costo por proyecto').selectOption(projectId);
     await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
-    await expect(page.locator('app-stacked-bar-chart canvas')).toBeVisible();
+    await expect(page.getByTestId('settled-cost-chart-panel').locator('app-stacked-bar-chart canvas')).toBeVisible();
 
     // Select the active period bucket and verify toggle + live refresh preserve selection
     const todayBucket = new Date().toISOString().slice(0, 10);
-    const bucketButton = page.getByRole('button', { name: todayBucket });
+    const bucketButton = page.getByTestId('settled-cost-chart-panel').getByRole('button', { name: todayBucket });
     await bucketButton.click();
     await expect(bucketButton).toHaveAttribute('aria-pressed', 'true');
 
@@ -61,13 +60,11 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
 
     // Unmigrated Time dimension stays intact
-    await page.getByRole('button', { name: /Tiempo/ }).click();
     await expect(page.getByTestId('temporal-measure-definitions')).toBeVisible();
 
     // Reload and verify settledCost hydrates immediately on initial load (RefreshService.read())
     await page.reload();
     await waitForAppMounted(page);
-    await page.getByRole('button', { name: /Costo liquidado/ }).click();
     await page.getByLabel('Filtrar costo por proyecto').selectOption(projectId);
     await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
   } finally {

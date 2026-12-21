@@ -91,9 +91,9 @@ test.describe('Watchdog operator surfaces', () => {
       expect(autonomy.units).toBe('%');
       await page.goto('/dashboard');
       await waitForAppMounted(page);
-      await expect(page.getByRole('heading', { name: /Gráfica de Líneas de Efectividad/ })).toBeVisible();
-      await expect(page.getByRole('button', { name: /Calidad \/ Autonomía/ })).toBeVisible();
-      await expect(page.locator('app-line-chart canvas')).toBeVisible();
+      await expect(page.getByTestId('chart-card-autonomy')).toBeVisible();
+      await expect(page.getByTestId('open-autonomy-modal-btn')).toBeVisible();
+      await expect(page.getByTestId('autonomy-line-chart-panel').locator('canvas')).toBeVisible();
       await page.route('**/api/v1/dashboard/overview', async route => {
         const response = await route.fetch();
         const payload = await response.json();
@@ -101,7 +101,7 @@ test.describe('Watchdog operator surfaces', () => {
         await route.fulfill({ response, json: payload });
       });
       await page.reload();
-      await expect(page.getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
+      await expect(page.getByTestId('chart-card-autonomy').getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
 
       await page.goto(`/trabajo-actual?run=watchdog-ui-${fixtureSuffix}-active&project=${encodeURIComponent(projectOne)}`);
       await waitForAppMounted(page);

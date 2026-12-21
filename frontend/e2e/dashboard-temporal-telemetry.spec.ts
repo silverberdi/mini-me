@@ -49,14 +49,15 @@ test('renders the real temporal projection and preserves active work', async ({ 
   expect(points.some(point => point.autonomy_outcomes && Object.values(point.autonomy_outcomes).some(value => value > 0))).toBe(true);
 
   await expect(page.getByTestId('temporal-telemetry-chart')).toBeVisible();
+  await page.getByTestId('open-autonomy-modal-btn').click();
   await expect(page.getByTestId('autonomy-outcome-summary')).toBeVisible();
-  await page.getByRole('button', { name: '2. Tiempos de Entrega' }).click();
+  await page.getByRole('dialog', { name: 'Desglose de Calidad / Autonomía' }).getByRole('button', { name: 'Cerrar' }).click();
   const timeSeries = payload.temporal_telemetry.time.series.filter(series => series.project_id === selectedProject.project_id);
   expect(payload.temporal_telemetry.time.coverage_limitations?.[0]).toContain('ayudas externas no registradas');
   expect(new Set(timeSeries.map(series => series.measure_id))).toEqual(new Set(['effective_work', 'total_elapsed', 'observed_wait']));
   expect(timeSeries.every(series => series.points?.every(point => point.source_coverage === 'internal_run_linked_only'))).toBe(true);
-  await expect(page.getByTestId('temporal-measure-definitions')).toContainText('trabajo efectivo');
-  await expect(page.getByTestId('telemetry-coverage-limitation')).toContainText('ayudas externas no registradas');
+  await expect(page.getByTestId('temporal-measure-definitions')).toContainText(/trabajo efectivo/i);
+  await expect(page.getByTestId('chart-card-time').getByTestId('telemetry-coverage-limitation')).toContainText('internas vinculadas al Run');
   const effectiveWorkToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Trabajo efectivo/ });
   const elapsedToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Tiempo total transcurrido/ });
   await expect(effectiveWorkToggle).toBeVisible({ timeout: 20000 });
@@ -72,7 +73,6 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await expect(elapsedToggle.locator('..')).not.toHaveClass(/opacity-40/);
   await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
 
-  await page.getByRole('button', { name: '3. Costo liquidado (USD)' }).click();
   await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
   await expect(page.getByTestId('active-change-card')).toBeVisible();
   } finally {
@@ -103,7 +103,7 @@ test('renders the no-data UI state for a projection with no eligible stage evide
     });
     await page.goto('/dashboard');
     await waitForAppMounted(page);
-    await expect(page.getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('chart-card-autonomy').getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
   } finally {
     runFixture('cleanup');
   }

@@ -9,8 +9,8 @@ const refresh = await readFile(new URL('../src/app/core/refresh.service.ts', imp
 test('dashboard renders ledger costs by provider/model and has an explicit no-data state', () => {
   assert.match(refresh, /\/api\/v1\/dashboard\/overview/);
   assert.match(refresh, /readonly cost = signal<DashboardCost>/);
-  assert.match(dashboard, /provider\.label/);
-  assert.match(dashboard, /model\.model/);
+  assert.match(dashboard, /Por proveedor \/ modelo/);
+  assert.match(dashboard, /Sin datos de costo liquidado/);
   assert.match(dashboard, /Sin datos verificables para esta dimensión/);
   assert.doesNotMatch(dashboard, /\(r as any\)\.tokens/);
   assert.doesNotMatch(dashboard, /displayVal = 'CLI'/);

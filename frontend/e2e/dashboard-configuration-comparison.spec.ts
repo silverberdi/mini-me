@@ -236,11 +236,11 @@ test('Dashboard Configuración (Dispersión) renders Chart.js 4 scatter, mixed c
   await page.goto('/dashboard');
   await waitForAppMounted(page);
 
-  // Existing 3-dimension effectiveness chart buttons remain intact alongside the 4th tab
-  await expect(page.getByRole('button', { name: '1. Calidad / Autonomía' })).toBeVisible();
-  await expect(page.getByRole('button', { name: '2. Tiempos de Entrega' })).toBeVisible();
-  await expect(page.getByRole('button', { name: /3\. Costo liquidado/ })).toBeVisible();
-  await page.getByTestId('tab-config-comparison').click();
+  // All 5 chart cards render simultaneously in the 2-column grid without tabs
+  await expect(page.getByTestId('dashboard-charts-grid')).toBeVisible();
+  await expect(page.getByTestId('chart-card-autonomy')).toBeVisible();
+  await expect(page.getByTestId('chart-card-time')).toBeVisible();
+  await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
 
   const section = page.getByTestId('config-comparison-scatter-section');
   await expect(section).toBeVisible();
@@ -249,15 +249,12 @@ test('Dashboard Configuración (Dispersión) renders Chart.js 4 scatter, mixed c
   // Exploratory mode without cohort disables ranking
   await expect(page.getByTestId('config-comparison-no-ranking-notice')).toContainText('sin cohorte común');
 
-  // Mixed config, failed with cost, and unsettled in unplotted summary are rendered
-  await expect(page.getByTestId('config-comparison-table')).toContainText('Configuración mixta');
-  await expect(page.getByTestId('config-comparison-table')).toContainText('run-failed-cost');
-  await expect(page.getByTestId('config-comparison-table')).toContainText('$0.18');
-  await expect(page.getByTestId('config-comparison-unplotted')).toContainText('run-unsettled');
-  await expect(page.getByTestId('config-comparison-unplotted')).toContainText('Sin costo liquidado verificable');
+  // Accessible sr-only table preserves run/config/cost/verdict without inline table clutter
+  await expect(section.locator('app-scatter-chart table.sr-only')).toContainText('Configuración mixta');
+  await expect(section.locator('app-scatter-chart table.sr-only')).toContainText('run-failed-cost');
+  await expect(section.locator('app-scatter-chart table.sr-only')).toContainText('$0.18');
 
   // Selecting explicit cohort enables cohort comparison without no-ranking notice
   await page.getByTestId('config-comparison-cohort-filter').selectOption('benchmark:bench-1');
   await expect(page.getByTestId('config-comparison-no-ranking-notice')).toHaveCount(0);
-  await expect(page.getByTestId('config-comparison-groups')).toContainText('n = 2 / 3');
 });

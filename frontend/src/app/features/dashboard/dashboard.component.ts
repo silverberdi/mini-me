@@ -1,4 +1,4 @@
-import { Component, OnInit, computed, signal } from '@angular/core';
+import { Component, ElementRef, OnInit, ViewChild, computed, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { RefreshService } from '../../core/refresh.service';
@@ -18,6 +18,17 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
   selector: 'app-dashboard',
   standalone: true,
   imports: [CommonModule, RouterModule, AnalogGaugeComponent, LineChartComponent, StackedBarChartComponent, ScatterChartComponent],
+  styles: [`
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: rgba(2, 6, 23, 0.78);
+      backdrop-filter: blur(2px);
+    }
+  `],
   template: `
     <div class="space-y-6">
 
@@ -144,106 +155,150 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
         </div>
       </section>
 
-      <!-- Temporal multi-series telemetry. Interaction state is intentionally local. -->
-      <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-6 backdrop-blur-sm space-y-4 shadow-xl">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-700/60 pb-4">
+      <!-- Dashboard Charts Grid (2 per row, clean cards + on-demand modals for 1 & 5) -->
+      <section class="space-y-4" aria-labelledby="dashboard-charts-heading" data-testid="temporal-telemetry-chart">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 class="text-base font-bold text-white flex items-center gap-2">
-              <span>Gráfica de Líneas de Efectividad</span>
-              <span class="text-xs font-mono font-normal text-slate-400">(Tres dimensiones independientes)</span>
-            </h2>
+            <h2 id="dashboard-charts-heading" class="text-base font-bold text-white">Telemetría y Efectividad</h2>
             <p class="text-xs text-slate-400 mt-0.5">Tendencias verificables de los últimos {{ selectedWindowDays }} días; el trabajo efectivo excluye las esperas observadas.</p>
           </div>
-          <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-            <div class="flex items-center gap-1 bg-slate-900/80 p-1 rounded-xl border border-slate-800" role="group" aria-label="Rango temporal">
-              <button
-                *ngFor="let days of availableWindowDays"
-                (click)="setWindowDays(days)"
-                [ngClass]="selectedWindowDays === days ? 'bg-indigo-600 text-white font-bold shadow' : 'text-slate-400 hover:text-slate-200 font-medium'"
-                class="px-2.5 py-1 text-xs rounded-lg transition-all cursor-pointer font-mono"
-                [attr.aria-pressed]="selectedWindowDays === days"
-                [attr.data-testid]="'telemetry-window-' + days + 'd'">
-                {{ days }}d
-              </button>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5 bg-slate-900/80 p-1 rounded-xl border border-slate-800">
-              <button
-                (click)="selectedDimension.set('autonomy')"
-                [ngClass]="selectedDimension() === 'autonomy' ? 'bg-emerald-500 text-white shadow' : 'text-slate-400 hover:text-slate-200'"
-                class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer">
-                1. Calidad / Autonomía
-              </button>
-              <button
-                (click)="selectedDimension.set('time')"
-                [ngClass]="selectedDimension() === 'time' ? 'bg-sky-500 text-white shadow' : 'text-slate-400 hover:text-slate-200'"
-                class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer">
-                2. Tiempos de Entrega
-              </button>
-              <button
-                (click)="selectedDimension.set('cost')"
-                [ngClass]="selectedDimension() === 'cost' ? 'bg-amber-500 text-white shadow' : 'text-slate-400 hover:text-slate-200'"
-                class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer">
-                3. Costo liquidado (USD)
-              </button>
-              <button
-                (click)="selectedDimension.set('comparison')"
-                [ngClass]="selectedDimension() === 'comparison' ? 'bg-purple-500 text-white shadow' : 'text-slate-400 hover:text-slate-200'"
-                class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer"
-                data-testid="tab-config-comparison">
-                4. Comparación (Dispersión)
-              </button>
-              <button
-                (click)="selectedDimension.set('bottlenecks')"
-                [ngClass]="selectedDimension() === 'bottlenecks' ? 'bg-rose-500 text-white shadow' : 'text-slate-400 hover:text-slate-200'"
-                class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer"
-                data-testid="tab-stage-bottlenecks">
-                5. Cuellos de Botella (Etapas)
-              </button>
-            </div>
+          <div class="flex items-center gap-1 bg-slate-900/80 p-1 rounded-xl border border-slate-800 self-start sm:self-auto" role="group" aria-label="Rango temporal">
+            <button
+              *ngFor="let days of availableWindowDays"
+              (click)="setWindowDays(days)"
+              [ngClass]="selectedWindowDays === days ? 'bg-indigo-600 text-white font-bold shadow' : 'text-slate-400 hover:text-slate-200 font-medium'"
+              class="px-2.5 py-1 text-xs rounded-lg transition-all cursor-pointer font-mono"
+              [attr.aria-pressed]="selectedWindowDays === days"
+              [attr.data-testid]="'telemetry-window-' + days + 'd'">
+              {{ days }}d
+            </button>
           </div>
         </div>
 
-        <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3" data-testid="temporal-telemetry-chart">
-          <div *ngIf="selectedDimension() !== 'comparison' && selectedDimension() !== 'bottlenecks'" class="flex items-center justify-between text-xs font-mono">
-            <span class="text-slate-300 font-semibold flex items-center gap-2">
-              <span class="w-2.5 h-2.5 rounded-full" [style.background-color]="selectedSeriesColor"></span>
-              {{ currentDimensionTitle }}
-            </span>
-            <span class="text-slate-400 font-mono">Unidad: {{ currentProjection?.units || currentDimensionUnit }}</span>
-          </div>
-          <ng-container *ngIf="selectedDimension() !== 'comparison' && selectedDimension() !== 'bottlenecks'">
-            <p *ngFor="let limitation of currentProjection?.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-3 py-2 text-xs text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
-              Cobertura limitada: {{ limitation }}
-            </p>
-            <p *ngIf="selectedDimension() === 'time' && !currentProjection?.coverage_limitations?.length" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-3 py-2 text-xs text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
-              Cobertura limitada: Solo se contabilizan intervalos observados en fuentes internas vinculadas al Run; las esperas o ayudas externas no registradas no pueden descartarse.
-            </p>
-            <p *ngIf="currentProjection?.comparable_since" class="text-xs text-slate-400" data-testid="telemetry-comparable-baseline">Serie comparable desde {{ currentProjection?.comparable_since | date:'mediumDate' }}.</p>
-            <p *ngIf="selectedDimension() === 'time'" class="text-xs text-slate-400" data-testid="temporal-measure-definitions">Medidas independientes: trabajo efectivo, tiempo total transcurrido y espera observada. Los tiempos sin evidencia completa aparecen como sin datos.</p>
-          </ng-container>
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" data-testid="dashboard-charts-grid">
+          <!-- Card 1: Calidad / Autonomía -->
+          <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="chart-card-autonomy">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
+              <div>
+                <h3 class="text-sm font-semibold text-white">1. Calidad / Autonomía</h3>
+                <p class="text-[11px] text-slate-400">Etapas autónomas según evidencia registrada (%)</p>
+              </div>
+              <button
+                type="button"
+                (click)="openAutonomyModal()"
+                class="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 text-xs font-medium transition-colors cursor-pointer"
+                data-testid="open-autonomy-modal-btn">
+                Ver desglose
+              </button>
+            </div>
 
-          <div *ngIf="selectedDimension() === 'cost'" class="space-y-4" data-testid="settled-cost-chart-panel">
-            <ng-container *ngIf="settledCostView() as sc; else noSettledCost">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <span class="text-xs text-slate-400">Total liquidado en el período:</span>
-                  <span class="ml-2 text-lg font-bold font-mono text-amber-300" data-testid="settled-cost-total">&#36;{{ sc.totalUsd }} USD</span>
-                </div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs" role="group" aria-label="Desglose de costo">
-                    <button type="button" (click)="costBreakdownMode.set('by_project')" [ngClass]="costBreakdownMode() === 'by_project' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'" class="px-2.5 py-1 rounded-md transition-colors cursor-pointer">Por proyecto</button>
-                    <button type="button" (click)="costBreakdownMode.set('by_model')" [ngClass]="costBreakdownMode() === 'by_model' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'" class="px-2.5 py-1 rounded-md transition-colors cursor-pointer">Por proveedor / modelo</button>
+            <ng-container *ngIf="autonomyProjection() as ap">
+              <p *ngFor="let limitation of ap.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+                Cobertura limitada: {{ limitation }}
+              </p>
+              <div *ngIf="ap.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+                <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
+                <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
+              </div>
+              <ng-container *ngIf="!ap.no_data">
+                <app-line-chart
+                  [labels]="autonomyChartLabels()"
+                  [datasets]="autonomyChartDatasets()"
+                  [selectedTimestamp]="effectiveSelectedAutonomyTimestamp()"
+                  (timestampSelected)="selectedAutonomyTimestamp.set($event)"
+                  ariaLabel="Calidad y autonomía por período"
+                ></app-line-chart>
+                <div class="flex flex-wrap gap-1.5 pt-1" aria-label="Leyenda de autonomía">
+                  <div *ngFor="let series of ap.series || []" class="flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-0.5 text-[11px]" [class.opacity-40]="!isSeriesVisible(series.series_id) || (hoveredSeriesId && hoveredSeriesId !== series.series_id)" (mouseenter)="hoveredSeriesId = series.series_id" (mouseleave)="hoveredSeriesId = null">
+                    <button type="button" class="inline-flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-sky-300" [attr.aria-pressed]="isSeriesVisible(series.series_id)" [attr.aria-label]="'Mostrar u ocultar ' + series.label" (click)="toggleSeries(series.series_id)">
+                      <span class="w-2 h-2 rounded-full" [style.background-color]="series.color"></span>{{ series.label }}
+                    </button>
+                    <button type="button" class="text-[10px] text-sky-300 hover:text-white" [attr.aria-label]="'Aislar ' + series.label" (click)="soloSeries(series.series_id)">Aislar</button>
                   </div>
-                  <select
-                    aria-label="Filtrar costo por proyecto"
-                    [value]="costProjectFilter()"
-                    (change)="costProjectFilter.set($any($event.target).value)"
-                    class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200"
-                  >
-                    <option value="all">Todos los proyectos</option>
-                    <option *ngFor="let p of sc.projectOptions" [value]="p.key">{{ p.label }}</option>
-                  </select>
+                  <button type="button" class="text-[11px] text-slate-300 underline" (click)="restoreSeries()">Restaurar</button>
                 </div>
+              </ng-container>
+            </ng-container>
+            <div *ngIf="!autonomyProjection()" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+              <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
+              <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
+            </div>
+          </article>
+
+          <!-- Card 2: Tiempos de Entrega -->
+          <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="chart-card-time">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
+              <div>
+                <h3 class="text-sm font-semibold text-white">2. Tiempos de Entrega</h3>
+                <p class="text-[11px] text-slate-400" data-testid="temporal-measure-definitions">Trabajo efectivo, tiempo total transcurrido y espera observada (min)</p>
+              </div>
+              <span class="text-[11px] font-mono text-slate-400">Unidad: min</span>
+            </div>
+
+            <ng-container *ngIf="timeProjection() as tp">
+              <p *ngFor="let limitation of tp.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+                Cobertura limitada: {{ limitation }}
+              </p>
+              <p *ngIf="!tp.coverage_limitations?.length" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+                Cobertura limitada: Solo se contabilizan intervalos observados en fuentes internas vinculadas al Run.
+              </p>
+              <div *ngIf="tp.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+                <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
+                <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
+              </div>
+              <ng-container *ngIf="!tp.no_data">
+                <app-line-chart
+                  [labels]="timeChartLabels()"
+                  [datasets]="timeChartDatasets()"
+                  [selectedTimestamp]="effectiveSelectedTimeTimestamp()"
+                  (timestampSelected)="selectedTimeTimestamp.set($event)"
+                  unit=" min"
+                  [yMax]="null"
+                  testId="time-line-chart-panel"
+                  ariaLabel="Tiempos de entrega por período"
+                ></app-line-chart>
+                <div class="flex flex-wrap gap-1.5 pt-1 max-h-16 overflow-y-auto" aria-label="Leyenda de tiempos">
+                  <div *ngFor="let series of tp.series || []" class="flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-0.5 text-[11px]" [class.opacity-40]="!isSeriesVisible(series.series_id) || (hoveredSeriesId && hoveredSeriesId !== series.series_id)" (mouseenter)="hoveredSeriesId = series.series_id" (mouseleave)="hoveredSeriesId = null">
+                    <button type="button" class="inline-flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-sky-300" [attr.aria-pressed]="isSeriesVisible(series.series_id)" [attr.aria-label]="'Mostrar u ocultar ' + series.label" (click)="toggleSeries(series.series_id)">
+                      <span class="w-2 h-2 rounded-full" [style.background-color]="series.color"></span>{{ series.label }}
+                    </button>
+                    <button type="button" class="text-[10px] text-sky-300 hover:text-white" [attr.aria-label]="'Aislar ' + series.label" (click)="soloSeries(series.series_id)">Aislar</button>
+                  </div>
+                  <button type="button" class="text-[11px] text-slate-300 underline" (click)="restoreSeries()">Restaurar</button>
+                </div>
+              </ng-container>
+            </ng-container>
+            <div *ngIf="!timeProjection()" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+              <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
+              <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
+            </div>
+          </article>
+
+          <!-- Card 3: Costo liquidado (USD) -->
+          <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="settled-cost-chart-panel">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
+              <div>
+                <h3 class="text-sm font-semibold text-white">3. Costo liquidado (USD)</h3>
+                <p class="text-[11px] text-slate-400">Cargos únicos verificables del ledger</p>
+              </div>
+              <span *ngIf="settledCostView() as sc" class="text-sm font-bold font-mono text-amber-300" data-testid="settled-cost-total">&#36;{{ sc.totalUsd }} USD</span>
+            </div>
+
+            <ng-container *ngIf="settledCostView() as sc; else noSettledCost">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs" role="group" aria-label="Desglose de costo">
+                  <button type="button" (click)="costBreakdownMode.set('by_project')" [ngClass]="costBreakdownMode() === 'by_project' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'" class="px-2 py-1 rounded-md transition-colors cursor-pointer">Por proyecto</button>
+                  <button type="button" (click)="costBreakdownMode.set('by_model')" [ngClass]="costBreakdownMode() === 'by_model' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'" class="px-2 py-1 rounded-md transition-colors cursor-pointer">Por proveedor / modelo</button>
+                </div>
+                <select
+                  aria-label="Filtrar costo por proyecto"
+                  [value]="costProjectFilter()"
+                  (change)="costProjectFilter.set($any($event.target).value)"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+                >
+                  <option value="all">Todos los proyectos</option>
+                  <option *ngFor="let p of sc.projectOptions" [value]="p.key">{{ p.label }}</option>
+                </select>
               </div>
 
               <app-stacked-bar-chart
@@ -253,147 +308,30 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                 (bucketSelected)="selectedCostBucket.set($event)"
                 ariaLabel="Costo liquidado real por período"
               ></app-stacked-bar-chart>
-
-              <div class="space-y-2" data-testid="settled-cost-details">
-                <div class="flex items-center justify-between text-xs text-slate-400">
-                  <span>Detalle por run, etapa y modelo efectivo{{ effectiveSelectedCostBucket() ? ' · Período: ' + effectiveSelectedCostBucket() : '' }}</span>
-                  <button *ngIf="effectiveSelectedCostBucket()" type="button" (click)="selectedCostBucket.set(null)" class="text-sky-300 underline cursor-pointer">Ver todo el período</button>
-                </div>
-                <div class="overflow-x-auto rounded-lg border border-slate-800">
-                  <table class="w-full text-left text-xs">
-                    <thead class="bg-slate-900/80 text-slate-400 font-mono">
-                      <tr>
-                        <th class="px-3 py-2">Proyecto</th>
-                        <th class="px-3 py-2">Run / Estado</th>
-                        <th class="px-3 py-2">Etapa</th>
-                        <th class="px-3 py-2">Modelo efectivo</th>
-                        <th class="px-3 py-2 text-right">Importe USD</th>
-                      </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-800/70">
-                      <tr *ngFor="let row of sc.filteredDetails" class="hover:bg-slate-900/40">
-                        <td class="px-3 py-2 text-slate-200">{{ row.project_label }}</td>
-                        <td class="px-3 py-2 font-mono text-slate-300">
-                          {{ row.run_id || row.change_name || 'Sin atribuir' }}
-                          <span class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{{ row.run_status }}</span>
-                          <span *ngIf="row.is_retry" class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">Reintento</span>
-                        </td>
-                        <td class="px-3 py-2 font-mono" [ngClass]="row.stage === 'Sin atribuir' ? 'text-amber-300' : 'text-slate-300'">{{ row.stage }}</td>
-                        <td class="px-3 py-2 font-mono" [ngClass]="row.effective_model === 'Sin atribuir' ? 'text-amber-300' : 'text-slate-300'">{{ row.effective_model }}</td>
-                        <td class="px-3 py-2 text-right font-mono text-amber-300">&#36;{{ row.amount_usd }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
             </ng-container>
             <ng-template #noSettledCost>
-              <div class="h-44 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+              <div class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
                 <span class="text-sm font-medium text-slate-400">Sin datos de costo liquidado</span>
                 <span class="text-xs font-mono">No existe un importe verificable en el ledger.</span>
               </div>
             </ng-template>
-          </div>
+          </article>
 
-          <div *ngIf="selectedDimension() === 'autonomy'" class="space-y-3">
-            <div *ngIf="!currentProjection || currentProjection.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
-              <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
-              <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
-            </div>
-
-            <ng-container *ngIf="currentProjection && !currentProjection.no_data">
-              <app-line-chart
-                [labels]="autonomyChartLabels()"
-                [datasets]="autonomyChartDatasets()"
-                [selectedTimestamp]="effectiveSelectedAutonomyTimestamp()"
-                (timestampSelected)="selectedAutonomyTimestamp.set($event)"
-                ariaLabel="Calidad y autonomía por período"
-              ></app-line-chart>
-
-              <div *ngIf="autonomySelectedPointDetails() as selectedDetails" class="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 text-xs space-y-1" data-testid="autonomy-selected-point-detail">
-                <div class="flex items-center justify-between font-mono text-emerald-300">
-                  <span>Punto seleccionado: {{ effectiveSelectedAutonomyTimestamp() }}</span>
-                  <button type="button" (click)="selectedAutonomyTimestamp.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
-                </div>
-                <div *ngFor="let item of selectedDetails" class="text-slate-300">
-                  <span class="font-semibold">{{ item.label }}:</span> {{ item.summary }}
+          <!-- Card 4: Comparación de Configuraciones (Dispersión) -->
+          <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="config-comparison-scatter-section">
+            <div class="flex flex-col gap-2 border-b border-slate-700/50 pb-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-sm font-semibold text-white">4. Comparación de Configuraciones (Dispersión)</h3>
+                  <p class="text-[11px] text-slate-400">Duración observada (X) vs costo USD (Y) y resultado de Verify</p>
                 </div>
               </div>
-            </ng-container>
-          </div>
-
-          <div *ngIf="selectedDimension() === 'time'" class="space-y-3">
-            <div *ngIf="!currentProjection || currentProjection.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
-              <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
-              <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
-            </div>
-
-            <ng-container *ngIf="currentProjection && !currentProjection.no_data">
-              <app-line-chart
-                [labels]="timeChartLabels()"
-                [datasets]="timeChartDatasets()"
-                [selectedTimestamp]="effectiveSelectedTimeTimestamp()"
-                (timestampSelected)="selectedTimeTimestamp.set($event)"
-                unit=" min"
-                [yMax]="null"
-                testId="time-line-chart-panel"
-                ariaLabel="Tiempos de entrega por período"
-              ></app-line-chart>
-
-              <div *ngIf="timeSelectedPointDetails() as selectedDetails" class="rounded-lg border border-sky-500/30 bg-sky-950/20 p-3 text-xs space-y-1" data-testid="time-selected-point-detail">
-                <div class="flex items-center justify-between font-mono text-sky-300">
-                  <span>Punto seleccionado: {{ effectiveSelectedTimeTimestamp() }}</span>
-                  <button type="button" (click)="selectedTimeTimestamp.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
-                </div>
-                <div *ngFor="let item of selectedDetails" class="text-slate-300">
-                  <span class="font-semibold">{{ item.label }}:</span> {{ item.summary }}
-                </div>
-              </div>
-            </ng-container>
-          </div>
-
-          <div *ngIf="selectedDimension() === 'autonomy' || selectedDimension() === 'time'" class="flex flex-wrap gap-2" aria-label="Leyenda de series temporales">
-              <div *ngFor="let series of currentProjection?.series || []" class="flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 text-xs" [class.opacity-40]="!isSeriesVisible(series.series_id) || (hoveredSeriesId && hoveredSeriesId !== series.series_id)" (mouseenter)="hoveredSeriesId = series.series_id" (mouseleave)="hoveredSeriesId = null">
-              <button type="button" class="inline-flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-sky-300" [attr.aria-pressed]="isSeriesVisible(series.series_id)" [attr.aria-label]="'Mostrar u ocultar ' + series.label" (click)="toggleSeries(series.series_id)">
-                <span class="w-2.5 h-2.5 rounded-full" [style.background-color]="series.color"></span>{{ series.label }} <span class="text-slate-500">· {{ telemetrySeriesEvidence(series) }}</span>
-              </button>
-              <button type="button" class="text-[10px] text-sky-300 hover:text-white" [attr.aria-label]="'Aislar ' + series.label" (click)="soloSeries(series.series_id)">Aislar</button>
-            </div>
-            <button type="button" class="text-xs text-slate-300 underline" (click)="restoreSeries()">Restaurar</button>
-          </div>
-
-          <div *ngIf="selectedDimension() === 'autonomy'" class="grid gap-2 text-xs text-slate-300 sm:grid-cols-3" aria-label="Resultados de autonomía por serie" data-testid="autonomy-outcome-summary">
-            <div *ngFor="let series of currentProjection?.series || []" class="rounded-lg border border-slate-800 bg-slate-900/50 p-2">
-              <span class="font-semibold">{{ series.label }}</span>
-              <span class="mt-1 block text-slate-400">{{ autonomySeriesSummary(series) }}</span>
-            </div>
-            <p class="text-slate-500 sm:col-span-3">Runs incompletos o con evidencia ambigua excluidos: {{ currentProjection?.excluded?.['unverified_or_incomplete'] || 0 }}</p>
-          </div>
-
-          <div *ngIf="selectedDimension() === 'cost' && refresh.cost().status === 'available'" class="grid grid-cols-1 md:grid-cols-2 gap-3" aria-label="Costos liquidados por proveedor">
-            <div *ngFor="let provider of refresh.cost().providers" class="rounded-xl border border-slate-700/50 bg-slate-900/60 p-4">
-              <div class="flex items-center justify-between">
-                <span class="text-sm font-semibold text-slate-200">{{ provider.label }}</span>
-                <span class="font-mono text-sm text-amber-300">&#36;{{ provider.amount_usd }} USD</span>
-              </div>
-              <div *ngFor="let model of provider.models" class="mt-2 flex justify-between text-xs text-slate-400">
-                <span>{{ model.model }}</span><span class="font-mono">&#36;{{ model.amount_usd }}</span>
-              </div>
-            </div>
-          </div>
-
-          <div *ngIf="selectedDimension() === 'comparison'" class="space-y-4" data-testid="config-comparison-scatter-section">
-            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div>
-                <h3 class="text-sm font-semibold text-white">Comparación de Configuraciones (Dispersión)</h3>
-                <p class="text-xs text-slate-400">Duración total observada (X) vs costo liquidado en USD (Y) y resultado real de Verificación. Vista independiente de Costos, Tiempos y Autonomía.</p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
                 <select
                   aria-label="Filtrar comparación por período"
                   [value]="comparisonWindowDays()"
                   (change)="onComparisonWindowChange($any($event.target).value)"
-                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
                   data-testid="config-comparison-window-filter"
                 >
                   <option value="7">7d</option>
@@ -405,7 +343,7 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                   aria-label="Filtrar comparación por proyecto"
                   [value]="comparisonProjectFilter()"
                   (change)="onComparisonProjectChange($any($event.target).value)"
-                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
                   data-testid="config-comparison-project-filter"
                 >
                   <option value="">Todos los proyectos</option>
@@ -415,7 +353,7 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                   aria-label="Filtrar por configuración efectiva"
                   [value]="comparisonConfigFilter()"
                   (change)="onComparisonConfigChange($any($event.target).value)"
-                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
                   data-testid="config-comparison-config-filter"
                 >
                   <option value="">Todas las configuraciones</option>
@@ -425,7 +363,7 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                   aria-label="Filtrar por cohorte comparable"
                   [value]="comparisonCohortFilter()"
                   (change)="onComparisonCohortChange($any($event.target).value)"
-                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
                   data-testid="config-comparison-cohort-filter"
                 >
                   <option value="">Exploración (todas las cohortes)</option>
@@ -435,23 +373,9 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
             </div>
 
             <ng-container *ngIf="comparisonProjection() as cmp; else loadingComparison">
-              <div *ngIf="!cmp.ranking_allowed && cmp.ranking_disabled_reason" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200" role="status" data-testid="config-comparison-no-ranking-notice">
+              <div *ngIf="!cmp.ranking_allowed && cmp.ranking_disabled_reason" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200" role="status" data-testid="config-comparison-no-ranking-notice">
                 {{ cmp.ranking_disabled_reason }}
               </div>
-
-              <div *ngIf="cmp.groups.length > 0" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5" data-testid="config-comparison-groups">
-                <div *ngFor="let grp of cmp.groups" class="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs space-y-1">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-semibold text-white truncate" [title]="grp.config_label">{{ grp.config_label }}</span>
-                    <span *ngIf="grp.is_mixed" class="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-mono text-[10px] shrink-0">Mixta</span>
-                  </div>
-                  <div class="font-mono text-slate-300">n = {{ grp.plotted_count }} / {{ grp.total_runs }} · cobertura {{ grp.coverage_pct }}%</div>
-                  <div class="text-[11px] text-slate-400">
-                    1ª: {{ grp.verdict_counts['approved_first_pass'] || 0 }} · Retrabajo: {{ grp.verdict_counts['approved_after_rework'] || 0 }} · No aprobó: {{ grp.verdict_counts['rejected'] || 0 }} · Sin veredicto: {{ grp.verdict_counts['no_verdict'] || 0 }}
-                  </div>
-                </div>
-              </div>
-
               <div *ngIf="cmp.points.length > 0; else noComparisonPoints">
                 <app-scatter-chart
                   [points]="cmp.points"
@@ -460,92 +384,30 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                 ></app-scatter-chart>
               </div>
               <ng-template #noComparisonPoints>
-                <div class="h-40 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1 rounded-xl border border-slate-800 bg-slate-950/40" role="status">
+                <div class="h-44 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1 rounded-xl border border-slate-800 bg-slate-950/40" role="status">
                   <span class="text-sm font-medium text-slate-400">Sin ejecuciones graficables para estos filtros</span>
                   <span class="text-xs font-mono">Solo se grafican ejecuciones con duración observada y costo liquidado en ledger.</span>
                 </div>
               </ng-template>
-
-              <div *ngIf="selectedComparisonPoint() as sel" class="rounded-lg border border-sky-500/30 bg-sky-950/20 p-3 text-xs space-y-1" data-testid="config-comparison-selected-detail">
-                <div class="flex items-center justify-between font-mono text-sky-300">
-                  <span>Run seleccionado: {{ sel.run_id }} ({{ sel.change_name }})</span>
-                  <button type="button" (click)="selectedComparisonRunId.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
-                </div>
-                <div class="text-slate-300">
-                  <span class="font-semibold">Configuración:</span> {{ sel.config_label }}
-                  <span *ngIf="sel.is_mixed && sel.constituent_configs.length"> ({{ sel.constituent_configs.join(', ') }})</span>
-                  · <span class="font-semibold">Duración:</span> {{ sel.duration_minutes }} min
-                  · <span class="font-semibold">Costo:</span> &#36;{{ sel.cost_usd_text }} USD
-                  · <span class="font-semibold">Veredicto:</span> {{ sel.verdict_label }}
-                </div>
-              </div>
-
-              <div *ngIf="cmp.unplotted.length > 0" class="rounded-xl border border-slate-800 bg-slate-900/50 p-3 space-y-2" data-testid="config-comparison-unplotted">
-                <div class="flex items-center justify-between text-xs">
-                  <span class="font-semibold text-amber-300">No graficados ({{ cmp.unplotted.length }})</span>
-                  <span class="text-slate-400">Excluidos por falta de costo liquidado o duración confiable (no se ubican en 0,0)</span>
-                </div>
-                <ul class="space-y-1 text-xs text-slate-300 font-mono">
-                  <li *ngFor="let item of cmp.unplotted" class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/60 pt-1">
-                    <span>{{ item.run_id }} · {{ item.config_label }} · {{ item.verdict_label }}</span>
-                    <span class="text-amber-300">{{ item.reason_label }}</span>
-                  </li>
-                </ul>
-              </div>
-
-              <div *ngIf="cmp.points.length > 0" class="overflow-x-auto rounded-lg border border-slate-800" data-testid="config-comparison-table">
-                <table class="w-full text-left text-xs">
-                  <thead class="bg-slate-900/80 text-slate-400 font-mono">
-                    <tr>
-                      <th class="px-3 py-2">Run</th>
-                      <th class="px-3 py-2">Configuración efectiva</th>
-                      <th class="px-3 py-2">Cohorte</th>
-                      <th class="px-3 py-2 text-right">Duración</th>
-                      <th class="px-3 py-2 text-right">Costo USD</th>
-                      <th class="px-3 py-2">Veredicto</th>
-                      <th class="px-3 py-2">Evidencia</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-slate-800/70">
-                    <tr *ngFor="let row of cmp.points" class="hover:bg-slate-900/40" [ngClass]="selectedComparisonRunId() === row.run_id ? 'bg-sky-950/30' : ''">
-                      <td class="px-3 py-2 font-mono text-slate-200">
-                        {{ row.run_id }}
-                        <span class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{{ row.run_status }}</span>
-                      </td>
-                      <td class="px-3 py-2 font-mono text-slate-300">
-                        {{ row.config_label }}
-                        <span *ngIf="row.is_mixed && row.constituent_configs.length" class="block text-[10px] text-purple-300">{{ row.constituent_configs.join(', ') }}</span>
-                      </td>
-                      <td class="px-3 py-2 text-slate-300">{{ row.cohort_label }}</td>
-                      <td class="px-3 py-2 text-right font-mono text-slate-300">{{ row.duration_minutes }} min</td>
-                      <td class="px-3 py-2 text-right font-mono text-amber-300">&#36;{{ row.cost_usd_text }}</td>
-                      <td class="px-3 py-2 text-slate-200">{{ row.verdict_label }}</td>
-                      <td class="px-3 py-2">
-                        <a *ngIf="row.evidence_url.startsWith('http')" [href]="row.evidence_url" target="_blank" rel="noopener noreferrer" class="text-sky-400 underline">Ver PR</a>
-                        <a *ngIf="!row.evidence_url.startsWith('http')" [routerLink]="['/trabajo-actual']" [queryParams]="{ run: row.run_id, project: row.project_id }" class="text-sky-400 underline">Ver Run</a>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
             </ng-container>
             <ng-template #loadingComparison>
-              <div class="h-32 flex items-center justify-center text-xs font-mono text-slate-500">Cargando comparación de configuraciones...</div>
+              <div class="h-44 flex items-center justify-center text-xs font-mono text-slate-500">Cargando comparación de configuraciones...</div>
             </ng-template>
-          </div>
+          </article>
 
-          <div *ngIf="selectedDimension() === 'bottlenecks'" class="space-y-4" data-testid="stage-bottlenecks-section">
-            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <!-- Card 5: Cuellos de Botella y Esperas por Etapa (min-run) -->
+          <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="stage-bottlenecks-section">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
               <div>
-                <h3 class="text-sm font-semibold text-white">Cuellos de Botella y Esperas por Etapa (min-run)</h3>
-                <p class="text-xs text-slate-400">Desglose de trabajo efectivo, espera por capacidad, aprobación humana, otras esperas y lapsos sin cobertura. Vista independiente.</p>
+                <h3 class="text-sm font-semibold text-white">5. Cuellos de Botella (Etapas)</h3>
+                <p class="text-[11px] text-slate-400">Trabajo efectivo y esperas observadas en min-run</p>
               </div>
-              <div class="flex flex-wrap items-center gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
                 <select
                   aria-label="Filtrar cuellos de botella por período"
                   [value]="bottleneckWindowDays()"
                   (change)="onBottleneckWindowChange($any($event.target).value)"
-                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
                   data-testid="stage-bottlenecks-window-filter"
                 >
                   <option value="7">7d</option>
@@ -557,96 +419,140 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
                   aria-label="Filtrar cuellos de botella por proyecto"
                   [value]="bottleneckProjectFilter()"
                   (change)="onBottleneckProjectChange($any($event.target).value)"
-                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200"
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
                   data-testid="stage-bottlenecks-project-filter"
                 >
                   <option value="">Todos los proyectos</option>
                   <option *ngFor="let opt of bottleneckProjection()?.project_options || []" [value]="opt.key">{{ opt.label }}</option>
                 </select>
+                <button
+                  type="button"
+                  (click)="openBottlenecksModal()"
+                  class="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20 text-xs font-medium transition-colors cursor-pointer"
+                  data-testid="open-bottlenecks-modal-btn">
+                  Ver detalle
+                </button>
               </div>
             </div>
 
             <ng-container *ngIf="bottleneckProjection() as bn; else loadingBottlenecks">
-              <div class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200" role="note" data-testid="stage-bottlenecks-min-run-note">
-                Agregados expresados en <span class="font-mono font-bold">minutos-run (min-run)</span>: no equivalen a tiempo de reloj entre ejecuciones paralelas.
+              <div class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200" role="note" data-testid="stage-bottlenecks-min-run-note">
+                Agregados en <span class="font-mono font-bold">min-run</span> (no equivalen a tiempo de reloj en paralelo).
               </div>
-
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs" data-testid="stage-bottlenecks-summary">
-                <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                  <div class="text-slate-400">Runs con medición</div>
-                  <div class="font-mono text-base font-bold text-emerald-300">{{ bn.measured_runs }} / {{ bn.total_runs_in_scope }}</div>
-                </div>
-                <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                  <div class="text-slate-400">Sin medición (fuera del total)</div>
-                  <div class="font-mono text-base font-bold text-amber-300">{{ bn.unmeasured_runs }}</div>
-                </div>
-                <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                  <div class="text-slate-400">Tramos contradictorios excluidos</div>
-                  <div class="font-mono text-base font-bold text-rose-300">{{ bn.contradictory_intervals_excluded }}</div>
-                </div>
-              </div>
-
               <div *ngIf="bottleneckChartLabels().length > 0; else noBottlenecks">
                 <app-stacked-bar-chart
                   [labels]="bottleneckChartLabels()"
                   [datasets]="bottleneckChartDatasets()"
                   [selectedBucket]="selectedBottleneckStageLabel()"
-                  (bucketSelected)="onBottleneckStageSelected($event)"
+                  (bucketSelected)="onBottleneckStageSelected($event, true)"
                   valueMode="minutes_run"
                   selectionLabel="Seleccionar etapa"
                   axisHeader="Etapa"
                   ariaLabel="Cuellos de botella y esperas por etapa en minutos-run"
                 ></app-stacked-bar-chart>
-
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-2" data-testid="stage-bottlenecks-stage-cards">
-                  <div *ngFor="let st of bn.stages" class="rounded-lg border border-slate-800 bg-slate-900/50 p-2.5 text-xs space-y-1">
-                    <div class="flex items-center justify-between">
-                      <span class="font-semibold text-white">{{ st.stage_label }}</span>
-                      <span class="font-mono text-slate-300">{{ st.total_min }} min-run</span>
-                    </div>
-                    <div class="text-[11px] font-mono text-slate-400">
-                      Medidos: {{ st.measured_run_count }} · Sin medición: {{ st.unmeasured_run_count }} · Cobertura {{ st.coverage_pct }}%
-                    </div>
-                  </div>
-                </div>
               </div>
               <ng-template #noBottlenecks>
-                <div class="h-40 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1 rounded-xl border border-slate-800 bg-slate-950/40" role="status">
+                <div class="h-44 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1 rounded-xl border border-slate-800 bg-slate-950/40" role="status">
                   <span class="text-sm font-medium text-slate-400">Sin mediciones verificables por etapa</span>
                   <span class="text-xs font-mono">No se imputan duraciones sin marca de tiempo de inicio y fin.</span>
                 </div>
               </ng-template>
-
-              <div *ngIf="selectedBottleneckStage() as selStage" class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3 space-y-2 text-xs" data-testid="stage-bottlenecks-selected-detail">
-                <div class="flex items-center justify-between font-mono text-rose-200">
-                  <span>Detalle de etapa: {{ selStage.stage_label }} ({{ selStage.total_min }} min-run)</span>
-                  <button type="button" (click)="selectedBottleneckStageLabel.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
-                </div>
-                <div *ngIf="selStage.contributions.length === 0" class="text-slate-400">Sin intervalos medidos en esta etapa (runs marcados como sin medición: {{ selStage.unmeasured_run_count }}).</div>
-                <div *ngFor="let contrib of selStage.contributions" class="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5 space-y-1">
-                  <div class="flex items-center justify-between font-mono text-slate-200">
-                    <span>{{ contrib.run_id }} · {{ contrib.project_label }} ({{ contrib.change_name }})</span>
-                    <span class="text-amber-300">{{ contrib.total_minutes }} min-run</span>
-                  </div>
-                  <ul class="space-y-0.5 text-[11px] text-slate-400 font-mono">
-                    <li *ngFor="let iv of contrib.intervals">
-                      {{ iv.category_label }}: {{ iv.duration_minutes }} min ({{ iv.start_at }} → {{ iv.end_at }}) · fuente: {{ iv.source }}
-                    </li>
-                  </ul>
-                </div>
-              </div>
             </ng-container>
             <ng-template #loadingBottlenecks>
-              <div class="h-32 flex items-center justify-center text-xs font-mono text-slate-500">Cargando cuellos de botella por etapa...</div>
+              <div class="h-44 flex items-center justify-center text-xs font-mono text-slate-500">Cargando cuellos de botella por etapa...</div>
             </ng-template>
+          </article>
+        </div>
+      </section>
+
+      <!-- Modal 1: Calidad / Autonomía breakdown -->
+      <dialog #autonomyDialog closedby="any" aria-labelledby="autonomy-modal-title" class="w-full max-w-3xl rounded-2xl border border-slate-700 bg-slate-900 text-slate-200 p-5 shadow-2xl space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h1 id="autonomy-modal-title" class="text-base font-semibold text-white">Desglose de Calidad / Autonomía</h1>
+          <form method="dialog">
+            <button type="submit" autofocus class="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">Cerrar</button>
+          </form>
+        </div>
+        <ng-container *ngIf="autonomyProjection() as ap">
+          <div *ngIf="autonomySelectedPointDetails() as selectedDetails" class="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 text-xs space-y-1" data-testid="autonomy-selected-point-detail">
+            <div class="flex items-center justify-between font-mono text-emerald-300">
+              <span>Punto seleccionado: {{ effectiveSelectedAutonomyTimestamp() }}</span>
+              <button type="button" (click)="selectedAutonomyTimestamp.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
+            </div>
+            <div *ngFor="let item of selectedDetails" class="text-slate-300">
+              <span class="font-semibold">{{ item.label }}:</span> {{ item.summary }}
+            </div>
+          </div>
+          <div class="grid gap-2 text-xs text-slate-300 sm:grid-cols-2" aria-label="Resultados de autonomía por serie" data-testid="autonomy-outcome-summary">
+            <div *ngFor="let series of ap.series || []" class="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <span class="font-semibold text-white">{{ series.label }}</span>
+              <span class="mt-1 block text-slate-400">{{ autonomySeriesSummary(series) }}</span>
+            </div>
+            <p class="text-slate-400 sm:col-span-2">Runs incompletos o con evidencia ambigua excluidos: {{ ap.excluded['unverified_or_incomplete'] || 0 }}</p>
+          </div>
+        </ng-container>
+      </dialog>
+
+      <!-- Modal 5: Cuellos de Botella & Intervalos por Etapa -->
+      <dialog #bottlenecksDialog closedby="any" aria-labelledby="bottlenecks-modal-title" class="w-full max-w-4xl rounded-2xl border border-slate-700 bg-slate-900 text-slate-200 p-5 shadow-2xl space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h1 id="bottlenecks-modal-title" class="text-base font-semibold text-white">Detalle de Cuellos de Botella y Esperas por Etapa</h1>
+          <form method="dialog">
+            <button type="submit" autofocus class="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">Cerrar</button>
+          </form>
+        </div>
+        <ng-container *ngIf="bottleneckProjection() as bn">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs" data-testid="stage-bottlenecks-summary">
+            <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+              <div class="text-slate-400">Runs con medición</div>
+              <div class="font-mono text-base font-bold text-emerald-300">{{ bn.measured_runs }} / {{ bn.total_runs_in_scope }}</div>
+            </div>
+            <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+              <div class="text-slate-400">Sin medición (fuera del total)</div>
+              <div class="font-mono text-base font-bold text-amber-300">{{ bn.unmeasured_runs }}</div>
+            </div>
+            <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+              <div class="text-slate-400">Tramos contradictorios excluidos</div>
+              <div class="font-mono text-base font-bold text-rose-300">{{ bn.contradictory_intervals_excluded }}</div>
+            </div>
           </div>
 
-          <div *ngIf="selectedDimension() !== 'comparison' && selectedDimension() !== 'bottlenecks'" class="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-900 font-mono">
-            <span>{{ currentProjection?.no_data ? 'Sin observaciones verificables' : (currentProjection?.axis?.length || 0) + ' buckets temporales; ' + visibleSeries.length + ' series visibles' }}</span>
-            <span>Métricas duraderas calculadas sin simulación ni interpolación</span>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2" data-testid="stage-bottlenecks-stage-cards">
+            <button
+              *ngFor="let st of bn.stages"
+              type="button"
+              (click)="onBottleneckStageSelected(st.stage_label, false)"
+              [ngClass]="selectedBottleneckStage()?.stage_key === st.stage_key ? 'border-rose-500/60 bg-rose-950/20' : 'border-slate-800 bg-slate-950/50'"
+              class="text-left rounded-lg border p-2.5 text-xs space-y-1 cursor-pointer hover:border-slate-600">
+              <div class="flex items-center justify-between">
+                <span class="font-semibold text-white">{{ st.stage_label }}</span>
+                <span class="font-mono text-slate-300">{{ st.total_min }} min-run</span>
+              </div>
+              <div class="text-[11px] font-mono text-slate-400">
+                Medidos: {{ st.measured_run_count }} · Sin medición: {{ st.unmeasured_run_count }} · Cob. {{ st.coverage_pct }}%
+              </div>
+            </button>
           </div>
-        </div>
-      </div>
+
+          <div *ngIf="selectedBottleneckStage() as selStage" class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3 space-y-2 text-xs max-h-72 overflow-y-auto" data-testid="stage-bottlenecks-selected-detail">
+            <div class="flex items-center justify-between font-mono text-rose-200">
+              <span>Detalle de etapa: {{ selStage.stage_label }} ({{ selStage.total_min }} min-run)</span>
+            </div>
+            <div *ngIf="selStage.contributions.length === 0" class="text-slate-400">Sin intervalos medidos en esta etapa (runs marcados como sin medición: {{ selStage.unmeasured_run_count }}).</div>
+            <div *ngFor="let contrib of selStage.contributions" class="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1">
+              <div class="flex items-center justify-between font-mono text-slate-200">
+                <span>{{ contrib.run_id }} · {{ contrib.project_label }} ({{ contrib.change_name }})</span>
+                <span class="text-amber-300">{{ contrib.total_minutes }} min-run</span>
+              </div>
+              <ul class="space-y-0.5 text-[11px] text-slate-400 font-mono">
+                <li *ngFor="let iv of contrib.intervals">
+                  {{ iv.category_label }}: {{ iv.duration_minutes }} min ({{ iv.start_at }} → {{ iv.end_at }}) · fuente: {{ iv.source }}
+                </li>
+              </ul>
+            </div>
+          </div>
+        </ng-container>
+      </dialog>
 
       <!-- Telemetry Capacity Gauges (4 Providers) -->
       <div class="space-y-3" data-testid="capacity-gauges-section">
@@ -705,6 +611,9 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
   `
 })
 export class DashboardComponent implements OnInit {
+  @ViewChild('autonomyDialog') private autonomyDialogRef?: ElementRef<HTMLDialogElement>;
+  @ViewChild('bottlenecksDialog') private bottlenecksDialogRef?: ElementRef<HTMLDialogElement>;
+
   ngOnInit(): void {
     if (!this.refresh.configurationComparison()) {
       void this.reloadComparison();
@@ -713,7 +622,8 @@ export class DashboardComponent implements OnInit {
       void this.reloadBottlenecks();
     }
   }
-  readonly selectedDimension = signal<'autonomy' | 'time' | 'cost' | 'comparison' | 'bottlenecks'>('autonomy');
+  readonly autonomyProjection = computed(() => this.refresh.temporalTelemetry()['autonomy'] ?? null);
+  readonly timeProjection = computed(() => this.refresh.temporalTelemetry()['time'] ?? null);
   readonly selectedAutonomyTimestamp = signal<string | null>(null);
   readonly selectedTimeTimestamp = signal<string | null>(null);
   readonly costBreakdownMode = signal<'by_project' | 'by_model'>('by_project');
@@ -1011,48 +921,15 @@ export class DashboardComponent implements OnInit {
     return `Estado observado: ${quota.state}; capacidad no disponible; ${this.observationDetails(quota)}`;
   }
 
-  get currentDimensionTitle(): string {
-    switch (this.selectedDimension()) {
-      case 'autonomy': return 'Autonomía (etapas autónomas según evidencia registrada)';
-      case 'time': return 'Tiempos del Run (trabajo efectivo, tiempo total y espera observada)';
-      case 'cost': return 'Costo liquidado por proveedor / modelo';
-      case 'comparison': return 'Comparación de Configuraciones (Dispersión)';
-      case 'bottlenecks': return 'Cuellos de Botella y Esperas por Etapa';
-    }
-  }
-
-  get currentDimensionUnit(): string {
-    switch (this.selectedDimension()) {
-      case 'autonomy': return '%';
-      case 'time': return 'min';
-      case 'cost': return 'USD';
-      case 'comparison': return 'USD / min';
-      case 'bottlenecks': return 'min-run';
-    }
-  }
-
-  get currentProjection(): TemporalTelemetryProjection | null {
-    const dim = this.selectedDimension();
-    if (dim === 'comparison' || dim === 'bottlenecks') return null;
-    return this.refresh.temporalTelemetry()[dim] ?? null;
-  }
-
-  get selectedSeriesColor(): string {
-    return this.currentProjection?.series[0]?.color ?? '#38bdf8';
-  }
-
-  get visibleSeries(): TemporalTelemetrySeries[] {
-    const all = this.currentProjection?.series ?? [];
-    const selected = this.visibleSeriesIds();
-    return selected.size ? all.filter(series => selected.has(series.series_id)) : all;
-  }
-
   isSeriesVisible(seriesId: string): boolean {
     return this.visibleSeriesIds().size === 0 || this.visibleSeriesIds().has(seriesId);
   }
 
   toggleSeries(seriesId: string): void {
-    const all = this.currentProjection?.series ?? [];
+    const all = [
+      ...(this.autonomyProjection()?.series ?? []),
+      ...(this.timeProjection()?.series ?? []),
+    ];
     const next = new Set(this.visibleSeriesIds().size ? this.visibleSeriesIds() : all.map(series => series.series_id));
     if (next.has(seriesId)) next.delete(seriesId); else next.add(seriesId);
     this.visibleSeriesIds.set(next.size === all.length ? new Set() : next);
@@ -1074,7 +951,7 @@ export class DashboardComponent implements OnInit {
     if (series.no_data || !series.points.length) return 'Sin datos elegibles';
     const runs = series.points.reduce((total, point) => total + (point.eligible_run_count || 0), 0);
     const quality = series.points.some(point => point.quality === 'partial') ? 'cobertura parcial' : 'cobertura completa';
-    return `${quality} · ${runs} ejecuciones · ${series.units || this.currentDimensionUnit}`;
+    return `${quality} · ${runs} ejecuciones · ${series.units || ''}`;
   }
 
   temporalPointEvidence(point: TemporalTelemetrySeries['points'][number]): string {
@@ -1164,8 +1041,19 @@ export class DashboardComponent implements OnInit {
     return (label ? stages.find(s => s.stage_label === label) : null) ?? stages[0];
   });
 
-  onBottleneckStageSelected(label: string | null): void {
+  openAutonomyModal(): void {
+    this.autonomyDialogRef?.nativeElement?.showModal();
+  }
+
+  openBottlenecksModal(): void {
+    this.bottlenecksDialogRef?.nativeElement?.showModal();
+  }
+
+  onBottleneckStageSelected(label: string | null, openModal = false): void {
     this.selectedBottleneckStageLabel.set(label);
+    if (openModal && label) {
+      this.openBottlenecksModal();
+    }
   }
 
   onBottleneckWindowChange(raw: string): void {

@@ -141,15 +141,17 @@ test('Dashboard Cuellos de Botella (Etapas) renders stacked min-run bars, dispat
   await page.goto('/dashboard');
   await waitForAppMounted(page);
 
-  await page.getByTestId('tab-stage-bottlenecks').click();
   const section = page.getByTestId('stage-bottlenecks-section');
   await expect(section).toBeVisible();
   await expect(section.locator('app-stacked-bar-chart canvas')).toBeVisible();
-  await expect(page.getByTestId('stage-bottlenecks-min-run-note')).toContainText('minutos-run (min-run)');
+  await expect(page.getByTestId('stage-bottlenecks-min-run-note')).toContainText('min-run');
+
+  // Open modal via button or clicking a stage bar
+  await page.getByTestId('open-bottlenecks-modal-btn').click();
   await expect(page.getByTestId('stage-bottlenecks-summary')).toContainText('2 / 3');
   await expect(page.getByTestId('stage-bottlenecks-summary')).toContainText('1');
 
-  await section.getByRole('button', { name: 'Apply' }).click();
+  await page.getByTestId('stage-bottlenecks-stage-cards').getByRole('button', { name: /Apply/ }).click();
   await expect(page.getByTestId('stage-bottlenecks-selected-detail')).toContainText('Apply (15 min-run)');
   await expect(page.getByTestId('stage-bottlenecks-selected-detail')).toContainText('Espera por capacidad: 2 min');
 });

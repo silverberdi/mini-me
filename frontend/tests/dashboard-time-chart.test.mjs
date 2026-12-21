@@ -21,7 +21,7 @@ test('LineChartComponent supports configurable unit and optional yMax while pres
 });
 
 test('DashboardComponent renders Time dimension with LineChartComponent and retires obsolete SVG telemetry chart', () => {
-  assert.match(dashboardSrc, /selectedDimension\(\) === 'time'/);
+  assert.match(dashboardSrc, /chart-card-time/);
   assert.match(dashboardSrc, /testId="time-line-chart-panel"/);
   assert.match(dashboardSrc, /unit=" min"/);
   assert.match(dashboardSrc, /\[yMax\]="null"/);

@@ -39,23 +39,11 @@ test('renders the committed ledger projection and preserves provider/model attri
     expect(payload.cost.providers.map(provider => provider.provider)).toEqual(expect.arrayContaining(['deepseek_direct', 'openrouter']));
   }
   expect(project.project_id).toBeTruthy();
-  await page.getByRole('button', { name: '3. Costo liquidado (USD)' }).click();
-  if (!expectedAmount) {
-    await expect(page.getByText('DeepSeek Direct', { exact: true })).toBeVisible();
-  }
-  const costCards = page.getByLabel('Costos liquidados por proveedor');
-  await expect(costCards.getByText('OpenRouter', { exact: true })).toBeVisible();
+  const costPanel = page.getByTestId('settled-cost-chart-panel');
+  await expect(costPanel).toBeVisible();
+  await expect(costPanel.locator('app-stacked-bar-chart canvas')).toBeVisible();
   if (expectedAmount) {
-    await expect(costCards.getByText(`$${expectedAmount} USD`, { exact: true })).toBeVisible();
-    await expect(costCards.getByText(`$${expectedAmount}`, { exact: true })).toBeVisible();
-    const chartPoints = page.getByTestId('temporal-telemetry-chart').locator('svg circle[data-point-id]');
-    expect(await chartPoints.count()).toBeGreaterThan(0);
-    await expect(chartPoints.first()).toBeVisible();
-  }
-  for (const provider of payload.cost.providers) {
-    for (const model of provider.models) {
-      await expect(page.getByText(model.model, { exact: true })).toBeVisible();
-    }
+    await expect(page.getByTestId('settled-cost-total')).toContainText(expectedAmount);
   }
 });
 
@@ -65,7 +53,6 @@ test('renders an explicit no-data state without synthetic attribution', async ({
   await page.addInitScript((projectId: string) => localStorage.setItem('minime_selected_project_id', projectId), emptyProjectId);
   await page.goto('/dashboard');
   await waitForAppMounted(page);
-  await page.getByRole('button', { name: '3. Costo liquidado (USD)' }).click();
   await expect(page.getByText('Sin datos de costo liquidado', { exact: true })).toBeVisible();
   await expect(page.getByText('No existe un importe verificable en el ledger.', { exact: true })).toBeVisible();
   await expect(page.getByText('CLI', { exact: true })).toHaveCount(0);

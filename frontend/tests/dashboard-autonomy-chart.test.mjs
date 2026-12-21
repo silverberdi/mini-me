@@ -29,12 +29,12 @@ test('LineChartComponent uses Chart.js 4 directly without wrappers and leaves mi
 });
 
 test('DashboardComponent renders autonomy with LineChartComponent while preserving Time and Cost views', () => {
-  assert.match(dashboardSrc, /selectedDimension\(\) === 'autonomy'/);
+  assert.match(dashboardSrc, /chart-card-autonomy/);
   assert.match(dashboardSrc, /<app-line-chart/);
   assert.match(dashboardSrc, /byBucket\.has\(bucket\) \? byBucket\.get\(bucket\)! : null/);
   assert.match(dashboardSrc, /effectiveSelectedAutonomyTimestamp = computed/);
   assert.match(dashboardSrc, /autonomy-outcome-summary/);
   assert.match(dashboardSrc, /telemetry-coverage-limitation/);
-  assert.match(dashboardSrc, /\*ngIf="selectedDimension\(\) === 'time'"/);
+  assert.match(dashboardSrc, /chart-card-time/);
   assert.match(dashboardSrc, /<app-stacked-bar-chart/);
 });
