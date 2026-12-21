@@ -7,18 +7,29 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import delete, select, update
 
 from minime.db.models import (
     OrchestrationRunModel,
+    OrchestrationExternalActionModel,
     OrchestrationStageEventModel,
     ProjectModel,
+    ProjectManagedRepositoryBindingModel,
     RecoveryClaimModel,
 )
 from minime.db.session import DatabaseSessionManager
+from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.exceptions import StaleClaimError
+from minime.domain.enums import ExternalActionType, ExternalActionStatus, ExternalOutcome
+from minime.domain.models import (
+    ExternalActionResult, OrchestrationRun, Project, ProjectManagedRepositoryBinding,
+)
+from minime.db.repository import PostgresOrchestrationExternalActionRepository
+from minime.services import orchestration_coordinator as coordinator_module
+from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.durable_sequential_dispatch import (
     GLOBAL_CLAIM_KEY,
     DurableSequentialDispatcher,
@@ -35,7 +46,8 @@ pytestmark = pytest.mark.skipif(
 def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"
-    run_id = f"issue753-run-{suffix}"
+    run_id = f"issue753-run-a-{suffix}"
+    second_run_id = f"issue753-run-b-{suffix}"
     owner_a = f"issue753-owner-a-{suffix}"
     owner_b = f"issue753-owner-b-{suffix}"
     manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
@@ -53,6 +65,11 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
                 base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
                 current_generation=1, is_active=True,
             ))
+            session.add(OrchestrationRunModel(
+                id=second_run_id, project_id=project_id, change_name=f"issue753-second-{suffix}",
+                base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                current_generation=1, is_active=True,
+            ))
 
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
@@ -63,7 +80,7 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             with manager.session() as session:
                 ready.wait(timeout=5)
                 return DurableSequentialDispatcher(session).take(
-                    run_id=run_id, stage="ADMITTED", generation=1,
+                    run_id=run_id if owner == owner_a else second_run_id, stage="ADMITTED", generation=1,
                     candidate_sha=None, owner_instance_id=owner,
                 )
 
@@ -76,7 +93,7 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
         with manager.session() as session:
             events = session.scalars(
                 select(OrchestrationStageEventModel).where(
-                    OrchestrationStageEventModel.run_id == run_id
+                    OrchestrationStageEventModel.run_id.in_([run_id, second_run_id])
                 )
             ).all()
             assert [e.event_type for e in events].count("DISPATCH_COMMITTED") == 1
@@ -92,18 +109,20 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             dispatcher = DurableSequentialDispatcher(session)
             waiting = dispatcher.reconcile_pending(owner_instance_id=owner_b)
             assert len(waiting) == 1 and waiting[0].status == "DISPATCH"
-            assert waiting[0].lease.attempt_number == 2
+            assert waiting[0].lease.attempt_number == 1
+            assert waiting[0].lease.run_id != first.lease.run_id
             dispatcher.release(waiting[0].lease)
             assert dispatcher.reconcile_pending(owner_instance_id=owner_a) == []
     finally:
         with manager.session() as session:
             session.execute(delete(OrchestrationStageEventModel).where(
-                OrchestrationStageEventModel.run_id == run_id
+                OrchestrationStageEventModel.run_id.in_([run_id, second_run_id])
             ))
             session.execute(delete(RecoveryClaimModel).where(
                 RecoveryClaimModel.claim_key.like(f"dispatch:{run_id}:%")
             ))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == second_run_id))
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
     
 
@@ -214,6 +233,80 @@ def test_committed_dispatch_intent_is_visible_before_executor_call():
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
 
 
+def test_coordinator_handoff_commits_before_first_stage_boundary(tmp_path):
+    suffix = uuid4().hex
+    project_id = f"issue753-project-{suffix}"
+    run_id = f"issue753-run-{suffix}"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    observed = []
+    try:
+        with manager.session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name="Issue 753 coordinator handoff",
+                repository="issue753-test",
+            ))
+            uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
+                project_id=project_id, canonical_repository_identity="github.com/issue753-test",
+                managed_repository_root=str(tmp_path), worktree_parent_dir=str(tmp_path.parent),
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name="issue753-handoff",
+                base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                current_generation=1, is_active=True,
+                stop_details={
+                    "issue_number": 753, "issue_title": "Issue 753",
+                    "request_normalization": {"normalized": True, "normalized_body": "handoff"},
+                },
+            ))
+            session.commit()
+
+        with manager.session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            worktree_manager = MagicMock()
+            worktree_manager.create_request_worktree = AsyncMock(
+                return_value=SimpleNamespace(path=tmp_path)
+            )
+            coordinator = NativeOrchestrationCoordinator(
+                uow_factory=lambda: uow, github_adapter=MagicMock(),
+                ticket_adapter=None, worktree_manager=worktree_manager,
+                agent_runner=MagicMock(),
+            )
+
+            def stop_at_first_stage_boundary(_uow, run, _stage):
+                with manager.session() as observer:
+                    committed = observer.scalars(select(OrchestrationStageEventModel).where(
+                        OrchestrationStageEventModel.run_id == run.run_id,
+                        OrchestrationStageEventModel.event_type == "DISPATCH_COMMITTED",
+                    )).all()
+                    observed.append(len(committed))
+                raise coordinator_module._StageBoundary()
+
+            coordinator._update_stage = stop_at_first_stage_boundary
+            result = asyncio.run(coordinator.execute_project_request(
+                project_id, target_run_id=run_id,
+            ))
+            assert result.status == "PAUSED"
+            assert observed == [1]
+            assert len(session.scalars(select(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id,
+                OrchestrationStageEventModel.event_type == "DISPATCH_COMMITTED",
+            )).all()) == 1
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{run_id}:%")
+            ))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectManagedRepositoryBindingModel).where(
+                ProjectManagedRepositoryBindingModel.project_id == project_id
+            ))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+
+
 def test_recovery_requires_proven_process_absence_and_is_idempotent():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"
@@ -294,15 +387,21 @@ def test_external_reconciliation_preserves_ambiguous_reference_without_replay():
                 run_id=run_id, stage="ADMITTED", generation=1,
                 candidate_sha=None, owner_instance_id=f"issue753-owner-{suffix}",
             ).lease
-            action_repo = SimpleNamespace(
-                reconcile_observe_before_repeat=lambda **_kwargs: SimpleNamespace(
-                    status="AMBIGUOUS", remote_identifier="remote-42", result_payload={"provider": "observed"}
-                )
-            )
+            session.add(OrchestrationExternalActionModel(
+                id=f"issue753-action-{suffix}", run_id=run_id, action_key="action-753",
+                action_type=ExternalActionType.ISSUE_CREATE.value,
+                target_identity="issue753-target", request_fingerprint="f" * 64,
+                status=ExternalActionStatus.EXECUTING.value,
+                remote_identifier="remote-42", result_payload={"provider": "observed"},
+            ))
+            session.flush()
+            action_repo = PostgresOrchestrationExternalActionRepository(session)
             status = DurableSequentialDispatcher(session).reconcile_external_effect(
                 lease=lease,
                 action_key="action-753",
-                observed_result=SimpleNamespace(outcome="UNKNOWN"),
+                observed_result=ExternalActionResult(
+                    outcome=ExternalOutcome.UNKNOWN, source_adapter="issue753-test"
+                ),
                 external_actions=action_repo,
             )
             assert status == "AMBIGUOUS"

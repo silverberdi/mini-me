@@ -95,6 +95,8 @@ class DurableSequentialDispatcher:
         if (run.current_stage, run.current_generation, run.current_candidate_sha) != (
                 stage, generation, candidate_sha):
             return DispatchDecision("WAIT", "run_identity_changed")
+        if self._completed_identity(run_id, stage, generation, candidate_sha):
+            return DispatchDecision("WAIT", "dispatch_already_completed")
         now = datetime.now(UTC)
         active = self.session.scalars(
             select(RecoveryClaimModel)
@@ -330,6 +332,15 @@ class DurableSequentialDispatcher:
                 waiting = state.get(current.id)
                 if waiting and (item.created_at, item.id) > (waiting[1], waiting[2]):
                     state.pop(current.id, None)
+            elif item.event_type == "DISPATCH_COMPLETED":
+                waiting = state.get(current.id)
+                data = item.evidence_references or {}
+                if (
+                    waiting
+                    and data.get("dispatch_status") == "COMPLETED"
+                    and (item.created_at, item.id) > (waiting[1], waiting[2])
+                ):
+                    state.pop(current.id, None)
         pending = []
         for current, created_at, event_id, data in state.values():
             if (current.current_stage == data.get("stage", current.current_stage)
@@ -339,18 +350,51 @@ class DurableSequentialDispatcher:
         pending.sort(key=lambda row: (row[0], row[1]))
         return [current for _, _, current in pending]
 
+    def _completed_identity(self, run_id, stage, generation, candidate_sha) -> bool:
+        claim_key = self.claim_key(run_id, stage, generation, candidate_sha)
+        return self.session.scalar(
+            select(OrchestrationStageEventModel.id)
+            .where(
+                OrchestrationStageEventModel.run_id == run_id,
+                OrchestrationStageEventModel.event_type == "DISPATCH_COMPLETED",
+                OrchestrationStageEventModel.evidence_references["claim_key"].as_string() == claim_key,
+                OrchestrationStageEventModel.evidence_references["dispatch_status"].as_string() == "COMPLETED",
+            )
+            .limit(1)
+        ) is not None
+
     def _effects_resolved(self, run_id, stage, key):
+        from minime.db.repository import PostgresOrchestrationExternalActionRepository
+        from minime.domain.enums import ExternalOutcome
+        from minime.domain.models import ExternalActionResult
+
         resolved = True
+        external_actions = PostgresOrchestrationExternalActionRepository(self.session)
         for action in self.session.scalars(select(OrchestrationExternalActionModel).where(
                 OrchestrationExternalActionModel.run_id == run_id).with_for_update()):
-            if action.status in {"EXECUTING", "UNKNOWN", "AMBIGUOUS"}:
-                action.status = "AMBIGUOUS"
+            observed = ExternalActionResult(
+                outcome=(ExternalOutcome.SUCCESS if action.status == "COMPLETED"
+                         else ExternalOutcome.UNKNOWN),
+                source_adapter="durable-recovery",
+                observed_evidence=action.result_payload or {},
+                external_id=action.remote_identifier,
+                error_message=action.error_message,
+            )
+            reconciled = external_actions.reconcile_observe_before_repeat(
+                action_key=action.action_key,
+                observed_result=observed,
+                original_mutation_retry_authorized=False,
+            )
+            if reconciled.status.value != "COMPLETED":
                 resolved = False
-            if action.status in {"COMPLETED", "AMBIGUOUS"}:
+            if reconciled.status.value in {"COMPLETED", "AMBIGUOUS"}:
                 self._event(run_id, stage, "DISPATCH_EXTERNAL_RECONCILED", {
-                    "action_key": action.action_key, "status": action.status,
-                    "remote_identifier": action.remote_identifier, "evidence": action.result_payload,
-                }, transition_key=hashlib.sha256(f"{key}:{action.action_key}:{action.status}".encode()).hexdigest())
+                    "action_key": reconciled.action_key, "status": reconciled.status.value,
+                    "remote_identifier": reconciled.remote_identifier,
+                    "evidence": reconciled.result_payload,
+                }, transition_key=hashlib.sha256(
+                    f"{key}:{action.action_key}:{reconciled.status.value}".encode()
+                ).hexdigest())
         return resolved
 
     def reconcile_external_effect(
