@@ -498,6 +498,14 @@ class DurableSequentialDispatcher:
         self, run_id: str, stage: str, event_type: str, evidence: dict[str, Any],
         *, transition_key: str | None = None,
     ) -> None:
+        run = self.session.get(OrchestrationRunModel, run_id)
+        if run is not None:
+            evidence = {
+                "stage": stage,
+                "generation": run.current_generation or 1,
+                "candidate_sha": run.current_candidate_sha,
+                **evidence,
+            }
         if transition_key and self.session.scalar(select(OrchestrationStageEventModel.id).where(
                 OrchestrationStageEventModel.transition_key == transition_key)):
             return
