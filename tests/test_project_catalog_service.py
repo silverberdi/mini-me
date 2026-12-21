@@ -7,22 +7,39 @@ from minime.services.project_catalog_service import ProjectCatalogService
 
 
 class _NativeSetup:
+    integrations = [
+        "propose",
+        "apply-change",
+        "continue-change",
+        "update-change",
+        "verify-change",
+        "sync-specs",
+        "archive-change",
+    ]
+
     def inspect_cli(self):
-        return {"available": True, "init_tools_supported": True, "version": "test"}
+        return {
+            "available": True,
+            "init_tools_supported": True,
+            "project_scope_supported": True,
+            "version": "test",
+        }
 
     def inspect_integrations(self, root, agents):
         return {
             "complete": True,
             "agents": agents,
             "root": str(root),
-            "integrations": {"codex": ["propose", "verify-change"]},
+            "integrations": {"codex": self.integrations},
+            "formats": {"codex": "skills"},
         }
 
     def discover_official_integrations(self, agents):
-        integrations = {"codex": ["propose", "verify-change"]}
+        integrations = {"codex": self.integrations}
         return {
             "version": "test",
             "integrations": {agent: integrations[agent] for agent in agents},
+            "formats": {agent: "skills" for agent in agents},
         }
 
 
@@ -73,10 +90,10 @@ def test_catalog_exposes_only_read_only_discovered_models(monkeypatch):
     assert agent["read_only_roles"] == ["reviewer"]
     assert agent["native_openspec_setup"] is True
     assert agent["native_workflows"] == [
-        {"operation": "propose", "command": "$openspec-propose"},
-        {"operation": "verify-change", "command": "$openspec-verify-change"},
+        {"operation": name, "command": f"$openspec-{name}"}
+        for name in _NativeSetup.integrations
     ]
-    assert agent["available_skills"] == ["openspec-propose", "openspec-verify-change"]
+    assert agent["available_skills"] == [f"openspec-{name}" for name in _NativeSetup.integrations]
     assert catalog["capability_discovery"].startswith("read-only")
 
 
@@ -241,7 +258,7 @@ def test_target_workspace_catalog_requires_the_full_official_integration_set(mon
 
     assert catalog["agents"][0]["installed_integrations"]["complete"] is True
     assert catalog["agents"][0]["installed_integrations"]["integrations"]["codex"] == [
-        "propose", "verify-change"
+        *_NativeSetup.integrations
     ]
 
 
@@ -271,6 +288,9 @@ def test_project_profile_workflows_and_skills_must_exist_in_target_workspace(mon
     asyncio.run(service.validate_project_profiles(profiles, "/verified/workspace"))
 
     profiles["thinking"].workflows = ["$openspec-sync-specs"]
+    asyncio.run(service.validate_project_profiles(profiles, "/verified/workspace"))
+
+    profiles["thinking"].workflows = ["$openspec-not-installed"]
     with pytest.raises(ValueError, match="unverified native workflows"):
         asyncio.run(service.validate_project_profiles(profiles, "/verified/workspace"))
 

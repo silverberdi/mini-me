@@ -46,6 +46,8 @@ See `proposal.md` and the application-wide requirement in `specs/pwa-app-shell-a
 
 6. **Use isolated real-process tests across the view map.** Add focused tests for event mapping, commit/rollback boundaries, and listener validation. Extend real PostgreSQL/API/Playwright E2E coverage with separate writer processes for every PWA route: Dashboard, Trabajo, Trabajo actual, Proyectos, Backlog, Mejora Continua, Administración, and Conexiones MCP, plus global notices and notification preferences. Assert automatic visible updates without reload or a scheduler tick, independent provider-observation freshness, listener/reconnect reconciliation, isolation of unrelated forms/views, and truthful recorded usage.
 
+7. **Honor the installed OpenSpec CLI's official agent integration scope and format.** New project-scoped installation requests `--scope project` when the installed CLI advertises it. Profile validation accepts a complete Codex or Antigravity integration either in the project workspace or in the official machine-wide `~/.agents/skills` directory, and recognizes legacy Antigravity workflow files. It never combines a partial project installation with global files. The same inspector still requires the project's own `openspec/config.yaml` and rejects symlinked or incomplete project-local integrations.
+
 ## Risks / Trade-offs
 
 - [Some reservation mutations may use paths outside `save`] → inventory writers before implementation and make the existing repository the single notification boundary.

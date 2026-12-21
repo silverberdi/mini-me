@@ -81,6 +81,31 @@ class ProjectCatalogService:
         self.config = config or load_config()
         self.openspec = openspec or OpenSpecAdapter()
 
+    @staticmethod
+    def _canonical_openspec_operations(
+        provider_id: str, integration_format: str | None, names: set[str]
+    ) -> set[str]:
+        if provider_id == "antigravity" and integration_format != "skills":
+            return names
+        skill_operations = {
+            "apply-change": "apply",
+            "continue-change": "continue",
+            "update-change": "update",
+            "verify-change": "verify",
+            "sync-specs": "sync",
+            "archive-change": "archive",
+        }
+        return {skill_operations.get(name, name) for name in names}
+
+    @classmethod
+    def _has_required_openspec_operations(
+        cls, provider_id: str, integration_format: str | None, names: set[str]
+    ) -> bool:
+        required = {"propose", "apply", "continue", "update", "verify", "sync", "archive"}
+        return required.issubset(
+            cls._canonical_openspec_operations(provider_id, integration_format, names)
+        )
+
     def provider_catalog(self) -> list[dict[str, Any]]:
         """Return provider definitions only; no project connection can enter this response."""
         return [dict(item) for item in self.PROVIDERS]
@@ -220,10 +245,37 @@ class ProjectCatalogService:
                     official = {}
                 entry["native_openspec_setup"] = bool(official)
                 entry["openspec_version"] = official.get("version")
-                operations = official.get("integrations", {}).get(provider_id, [])
+                official_operations = official.get("integrations", {}).get(provider_id, [])
+                official_format = official.get("formats", {}).get(provider_id)
+                operations = official_operations
+                integration_format = official_format
+                if project_root is not None:
+                    installed = self.openspec.inspect_integrations(
+                        project_root, [provider_id]
+                    )
+                    installed_operations = installed.get("integrations", {}).get(provider_id, [])
+                    installed_format = installed.get("formats", {}).get(provider_id)
+                    installed["complete"] = bool(installed.get("complete")) and (
+                        self._has_required_openspec_operations(
+                            provider_id, installed_format, set(installed_operations)
+                        )
+                        and self._has_required_openspec_operations(
+                            provider_id, official_format, set(official_operations)
+                        )
+                    )
+                    entry["installed_integrations"] = installed
+                    if installed["complete"]:
+                        operations = installed_operations
+                        integration_format = installed_format
                 if provider_id == "codex":
                     entry["native_workflows"] = [
                         {"operation": name, "command": f"$openspec-{name}"}
+                        for name in operations
+                    ]
+                    entry["available_skills"] = [f"openspec-{name}" for name in operations]
+                elif integration_format == "skills":
+                    entry["native_workflows"] = [
+                        {"operation": name, "command": f"/openspec-{name}"}
                         for name in operations
                     ]
                     entry["available_skills"] = [f"openspec-{name}" for name in operations]
@@ -233,19 +285,7 @@ class ProjectCatalogService:
                         for name in operations
                     ]
                     entry["available_skills"] = []
-                if project_root is not None:
-                    installed = self.openspec.inspect_integrations(
-                        project_root, [provider_id]
-                    )
-                    installed_names = set(
-                        installed.get("integrations", {}).get(provider_id, [])
-                    )
-                    official_names = set(operations)
-                    installed["complete"] = bool(installed.get("complete")) and (
-                        installed_names == official_names
-                    )
-                    entry["installed_integrations"] = installed
-                else:
+                if project_root is None:
                     entry["installed_integrations"] = None
             elif provider_id == "opencode":
                 entry["native_openspec_setup"] = True
@@ -356,7 +396,7 @@ class ProjectCatalogService:
                 not isinstance(installed, dict) or not installed.get("complete")
             ):
                 raise ValueError(
-                    f"Selected agent '{provider_id}' does not have a complete official OpenSpec installation in the project workspace"
+                    f"Selected agent '{provider_id}' does not have a complete official OpenSpec installation in the project workspace or its supported machine-wide skill scope"
                 )
             workflow_commands = {
                 item["command"] for item in agent.get("native_workflows", [])
@@ -365,21 +405,64 @@ class ProjectCatalogService:
             }
             if project_root is not None:
                 installed_names = set(installed.get("integrations", {}).get(provider_id, []))
-                prefix = "$openspec-" if provider_id in {"codex", "opencode"} else "/opsx-"
-                workflow_commands |= {prefix + name for name in installed_names} | installed_names
+                if provider_id in {"codex", "opencode"}:
+                    prefixes = ["$openspec-"]
+                elif installed.get("formats", {}).get(provider_id) == "skills":
+                    prefixes = ["/openspec-"]
+                else:
+                    prefixes = ["/opsx-"]
+                workflow_commands |= {
+                    prefix + name for prefix in prefixes for name in installed_names
+                } | installed_names
 
             # Expand all command variants (with/without prefix, with/without -change/-specs)
             expanded_commands = set(workflow_commands)
+            modern_skill_integration = (
+                provider_id == "antigravity"
+                and installed is not None
+                and installed.get("formats", {}).get(provider_id) == "skills"
+            )
             for cmd in list(workflow_commands):
-                clean = cmd.replace("$openspec-", "").replace("/opsx-", "")
+                clean = (
+                    cmd.replace("$openspec-", "")
+                    .replace("/opsx-", "")
+                    .replace("/openspec-", "")
+                )
                 expanded_commands.add(clean)
                 expanded_commands.add(clean.replace("-change", ""))
                 expanded_commands.add(clean.replace("-specs", ""))
                 expanded_commands.add(f"$openspec-{clean}")
                 expanded_commands.add(f"/opsx-{clean}")
+                expanded_commands.add(f"/openspec-{clean}")
+                operation_aliases = {
+                    "apply": "apply-change",
+                    "continue": "continue-change",
+                    "update": "update-change",
+                    "verify": "verify-change",
+                    "sync": "sync-specs",
+                    "archive": "archive-change",
+                }
+                canonical = operation_aliases.get(clean)
+                if canonical:
+                    expanded_commands.add(canonical)
+                    if modern_skill_integration:
+                        expanded_commands.add(f"/openspec-{canonical}")
+                        expanded_commands.add(f"/opsx-{clean}")
+                    else:
+                        expanded_commands.add(f"/opsx-{clean}")
+                    if provider_id in {"codex", "opencode"}:
+                        expanded_commands.add(f"$openspec-{canonical}")
+                reverse_aliases = {value: key for key, value in operation_aliases.items()}
+                alias = reverse_aliases.get(clean)
+                if alias:
+                    expanded_commands.add(alias)
+                    if modern_skill_integration:
+                        expanded_commands.add(f"/openspec-{alias}")
+                    expanded_commands.add(f"/opsx-{alias}")
                 if not clean.endswith("-change") and not clean.endswith("-specs"):
                     expanded_commands.add(f"$openspec-{clean}-change")
                     expanded_commands.add(f"/opsx-{clean}-change")
+                    expanded_commands.add(f"/openspec-{clean}-change")
                     expanded_commands.add(f"{clean}-change")
 
             unsupported_workflows = set(profile.workflows) - expanded_commands
@@ -391,12 +474,60 @@ class ProjectCatalogService:
 
             # Auto-normalize profile workflows and skills to target provider convention
             if provider_id == "antigravity":
+                modern_skills = any(
+                    item.get("command", "").startswith("/openspec-")
+                    for item in agent.get("native_workflows", [])
+                )
+                if modern_skills:
+                    skill_aliases = {
+                        "apply": "apply-change",
+                        "continue": "continue-change",
+                        "update": "update-change",
+                        "verify": "verify-change",
+                        "sync": "sync-specs",
+                        "archive": "archive-change",
+                    }
+                    profile.workflows = [
+                        "/openspec-"
+                        + skill_aliases.get(
+                            w.replace("$openspec-", "")
+                            .replace("/opsx-", "")
+                            .replace("/openspec-", ""),
+                            w.replace("$openspec-", "")
+                            .replace("/opsx-", "")
+                            .replace("/openspec-", ""),
+                        )
+                        for w in profile.workflows
+                    ]
+                else:
+                    profile.workflows = [
+                        f"/opsx-{w.replace('$openspec-', '').replace('/opsx-', '').replace('-change', '')}"
+                        for w in profile.workflows
+                    ]
+                profile.skills = []
+            elif provider_id == "codex":
+                skill_aliases = {
+                    "apply": "apply-change",
+                    "continue": "continue-change",
+                    "update": "update-change",
+                    "verify": "verify-change",
+                    "sync": "sync-specs",
+                    "archive": "archive-change",
+                }
                 profile.workflows = [
-                    f"/opsx-{w.replace('$openspec-', '').replace('/opsx-', '').replace('-change', '')}"
+                    "$openspec-"
+                    + skill_aliases.get(
+                        w.replace("$openspec-", "")
+                        .replace("/opsx-", "")
+                        .replace("/openspec-", ""),
+                        w.replace("$openspec-", "")
+                        .replace("/opsx-", "")
+                        .replace("/openspec-", ""),
+                    )
                     for w in profile.workflows
                 ]
-                profile.skills = []
-            elif provider_id in {"codex", "opencode"}:
+                profile.skills = [w.lstrip("$") for w in profile.workflows]
+            elif provider_id == "opencode":
                 profile.workflows = [
                     w if w.startswith("$openspec-") else f"$openspec-{w.replace('/opsx-', '')}"
                     for w in profile.workflows
