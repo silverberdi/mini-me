@@ -30,21 +30,23 @@ test('Dashboard Calidad / Autonomía renders with Chart.js 4 preserving parity a
     await waitForAppMounted(page);
 
     await expect(page.getByTestId('autonomy-line-chart-panel')).toBeVisible();
-    await expect(page.locator('app-line-chart canvas')).toBeVisible();
+    await expect(page.getByTestId('autonomy-line-chart-panel').locator('canvas')).toBeVisible();
     await expect(page.getByTestId('telemetry-coverage-limitation')).toBeVisible();
+    await page.getByTestId('open-autonomy-modal-btn').click();
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('Sin rescate interno registrado:');
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('autorización de gobernanza: 1');
     await expect(page.getByTestId('autonomy-outcome-summary')).toContainText('Runs incompletos o con evidencia ambigua excluidos:');
 
     // Verify accessible textual table keeps missing periods as "Sin datos" instead of 0%
-    await expect(page.locator('app-line-chart table.sr-only')).toContainText('Sin datos');
+    await expect(page.getByTestId('autonomy-line-chart-panel').locator('table.sr-only')).toContainText('Sin datos');
 
-    // Select a point via keyboard on the chart canvas and verify detail + no flicker
-    const canvas = page.locator('app-line-chart canvas');
+    // Select a point via keyboard on the chart canvas and verify detail in modal + no flicker
+    const canvas = page.getByTestId('autonomy-line-chart-panel').locator('canvas');
     await canvas.focus();
     await canvas.press('ArrowRight');
     await expect(page.getByTestId('autonomy-selected-point-detail')).toBeVisible();
     const selectedLabel = (await page.getByTestId('autonomy-selected-point-detail').textContent()) || '';
+    await page.getByRole('dialog', { name: 'Desglose de Calidad / Autonomía' }).getByRole('button', { name: 'Cerrar' }).click();
 
     // Switch series isolation and restore, keeping parity
     const globalToggle = page.getByRole('button', { name: /Mostrar u ocultar Global/ });

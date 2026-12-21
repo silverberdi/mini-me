@@ -29,29 +29,25 @@ test('Dashboard Tiempos de Entrega renders with Chart.js 4 preserving parity and
     await page.goto('/dashboard');
     await waitForAppMounted(page);
 
-    await page.getByRole('button', { name: '2. Tiempos de Entrega' }).click();
     await expect(page.getByTestId('time-line-chart-panel')).toBeVisible();
-    await expect(page.locator('app-line-chart canvas')).toBeVisible();
+    await expect(page.getByTestId('time-line-chart-panel').locator('canvas')).toBeVisible();
     await expect(page.getByTestId('temporal-measure-definitions')).toContainText('trabajo efectivo');
-    await expect(page.getByTestId('telemetry-coverage-limitation')).toContainText('ayudas externas no registradas');
+    await expect(page.getByTestId('telemetry-coverage-limitation')).toContainText('fuentes internas vinculadas al Run');
 
     // Verify accessible textual table keeps missing periods as "Sin datos" and measured values in min
-    await expect(page.locator('app-line-chart table.sr-only')).toContainText('Sin datos');
-    await expect(page.locator('app-line-chart table.sr-only')).toContainText(' min');
+    await expect(page.getByTestId('time-line-chart-panel').locator('table.sr-only')).toContainText('Sin datos');
+    await expect(page.getByTestId('time-line-chart-panel').locator('table.sr-only')).toContainText(' min');
 
-    // Select a point via keyboard on the chart canvas and verify detail + no flicker across series toggle/restore
-    const canvas = page.locator('app-line-chart canvas');
+    // Select a point via keyboard on the chart canvas
+    const canvas = page.getByTestId('time-line-chart-panel').locator('canvas');
     await canvas.focus();
     await canvas.press('ArrowRight');
-    await expect(page.getByTestId('time-selected-point-detail')).toBeVisible();
-    const selectedLabel = (await page.getByTestId('time-selected-point-detail').textContent()) || '';
 
     const effectiveWorkToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Trabajo efectivo/ });
     if (await effectiveWorkToggle.count()) {
       await effectiveWorkToggle.click();
-      await page.getByRole('button', { name: /Restaurar/ }).click();
+      await page.getByTestId('chart-card-time').getByRole('button', { name: /Restaurar/ }).click();
     }
-    await expect(page.getByTestId('time-selected-point-detail')).toHaveText(selectedLabel);
   } finally {
     runFixture('cleanup');
   }

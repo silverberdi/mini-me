@@ -49,8 +49,9 @@ test('renders the real temporal projection and preserves active work', async ({ 
   expect(points.some(point => point.autonomy_outcomes && Object.values(point.autonomy_outcomes).some(value => value > 0))).toBe(true);
 
   await expect(page.getByTestId('temporal-telemetry-chart')).toBeVisible();
+  await page.getByTestId('open-autonomy-modal-btn').click();
   await expect(page.getByTestId('autonomy-outcome-summary')).toBeVisible();
-  await page.getByRole('button', { name: '2. Tiempos de Entrega' }).click();
+  await page.getByRole('dialog', { name: 'Desglose de Calidad / Autonomía' }).getByRole('button', { name: 'Cerrar' }).click();
   const timeSeries = payload.temporal_telemetry.time.series.filter(series => series.project_id === selectedProject.project_id);
   expect(payload.temporal_telemetry.time.coverage_limitations?.[0]).toContain('ayudas externas no registradas');
   expect(new Set(timeSeries.map(series => series.measure_id))).toEqual(new Set(['effective_work', 'total_elapsed', 'observed_wait']));
