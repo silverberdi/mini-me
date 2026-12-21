@@ -91,6 +91,7 @@ def test_catalog_exposes_only_read_only_discovered_models(monkeypatch):
     assert agent["file_edit_roles"] == ["implementer"]
     assert agent["read_only_roles"] == ["reviewer"]
     assert agent["native_openspec_setup"] is True
+    assert agent["openspec_runtime"]["runtime_compatible"] is True
     assert agent["native_workflows"] == [
         {"operation": name, "command": f"$openspec-{name}"}
         for name in _NativeSetup.integrations
@@ -265,6 +266,37 @@ def test_target_workspace_catalog_requires_the_full_official_integration_set(mon
     assert catalog["agents"][0]["installed_integrations"]["integrations"]["codex"] == [
         *_NativeSetup.integrations
     ]
+
+
+def test_profile_validation_fails_closed_when_runtime_is_not_compatible(monkeypatch):
+    import minime.services.project_catalog_service as catalog_module
+    from minime.domain.models import ProjectAgentProfile
+
+    monkeypatch.setattr(catalog_module.shutil, "which", lambda _: "/bin/fake-codex")
+    monkeypatch.setattr(
+        catalog_module,
+        "get_provider_adapter",
+        lambda provider_id, config: _Capabilities(
+            provider_id, {"models": {"live-codex": ["medium"]}}
+        ),
+    )
+    native = _NativeSetup()
+    native.discover_official_integrations = lambda agents: {
+        "version": "1.13.1",
+        "runtime_compatible": False,
+        "compatibility_reason": "OpenSpec version must be exactly 2.4.1",
+        "integrations": {agent: native.integrations for agent in agents},
+        "formats": {agent: "skills" for agent in agents},
+    }
+    service = ProjectCatalogService(_config(), native)
+    profiles = {
+        "thinking": ProjectAgentProfile(
+            agent_id="codex", model_id="live-codex", effort="medium"
+        )
+    }
+
+    with pytest.raises(ValueError, match="official OpenSpec setup"):
+        asyncio.run(service.validate_project_profiles(profiles))
 
 
 def test_project_profile_workflows_and_skills_must_exist_in_target_workspace(monkeypatch):

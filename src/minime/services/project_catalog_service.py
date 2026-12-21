@@ -231,6 +231,7 @@ class ProjectCatalogService:
                 "model_routes": capabilities.get("model_routes", {}),
                 "native_openspec_setup": False,
                 "native_openspec_setup_status": "UNOBSERVED",
+                "openspec_runtime": {},
             }
             if provider_id in {"codex", "antigravity"}:
                 official: dict[str, Any] = {}
@@ -245,7 +246,22 @@ class ProjectCatalogService:
                 except (OSError, RuntimeError, TimeoutError, ValueError):
                     entry["native_openspec_setup_status"] = "UNAVAILABLE"
                     official = {}
-                entry["native_openspec_setup"] = bool(official)
+                runtime = {
+                    key: official.get(key)
+                    for key in (
+                        "cli_path",
+                        "node_path",
+                        "version",
+                        "node_version",
+                        "runtime_compatible",
+                        "compatibility_reason",
+                    )
+                    if key in official
+                }
+                entry["openspec_runtime"] = runtime
+                entry["native_openspec_setup"] = bool(
+                    official and official.get("runtime_compatible") is True
+                )
                 entry["openspec_version"] = official.get("version")
                 official_operations = official.get("integrations", {}).get(provider_id, [])
                 official_format = official.get("formats", {}).get(provider_id)
@@ -258,6 +274,8 @@ class ProjectCatalogService:
                     installed_operations = installed.get("integrations", {}).get(provider_id, [])
                     installed_format = installed.get("formats", {}).get(provider_id)
                     installed["complete"] = bool(installed.get("complete")) and (
+                        entry["native_openspec_setup"]
+                        and
                         self._has_required_openspec_operations(
                             provider_id, installed_format, set(installed_operations)
                         )
@@ -384,6 +402,13 @@ class ProjectCatalogService:
             if provider_id in {"codex", "antigravity"} and not agent["native_openspec_setup"]:
                 raise ValueError(
                     f"Selected agent '{provider_id}' has no verified official OpenSpec setup"
+                )
+            runtime = agent.get("openspec_runtime")
+            if provider_id in {"codex", "antigravity", "opencode"} and (
+                not isinstance(runtime, dict) or runtime.get("runtime_compatible") is not True
+            ):
+                raise ValueError(
+                    f"Selected agent '{provider_id}' has no compatible observed OpenSpec runtime"
                 )
             installed = agent.get("installed_integrations")
             if project_root is not None and (

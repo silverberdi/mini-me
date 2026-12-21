@@ -509,6 +509,18 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             "workflow_operations",
             "workflow_results",
             "effects",
+            # These fields are identities and names only.  Keep them explicit so
+            # runtime evidence can prove the observed native surface without
+            # persisting prompts, logs, credentials, or model responses.
+            "active_agent",
+            "agents",
+            "integrations",
+            "skills",
+            "workflows",
+            "schemas",
+            "provider",
+            "model",
+            "harness",
         }
         sanitized = {key: evidence[key] for key in sorted(allowed) if key in evidence}
         event = Event(
