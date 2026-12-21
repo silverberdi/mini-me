@@ -3,11 +3,11 @@
 ## Identity
 
 - Change: `issue-753-durable-sequential-dispatch`
-- Implementation candidate SHA tested: `3cbc927c5b0e3a370a2b4c7d9d8ec21be4e5be6c`
+- Implementation candidate SHA tested: `0dbfe1e154d6f41c1efb2f3dbe6663851b805c5a`
 - Evidence attachment: this document is committed immediately after that implementation candidate; the immutable code/test target is the SHA above.
 - Base: `origin/main` / `d0b023f3e96c78cdb844a54e66e500aff312196f`
 - Branch: `request-issue-753-durable-sequential-dispatch`
-- Repository state at test time: clean; branch was 18 commits ahead of `origin/main`.
+- Repository state at test time: clean; branch was 19 commits ahead of `origin/main`.
 - Database: private PostgreSQL test database obtained from the authorized test host; the connection value is intentionally not recorded here.
 - Environment: local macOS worktree, Python `.venv`, local Uvicorn on `127.0.0.1:8000`, Chromium Playwright.
 
@@ -21,7 +21,7 @@ Change 'issue-753-durable-sequential-dispatch' is valid
 
 MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q \\
   tests/test_issue_753_durable_sequential_dispatch.py tests/test_run_cancellation_postgres_e2e.py
-10 passed, 1 warning in 8.53s
+10 passed, 1 warning in 5.74s
 
 MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q \\
   tests/test_issue_753_durable_sequential_dispatch.py tests/test_operator_gate_response_cli.py
@@ -45,6 +45,7 @@ The focused PostgreSQL run exercised concurrent durable admission, fencing, pre-
 - Bootstrap delivery also persists process identity in `src/minime/services/durable_sequential_dispatch.py:545-553`.
 - Recovery classifies persisted ownership and fails closed for `LIVE`/`UNKNOWN` in `src/minime/services/durable_sequential_dispatch.py`.
 - Cancellation releases only the cancelled Run's dispatch claims and matching global capacity in `src/minime/services/run_cancellation_service.py` and `src/minime/services/durable_sequential_dispatch.py`.
+- E2E fixture cleanup releases only its own Run claims before deleting test rows in `tests/realtime_run_e2e_fixture.py` and `tests/human_gate_ui_fixture.py`.
 - The focused PostgreSQL and CLI tests verify recovery, successor attempt, fencing, projection effects, and manual-CLI lease propagation in `tests/test_issue_753_durable_sequential_dispatch.py` and `tests/test_operator_gate_response_cli.py`.
 
 ## Limits
