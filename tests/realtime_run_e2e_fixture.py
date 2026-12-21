@@ -115,6 +115,7 @@ def main() -> None:
                 generation=run.current_generation or 1,
                 candidate_sha=run.current_candidate_sha,
                 owner_instance_id=f"reconnect-fixture:{run_id}",
+                process_identity={"pid": 2147483647},
             )
             if first.lease is None:
                 raise RuntimeError(f"Fixture could not durably admit dispatch: {first.reason}")
