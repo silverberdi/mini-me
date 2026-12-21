@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from minime.db.models import ProviderModelRegistryModel, utc_now
+from minime.db.notifications import notify_projection_changed
 
 _IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
 _SECRET = re.compile(r"(?i)(token|secret|password|private[_ -]?key|api[_ -]?key|credential)")
@@ -148,6 +149,7 @@ class ProviderModelRepository:
                 raise ValueError("stale provider model version")
             self.session.expire(row)
             self.session.refresh(row)
+            notify_projection_changed(self.session, project_id=None, projection="providers", entity_id=model_id)
         return row
 
     def record_harness_diagnostic(
@@ -176,6 +178,7 @@ class ProviderModelRepository:
             row.last_observed_at = now
             row.version += 1
             row.updated_at = now
+        notify_projection_changed(self.session, project_id=None, projection="providers", entity_id=harness_id)
 
     def upsert_observation(self, observation: dict[str, Any]) -> ProviderModelRegistryModel:
         row = self.get(observation["provider_id"], observation["harness_id"], observation["canonical_model_id"])
@@ -201,6 +204,7 @@ class ProviderModelRepository:
             row.version += 1
             row.updated_at = now
         self.session.flush()
+        notify_projection_changed(self.session, project_id=None, projection="providers", entity_id=row.id)
         return row
 
     def upsert_custom(self, payload: CustomModelRequest) -> ProviderModelRegistryModel:
@@ -244,6 +248,7 @@ class ProviderModelRepository:
             row.capabilities = payload.capabilities
             row.version += 1
             row.updated_at = now
+        notify_projection_changed(self.session, project_id=None, projection="providers", entity_id=row.id)
         self.session.flush()
         return row
 

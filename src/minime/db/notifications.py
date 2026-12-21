@@ -66,19 +66,27 @@ def notify_run_transition(
 def notify_projection_changed(
     session: Session,
     *,
-    project_id: str,
+    project_id: str | None,
     projection: str,
     run_id: str | None = None,
     reservation_id: str | None = None,
+    entity_id: str | None = None,
 ) -> None:
     """Queue a scoped invalidation hint in the writer's transaction."""
-    if projection not in {"budget", "improvement", "projects"}:
+    global_projections = {"providers", "notices", "operator_notifications", "mcp_connections"}
+    if projection not in {"budget", "improvement", "projects", *global_projections}:
         raise ValueError("Unsupported projection notification")
+    if (project_id is None and projection not in global_projections) or (
+        project_id is not None and projection in global_projections - {"mcp_connections"}
+    ):
+        raise ValueError("Projection scope does not match its project identity")
     identity = {"project_id": project_id, "projection": projection}
     if run_id is not None:
         identity["run_id"] = run_id
     if reservation_id is not None:
         identity["reservation_id"] = reservation_id
+    if entity_id is not None:
+        identity["entity_id"] = entity_id
     payload = json.dumps(identity, separators=(",", ":"))
     if len(payload.encode("utf-8")) > PROJECTION_CHANGED_MAX_PAYLOAD_BYTES:
         raise ValueError("Projection notification payload exceeds 512 bytes")

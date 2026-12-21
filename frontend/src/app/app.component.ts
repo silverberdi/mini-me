@@ -309,6 +309,7 @@ export class AppComponent implements OnInit {
     private swUpdate: SwUpdate,
     private router: Router
   ) {
+    this.refresh.noticesChanges.subscribe(() => void this.notices.load());
     effect(() => {
       const trigger = this.refresh.updateCheckRequested();
       if (trigger > 0 && this.swUpdate.isEnabled) {

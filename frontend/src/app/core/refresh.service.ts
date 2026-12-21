@@ -56,6 +56,14 @@ export class RefreshService implements OnDestroy {
   readonly budgetUsage = signal<Record<string, unknown> | null>(null);
   private readonly improvementFeedChanged = new Subject<void>();
   readonly improvementFeedChanges = this.improvementFeedChanged.asObservable();
+  private readonly providerAdminChanged = new Subject<void>();
+  readonly providerAdminChanges = this.providerAdminChanged.asObservable();
+  private readonly mcpConnectionsChanged = new Subject<void>();
+  readonly mcpConnectionsChanges = this.mcpConnectionsChanged.asObservable();
+  private readonly noticesChanged = new Subject<void>();
+  readonly noticesChanges = this.noticesChanged.asObservable();
+  private readonly operatorNotificationsChanged = new Subject<void>();
+  readonly operatorNotificationsChanges = this.operatorNotificationsChanged.asObservable();
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
   readonly telemetryWindowDays = signal<7 | 14 | 30 | 90>(30);
@@ -473,6 +481,10 @@ export class RefreshService implements OnDestroy {
         }
         if (data.projection === 'projects') void this.refreshProjects();
         if (data.projection === 'improvement') this.improvementFeedChanged.next();
+        if (data.projection === 'providers') this.providerAdminChanged.next();
+        if (data.projection === 'mcp_connections') this.mcpConnectionsChanged.next();
+        if (data.projection === 'notices') this.noticesChanged.next();
+        if (data.projection === 'operator_notifications') this.operatorNotificationsChanged.next();
       } catch {
         // Ignore malformed browser events; reconnect will reconcile state.
       }
@@ -528,6 +540,10 @@ export class RefreshService implements OnDestroy {
     await this.read(true);
     await this.refreshBudgetUsage();
     this.improvementFeedChanged.next();
+    this.providerAdminChanged.next();
+    this.mcpConnectionsChanged.next();
+    this.noticesChanged.next();
+    this.operatorNotificationsChanged.next();
   }
 
   private onOnline = () => {

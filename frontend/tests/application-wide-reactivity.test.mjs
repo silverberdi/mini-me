@@ -5,6 +5,9 @@ import { readFile } from 'node:fs/promises';
 const refreshSource = await readFile(new URL('../src/app/core/refresh.service.ts', import.meta.url), 'utf8');
 const continuousSource = await readFile(new URL('../src/app/features/mejora-continua/mejora-continua.component.ts', import.meta.url), 'utf8');
 const currentWorkSource = await readFile(new URL('../src/app/features/trabajo-actual/trabajo-actual.component.ts', import.meta.url), 'utf8');
+const adminSource = await readFile(new URL('../src/app/features/admin-models/admin-models.component.ts', import.meta.url), 'utf8');
+const mcpSource = await readFile(new URL('../src/app/features/mcp-connections/mcp-connections.component.ts', import.meta.url), 'utf8');
+const appSource = await readFile(new URL('../src/app/app.component.ts', import.meta.url), 'utf8');
 
 test('application state projections reconcile after SSE reconnect and scoped invalidation', () => {
   for (const event of ['run.transition', 'request.created', 'project.pause_changed', 'projection.changed', 'state.resync']) {
@@ -13,8 +16,20 @@ test('application state projections reconcile after SSE reconnect and scoped inv
   assert.match(refreshSource, /this\.events\.onopen\s*=\s*\(\)\s*=>\s*\{[\s\S]*?this\.read\(true\)/);
   assert.match(refreshSource, /data\.projection === 'budget'[\s\S]*?refreshBudgetUsage/);
   assert.match(refreshSource, /data\.projection === 'improvement'[\s\S]*?improvementFeedChanged\.next\(\)/);
+  for (const projection of ['providers', 'mcp_connections', 'notices', 'operator_notifications']) {
+    assert.match(refreshSource, new RegExp(`data\\.projection === '${projection}'`), `missing ${projection} projection`);
+  }
   assert.match(refreshSource, /state\.resync'[\s\S]*?reconcileVisibleProjections/);
   assert.match(refreshSource, /reconcileVisibleProjections\(\): Promise<void>[\s\S]*?improvementFeedChanged\.next\(\)/);
+});
+
+test('global admin, MCP, and notice views subscribe to their persisted invalidation projections', () => {
+  assert.match(adminSource, /providerAdminChanges\.subscribe/);
+  assert.match(adminSource, /operatorNotificationsChanges\.subscribe/);
+  assert.match(adminSource, /watchdogFormDirty\(\)/);
+  assert.match(mcpSource, /mcpConnectionsChanges\.subscribe\(\(\) => void this\.load\(\)\)/);
+  assert.match(mcpSource, /ngOnDestroy\(\): void[\s\S]*?eventSubscription\?\.unsubscribe\(\)/);
+  assert.match(appSource, /noticesChanges\.subscribe\(\(\) => void this\.notices\.load\(\)\)/);
 });
 
 test('background invalidations update continuous improvement without replacing form/filter state', () => {

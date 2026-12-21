@@ -5538,6 +5538,18 @@ class PostgresPushSubscriptionRepository(PushSubscriptionRepositoryInterface):
         cats = categories or {}
         existing = self.get_by_endpoint(endpoint)
         if existing:
+            changed = (
+                existing.operator_id != operator_id
+                or existing.p256dh != p256dh
+                or existing.auth != auth
+                or (device_label is not None and existing.device_label != device_label)
+                or ("stage_transitions" in cats and existing.category_stage_transitions != cats["stage_transitions"])
+                or ("human_required" in cats and existing.category_human_required != cats["human_required"])
+                or ("terminal_outcomes" in cats and existing.category_terminal_outcomes != cats["terminal_outcomes"])
+                or not existing.is_active
+            )
+            if not changed:
+                return existing
             existing.operator_id = operator_id
             existing.p256dh = p256dh
             existing.auth = auth
@@ -5552,6 +5564,7 @@ class PostgresPushSubscriptionRepository(PushSubscriptionRepositoryInterface):
             existing.is_active = True
             existing.updated_at = utc_now()
             self.session.flush()
+            notify_projection_changed(self.session, project_id=None, projection="operator_notifications", entity_id=existing.id)
             return existing
         import uuid
 
@@ -5571,6 +5584,7 @@ class PostgresPushSubscriptionRepository(PushSubscriptionRepositoryInterface):
         )
         self.session.add(model)
         self.session.flush()
+        notify_projection_changed(self.session, project_id=None, projection="operator_notifications")
         return model
 
     def deactivate(self, endpoint: str, error: str | None = None) -> bool:
@@ -5580,6 +5594,7 @@ class PostgresPushSubscriptionRepository(PushSubscriptionRepositoryInterface):
             model.last_error = error
             model.updated_at = utc_now()
             self.session.flush()
+            notify_projection_changed(self.session, project_id=None, projection="operator_notifications", entity_id=model.id)
             return True
         return False
 
@@ -5602,6 +5617,12 @@ class PostgresOperatorNotificationPreferenceRepository(OperatorNotificationPrefe
     ) -> OperatorNotificationPreferenceModel:
         model = self.get_for_operator(operator_id)
         now = utc_now()
+        changed = model is None or any((
+            model.external_delivery_enabled != external_delivery_enabled,
+            model.human_required != human_required,
+            model.terminal_outcomes != terminal_outcomes,
+            model.stage_transitions != stage_transitions,
+        ))
         if model is None:
             model = OperatorNotificationPreferenceModel(
                 operator_id=operator_id,
@@ -5633,6 +5654,8 @@ class PostgresOperatorNotificationPreferenceRepository(OperatorNotificationPrefe
             sub.category_stage_transitions = stage_transitions
             sub.updated_at = now
         self.session.flush()
+        if changed:
+            notify_projection_changed(self.session, project_id=None, projection="operator_notifications", entity_id=operator_id)
         return model
 
 
@@ -5697,6 +5720,7 @@ class PostgresOperationalNoticeRepository(OperationalNoticeRepositoryInterface):
         self.session.add(model)
         try:
             self.session.flush()
+            notify_projection_changed(self.session, project_id=None, projection="notices", entity_id=model.id)
             return model, True
         except IntegrityError:
             self.session.rollback()
@@ -5712,6 +5736,7 @@ class PostgresOperationalNoticeRepository(OperationalNoticeRepositoryInterface):
         if model.read_at is None:
             model.read_at = utc_now()
             self.session.flush()
+            notify_projection_changed(self.session, project_id=None, projection="notices", entity_id=notice_id)
         return model
 
     def mark_all_read(self) -> int:
@@ -5723,6 +5748,8 @@ class PostgresOperationalNoticeRepository(OperationalNoticeRepositoryInterface):
         )
         result = self.session.execute(stmt)
         self.session.flush()
+        if int(result.rowcount or 0) > 0:
+            notify_projection_changed(self.session, project_id=None, projection="notices")
         return int(result.rowcount or 0)
 
 

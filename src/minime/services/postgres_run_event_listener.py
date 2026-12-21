@@ -88,14 +88,16 @@ class PostgresRunEventListener:
                 if (
                     not isinstance(data, dict)
                     or not {"project_id", "projection"}.issubset(data)
-                    or set(data) - {"project_id", "projection", "run_id", "reservation_id"}
+                    or set(data) - {"project_id", "projection", "run_id", "reservation_id", "entity_id"}
                 ):
                     raise ValueError("invalid fields")
                 project_id = data["project_id"]
                 projection = data["projection"]
                 if (
-                    not isinstance(project_id, str) or not project_id or len(project_id) > 128
-                    or projection not in {"budget", "improvement", "projects"}
+                    (project_id is not None and (not isinstance(project_id, str) or not project_id or len(project_id) > 128))
+                    or projection not in {"budget", "improvement", "projects", "providers", "mcp_connections", "notices", "operator_notifications"}
+                    or (project_id is None and projection not in {"providers", "notices", "operator_notifications", "mcp_connections"})
+                    or (project_id is not None and projection in {"providers", "notices", "operator_notifications"})
                 ):
                     raise ValueError("invalid projection identity")
                 for field in ("run_id", "reservation_id"):
@@ -106,6 +108,9 @@ class PostgresRunEventListener:
                         raise ValueError("invalid projection scope")
                 if projection != "budget" and {"run_id", "reservation_id"}.intersection(data):
                     raise ValueError("run and reservation scope is only valid for budget")
+                entity_id = data.get("entity_id")
+                if entity_id is not None and (projection not in {"providers", "mcp_connections", "notices", "operator_notifications"} or not isinstance(entity_id, str) or not entity_id or len(entity_id) > 128):
+                    raise ValueError("invalid projection entity")
                 await self._publish(
                     "projection.changed", data
                 )

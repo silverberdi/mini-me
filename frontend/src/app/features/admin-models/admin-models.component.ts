@@ -1,8 +1,10 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ApiService } from '../../core/api.service';
 import { PushNotificationCategories, PushNotificationService } from '../../core/push-notification.service';
+import { RefreshService } from '../../core/refresh.service';
+import { Subscription } from 'rxjs';
 
 interface RegistryModel {
   id: string;
@@ -242,7 +244,7 @@ interface HarnessResult {
     </section>
   `
 })
-export class AdminModelsComponent implements OnInit {
+export class AdminModelsComponent implements OnInit, OnDestroy {
   catalog: ProviderCatalog | null = null;
   harnessResults: HarnessResult[] | null = null;
   busyModelId: string | null = null;
@@ -255,13 +257,19 @@ export class AdminModelsComponent implements OnInit {
   watchdogThresholdMinutes = 15;
   watchdogMode: WatchdogSettings['mode'] = 'diagnostic_only';
   savingWatchdog = false;
+  private eventSubscriptions: Subscription[] = [];
 
   constructor(
     private readonly api: ApiService,
-    public readonly pushService: PushNotificationService
+    public readonly pushService: PushNotificationService,
+    private readonly refresh: RefreshService
   ) {}
 
   async ngOnInit(): Promise<void> {
+    this.eventSubscriptions.push(
+      this.refresh.providerAdminChanges.subscribe(() => void this.reloadProviderCatalog()),
+      this.refresh.operatorNotificationsChanges.subscribe(() => void this.pushService.loadPreferences())
+    );
     void this.pushService.loadPreferences();
     const [catalogResponse, watchdogResponse, agentCatalogResponse] = await Promise.all([
       this.api.get<ProviderCatalog>('/api/v1/admin/providers/catalog'),
@@ -294,6 +302,42 @@ export class AdminModelsComponent implements OnInit {
     } else if (!this.errorMessage) {
       this.errorMessage = 'No se pudo cargar la configuración global del Watchdog.';
     }
+  }
+
+  ngOnDestroy(): void {
+    this.eventSubscriptions.forEach(subscription => subscription.unsubscribe());
+  }
+
+  private async reloadProviderCatalog(): Promise<void> {
+    const [catalogResponse, watchdogResponse] = await Promise.all([
+      this.api.get<ProviderCatalog>('/api/v1/admin/providers/catalog'),
+      this.api.get<WatchdogSettings>('/api/v1/admin/watchdog/settings')
+    ]);
+    if (catalogResponse.ok && catalogResponse.data) this.catalog = catalogResponse.data;
+    if (watchdogResponse.ok && watchdogResponse.data && !this.watchdogFormDirty()) {
+      this.applyWatchdogSettings(watchdogResponse.data);
+    }
+  }
+
+  private watchdogFormDirty(): boolean {
+    if (!this.watchdogSettings) return false;
+    const selected = this.availableModels().find(model => model.id === this.selectedWatchdogModelId);
+    return this.watchdogThresholdMinutes !== this.watchdogSettings.inactivity_threshold_minutes
+      || this.watchdogMode !== this.watchdogSettings.mode
+      || (selected?.provider_id || null) !== this.watchdogSettings.provider_id
+      || (selected?.harness_id || null) !== this.watchdogSettings.harness_id
+      || (selected?.canonical_model_id || null) !== this.watchdogSettings.canonical_model_id;
+  }
+
+  private applyWatchdogSettings(settings: WatchdogSettings): void {
+    this.watchdogSettings = settings;
+    this.watchdogThresholdMinutes = settings.inactivity_threshold_minutes;
+    this.watchdogMode = settings.mode;
+    const selected = this.availableModels().find(model =>
+      this.watchdogModelKey(model.provider_id, model.harness_id, model.canonical_model_id) ===
+      this.watchdogModelKey(settings.provider_id || '', settings.harness_id || '', settings.canonical_model_id || '')
+    );
+    this.selectedWatchdogModelId = selected?.id || '';
   }
 
   availableModels(): WatchdogModelOption[] {

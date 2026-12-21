@@ -29,6 +29,26 @@ Every PWA-visible authoritative change SHALL update affected views automatically
 - **THEN** the affected project views update automatically
 - **AND** active forms and unrelated views retain their local interaction state
 
+#### Scenario: Provider administration state changes in another process
+- **WHEN** a provider/model catalog entry, role binding, or Watchdog setting changes outside the connected browser process
+- **THEN** the Administración view reloads the affected authoritative catalog or setting automatically
+- **AND** credentials, provider responses, and unrelated open form state are not included in the event or replaced
+
+#### Scenario: MCP connection state changes in another process
+- **WHEN** a persisted MCP connection's authorization state, configuration, or discovered capabilities change outside the connected browser process
+- **THEN** Conexiones MCP reloads the affected project's authoritative connection projection automatically
+- **AND** event payloads contain no credentials, OAuth tokens, or provider-controlled response bodies
+
+#### Scenario: Operational notice state changes in another process
+- **WHEN** an operational notice is created or its read state changes outside the connected browser process
+- **THEN** the notices list and unread count update automatically
+- **AND** unrelated application projections are not refreshed as a substitute
+
+#### Scenario: Operator notification preferences change elsewhere
+- **WHEN** the authenticated operator's notification preferences or active device subscription state changes in another tab or process
+- **THEN** the affected notification settings view reflects the authoritative state automatically
+- **AND** the update does not alter project, Run, or provider configuration views
+
 #### Scenario: Any other visible server state changes
 - **WHEN** any other user-visible authoritative state changes outside the currently connected browser process
 - **THEN** every affected connected view refreshes its scoped projection automatically
