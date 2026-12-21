@@ -93,7 +93,7 @@ test.describe('Watchdog operator surfaces', () => {
       await waitForAppMounted(page);
       await expect(page.getByRole('heading', { name: /Gráfica de Líneas de Efectividad/ })).toBeVisible();
       await expect(page.getByRole('button', { name: /Calidad \/ Autonomía/ })).toBeVisible();
-      await expect(page.locator('svg[aria-label="Series temporales de telemetría"]')).toBeVisible();
+      await expect(page.locator('app-line-chart canvas')).toBeVisible();
       await page.route('**/api/v1/dashboard/overview', async route => {
         const response = await route.fetch();
         const payload = await response.json();
