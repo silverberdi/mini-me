@@ -20,7 +20,7 @@ test('LineChartComponent uses Chart.js 4 directly without wrappers and leaves mi
   assert.match(lineChartSrc, /LineController/);
   assert.match(lineChartSrc, /spanGaps:\s*false/);
   assert.match(lineChartSrc, /min:\s*0/);
-  assert.match(lineChartSrc, /max:\s*100/);
+  assert.match(lineChartSrc, /yMax:\s*number \| null = 100/);
   assert.match(lineChartSrc, /ngAfterViewInit\(\): void[\s\S]*?new Chart\(ctx, config\)/);
   assert.match(lineChartSrc, /ngOnChanges\(changes: SimpleChanges\): void[\s\S]*?this\.chart\.update\('none'\)/);
   assert.match(lineChartSrc, /ngOnDestroy\(\): void[\s\S]*?this\.chart\?\.destroy\(\)/);

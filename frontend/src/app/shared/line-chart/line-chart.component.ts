@@ -37,7 +37,7 @@ export interface LineChartDataset {
   standalone: true,
   imports: [CommonModule],
   template: `
-    <div class="space-y-2" data-testid="autonomy-line-chart-panel">
+    <div class="space-y-2" [attr.data-testid]="testId">
       <div class="relative h-56 w-full">
         <canvas
           #chartCanvas
@@ -74,7 +74,7 @@ export interface LineChartDataset {
         <tbody>
           <tr *ngFor="let label of labels; let i = index">
             <td>{{ label }}</td>
-            <td *ngFor="let ds of datasets">{{ ds.data[i] === null || ds.data[i] === undefined ? 'Sin datos' : ds.data[i] + '%' }}</td>
+            <td *ngFor="let ds of datasets">{{ ds.data[i] === null || ds.data[i] === undefined ? 'Sin datos' : ds.data[i] + unit }}</td>
           </tr>
         </tbody>
       </table>
@@ -87,6 +87,9 @@ export class LineChartComponent implements AfterViewInit, OnChanges, OnDestroy {
   @Input() labels: string[] = [];
   @Input() datasets: LineChartDataset[] = [];
   @Input() selectedTimestamp: string | null = null;
+  @Input() unit = '%';
+  @Input() yMax: number | null = 100;
+  @Input() testId = 'autonomy-line-chart-panel';
   @Input() ariaLabel = 'Gráfica de líneas de Calidad / Autonomía';
   @Output() readonly timestampSelected = new EventEmitter<string | null>();
 
@@ -121,7 +124,7 @@ export class LineChartComponent implements AfterViewInit, OnChanges, OnDestroy {
               label: (context) => {
                 const raw = context.parsed.y;
                 if (raw === null || raw === undefined) return `${context.dataset.label}: Sin datos`;
-                return `${context.dataset.label}: ${raw}%`;
+                return `${context.dataset.label}: ${raw}${this.unit}`;
               },
             },
           },
@@ -132,12 +135,13 @@ export class LineChartComponent implements AfterViewInit, OnChanges, OnDestroy {
             grid: { color: 'rgba(148, 163, 184, 0.1)' },
           },
           y: {
+            beginAtZero: true,
             min: 0,
-            max: 100,
+            ...(this.yMax !== null ? { max: this.yMax } : {}),
             ticks: {
               color: '#94a3b8',
-              stepSize: 50,
-              callback: (value) => `${value}%`,
+              ...(this.yMax === 100 ? { stepSize: 50 } : {}),
+              callback: (value) => `${value}${this.unit}`,
             },
             grid: { color: 'rgba(148, 163, 184, 0.12)' },
           },
@@ -149,9 +153,14 @@ export class LineChartComponent implements AfterViewInit, OnChanges, OnDestroy {
 
   ngOnChanges(changes: SimpleChanges): void {
     if (!this.chart) return;
-    if (changes['labels'] || changes['datasets']) {
+    if (changes['labels'] || changes['datasets'] || changes['unit'] || changes['yMax']) {
       this.chart.data.labels = [...this.labels];
       this.chart.data.datasets = this.mapDatasets();
+      const yScale = this.chart.options.scales?.['y'] as Record<string, unknown> | undefined;
+      if (yScale) {
+        if (this.yMax !== null) yScale['max'] = this.yMax;
+        else delete yScale['max'];
+      }
       this.chart.update('none');
     }
   }

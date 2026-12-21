@@ -305,59 +305,34 @@ import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTel
             </ng-container>
           </div>
 
-          <div *ngIf="selectedDimension() === 'time'" class="relative w-full h-52">
-            <div *ngIf="!currentProjection || currentProjection.no_data" class="h-full flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+          <div *ngIf="selectedDimension() === 'time'" class="space-y-3">
+            <div *ngIf="!currentProjection || currentProjection.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
               <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
               <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
             </div>
 
-            <svg *ngIf="currentProjection && !currentProjection.no_data" viewBox="0 0 600 170" preserveAspectRatio="none" class="w-full h-full overflow-visible" aria-label="Series temporales de telemetría">
-              <!-- Grid lines -->
-              <line x1="45" y1="20" x2="580" y2="20" stroke="#334155" stroke-dasharray="3 3" stroke-width="0.75" />
-              <line x1="45" y1="65" x2="580" y2="65" stroke="#334155" stroke-dasharray="3 3" stroke-width="0.75" />
-              <line x1="45" y1="110" x2="580" y2="110" stroke="#334155" stroke-dasharray="3 3" stroke-width="0.75" />
-              <line x1="45" y1="145" x2="580" y2="145" stroke="#475569" stroke-width="1" />
+            <ng-container *ngIf="currentProjection && !currentProjection.no_data">
+              <app-line-chart
+                [labels]="timeChartLabels()"
+                [datasets]="timeChartDatasets()"
+                [selectedTimestamp]="effectiveSelectedTimeTimestamp()"
+                (timestampSelected)="selectedTimeTimestamp.set($event)"
+                unit=" min"
+                [yMax]="null"
+                testId="time-line-chart-panel"
+                ariaLabel="Tiempos de entrega por período"
+              ></app-line-chart>
 
-              <!-- Y Axis Labels -->
-              <text x="38" y="24" text-anchor="end" fill="#64748b" font-size="10" font-family="monospace">{{ yMaxLabel }}</text>
-              <text x="38" y="70" text-anchor="end" fill="#64748b" font-size="10" font-family="monospace">{{ yMidLabel }}</text>
-              <text x="38" y="148" text-anchor="end" fill="#64748b" font-size="10" font-family="monospace">{{ yMinLabel }}</text>
-
-              <!-- Line Chart Polyline -->
-              <polyline
-                fill="none"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                *ngFor="let series of visibleSeries"
-                [attr.points]="seriesPoints(series)"
-                [attr.stroke]="series.color"
-                [attr.opacity]="hoveredSeriesId && hoveredSeriesId !== series.series_id ? 0.22 : 1"
-                [attr.data-series-id]="series.series_id"
-                (mouseenter)="hoveredSeriesId = series.series_id"
-                (mouseleave)="hoveredSeriesId = null"
-              />
-
-              <!-- Data Point Circles and Labels -->
-              <ng-container *ngFor="let series of visibleSeries">
-                <circle
-                  *ngFor="let point of series.points"
-                  [attr.cx]="pointX(point.timestamp)"
-                  [attr.cy]="pointY(point.value)"
-                  r="4"
-                  [attr.fill]="series.color"
-                  stroke="#0f172a"
-                  stroke-width="1.5"
-                  [attr.opacity]="hoveredSeriesId && hoveredSeriesId !== series.series_id ? 0.22 : 1"
-                  [attr.data-point-id]="series.series_id + ':' + point.timestamp"
-                  class="cursor-pointer transition-transform hover:scale-125"
-                  (mouseenter)="hoveredSeriesId = series.series_id"
-                  (mouseleave)="hoveredSeriesId = null"
-                >
-                  <title>{{ series.label }}: {{ point.value }} {{ currentDimensionUnit }} ({{ point.timestamp }}){{ selectedDimension() === 'autonomy' ? ' · ' + autonomyOutcomeSummary(point.autonomy_outcomes || {}) : selectedDimension() === 'time' ? ' · ' + temporalPointEvidence(point) : '' }}</title>
-                </circle>
-              </ng-container>
-            </svg>
+              <div *ngIf="timeSelectedPointDetails() as selectedDetails" class="rounded-lg border border-sky-500/30 bg-sky-950/20 p-3 text-xs space-y-1" data-testid="time-selected-point-detail">
+                <div class="flex items-center justify-between font-mono text-sky-300">
+                  <span>Punto seleccionado: {{ effectiveSelectedTimeTimestamp() }}</span>
+                  <button type="button" (click)="selectedTimeTimestamp.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
+                </div>
+                <div *ngFor="let item of selectedDetails" class="text-slate-300">
+                  <span class="font-semibold">{{ item.label }}:</span> {{ item.summary }}
+                </div>
+              </div>
+            </ng-container>
           </div>
 
           <div *ngIf="selectedDimension() !== 'cost'" class="flex flex-wrap gap-2" aria-label="Leyenda de series temporales">
@@ -456,6 +431,7 @@ import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTel
 export class DashboardComponent {
   readonly selectedDimension = signal<'autonomy' | 'time' | 'cost'>('autonomy');
   readonly selectedAutonomyTimestamp = signal<string | null>(null);
+  readonly selectedTimeTimestamp = signal<string | null>(null);
   readonly costBreakdownMode = signal<'by_project' | 'by_model'>('by_project');
   readonly costProjectFilter = signal<string>('all');
   readonly selectedCostBucket = signal<string | null>(null);
@@ -475,7 +451,41 @@ export class DashboardComponent {
   });
 
   readonly autonomyChartDatasets = computed((): LineChartDataset[] => {
-    const projection = this.refresh.temporalTelemetry()['autonomy'];
+    return this.buildLineDatasets(this.refresh.temporalTelemetry()['autonomy']);
+  });
+
+  readonly effectiveSelectedTimeTimestamp = computed(() => {
+    const selected = this.selectedTimeTimestamp();
+    const axis = this.refresh.temporalTelemetry()['time']?.axis ?? [];
+    return selected && axis.includes(selected) ? selected : null;
+  });
+
+  readonly timeChartLabels = computed(() => {
+    return this.refresh.temporalTelemetry()['time']?.axis ?? [];
+  });
+
+  readonly timeChartDatasets = computed((): LineChartDataset[] => {
+    return this.buildLineDatasets(this.refresh.temporalTelemetry()['time']);
+  });
+
+  readonly timeSelectedPointDetails = computed(() => {
+    const ts = this.effectiveSelectedTimeTimestamp();
+    const projection = this.refresh.temporalTelemetry()['time'];
+    if (!ts || !projection) return null;
+    const selectedIds = this.visibleSeriesIds();
+    const activeSeries = selectedIds.size
+      ? projection.series.filter((s) => selectedIds.has(s.series_id))
+      : projection.series;
+    return activeSeries.map((series) => {
+      const pt = series.points.find((item) => item.timestamp === ts);
+      const summary = pt
+        ? `${pt.value} min · ${this.temporalPointEvidence(pt)}`
+        : 'Sin datos elegibles';
+      return { label: series.label, summary };
+    });
+  });
+
+  private buildLineDatasets(projection: TemporalTelemetryProjection | undefined): LineChartDataset[] {
     if (!projection) return [];
     const selectedIds = this.visibleSeriesIds();
     const activeSeries = selectedIds.size
@@ -490,7 +500,7 @@ export class DashboardComponent {
         data: projection.axis.map((bucket) => (byBucket.has(bucket) ? byBucket.get(bucket)! : null)),
       };
     });
-  });
+  }
 
   readonly autonomySelectedPointDetails = computed(() => {
     const ts = this.effectiveSelectedAutonomyTimestamp();
@@ -766,56 +776,6 @@ export class DashboardComponent {
     this.visibleSeriesIds.set(new Set());
   }
 
-  seriesPoints(series: TemporalTelemetrySeries): string {
-    const projection = this.currentProjection;
-    if (!projection || projection.axis.length < 1) return '';
-    const max = Math.max(...projection.series.flatMap(item => item.points.map(point => point.value)), 1);
-    return series.points.map(point => {
-      const index = projection.axis.indexOf(point.timestamp);
-      const x = projection.axis.length === 1 ? 300 : 70 + (index * 500 / (projection.axis.length - 1));
-      const y = Math.max(20, Math.round(145 - Math.min(1, point.value / max) * 125));
-      return `${x},${y}`;
-    }).join(' ');
-  }
-
-  pointX(timestamp: string): number {
-    const projection = this.currentProjection;
-    if (!projection || projection.axis.length < 1) return 300;
-    const index = projection.axis.indexOf(timestamp);
-    return projection.axis.length === 1 ? 300 : Math.round(70 + (index * 500 / (projection.axis.length - 1)));
-  }
-
-  pointY(value: number): number {
-    const projection = this.currentProjection;
-    if (!projection) return 145;
-    const max = Math.max(...projection.series.flatMap(item => item.points.map(point => point.value)), 1);
-    return Math.max(20, Math.round(145 - Math.min(1, value / max) * 125));
-  }
-
-  get yMaxLabel(): string {
-    switch (this.selectedDimension()) {
-      case 'autonomy': return '100%';
-      case 'time': return this.temporalTimeAxisLabel(1);
-      case 'cost': return '$100';
-    }
-  }
-
-  get yMidLabel(): string {
-    switch (this.selectedDimension()) {
-      case 'autonomy': return '50%';
-      case 'time': return this.temporalTimeAxisLabel(0.5);
-      case 'cost': return '$50';
-    }
-  }
-
-  get yMinLabel(): string {
-    switch (this.selectedDimension()) {
-      case 'autonomy': return '0%';
-      case 'time': return '0 min';
-      case 'cost': return '$0';
-    }
-  }
-
   autonomyOutcomeSummary(outcomes: Record<string, number>): string {
     return `Sin rescate interno registrado: ${outcomes['no_intervention'] || 0}; recuperación autónoma: ${outcomes['autonomous_recovery'] || 0}; autorización de gobernanza: ${outcomes['governance_authorization'] || 0}; bloqueo técnico: ${outcomes['technical_block'] || 0}; requirió operador: ${outcomes['operator_needed'] || 0}`;
   }
@@ -833,11 +793,6 @@ export class DashboardComponent {
     const gateWait = point.category_values?.['human_gate_wait'];
     const gate = gateWait === undefined ? '' : ` · espera observada por gate humano: ${new Intl.NumberFormat('es').format(gateWait)} min`;
     return `${runs} ejecuciones · ${quality}${gate}`;
-  }
-
-  private temporalTimeAxisLabel(ratio: number): string {
-    const maximum = Math.max(...(this.currentProjection?.series.flatMap(series => series.points.map(point => point.value)) ?? [0]), 0);
-    return `${new Intl.NumberFormat('es').format(Math.round(maximum * ratio))} min`;
   }
 
   autonomySeriesSummary(series: TemporalTelemetrySeries): string {
