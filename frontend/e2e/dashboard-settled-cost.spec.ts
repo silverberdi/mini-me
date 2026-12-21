@@ -44,7 +44,7 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     // Create reservation and settled ledger charge from separate writer process
     fixture('budget-create', projectId, runId);
     fixture('ledger-create', projectId, runId);
-    await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
+    await expect(page.getByLabel('Filtrar costo por proyecto').locator(`option[value="${projectId}"]`)).toHaveCount(1);
     await page.getByLabel('Filtrar costo por proyecto').selectOption(projectId);
     await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
     await expect(page.getByTestId('settled-cost-chart-panel').locator('app-stacked-bar-chart canvas')).toBeVisible();

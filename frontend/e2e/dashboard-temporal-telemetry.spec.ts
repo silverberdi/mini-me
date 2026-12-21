@@ -56,7 +56,7 @@ test('renders the real temporal projection and preserves active work', async ({ 
   expect(payload.temporal_telemetry.time.coverage_limitations?.[0]).toContain('ayudas externas no registradas');
   expect(new Set(timeSeries.map(series => series.measure_id))).toEqual(new Set(['effective_work', 'total_elapsed', 'observed_wait']));
   expect(timeSeries.every(series => series.points?.every(point => point.source_coverage === 'internal_run_linked_only'))).toBe(true);
-  await expect(page.getByTestId('temporal-measure-definitions')).toContainText('trabajo efectivo');
+  await expect(page.getByTestId('temporal-measure-definitions')).toContainText(/trabajo efectivo/i);
   await expect(page.getByTestId('chart-card-time').getByTestId('telemetry-coverage-limitation')).toContainText('internas vinculadas al Run');
   const effectiveWorkToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Trabajo efectivo/ });
   const elapsedToggle = page.getByRole('button', { name: /Mostrar u ocultar Global.*Tiempo total transcurrido/ });

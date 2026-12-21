@@ -193,6 +193,9 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
             </div>
 
             <ng-container *ngIf="autonomyProjection() as ap">
+              <p *ngFor="let limitation of ap.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+                Cobertura limitada: {{ limitation }}
+              </p>
               <div *ngIf="ap.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
                 <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
                 <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
@@ -233,6 +236,9 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
             </div>
 
             <ng-container *ngIf="timeProjection() as tp">
+              <p *ngFor="let limitation of tp.coverage_limitations || []" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
+                Cobertura limitada: {{ limitation }}
+              </p>
               <p *ngIf="!tp.coverage_limitations?.length" class="rounded-lg border border-amber-800/70 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200" role="note" data-testid="telemetry-coverage-limitation">
                 Cobertura limitada: Solo se contabilizan intervalos observados en fuentes internas vinculadas al Run.
               </p>

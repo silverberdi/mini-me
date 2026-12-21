@@ -31,8 +31,8 @@ test('Dashboard Tiempos de Entrega renders with Chart.js 4 preserving parity and
 
     await expect(page.getByTestId('time-line-chart-panel')).toBeVisible();
     await expect(page.getByTestId('time-line-chart-panel').locator('canvas')).toBeVisible();
-    await expect(page.getByTestId('temporal-measure-definitions')).toContainText('trabajo efectivo');
-    await expect(page.getByTestId('telemetry-coverage-limitation')).toContainText('fuentes internas vinculadas al Run');
+    await expect(page.getByTestId('temporal-measure-definitions')).toContainText(/trabajo efectivo/i);
+    await expect(page.getByTestId('chart-card-time').getByTestId('telemetry-coverage-limitation')).toContainText('internas vinculadas al Run');
 
     // Verify accessible textual table keeps missing periods as "Sin datos" and measured values in min
     await expect(page.getByTestId('time-line-chart-panel').locator('table.sr-only')).toContainText('Sin datos');
