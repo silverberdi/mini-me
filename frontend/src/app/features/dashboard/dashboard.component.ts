@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { RefreshService } from '../../core/refresh.service';
 import { AnalogGaugeComponent } from '../../shared/analog-gauge.component';
+import { LineChartComponent, type LineChartDataset } from '../../shared/line-chart/line-chart.component';
 import { StackedBarChartComponent, type StackedBarDataset } from '../../shared/stacked-bar-chart/stacked-bar-chart.component';
 import {
   getStageBadgeClass,
@@ -15,7 +16,7 @@ import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTel
 @Component({
   selector: 'app-dashboard',
   standalone: true,
-  imports: [CommonModule, RouterModule, AnalogGaugeComponent, StackedBarChartComponent],
+  imports: [CommonModule, RouterModule, AnalogGaugeComponent, LineChartComponent, StackedBarChartComponent],
   template: `
     <div class="space-y-6">
 
@@ -277,7 +278,34 @@ import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTel
             </ng-template>
           </div>
 
-          <div *ngIf="selectedDimension() !== 'cost'" class="relative w-full h-52">
+          <div *ngIf="selectedDimension() === 'autonomy'" class="space-y-3">
+            <div *ngIf="!currentProjection || currentProjection.no_data" class="h-52 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+              <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
+              <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
+            </div>
+
+            <ng-container *ngIf="currentProjection && !currentProjection.no_data">
+              <app-line-chart
+                [labels]="autonomyChartLabels()"
+                [datasets]="autonomyChartDatasets()"
+                [selectedTimestamp]="effectiveSelectedAutonomyTimestamp()"
+                (timestampSelected)="selectedAutonomyTimestamp.set($event)"
+                ariaLabel="Calidad y autonomía por período"
+              ></app-line-chart>
+
+              <div *ngIf="autonomySelectedPointDetails() as selectedDetails" class="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3 text-xs space-y-1" data-testid="autonomy-selected-point-detail">
+                <div class="flex items-center justify-between font-mono text-emerald-300">
+                  <span>Punto seleccionado: {{ effectiveSelectedAutonomyTimestamp() }}</span>
+                  <button type="button" (click)="selectedAutonomyTimestamp.set(null)" class="text-slate-300 underline cursor-pointer">Limpiar</button>
+                </div>
+                <div *ngFor="let item of selectedDetails" class="text-slate-300">
+                  <span class="font-semibold">{{ item.label }}:</span> {{ item.summary }}
+                </div>
+              </div>
+            </ng-container>
+          </div>
+
+          <div *ngIf="selectedDimension() === 'time'" class="relative w-full h-52">
             <div *ngIf="!currentProjection || currentProjection.no_data" class="h-full flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
               <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
               <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
@@ -427,6 +455,7 @@ import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTel
 })
 export class DashboardComponent {
   readonly selectedDimension = signal<'autonomy' | 'time' | 'cost'>('autonomy');
+  readonly selectedAutonomyTimestamp = signal<string | null>(null);
   readonly costBreakdownMode = signal<'by_project' | 'by_model'>('by_project');
   readonly costProjectFilter = signal<string>('all');
   readonly selectedCostBucket = signal<string | null>(null);
@@ -434,6 +463,51 @@ export class DashboardComponent {
   private readonly visibleSeriesIds = signal<Set<string>>(new Set());
   hoveredSeriesId: string | null = null;
   private readonly chartPalette = ['#f59e0b', '#38bdf8', '#a78bfa', '#34d399', '#fb7185', '#e2e8f0'];
+
+  readonly effectiveSelectedAutonomyTimestamp = computed(() => {
+    const selected = this.selectedAutonomyTimestamp();
+    const axis = this.refresh.temporalTelemetry()['autonomy']?.axis ?? [];
+    return selected && axis.includes(selected) ? selected : null;
+  });
+
+  readonly autonomyChartLabels = computed(() => {
+    return this.refresh.temporalTelemetry()['autonomy']?.axis ?? [];
+  });
+
+  readonly autonomyChartDatasets = computed((): LineChartDataset[] => {
+    const projection = this.refresh.temporalTelemetry()['autonomy'];
+    if (!projection) return [];
+    const selectedIds = this.visibleSeriesIds();
+    const activeSeries = selectedIds.size
+      ? projection.series.filter((s) => selectedIds.has(s.series_id))
+      : projection.series;
+    return activeSeries.map((series) => {
+      const byBucket = new Map(series.points.map((pt) => [pt.timestamp, pt.value]));
+      return {
+        seriesId: series.series_id,
+        label: series.label,
+        borderColor: series.color,
+        data: projection.axis.map((bucket) => (byBucket.has(bucket) ? byBucket.get(bucket)! : null)),
+      };
+    });
+  });
+
+  readonly autonomySelectedPointDetails = computed(() => {
+    const ts = this.effectiveSelectedAutonomyTimestamp();
+    const projection = this.refresh.temporalTelemetry()['autonomy'];
+    if (!ts || !projection) return null;
+    const selectedIds = this.visibleSeriesIds();
+    const activeSeries = selectedIds.size
+      ? projection.series.filter((s) => selectedIds.has(s.series_id))
+      : projection.series;
+    return activeSeries.map((series) => {
+      const pt = series.points.find((item) => item.timestamp === ts);
+      const summary = pt
+        ? `${pt.value}% · ${this.autonomyOutcomeSummary(pt.autonomy_outcomes || {})}`
+        : 'Sin datos elegibles';
+      return { label: series.label, summary };
+    });
+  });
 
   readonly effectiveSelectedCostBucket = computed(() => {
     const selected = this.selectedCostBucket();
