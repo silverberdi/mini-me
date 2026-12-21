@@ -35,7 +35,7 @@ from minime.services.auth_service import SessionManager
 
 
 def _engine():
-    database_url = os.environ.get("MINIME_DATABASE_URL")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
     if not database_url:
         raise RuntimeError("MINIME_DATABASE_URL is required for the PostgreSQL browser E2E")
     engine = create_engine(database_url, pool_pre_ping=True)

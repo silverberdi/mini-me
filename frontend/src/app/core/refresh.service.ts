@@ -295,7 +295,14 @@ export class RefreshService implements OnDestroy {
       }
       this.runs.set(runsRes.data);
       const effectiveAllRuns = (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data))
-        ? allRunsRes.data
+        ? (() => {
+          // The two reads may straddle a committed transition. The scoped
+          // response is authoritative for the selected project; merge it so
+          // an older unscoped response cannot roll the selected Run back.
+          const merged = new Map(allRunsRes.data.map(run => [run.run_id, run]));
+          for (const run of runsRes.data) merged.set(run.run_id, run);
+          return Array.from(merged.values());
+        })()
         : runsRes.data;
       this.allRuns.set(effectiveAllRuns);
       this.lastUpdated.set(new Date());

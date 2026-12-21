@@ -37,7 +37,11 @@ from minime.adapters.provider_adapter import (
     get_provider_adapter,
 )
 from minime.config import load_config
-from minime.db.models import MCPConnectionModel
+from minime.db.models import (
+    MCPConnectionModel,
+    OrchestrationStageEventModel,
+    RecoveryClaimModel,
+)
 from minime.db.notifications import notify_scheduler_wakeup
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.db.session import db_manager
@@ -71,6 +75,7 @@ from minime.mcp.auth import OAuthStateStore
 from minime.mcp.protocol import MCPProtocolError
 from minime.mcp.security import CredentialCipher
 from minime.mcp.service import MCPConnectionService
+from minime.services.agent_confinement import process_identity
 from minime.services.apply_checkpoint_recovery import (
     PRESERVE_RESPONSE as APPLY_RECOVERY_PRESERVE_RESPONSE,
 )
@@ -114,14 +119,16 @@ from minime.services.provider_registry import (
 )
 from minime.services.quota_telemetry import quota_telemetry
 from minime.services.run_cancellation_service import RunCancellationError, RunCancellationService
-from minime.services.run_recovery import RunRecoveryService
+from minime.services.durable_sequential_dispatch import (
+    DispatchDecision,
+    DispatchLease,
+    DurableSequentialDispatcher,
+)
 from minime.services.status_service import StatusService
 from minime.services.web_push_service import web_push_service
 
 logger = logging.getLogger(__name__)
 
-_RUN_WORKER_LIMIT = 2
-_run_worker_semaphore = asyncio.Semaphore(_RUN_WORKER_LIMIT)
 _run_tasks: set[asyncio.Task[None]] = set()
 _accepted_operations: dict[tuple[str, str], str] = {}
 _mcp_oauth_states = OAuthStateStore()
@@ -186,6 +193,90 @@ async def _publish_quota_observations() -> None:
         except Exception as exc:
             logger.warning("Provider quota observation unavailable: %s", type(exc).__name__)
         await asyncio.sleep(quota_telemetry.ttl_seconds)
+
+
+async def _reconcile_durable_dispatches() -> None:
+    """Periodic durable resync; NOTIFY only accelerates this observation."""
+    session = db_manager.sessionmaker()
+    try:
+        observations = DurableSequentialDispatcher(session).reconcile_pending(
+            owner_instance_id=f"api-recovery:{uuid4()}"
+        )
+        session.commit()
+        for observation in observations:
+            if observation.status == "DISPATCH":
+                task = asyncio.create_task(
+                    _execute_request_in_fresh_session(
+                        observation.project_id,
+                        ProjectRequestRunPayload(target_run_id=observation.run_id),
+                        target_run_id=observation.run_id,
+                        dispatch_lease=observation.lease,
+                    )
+                )
+                _run_tasks.add(task)
+                task.add_done_callback(_run_tasks.discard)
+                await event_broker.publish(
+                    "run.recovered",
+                    {"project_id": observation.project_id, "run_id": observation.run_id},
+                )
+            elif observation.status == "WAIT":
+                await event_broker.publish(
+                    "run.recovery_blocked",
+                    {"run_id": observation.run_id, "reason": observation.reason},
+                )
+    except Exception as exc:
+        session.rollback()
+        logger.warning("Durable dispatch reconciliation unavailable: %s", type(exc).__name__)
+    finally:
+        session.close()
+
+
+async def _durable_reconciliation_loop() -> None:
+    while True:
+        await asyncio.sleep(5)
+        await _reconcile_durable_dispatches()
+
+
+def _durable_dispatch_projection(session: Any, run_id: str) -> dict[str, Any] | None:
+    """Project only persisted dispatch evidence; absent facts stay absent."""
+    events = session.scalars(
+        select(OrchestrationStageEventModel)
+        .where(OrchestrationStageEventModel.run_id == run_id)
+        .where(OrchestrationStageEventModel.event_type.in_(
+            [
+                "DISPATCH_WAITING", "DISPATCH_COMMITTED", "DISPATCH_COMPLETED",
+                "DISPATCH_RECOVERY_STARTED", "DISPATCH_RECOVERY_BLOCKED",
+                "DISPATCH_EXTERNAL_RECONCILED",
+            ]
+        ))
+        .order_by(OrchestrationStageEventModel.created_at.desc())
+    ).all()
+    if not events:
+        return None
+    event = events[0]
+    evidence = dict(event.evidence_references or {})
+    projection: dict[str, Any] = {
+        "status": {
+            "DISPATCH_WAITING": "WAITING",
+            "DISPATCH_COMMITTED": "EXECUTING",
+            "DISPATCH_COMPLETED": evidence.get("dispatch_status", "COMPLETED"),
+            "DISPATCH_RECOVERY_STARTED": "RECOVERING",
+            "DISPATCH_RECOVERY_BLOCKED": "RECOVERY_BLOCKED",
+            "DISPATCH_EXTERNAL_RECONCILED": "RECONCILING",
+        }.get(event.event_type, "UNAVAILABLE"),
+        "observed_at": event.created_at.isoformat(),
+    }
+    for key in ("reason", "attempt_id", "attempt_number", "claim_key", "action_key", "remote_identifier", "process_state"):
+        if evidence.get(key) is not None:
+            projection[key] = evidence[key]
+    claim_key = evidence.get("claim_key")
+    if isinstance(claim_key, str):
+        claim = session.get(RecoveryClaimModel, claim_key)
+        if claim is not None and claim.released_at is None:
+            projection["owner"] = claim.owner_instance_id
+            projection["fence_token"] = claim.fence_token
+            projection["lease_expires_at"] = claim.lease_expires_at.isoformat()
+    return projection
 
 
 @asynccontextmanager
@@ -261,21 +352,9 @@ async def lifespan(app: FastAPI):
                             )
         except Exception as exc:
             logger.warning(f"Error initializing authorized operators: {exc}")
-        # Recovery is discovery + fenced claim only; provider work is scheduled after
-        # the startup transaction and therefore never shares this session.
-        try:
-            recovered = RunRecoveryService(uow).discover_and_claim()
-            for project_id, run_id in recovered:
-                task = asyncio.create_task(
-                    _execute_request_in_fresh_session(
-                        project_id, ProjectRequestRunPayload(target_run_id=run_id), target_run_id=run_id
-                    )
-                )
-                _run_tasks.add(task)
-                task.add_done_callback(_run_tasks.discard)
-                await event_broker.publish("run.recovered", {"project_id": project_id, "run_id": run_id})
-        except Exception as exc:
-            logger.warning("Run startup recovery unavailable: %s", type(exc).__name__)
+        # Startup recovery reads only durable dispatch identity. It does not
+        # infer ownership from an expired lease or a process-local task.
+        await _reconcile_durable_dispatches()
     except Exception as exc:
         logger.warning(f"Error during startup reconciliation: {exc}")
     finally:
@@ -283,12 +362,18 @@ async def lifespan(app: FastAPI):
             sess.close()
     listener = None
     quota_observer = None
+    reconciliation_observer = None
     try:
         database_url = db_manager.engine.url.set(drivername="postgresql").render_as_string(
             hide_password=False
         )
-        listener = PostgresRunEventListener(database_url, event_broker.publish)
+        listener = PostgresRunEventListener(
+            database_url, event_broker.publish, reconcile=_reconcile_durable_dispatches
+        )
         await listener.start()
+        reconciliation_observer = asyncio.create_task(
+            _durable_reconciliation_loop(), name="durable-dispatch-reconciliation"
+        )
         quota_observer = asyncio.create_task(
             _publish_quota_observations(), name="provider-quota-observer"
         )
@@ -301,6 +386,10 @@ async def lifespan(app: FastAPI):
             quota_observer.cancel()
             with suppress(asyncio.CancelledError):
                 await quota_observer
+        if reconciliation_observer is not None:
+            reconciliation_observer.cancel()
+            with suppress(asyncio.CancelledError):
+                await reconciliation_observer
         if listener is not None:
             await listener.stop()
         await asyncio.to_thread(github_adapter_registry.close_all)
@@ -1753,20 +1842,52 @@ async def _execute_request_in_fresh_session(
     body: ProjectRequestRunPayload,
     intent_key: str | None = None,
     target_run_id: str | None = None,
+    dispatch_lease: DispatchLease | None = None,
 ) -> None:
     """Run long provider work after the HTTP transaction has closed."""
-    async with _run_worker_semaphore:
-        await event_broker.publish("run.accepted", {"project_id": project_id})
-        session = db_manager.sessionmaker()
-        worker_uow = PostgresPersistenceUnitOfWork(session)
-        adapter_leases = ExitStack()
-        try:
+    await event_broker.publish("run.accepted", {"project_id": project_id})
+    session = db_manager.sessionmaker()
+    worker_uow = PostgresPersistenceUnitOfWork(session)
+    adapter_leases = ExitStack()
+    dispatch = None
+    dispatcher = None
+    try:
             project = worker_uow.projects.get_by_id(project_id)
             if project is None:
                 return
             binding = worker_uow.project_managed_repository_bindings.get_by_project_id(project_id)
             if binding is None or not binding.managed_repository_root:
                 return
+            if target_run_id:
+                target_run = worker_uow.orchestration_runs.get_by_id(target_run_id)
+                if target_run is None or not target_run.is_active:
+                    return
+                dispatcher = DurableSequentialDispatcher(worker_uow.session)
+                if dispatch_lease is not None:
+                    dispatch = DispatchDecision("DISPATCH", lease=dispatch_lease)
+                else:
+                    stage = getattr(target_run.current_stage, "value", target_run.current_stage)
+                    dispatch = dispatcher.take(
+                        run_id=target_run.run_id,
+                        stage=str(stage),
+                        generation=int(target_run.current_generation or 1),
+                        candidate_sha=target_run.current_candidate_sha,
+                        owner_instance_id=f"native-coordinator:{uuid4()}",
+                        process_identity=process_identity(),
+                    )
+                if dispatch.status == "WAIT":
+                    worker_uow.commit()
+                    await event_broker.publish(
+                        "run.waiting",
+                        {"project_id": project_id, "run_id": target_run.run_id, "reason": dispatch.reason},
+                    )
+                    return
+                if dispatch.lease is None:
+                    worker_uow.rollback()
+                    return
+                # This commit is the planner/executor handoff.  Native work
+                # begins only after the durable intent is visible to recovery.
+                worker_uow.commit()
             from minime.services.agent_runner import CliAgentRunner
             from minime.services.capacity_lifecycle_service import CapacityLifecycleService
             from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
@@ -1811,6 +1932,13 @@ async def _execute_request_in_fresh_session(
                 mcp_connection_id=body.mcp_connection_id,
                 target_run_id=target_run_id or getattr(body, "target_run_id", None),
             )
+            if dispatcher is not None and dispatch is not None and dispatch.lease is not None:
+                dispatcher.complete(
+                    dispatch.lease,
+                    status=result.status,
+                    evidence={"observed_result": True},
+                )
+                dispatcher.release(dispatch.lease)
             complete_gate_response(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
@@ -1865,8 +1993,18 @@ async def _execute_request_in_fresh_session(
             # Persist subscription mutations (deactivation on 404/410, last_success_at)
             # applied by the broadcast above; the worker's earlier commit predates them.
             session.commit()
-        except Exception as exc:
+    except Exception as exc:
             session.rollback()
+            if dispatcher is not None and dispatch is not None and dispatch.lease is not None:
+                try:
+                    dispatcher.mark_ambiguous(
+                        dispatch.lease,
+                        evidence={"executor_outcome": "unknown"},
+                    )
+                    dispatcher.release(dispatch.lease)
+                    session.commit()
+                except Exception:
+                    session.rollback()
             logger.exception("Asynchronous run worker failed: %s", type(exc).__name__)
             await event_broker.publish(
                 "run.failed", {"project_id": project_id, "reason": type(exc).__name__}
@@ -1881,15 +2019,22 @@ async def _execute_request_in_fresh_session(
                 )
             except Exception as push_err:
                 logger.debug("Failed sending run.failed push: %s", push_err)
-        finally:
-            adapter_leases.close()
-            session.close()
-            if intent_key is not None:
-                _accepted_operations.pop((project_id, intent_key), None)
+    finally:
+        adapter_leases.close()
+        session.close()
+        if intent_key is not None:
+            _accepted_operations.pop((project_id, intent_key), None)
 
 
 def _schedule_request_worker(project_id: str, body: ProjectRequestRunPayload, intent_key: str) -> str:
-    task = asyncio.create_task(_execute_request_in_fresh_session(project_id, body, intent_key))
+    task = asyncio.create_task(
+        _execute_request_in_fresh_session(
+            project_id,
+            body,
+            intent_key,
+            target_run_id=body.target_run_id,
+        )
+    )
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
     return str(uuid4())
@@ -3169,6 +3314,9 @@ def list_orchestration_runs(
     results: list[dict[str, Any]] = []
     for r in runs:
         d = r.model_dump()
+        dispatch_projection = _durable_dispatch_projection(uow.session, r.run_id)
+        if dispatch_projection is not None:
+            d["dispatch"] = dispatch_projection
         stop_details = d.get("stop_details") or {}
         current_stage = getattr(r.current_stage, "value", r.current_stage)
         active_payload = get_active_human_payload(r)

@@ -53,7 +53,7 @@ async function selectProject(context: BrowserContext, projectId: string): Promis
 }
 
 test('same-stage human gate arrives through PostgreSQL SSE and stays current until authoritative resolution', async ({ browser }) => {
-  test.skip(!process.env['MINIME_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
   const projectId = `issue396-${randomUUID()}`;
   const runId = randomUUID();
   const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
@@ -104,7 +104,7 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
       () => observedGates.some((gate) => gate.question_es === 'Elige CONTINUE_CANDIDATE o conserva el candidato.'),
       { timeout: 5000 },
     ).toBeTruthy();
-    const gateBanner = page.getByRole('heading', { name: 'Atención Humana Requerida (HUMAN_REQUIRED)' });
+    const gateBanner = page.getByRole('heading', { name: 'Atención Humana Requerida (HUMAN_REQUIRED)', level: 3 });
     await expect(gateBanner).toBeVisible({ timeout: 5000 });
     await expect(page.getByText('Elige CONTINUE_CANDIDATE o conserva el candidato.').first()).toBeVisible();
     await expect(page.getByText('Choose CONTINUE_CANDIDATE or preserve the candidate.').first()).toBeVisible();
@@ -141,7 +141,7 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
 });
 
 test('offline recovery and PostgreSQL listener recovery refresh the authoritative snapshot', async ({ browser }) => {
-  test.skip(!process.env['MINIME_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
   const projectId = `issue366-${randomUUID()}`;
   const runId = randomUUID();
   const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };

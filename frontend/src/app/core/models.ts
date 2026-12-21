@@ -72,6 +72,14 @@ export interface OrchestrationRun {
     no_progress_limit: number;
     started_by_action_id?: string | null;
   } | null;
+  dispatch?: {
+    status: 'WAITING' | 'EXECUTING' | 'RECOVERING' | 'RECOVERY_BLOCKED' | 'RECONCILING' | 'COMPLETED' | 'AMBIGUOUS' | string;
+    reason?: string;
+    attempt_id?: string;
+    attempt_number?: number;
+    remote_identifier?: string;
+    observed_at?: string;
+  } | null;
 }
 
 export interface RequestItem {

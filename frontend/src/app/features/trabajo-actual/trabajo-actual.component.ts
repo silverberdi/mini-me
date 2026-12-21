@@ -119,6 +119,12 @@ interface RunWatchdogData {
                 <span>Request: <strong class="text-slate-300">{{ targetRun()?.request_id || 'N/A' }}</strong></span>
                 <span>Inicio: <strong class="text-slate-300">{{ targetRun()?.created_at || 'N/A' }}</strong></span>
               </div>
+              <div *ngIf="targetRun()?.dispatch as dispatch" class="mt-3 rounded-lg border border-slate-700 bg-slate-900/70 p-3 text-xs" data-testid="durable-dispatch-projection">
+                <span class="font-semibold text-sky-300">Despacho durable: {{ dispatch.status }}</span>
+                <span *ngIf="dispatch.reason" class="ml-2 text-slate-400">{{ dispatch.reason }}</span>
+                <span *ngIf="dispatch.attempt_id" class="ml-2 text-slate-500 font-mono">Intento {{ dispatch.attempt_number || '—' }} · {{ dispatch.attempt_id }}</span>
+                <span *ngIf="dispatch.remote_identifier" class="ml-2 text-slate-400">Referencia remota: {{ dispatch.remote_identifier }}</span>
+              </div>
             </div>
             <div>
               <div class="rounded-xl border border-slate-700/70 bg-slate-900/60 px-3 py-2">

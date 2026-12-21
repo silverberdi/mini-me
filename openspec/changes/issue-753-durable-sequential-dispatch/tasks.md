@@ -1,0 +1,24 @@
+# Tasks
+
+## 1. Durable dispatch identity and sequential admission
+
+- [x] 1.1 Map the existing Run, stage-event, recovery-claim and external-attempt records for the `run/etapa/generación/candidato` identity, add only the minimal reversible migration/nullable compatibility field proven necessary, and verify it with the targeted PostgreSQL persistence test `pytest tests/test_issue_753_durable_sequential_dispatch.py -q`.
+- [x] 1.2 Implement the atomic stage take with FIFO selection, global sequential exclusion, owner/fencing identity and idempotent duplicate handling; verify with the same targeted test that two PostgreSQL sessions produce one effective dispatch and one durable wait.
+- [x] 1.3 Split the planner handoff from slow native execution while preserving the existing OpenSpec coordinator/runner contract and remove only the local worker-limit path that contradicts the global sequential authority; verify that the targeted test observes a committed dispatch intent before the executor call and no second stage starts.
+
+## 2. Fenced completion and recovery
+
+- [x] 2.1 Apply fenced compare-and-swap checks to heartbeat, completion, release and late-result handling, including monotonic attempt/result evidence; verify stale-owner rejection and current-owner completion in `pytest tests/test_issue_753_durable_sequential_dispatch.py -q`.
+- [x] 2.2 Make startup and periodic reconciliation rediscover pending stage dispatches from PostgreSQL, prove process absence before abandoning an attempt, and preserve fail-closed behavior for live/unknown ownership; verify restart, duplicate-cycle and indeterminate-owner scenarios in `pytest tests/test_issue_753_durable_sequential_dispatch.py -q`.
+- [x] 2.3 Reconcile confirmed external effects before retry and persist an explicit ambiguous outcome when provider acceptance cannot be determined; verify no automatic replay and retained remote/evidence references in `pytest tests/test_issue_753_durable_sequential_dispatch.py -q` without invoking billable providers.
+
+## 3. Wake-up and API/PWA projection
+
+- [x] 3.1 Keep PostgreSQL `NOTIFY` as a post-commit hint only, coalesce duplicate wake-ups, and reconcile from durable state after listener reconnect or a missed notification; verify commit/rollback, reconnect and authoritative resync behavior with `pytest tests/test_issue_753_durable_sequential_dispatch.py -q`.
+- [x] 3.2 Extend the existing Run supervision response and PWA current-work projection to show persisted dispatch wait, active execution, recovery, reconciliation or human decision only when evidence exists, with unavailable fields left unavailable; verify the scoped API projection with `pytest tests/test_issue_753_durable_sequential_dispatch.py -q`.
+- [x] 3.3 Preserve the installed SSE reconnect lifecycle and prove that the selected Run rehydrates from the authoritative API without a fictitious agent/timer; verify only the affected browser spec with `npm --prefix frontend run test:e2e -- e2e/run-event-reconnect.spec.ts`.
+
+## 4. Targeted integration evidence
+
+- [x] 4.1 Exercise the real local/private PostgreSQL end-to-end path for concurrent take, executor crash, late completion, ambiguous external outcome, lost wake-up and current-work projection; verify only `pytest tests/test_issue_753_durable_sequential_dispatch.py -q` and record observable database/API effects, not simulated success messages.
+- [x] 4.2 Re-run the affected reconnection browser spec after the backend integration evidence is present and verify only `npm --prefix frontend run test:e2e -- e2e/run-event-reconnect.spec.ts`; do not run a repository-wide test suite or make billable provider calls.
