@@ -16,12 +16,13 @@ from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from minime.db.models import (
+    OrchestrationExternalActionModel,
     OrchestrationRunModel,
     OrchestrationStageEventModel,
     RecoveryClaimModel,
 )
 from minime.domain.exceptions import StaleClaimError
-from minime.services.agent_confinement import process_identity_state
+from minime.services.agent_confinement import process_identity_state, process_identity as local_identity
 
 
 GLOBAL_CLAIM_KEY = "dispatch:global:sequential"
@@ -77,38 +78,50 @@ class DurableSequentialDispatcher:
     ) -> DispatchDecision:
         """Atomically admit one stage, or persist a durable wait observation."""
         owner = owner_instance_id or f"dispatcher:{uuid4()}"
-        run = self.session.scalars(
-            select(OrchestrationRunModel)
-            .where(OrchestrationRunModel.id == run_id)
-            .with_for_update()
-        ).first()
-        if run is None or not run.is_active:
-            return DispatchDecision("WAIT", "run_inactive")
-
         # Transaction-scoped advisory locking serializes independent sessions
         # without introducing another queue/table or holding a lock during I/O.
         self.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": GLOBAL_CLAIM_KEY},
         )
+        run = self.session.scalars(
+            select(OrchestrationRunModel)
+            .where(OrchestrationRunModel.id == run_id)
+            .execution_options(populate_existing=True).with_for_update()
+        ).first()
+        if run is None or not run.is_active:
+            return DispatchDecision("WAIT", "run_inactive")
+
+        if (run.current_stage, run.current_generation, run.current_candidate_sha) != (
+                stage, generation, candidate_sha):
+            return DispatchDecision("WAIT", "run_identity_changed")
         now = datetime.now(UTC)
         active = self.session.scalars(
             select(RecoveryClaimModel)
             .where(
                 RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY,
                 RecoveryClaimModel.released_at.is_(None),
-                RecoveryClaimModel.lease_expires_at > now,
             )
         ).first()
-        if active is not None and active.owner_instance_id != owner:
+        if active and active.owner_instance_id == owner:
+            key = self.claim_key(run_id, stage, generation, candidate_sha)
+            owned = self.session.get(RecoveryClaimModel, key)
+            if (not owned or owned.owner_instance_id != owner or owned.released_at
+                    or min(owned.lease_expires_at, active.lease_expires_at) <= now):
+                return DispatchDecision("WAIT", "global_sequential_capacity")
+        head = self._waiting() if active is None else []
+        if (active and active.owner_instance_id != owner) or (head and head[0].id != run_id):
             self._event(run_id, stage, "DISPATCH_WAITING", {
                 "dispatch_status": "WAITING",
                 "reason": "global_sequential_capacity",
+                "stage": stage,
                 "generation": generation,
                 "candidate_sha": candidate_sha,
             })
             return DispatchDecision("WAIT", "global_sequential_capacity")
 
+        if not self._effects_resolved(run_id, stage, run_id):
+            return DispatchDecision("WAIT", "ambiguous_external_effect")
         claim_key = self.claim_key(run_id, stage, generation, candidate_sha)
         claim = self.session.scalars(
             select(RecoveryClaimModel)
@@ -120,6 +133,7 @@ class DurableSequentialDispatcher:
                 self._event(run_id, stage, "DISPATCH_WAITING", {
                     "dispatch_status": "WAITING",
                     "reason": "stage_owned",
+                    "stage": stage,
                     "generation": generation,
                     "candidate_sha": candidate_sha,
                 })
@@ -162,7 +176,7 @@ class DurableSequentialDispatcher:
 
         self.session.flush()
         attempt_id = str(uuid4())
-        attempt_number = 1
+        attempt_number = fence
         self._event(run_id, stage, "DISPATCH_COMMITTED", {
             "dispatch_status": "DISPATCHED", "claim_key": claim_key,
             "fence_token": claim.fence_token, "attempt_id": attempt_id,
@@ -180,6 +194,8 @@ class DurableSequentialDispatcher:
         return f"dispatch:{run_id}:{stage}:{generation}:{candidate_sha or 'unavailable'}"
 
     def heartbeat(self, lease: DispatchLease) -> bool:
+        if not self._valid(lease):
+            return False
         now = datetime.now(UTC)
         result = self.session.execute(update(RecoveryClaimModel).where(
                 RecoveryClaimModel.claim_key == lease.claim_key,
@@ -223,6 +239,8 @@ class DurableSequentialDispatcher:
         treats an expired database lease as proof that an external call ended.
         """
         now = datetime.now(UTC)
+        self.session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                             {"key": GLOBAL_CLAIM_KEY})
         observations: list[RecoveryObservation] = []
         claims = self.session.scalars(
             select(RecoveryClaimModel)
@@ -230,7 +248,7 @@ class DurableSequentialDispatcher:
                 RecoveryClaimModel.claim_key.like("dispatch:%"),
                 RecoveryClaimModel.released_at.is_(None),
             )
-            .order_by(RecoveryClaimModel.claimed_at.asc())
+            .order_by(RecoveryClaimModel.claimed_at.asc()).with_for_update().execution_options(populate_existing=True)
         ).all()
         for claim in claims:
             run_id, stage, generation, candidate_sha = self._identity_from_claim_key(claim.claim_key)
@@ -261,18 +279,79 @@ class DurableSequentialDispatcher:
                 }, transition_key=self._recovery_transition_key(claim.claim_key, claim.fence_token, state))
                 observations.append(RecoveryObservation(run.project_id, run_id, claim.claim_key, "WAIT", reason))
                 continue
+            global_claim = self.session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY, with_for_update=True)
+            if not global_claim or global_claim.owner_instance_id != claim.owner_instance_id or global_claim.lease_expires_at > now:
+                continue
+            if not self._effects_resolved(run_id, stage, claim.claim_key):
+                return [RecoveryObservation(run.project_id, run_id, claim.claim_key, "WAIT", "ambiguous_external_effect")]
+            claim.released_at = global_claim.released_at = now
+            self.session.flush()
             self._event(run_id, stage, "DISPATCH_RECOVERY_STARTED", {
                 "claim_key": claim.claim_key, "recovered_from_fence": claim.fence_token,
                 "recovery_proof": "process_absence",
             }, transition_key=self._recovery_transition_key(claim.claim_key, claim.fence_token, "GONE"))
             decision = self.take(
-                run_id=run_id, stage=stage, generation=generation,
-                candidate_sha=candidate_sha, owner_instance_id=owner_instance_id,
+                run_id=run_id, stage=run.current_stage, generation=run.current_generation,
+                candidate_sha=run.current_candidate_sha, owner_instance_id=owner_instance_id,
+                process_identity=local_identity(),
             )
             observations.append(RecoveryObservation(
                 run.project_id, run_id, claim.claim_key, decision.status, "owner_absent", decision.lease
             ))
-        return observations
+            return observations
+        if observations:
+            return observations
+        for run in self._waiting():
+            decision = self.take(run_id=run.id, stage=run.current_stage,
+                                 generation=run.current_generation or 1,
+                                 candidate_sha=run.current_candidate_sha,
+                                 owner_instance_id=owner_instance_id, process_identity=local_identity())
+            if decision.lease:
+                return [RecoveryObservation(run.project_id, run.id, decision.lease.claim_key,
+                                            "DISPATCH", "capacity_available", decision.lease)]
+            break
+        return []
+
+    def _waiting(self):
+        event = OrchestrationStageEventModel
+        run = OrchestrationRunModel
+        rows = self.session.execute(
+            select(run, event).join(event, event.run_id == run.id)
+            .where(run.is_active.is_(True), event.event_type.in_(
+                ["DISPATCH_WAITING", "DISPATCH_COMMITTED", "DISPATCH_COMPLETED"]))
+            .order_by(event.created_at, event.id)
+        )
+        state = {}
+        for current, item in rows:
+            data = item.evidence_references or {}
+            if item.event_type == "DISPATCH_WAITING":
+                state[current.id] = (current, item.created_at, item.id, data)
+            elif item.event_type == "DISPATCH_COMMITTED":
+                waiting = state.get(current.id)
+                if waiting and (item.created_at, item.id) > (waiting[1], waiting[2]):
+                    state.pop(current.id, None)
+        pending = []
+        for current, created_at, event_id, data in state.values():
+            if (current.current_stage == data.get("stage", current.current_stage)
+                    and data.get("generation") == (current.current_generation or 1)
+                    and data.get("candidate_sha") == current.current_candidate_sha):
+                pending.append((created_at, event_id, current))
+        pending.sort(key=lambda row: (row[0], row[1]))
+        return [current for _, _, current in pending]
+
+    def _effects_resolved(self, run_id, stage, key):
+        resolved = True
+        for action in self.session.scalars(select(OrchestrationExternalActionModel).where(
+                OrchestrationExternalActionModel.run_id == run_id).with_for_update()):
+            if action.status in {"EXECUTING", "UNKNOWN", "AMBIGUOUS"}:
+                action.status = "AMBIGUOUS"
+                resolved = False
+            if action.status in {"COMPLETED", "AMBIGUOUS"}:
+                self._event(run_id, stage, "DISPATCH_EXTERNAL_RECONCILED", {
+                    "action_key": action.action_key, "status": action.status,
+                    "remote_identifier": action.remote_identifier, "evidence": action.result_payload,
+                }, transition_key=hashlib.sha256(f"{key}:{action.action_key}:{action.status}".encode()).hexdigest())
+        return resolved
 
     def reconcile_external_effect(
         self,
@@ -323,7 +402,7 @@ class DurableSequentialDispatcher:
     def _valid(self, lease: DispatchLease) -> bool:
         now = datetime.now(UTC)
         rows = self.session.scalars(
-            select(RecoveryClaimModel).where(
+            select(RecoveryClaimModel).with_for_update().where(
             RecoveryClaimModel.claim_key == lease.claim_key,
                 RecoveryClaimModel.owner_instance_id == lease.owner_instance_id,
                 RecoveryClaimModel.fence_token == lease.fence_token,
@@ -333,7 +412,7 @@ class DurableSequentialDispatcher:
         ).all()
         if len(rows) != 1:
             return False
-        global_claim = self.session.scalars(select(RecoveryClaimModel).where(
+        global_claim = self.session.scalars(select(RecoveryClaimModel).with_for_update().where(
             RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY,
             RecoveryClaimModel.owner_instance_id == lease.owner_instance_id,
             RecoveryClaimModel.fence_token == lease.global_fence_token,
@@ -373,6 +452,9 @@ class DurableSequentialDispatcher:
         self, run_id: str, stage: str, event_type: str, evidence: dict[str, Any],
         *, transition_key: str | None = None,
     ) -> None:
+        if transition_key and self.session.scalar(select(OrchestrationStageEventModel.id).where(
+                OrchestrationStageEventModel.transition_key == transition_key)):
+            return
         key = transition_key
         if key is None:
             identity = f"{run_id}:{stage}:{event_type}:{uuid4()}"
@@ -388,3 +470,75 @@ class DurableSequentialDispatcher:
     def _recovery_transition_key(claim_key: str, fence_token: int, state: str) -> str:
         digest = hashlib.sha256(claim_key.encode("utf-8")).hexdigest()[:24]
         return f"dispatch-recovery:{digest}:{fence_token}:{state}"
+
+
+class StageDelivery:
+    """Bind coordinator commits and independent renewals to one lease."""
+
+    def __init__(self, session, run):
+        self.session = session
+        self.run = run
+        self.dispatcher = DurableSequentialDispatcher(session)
+        self.closed = False
+
+    def start(self, lease):
+        from threading import Event, Thread
+        from sqlalchemy import event
+
+        run = self.run
+        stage = run.current_stage.value
+        generation = run.current_generation or 1
+        if lease is None:
+            lease = self.dispatcher.take(
+                run_id=run.run_id, stage=stage, generation=generation,
+                candidate_sha=run.current_candidate_sha, process_identity=local_identity(),
+            ).lease
+        self.session.commit()
+        if lease is None:
+            return False
+        self.lease = lease
+        if lease.claim_key != self.dispatcher.claim_key(
+                run.run_id, stage, generation, run.current_candidate_sha):
+            raise StaleClaimError("Run identity changed before delivery")
+        self._guard(self.session)
+        self.session.commit()
+        event.listen(self.session, "before_commit", self._guard)
+        self.stop = Event()
+        self.task = Thread(target=self._heartbeat, args=(self.session.get_bind(),), daemon=True)
+        self.task.start()
+        return True
+
+    def _guard(self, session):
+        if not self.dispatcher._valid(self.lease):
+            raise StaleClaimError("Lost dispatch ownership before Run commit")
+
+    def _renew(self, engine):
+        with Session(engine) as session:
+            if not DurableSequentialDispatcher(session).heartbeat(self.lease):
+                return False
+            session.commit()
+            return True
+
+    def _heartbeat(self, engine):
+        while not self.stop.wait(self.dispatcher.lease_seconds / 3):
+            if not self._renew(engine):
+                return
+
+    def finish(self, status, queue_next=False):
+        self.dispatcher.complete(self.lease, status=status, evidence={"observed_result": True})
+        if queue_next:
+            self.dispatcher._event(self.run.run_id, self.run.current_stage.value, "DISPATCH_WAITING", {
+                "generation": self.run.current_generation or 1,
+                "candidate_sha": self.run.current_candidate_sha, "reason": "next_stage",
+            })
+        self.dispatcher.release(self.lease)
+        self.close()
+        self.session.commit()
+
+    def close(self):
+        from sqlalchemy import event
+
+        if not self.closed and hasattr(self, "task"):
+            self.stop.set()
+            event.remove(self.session, "before_commit", self._guard)
+            self.closed = True

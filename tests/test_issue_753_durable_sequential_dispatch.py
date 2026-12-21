@@ -54,22 +54,24 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
                 current_generation=1, is_active=True,
             ))
 
-        with manager.session() as session:
-            first = DurableSequentialDispatcher(session).take(
-                run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="1" * 40, owner_instance_id=owner_a,
-            )
-            assert first.status == "DISPATCH"
-            session.commit()
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
 
-        with manager.session() as session:
-            second = DurableSequentialDispatcher(session).take(
-                run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="2" * 40, owner_instance_id=owner_b,
-            )
-            assert second.status == "WAIT"
-            assert second.reason == "global_sequential_capacity"
-            session.commit()
+        ready = Barrier(2)
+
+        def contend(owner):
+            with manager.session() as session:
+                ready.wait(timeout=5)
+                return DurableSequentialDispatcher(session).take(
+                    run_id=run_id, stage="ADMITTED", generation=1,
+                    candidate_sha=None, owner_instance_id=owner,
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = sorted(pool.map(contend, [owner_a, owner_b]), key=lambda d: d.status)
+        assert first.status == "DISPATCH"
+        assert second.status == "WAIT"
+        assert second.reason == "global_sequential_capacity"
 
         with manager.session() as session:
             events = session.scalars(
@@ -87,6 +89,12 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
 
         with manager.session() as session:
             assert session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY).released_at is not None
+            dispatcher = DurableSequentialDispatcher(session)
+            waiting = dispatcher.reconcile_pending(owner_instance_id=owner_b)
+            assert len(waiting) == 1 and waiting[0].status == "DISPATCH"
+            assert waiting[0].lease.attempt_number == 2
+            dispatcher.release(waiting[0].lease)
+            assert dispatcher.reconcile_pending(owner_instance_id=owner_a) == []
     finally:
         with manager.session() as session:
             session.execute(delete(OrchestrationStageEventModel).where(
@@ -119,7 +127,7 @@ def test_late_owner_is_rejected_after_fencing_successor():
         with manager.session() as session:
             old = DurableSequentialDispatcher(session).take(
                 run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="1" * 40, owner_instance_id=f"issue753-old-{suffix}",
+                candidate_sha=None, owner_instance_id=f"issue753-old-{suffix}", process_identity={"pid": 123},
             )
             session.commit()
         with manager.session() as session:
@@ -128,11 +136,13 @@ def test_late_owner_is_rejected_after_fencing_successor():
             ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
             session.commit()
         with manager.session() as session:
-            newer = DurableSequentialDispatcher(session).take(
-                run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="1" * 40, owner_instance_id=f"issue753-new-{suffix}",
-            )
+            newer = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue753-new-{suffix}", process_state=lambda _: "GONE",
+            )[0]
             assert newer.status == "DISPATCH"
+            assert newer.lease.attempt_number == old.lease.attempt_number + 1
+            assert DurableSequentialDispatcher(session).heartbeat(newer.lease)
+            assert not DurableSequentialDispatcher(session).heartbeat(old.lease)
             with pytest.raises(StaleClaimError):
                 DurableSequentialDispatcher(session).complete(old.lease, status="COMPLETED", evidence={})
             DurableSequentialDispatcher(session).complete(newer.lease, status="AMBIGUOUS", evidence={"reference": "observed"})
@@ -172,7 +182,7 @@ def test_committed_dispatch_intent_is_visible_before_executor_call():
                 run_id=run_id,
                 stage="ADMITTED",
                 generation=1,
-                candidate_sha="1" * 40,
+                candidate_sha=None,
                 owner_instance_id=owner,
             )
             assert decision.lease is not None
@@ -224,7 +234,7 @@ def test_recovery_requires_proven_process_absence_and_is_idempotent():
         with manager.session() as session:
             first = DurableSequentialDispatcher(session).take(
                 run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="1" * 40, owner_instance_id=f"issue753-owner-{suffix}",
+                candidate_sha=None, owner_instance_id=f"issue753-owner-{suffix}",
                 process_identity={"status": "AVAILABLE", "pid": 999999},
             )
             session.commit()
@@ -282,7 +292,7 @@ def test_external_reconciliation_preserves_ambiguous_reference_without_replay():
         with manager.session() as session:
             lease = DurableSequentialDispatcher(session).take(
                 run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="1" * 40, owner_instance_id=f"issue753-owner-{suffix}",
+                candidate_sha=None, owner_instance_id=f"issue753-owner-{suffix}",
             ).lease
             action_repo = SimpleNamespace(
                 reconcile_observe_before_repeat=lambda **_kwargs: SimpleNamespace(
@@ -313,26 +323,59 @@ def test_external_reconciliation_preserves_ambiguous_reference_without_replay():
 
 
 def test_notify_is_hint_coalesced_and_reconciles_authoritative_state():
-    async def scenario() -> tuple[int, list[str]]:
-        reconciliations = 0
-        published: list[str] = []
+    import psycopg
+    from minime.db.notifications import notify_scheduler_wakeup
 
-        async def reconcile() -> None:
-            nonlocal reconciliations
-            reconciliations += 1
+    async def scenario():
+        url = os.environ["MINIME_TEST_DATABASE_URL"]
+        dsn = url.replace("postgresql+psycopg:", "postgresql:")
+        manager = DatabaseSessionManager(url)
+        events = asyncio.Queue()
+        snapshots = asyncio.Queue()
+        xid = None
 
-        async def publish(event_type: str, _data: dict) -> None:
-            published.append(event_type)
+        async def reconcile():
+            with psycopg.connect(dsn) as observer:
+                status = observer.execute("SELECT pg_xact_status(%s::xid8)", (xid,)).fetchone()[0]
+                snapshots.put_nowait(status)
 
-        listener = PostgresRunEventListener("postgresql://redacted", publish, reconcile=reconcile)
-        payload = '{"project_id":"p","run_id":"r","action_id":"a","reason":"completion"}'
-        await listener._handle_notification("minime_scheduler_wakeup", payload)
-        await listener._handle_notification("minime_scheduler_wakeup", payload)
-        return reconciliations, published
+        async def publish(kind, data):
+            if kind == "scheduler.wakeup":
+                events.put_nowait(data["action_id"])
 
-    reconciliations, published = asyncio.run(scenario())
-    assert reconciliations == 1
-    assert published == ["scheduler.wakeup"]
+        def hint(session, action):
+            notify_scheduler_wakeup(session, project_id="p", run_id="r",
+                                    action_id=action, reason="completion")
+
+        listener = PostgresRunEventListener(dsn, publish, reconcile=reconcile)
+        try:
+            await listener.start()
+            assert await asyncio.wait_for(snapshots.get(), 5) is None
+            with manager.session() as session:
+                hint(session, "rollback")
+                session.rollback()
+                hint(session, "commit")
+                await asyncio.sleep(0.1)
+                assert events.empty()
+            assert await asyncio.wait_for(events.get(), 5) == "commit"
+            await snapshots.get()
+            with manager.session() as session:
+                hint(session, "commit")
+                hint(session, "barrier")
+            assert await asyncio.wait_for(events.get(), 5) == "barrier"
+            await snapshots.get()
+            await listener.stop()
+            with manager.session() as session:
+                from sqlalchemy import text
+                xid = session.scalar(text("SELECT pg_current_xact_id()::text"))
+                hint(session, "lost")
+            await listener.start()
+            assert await asyncio.wait_for(snapshots.get(), 5) == "committed"
+            assert events.empty()
+        finally:
+            await listener.stop()
+
+    asyncio.run(scenario())
 
 
 def test_current_work_projection_uses_persisted_dispatch_evidence_only():
@@ -357,7 +400,7 @@ def test_current_work_projection_uses_persisted_dispatch_evidence_only():
         with manager.session() as session:
             decision = DurableSequentialDispatcher(session).take(
                 run_id=run_id, stage="ADMITTED", generation=1,
-                candidate_sha="1" * 40, owner_instance_id=f"issue753-owner-{suffix}",
+                candidate_sha=None, owner_instance_id=f"issue753-owner-{suffix}",
             )
             projection = _durable_dispatch_projection(session, run_id)
             assert projection is not None

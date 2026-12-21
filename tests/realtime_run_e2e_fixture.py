@@ -17,6 +17,7 @@ from minime.db.models import (
     JobModel,
     OpenRouterPricingSnapshotModel,
     OrchestrationRunModel,
+    OrchestrationStageEventModel,
     ProjectModel,
     WatchdogDiagnosisModel,
 )
@@ -103,6 +104,11 @@ def main() -> None:
             run.current_stage = stage
             run.resumable_stage = stage
             uow.orchestration_runs.save(run)
+            session.add(OrchestrationStageEventModel(
+                id=run_id, run_id=run_id, to_stage=stage.value,
+                event_type="DISPATCH_COMPLETED", actor="reconnect-fixture",
+                evidence_references={"dispatch_status": "PAUSED", "attempt_number": 2},
+            ))
             uow.commit()
         elif command == "gate-create":
             run = uow.orchestration_runs.get_by_id(run_id)

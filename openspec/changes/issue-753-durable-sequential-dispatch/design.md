@@ -42,6 +42,8 @@ El planificador decidirá `WAIT`, `DISPATCH` o `RECOVER` y terminará su ciclo d
 
 Alternativa descartada: dividir cada workflow OpenSpec en un runner nuevo. Eso duplicaría la semántica oficial y ampliaría el Change más allá del Issue.
 
+La frontera debe aplicarse también a solicitudes que aún no tienen `target_run_id`: primero se crea o identifica el Run durable y se admite exactamente una etapa; ninguna ruta puede llamar directamente a `execute_project_request()` para recorrer el workflow completo sin claim. La finalización libera la unidad y despierta el siguiente ciclo.
+
 ### 4. Tratar `NOTIFY` como acelerador y PostgreSQL como autoridad
 
 El listener existente seguirá reconectando y coalesciendo avisos. Cada reconexión y tick periódico ejecutará una reconciliación desde los Runs/claims/events persistidos. El wake-up se publicará después del commit asociado; una transacción revertida no producirá trabajo ejecutable. El startup hará una lectura/recuperación durable, no una tarea basada solo en una lista en memoria.
@@ -53,6 +55,8 @@ Alternativa descartada: conservar una cola en memoria como respaldo. Perdería t
 Los intentos externos existentes conservarán `EXECUTING`, resultado, referencia remota, `AMBIGUOUS` y evidencia de liquidación cuando exista. La recuperación observará primero el estado remoto soportado por el adaptador y el estado durable. Si el adaptador no puede distinguir aceptado de no aceptado, la unidad permanecerá ambigua y visible para intervención; no se emitirá una segunda llamada automática.
 
 Alternativa descartada: reintentar después de todo lease expirado. El lease solo prueba propiedad local, no que el proveedor remoto no haya ejecutado el efecto.
+
+La recuperación no puede entregar un claim sucesor antes de ejecutar la observación de efectos del intento anterior. El resultado de esa observación forma parte de la decisión `RECOVER`, `WAIT` o `DISPATCH`; un resultado ambiguo conserva el fencing anterior como evidencia y no autoriza replay.
 
 ### 6. Derivar «Trabajo actual» de evidencia, no de la etapa
 
@@ -67,6 +71,7 @@ Primero se mapearán los campos que ya representan intento y fencing. Si falta u
 ## Risks / Trade-offs
 
 - [Riesgo] Un cambio de proceso entre la toma y la invocación puede dejar un intento `EXECUTING` → Mantener el intent durable, probar ausencia del proceso, reconciliar efectos externos y solo entonces adquirir fencing sucesor.
+- [Riesgo] Una tarea lenta puede superar el lease → Ejecutar heartbeat periódico durante toda la entrega, con fencing CAS antes de cada mutación autoritativa y resultado terminal.
 - [Riesgo] Un proveedor no ofrece consulta fiable del efecto → Marcar `AMBIGUOUS`, bloquear el redisparo automático y proyectar el diagnóstico/acción humana disponible.
 - [Riesgo] Wake-ups duplicados o perdidos → Usar clave idempotente y lectura periódica de PostgreSQL; el listener nunca será la única fuente.
 - [Riesgo] La migración puede encontrarse con datos históricos incompletos → Mantener campos opcionales para historia, etiquetar evidencia no disponible y fallar cerrado ante identidad actual incompleta.
@@ -79,6 +84,8 @@ Primero se mapearán los campos que ya representan intento y fencing. Si falta u
 2. Ejecutar pruebas PostgreSQL acotadas del Change para concurrencia, fencing, recuperación, ambigüedad, wake-up y proyección; sin proveedores facturables.
 3. Activar la ruta separada de planificación/ejecución en el proceso del Change y conservar una lectura compatible de Runs históricos.
 4. Si la verificación falla, revertir el dispatcher y la migración en el mismo candidato, preservando los registros; no hacer reparación manual SQL como parte del flujo normal.
+
+5. Tras una corrección de Verify, congelar un nuevo SHA, demostrar la ruta de espera FIFO, heartbeat/fencing, reconciliación previa y wake-up PostgreSQL real; después ejecutar nuevamente Verify nativo.
 
 ## Open Questions
 

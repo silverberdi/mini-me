@@ -75,7 +75,6 @@ from minime.mcp.auth import OAuthStateStore
 from minime.mcp.protocol import MCPProtocolError
 from minime.mcp.security import CredentialCipher
 from minime.mcp.service import MCPConnectionService
-from minime.services.agent_confinement import process_identity
 from minime.services.apply_checkpoint_recovery import (
     PRESERVE_RESPONSE as APPLY_RECOVERY_PRESERVE_RESPONSE,
 )
@@ -120,7 +119,6 @@ from minime.services.provider_registry import (
 from minime.services.quota_telemetry import quota_telemetry
 from minime.services.run_cancellation_service import RunCancellationError, RunCancellationService
 from minime.services.durable_sequential_dispatch import (
-    DispatchDecision,
     DispatchLease,
     DurableSequentialDispatcher,
 )
@@ -1849,8 +1847,6 @@ async def _execute_request_in_fresh_session(
     session = db_manager.sessionmaker()
     worker_uow = PostgresPersistenceUnitOfWork(session)
     adapter_leases = ExitStack()
-    dispatch = None
-    dispatcher = None
     try:
             project = worker_uow.projects.get_by_id(project_id)
             if project is None:
@@ -1858,36 +1854,6 @@ async def _execute_request_in_fresh_session(
             binding = worker_uow.project_managed_repository_bindings.get_by_project_id(project_id)
             if binding is None or not binding.managed_repository_root:
                 return
-            if target_run_id:
-                target_run = worker_uow.orchestration_runs.get_by_id(target_run_id)
-                if target_run is None or not target_run.is_active:
-                    return
-                dispatcher = DurableSequentialDispatcher(worker_uow.session)
-                if dispatch_lease is not None:
-                    dispatch = DispatchDecision("DISPATCH", lease=dispatch_lease)
-                else:
-                    stage = getattr(target_run.current_stage, "value", target_run.current_stage)
-                    dispatch = dispatcher.take(
-                        run_id=target_run.run_id,
-                        stage=str(stage),
-                        generation=int(target_run.current_generation or 1),
-                        candidate_sha=target_run.current_candidate_sha,
-                        owner_instance_id=f"native-coordinator:{uuid4()}",
-                        process_identity=process_identity(),
-                    )
-                if dispatch.status == "WAIT":
-                    worker_uow.commit()
-                    await event_broker.publish(
-                        "run.waiting",
-                        {"project_id": project_id, "run_id": target_run.run_id, "reason": dispatch.reason},
-                    )
-                    return
-                if dispatch.lease is None:
-                    worker_uow.rollback()
-                    return
-                # This commit is the planner/executor handoff.  Native work
-                # begins only after the durable intent is visible to recovery.
-                worker_uow.commit()
             from minime.services.agent_runner import CliAgentRunner
             from minime.services.capacity_lifecycle_service import CapacityLifecycleService
             from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
@@ -1912,6 +1878,7 @@ async def _execute_request_in_fresh_session(
                 agent_runner=runner,
                 semantic_pr_agent=True,
                 ticket_adapter=ticket_adapter,
+                dispatch_lease=dispatch_lease,
             ).execute_project_request(
                 project_id,
                 operator_ack=body.operator_ack,
@@ -1932,13 +1899,6 @@ async def _execute_request_in_fresh_session(
                 mcp_connection_id=body.mcp_connection_id,
                 target_run_id=target_run_id or getattr(body, "target_run_id", None),
             )
-            if dispatcher is not None and dispatch is not None and dispatch.lease is not None:
-                dispatcher.complete(
-                    dispatch.lease,
-                    status=result.status,
-                    evidence={"observed_result": True},
-                )
-                dispatcher.release(dispatch.lease)
             complete_gate_response(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
@@ -1995,16 +1955,6 @@ async def _execute_request_in_fresh_session(
             session.commit()
     except Exception as exc:
             session.rollback()
-            if dispatcher is not None and dispatch is not None and dispatch.lease is not None:
-                try:
-                    dispatcher.mark_ambiguous(
-                        dispatch.lease,
-                        evidence={"executor_outcome": "unknown"},
-                    )
-                    dispatcher.release(dispatch.lease)
-                    session.commit()
-                except Exception:
-                    session.rollback()
             logger.exception("Asynchronous run worker failed: %s", type(exc).__name__)
             await event_broker.publish(
                 "run.failed", {"project_id": project_id, "reason": type(exc).__name__}

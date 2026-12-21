@@ -19,6 +19,11 @@ El sistema SHALL persistir una unidad de despacho por Run, etapa e intento antes
 - **WHEN** el planificador intenta procesar la segunda unidad
 - **THEN** la deja en espera durable con una razón observable y no inicia ejecución paralela ni crea un segundo intento efectivo
 
+#### Scenario: Every execution path is admitted durably
+- **GIVEN** una solicitud nueva o un Run existente puede iniciar trabajo lento
+- **WHEN** el planificador entrega trabajo al ejecutor
+- **THEN** la admisión durable precede a toda invocación del coordinador, incluso cuando todavía no existe `target_run_id`, y el planificador no encadena otra etapa dentro de la misma llamada
+
 #### Scenario: Repeated wake-up is harmless
 - **GIVEN** dos notificaciones iguales o dos ciclos de planificación observan la misma etapa elegible
 - **WHEN** ambos intentan entregarla
@@ -50,6 +55,11 @@ El sistema SHALL redescubrir despachos pendientes al iniciar y en ciclos periód
 - **WHEN** se evalúa la recuperación
 - **THEN** no se abandona, limpia ni redispara la etapa y se conserva una razón observable para la posterior reconciliación
 
+#### Scenario: Waiting work is rediscovered after capacity changes
+- **GIVEN** una etapa quedó en `DISPATCH_WAITING` sin claim porque la capacidad secuencial estaba ocupada
+- **WHEN** un ciclo posterior observa que la capacidad está disponible
+- **THEN** selecciona esa etapa en orden FIFO, crea su claim durable y la entrega sin requerir una solicitud nueva
+
 #### Scenario: Reconnect restores authoritative state
 - **GIVEN** el canal de notificaciones se interrumpe o se pierde un aviso
 - **WHEN** el listener se reconecta o llega el siguiente ciclo periódico
@@ -68,6 +78,11 @@ Antes de reintentar un efecto externo, el sistema SHALL observar su resultado du
 - **WHEN** la recuperación intenta decidir el siguiente paso
 - **THEN** conserva el intento como ambiguo, no redispara automáticamente el efecto y expone el diagnóstico o decisión humana realmente disponible
 
+#### Scenario: Recovery reconciles before successor delivery
+- **GIVEN** el proceso propietario desapareció después de iniciar una posible mutación externa
+- **WHEN** la recuperación evalúa un claim sucesor
+- **THEN** observa primero los intentos y efectos externos, adopta los confirmados y bloquea el successor dispatch si el resultado sigue ambiguo
+
 ### Requirement: Honest dispatch and recovery projection
 La API y «Trabajo actual» SHALL mostrar el estado persistido de la etapa como espera de despacho, ejecución, recuperación, reconciliación o decisión humana solo cuando exista evidencia correspondiente.
 
@@ -85,3 +100,8 @@ La API y «Trabajo actual» SHALL mostrar el estado persistido de la etapa como 
 - **GIVEN** no existe evidencia durable de inicio, fin, identidad efectiva, liquidación o efecto externo
 - **WHEN** se proyecta el Run
 - **THEN** el campo se muestra como no disponible o sin detalle disponible y el sistema no inventa duración, atribución, monto, progreso ni entrega exactamente una vez
+
+#### Scenario: Durable dispatch projection survives reconnect
+- **GIVEN** existe evidencia persistida de espera, ejecución o recuperación
+- **WHEN** el navegador pierde y restablece el SSE
+- **THEN** la proyección vuelve a mostrar el estado durable, incluido el despacho, sin depender de un evento sintético ni de un temporizador local

@@ -320,6 +320,10 @@ class ReviewResult(dict):
         return self.get("status") == "approved"
 
 
+class _StageBoundary(BaseException):
+    """Unwind past provider error handlers at the next planning boundary."""
+
+
 class NativeOrchestrationCoordinator:
     """Coordinates the end-to-end lifecycle of remote requests through native OpenSpec."""
 
@@ -335,7 +339,10 @@ class NativeOrchestrationCoordinator:
         max_correction_attempts: int = 3,
         watchdog_mechanical_remediation: bool = False,
         ticket_adapter: GitHubAdapter | None = None,
+        dispatch_lease=None,
     ) -> None:
+        self.dispatch_lease = dispatch_lease
+        self._dispatch = None
         self.uow_factory = uow_factory
         self.github_adapter = github_adapter
         self.ticket_adapter = ticket_adapter or github_adapter
@@ -2541,6 +2548,10 @@ class NativeOrchestrationCoordinator:
         execution_role: str | None = None,
         partial_recovery_gate: dict[str, Any] | None = None,
     ) -> StageInvocation | None:
+        if self._dispatch:
+            if self._started_stage:
+                raise _StageBoundary()
+            self._started_stage = True
         execution_identity = self._stage_execution_identity(uow, run, execution_role)
         claims = getattr(uow, "claims", None)
         if claims is None or not all(
@@ -4026,47 +4037,37 @@ class NativeOrchestrationCoordinator:
         mcp_connection_id: str | None = None,
         target_run_id: str | None = None,
     ) -> OrchestrationCoordinationResult:
-        """Run a stage and safely auto-resume only explicitly eligible gates."""
-        result = await self._execute_project_request_once(
-            project_id,
-            operator_ack=operator_ack,
-            operator_clarification=operator_clarification,
-            explore_recovery_authorization_id=explore_recovery_authorization_id,
-            propose_recovery_authorization_id=propose_recovery_authorization_id,
-            validating_recovery_authorization_id=validating_recovery_authorization_id,
-            proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
-            code_review_recovery_authorization_id=code_review_recovery_authorization_id,
-            operator_action_id=operator_action_id,
-            thinker_provider=thinker_provider,
-            implementer_provider=implementer_provider,
-            reviewer_provider=reviewer_provider,
-            mcp_connection_id=mcp_connection_id,
-            target_run_id=target_run_id,
-        )
-        for _attempt in range(self.max_correction_attempts):
-            if result.status != "HUMAN_REQUIRED":
-                break
-            auto_action = self._prepare_auto_gate_response(result)
-            if auto_action is None:
-                break
-            action_id, response = auto_action
-            result = await self._execute_project_request_once(
-                project_id,
-                operator_ack=False,
-                operator_clarification=response,
-                explore_recovery_authorization_id=explore_recovery_authorization_id,
-                propose_recovery_authorization_id=propose_recovery_authorization_id,
-                validating_recovery_authorization_id=validating_recovery_authorization_id,
-                proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
-                code_review_recovery_authorization_id=code_review_recovery_authorization_id,
-                operator_action_id=action_id,
-                thinker_provider=thinker_provider,
-                implementer_provider=implementer_provider,
-                reviewer_provider=reviewer_provider,
-                mcp_connection_id=mcp_connection_id,
-                target_run_id=result.run_id,
-            )
-        return result
+        """Deliver at most one native stage per planner cycle."""
+        self._started_stage = False
+        try:
+            try:
+                result = await self._execute_project_request_once(
+                    project_id,
+                    operator_ack=operator_ack,
+                    operator_clarification=operator_clarification,
+                    explore_recovery_authorization_id=explore_recovery_authorization_id,
+                    propose_recovery_authorization_id=propose_recovery_authorization_id,
+                    validating_recovery_authorization_id=validating_recovery_authorization_id,
+                    proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
+                    code_review_recovery_authorization_id=code_review_recovery_authorization_id,
+                    operator_action_id=operator_action_id,
+                    thinker_provider=thinker_provider,
+                    implementer_provider=implementer_provider,
+                    reviewer_provider=reviewer_provider,
+                    mcp_connection_id=mcp_connection_id,
+                    target_run_id=target_run_id,
+                )
+            except _StageBoundary:
+                result = OrchestrationCoordinationResult(
+                    "PAUSED", self._run.run_id, self._run.current_stage, "Next stage queued")
+            if self._dispatch:
+                self._dispatch.finish(result.status, queue_next=result.message == "Next stage queued")
+            return result
+        finally:
+            if self._dispatch:
+                self._dispatch.close()
+                self._dispatch = None
+            self.dispatch_lease = None
 
     async def _execute_project_request_once(
         self,
@@ -4312,10 +4313,20 @@ class NativeOrchestrationCoordinator:
                 uow.orchestration_runs.save(active_run)
                 if hasattr(uow, "commit"):
                     uow.commit()
-        elif hasattr(uow.orchestration_runs, "get_for_update"):
-            locked_run = uow.orchestration_runs.get_for_update(active_run.run_id)
-            if locked_run is not None:
-                active_run = locked_run
+        from sqlalchemy.orm import Session
+        from minime.services.durable_sequential_dispatch import StageDelivery
+
+        if isinstance(getattr(uow, "session", None), Session):
+            if target_run_id and target_run_id != active_run.run_id:
+                uow.rollback()
+                return OrchestrationCoordinationResult("PAUSED", target_run_id, active_run.current_stage,
+                                                       "Target Run changed")
+            self._run = active_run
+            self._dispatch = StageDelivery(uow.session, active_run)
+            if not self._dispatch.start(self.dispatch_lease):
+                self._dispatch = None
+                return OrchestrationCoordinationResult("WAITING_CAPACITY", active_run.run_id,
+                                                       active_run.current_stage, "Dispatch waiting")
 
         # Capture the stage this execution *entered* at. Review stages are
         # transition points: if a run enters already sitting on a review stage,
@@ -8457,6 +8468,7 @@ class NativeOrchestrationCoordinator:
         return isinstance(data, dict) and str(data.get("state", "")).lower() == "closed"
 
     def _update_stage(self, uow: Any, run: OrchestrationRun, stage: OrchestrationStage) -> None:
+        boundary = self._dispatch and self._started_stage and run.current_stage != stage
         run.current_stage = stage
         run.resumable_stage = stage
         run.updated_at = utc_now()
@@ -8484,6 +8496,9 @@ class NativeOrchestrationCoordinator:
                     uow.commit()
             except Exception as exc:
                 logger.warning("Stage transition notification failed: %s", exc)
+
+        if boundary and stage != OrchestrationStage.COMPLETED:
+            raise _StageBoundary()
 
     def _review_round(
         self,

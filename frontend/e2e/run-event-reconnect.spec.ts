@@ -36,8 +36,16 @@ function observeRunSnapshots(page: Page, projectId: string, runId: string): stri
       !response.ok()
     ) return;
     try {
-      const runs = await response.json() as Array<{ run_id: string; current_stage: string }>;
+      const runs = await response.json() as Array<{ run_id: string; current_stage: string; dispatch?: { status: string; attempt_number: number; owner?: string; lease_expires_at?: string } }>;
       const run = runs.find((item) => item.run_id === runId);
+      if (run?.current_stage === 'IMPLEMENTING') {
+        const dispatch = run.dispatch;
+        if (dispatch?.status !== 'PAUSED' || dispatch.attempt_number !== 2 ||
+            dispatch.owner || dispatch.lease_expires_at) {
+          observedStages.push('INVALID_DISPATCH');
+          return;
+        }
+      }
       if (run) observedStages.push(run.current_stage);
     } catch {
       // Non-JSON or interrupted responses are not authoritative snapshots.
