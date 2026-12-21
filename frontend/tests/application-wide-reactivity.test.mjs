@@ -8,6 +8,9 @@ const currentWorkSource = await readFile(new URL('../src/app/features/trabajo-ac
 const adminSource = await readFile(new URL('../src/app/features/admin-models/admin-models.component.ts', import.meta.url), 'utf8');
 const mcpSource = await readFile(new URL('../src/app/features/mcp-connections/mcp-connections.component.ts', import.meta.url), 'utf8');
 const appSource = await readFile(new URL('../src/app/app.component.ts', import.meta.url), 'utf8');
+const dashboardSource = await readFile(new URL('../src/app/features/dashboard/dashboard.component.ts', import.meta.url), 'utf8');
+const trabajoSource = await readFile(new URL('../src/app/features/trabajo/trabajo.component.ts', import.meta.url), 'utf8');
+const backlogSource = await readFile(new URL('../src/app/features/backlog/backlog.component.ts', import.meta.url), 'utf8');
 
 test('application state projections reconcile after SSE reconnect and scoped invalidation', () => {
   for (const event of ['run.transition', 'request.created', 'project.pause_changed', 'projection.changed', 'state.resync']) {
@@ -48,4 +51,18 @@ test('Trabajo actual renders persisted reservation values only', () => {
 
 test('RefreshService does not add blind interval polling for application data', () => {
   assert.doesNotMatch(refreshSource, /setInterval\s*\(/);
+});
+
+test('Dashboard, Trabajo, and Backlog rely on RefreshService without blind polling or form resets', () => {
+  for (const [name, src] of [
+    ['DashboardComponent', dashboardSource],
+    ['TrabajoComponent', trabajoSource],
+    ['BacklogComponent', backlogSource],
+  ]) {
+    assert.doesNotMatch(src, /setInterval\s*\(/, `${name} must not use blind interval polling`);
+  }
+  assert.match(backlogSource, /refresh\.requests\(\)/);
+  assert.match(backlogSource, /newTitle\s*=\s*''/);
+  assert.match(backlogSource, /newDescription\s*=\s*''/);
+  assert.match(backlogSource, /newCriteria\s*=\s*''/);
 });
