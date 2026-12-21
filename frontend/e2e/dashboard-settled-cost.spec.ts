@@ -63,6 +63,13 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     // Unmigrated Time dimension stays intact
     await page.getByRole('button', { name: /Tiempo/ }).click();
     await expect(page.getByTestId('temporal-measure-definitions')).toBeVisible();
+
+    // Reload and verify settledCost hydrates immediately on initial load (RefreshService.read())
+    await page.reload();
+    await waitForAppMounted(page);
+    await page.getByRole('button', { name: /Costo liquidado/ }).click();
+    await page.getByLabel('Filtrar costo por proyecto').selectOption(projectId);
+    await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
   } finally {
     if (page) await page.close();
     await context.close();

@@ -241,11 +241,16 @@ export class RefreshService implements OnDestroy {
     }
 
     if (shouldFetchDashboard) {
-      track(this.getDeduplicated<{ cost: DashboardCost; temporal_telemetry?: Record<string, TemporalTelemetryProjection> }>(
+      track(this.getDeduplicated<{
+        cost: DashboardCost;
+        settled_cost?: DashboardSettledCost;
+        temporal_telemetry?: Record<string, TemporalTelemetryProjection>;
+      }>(
         `/api/v1/dashboard/overview${dashboardQuery}`, signal
       ).then((res) => {
         if (current() && !res.aborted && res.ok && res.data?.cost) {
           this.cost.set(res.data.cost);
+          if (res.data.settled_cost) this.settledCost.set(res.data.settled_cost);
           if (res.data.temporal_telemetry) this.temporalTelemetry.set(res.data.temporal_telemetry);
           this.lastDashboardFetchTime = Date.now();
         }
