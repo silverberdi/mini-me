@@ -275,6 +275,8 @@ def main() -> None:
                     raise RuntimeError("PostgreSQL refused to terminate the test listener")
         elif command == "cleanup":
             session.rollback()
+            DurableSequentialDispatcher(session).release_run(run_id)
+            session.flush()
             session.execute(
                 delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id)
             )

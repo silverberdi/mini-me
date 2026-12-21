@@ -19,6 +19,7 @@ from minime.domain.models import (
     ProjectAgentProfile,
     ProjectManagedRepositoryBinding,
 )
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 
 PROJECT_ID = "e2e-human-gate-project"
 RUN_ID = "e2e-human-gate-run"
@@ -39,6 +40,11 @@ def _engine():
 
 
 def cleanup(engine) -> None:
+    with sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)() as session:
+        dispatcher = DurableSequentialDispatcher(session)
+        dispatcher.release_run(RUN_ID)
+        dispatcher.release_run(RECOVERY_RUN_ID)
+        session.commit()
     with engine.begin() as connection:
         connection.execute(
             text("DELETE FROM operator_action_records WHERE project_id = :project_id"),
