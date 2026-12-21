@@ -47,7 +47,7 @@ export interface StackedBarDataset {
         ></canvas>
       </div>
 
-      <div *ngIf="labels.length > 0" class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Seleccionar período">
+      <div *ngIf="labels.length > 0" class="flex flex-wrap items-center gap-1.5" role="group" [attr.aria-label]="selectionLabel">
         <button
           *ngFor="let label of labels"
           type="button"
@@ -65,14 +65,14 @@ export interface StackedBarDataset {
       <table class="sr-only" [attr.aria-label]="ariaLabel + ' (alternativa textual)'">
         <thead>
           <tr>
-            <th>Período</th>
+            <th>{{ axisHeader }}</th>
             <th *ngFor="let ds of datasets">{{ ds.label }}</th>
           </tr>
         </thead>
         <tbody>
           <tr *ngFor="let label of labels; let i = index">
             <td>{{ label }}</td>
-            <td *ngFor="let ds of datasets">{{ ds.data[i] ?? 0 }}</td>
+            <td *ngFor="let ds of datasets">{{ valueMode === 'minutes_run' ? (ds.data[i] ?? 0) + ' min-run' : (ds.data[i] ?? 0) }}</td>
           </tr>
         </tbody>
       </table>
@@ -85,6 +85,9 @@ export class StackedBarChartComponent implements AfterViewInit, OnChanges, OnDes
   @Input() labels: string[] = [];
   @Input() datasets: StackedBarDataset[] = [];
   @Input() selectedBucket: string | null = null;
+  @Input() valueMode: 'usd' | 'minutes_run' = 'usd';
+  @Input() selectionLabel = 'Seleccionar período';
+  @Input() axisHeader = 'Período';
   @Input() ariaLabel = 'Gráfica de barras apiladas';
   @Output() readonly bucketSelected = new EventEmitter<string | null>();
 
@@ -127,6 +130,9 @@ export class StackedBarChartComponent implements AfterViewInit, OnChanges, OnDes
             callbacks: {
               label: (context) => {
                 const raw = context.parsed.y ?? 0;
+                if (this.valueMode === 'minutes_run') {
+                  return `${context.dataset.label}: ${Number(raw).toFixed(2)} min-run`;
+                }
                 return `${context.dataset.label}: $${Number(raw).toFixed(4)} USD`;
               },
             },
@@ -143,7 +149,7 @@ export class StackedBarChartComponent implements AfterViewInit, OnChanges, OnDes
             beginAtZero: true,
             ticks: {
               color: '#94a3b8',
-              callback: (value) => `$${value}`,
+              callback: (value) => (this.valueMode === 'minutes_run' ? `${value} min-run` : `$${value}`),
             },
             grid: { color: 'rgba(148, 163, 184, 0.12)' },
           },

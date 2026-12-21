@@ -46,6 +46,10 @@ from minime.services.configuration_comparison_service import (
     ConfigurationComparisonProjectionDTO,
     ConfigurationComparisonService,
 )
+from minime.services.stage_bottleneck_service import (
+    StageBottleneckProjectionDTO,
+    StageBottleneckService,
+)
 from minime.services.provider_health_service import ProviderHealthService
 from minime.services.request_scoped_read_uow import RequestScopedReadUow
 from minime.services.settled_cost_projection import (
@@ -1008,6 +1012,18 @@ class OperationsDashboardService:
             project_id=project_id,
             config_key=config_key,
             cohort_id=cohort_id,
+        )
+
+    def get_stage_bottlenecks(
+        self,
+        *,
+        window_days: int = 30,
+        project_id: str | None = None,
+    ) -> StageBottleneckProjectionDTO:
+        """Return the read-only stage bottleneck and wait breakdown projection."""
+        return StageBottleneckService(self.uow).project(
+            window_days=window_days,
+            project_id=project_id,
         )
 
     def get_cost_projection(self, project_id: str | None) -> DashboardCostDTO:
