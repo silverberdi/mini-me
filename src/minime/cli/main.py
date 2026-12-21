@@ -931,6 +931,7 @@ def scheduler_run_cmd(
     )
     from minime.services.worktree_manager import WorktreeManager
     from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
+    from minime.services.agent_confinement import process_identity as local_process_identity
 
     iterations = 0
     shutdown_requested = Event()
@@ -1284,6 +1285,7 @@ def scheduler_run_cmd(
                             generation=active_run.current_generation or 1,
                             candidate_sha=active_run.current_candidate_sha,
                             owner_instance_id=scheduler_owner,
+                            process_identity=local_process_identity(),
                         )
                         session.commit()
                         if decision.status != "DISPATCH":

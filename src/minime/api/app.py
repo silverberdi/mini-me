@@ -123,6 +123,7 @@ from minime.services.durable_sequential_dispatch import (
     DispatchLease,
     DurableSequentialDispatcher,
 )
+from minime.services.agent_confinement import process_identity as local_process_identity
 from minime.services.status_service import StatusService
 from minime.services.web_push_service import web_push_service
 
@@ -2574,6 +2575,7 @@ async def run_project_request(
                 generation=active_runs[0].current_generation or 1,
                 candidate_sha=active_runs[0].current_candidate_sha,
                 owner_instance_id=f"api-request:{intent_key}",
+                process_identity=local_process_identity(),
             )
             uow.commit()
             if decision.status != "DISPATCH":
