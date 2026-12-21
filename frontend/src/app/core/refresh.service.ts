@@ -1,6 +1,6 @@
 import { Injectable, signal, computed, OnDestroy } from "@angular/core";
 import { ApiService } from "./api.service";
-import { ApiResponse, DashboardCost, DashboardSettledCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
+import { ApiResponse, ConfigurationComparisonProjection, DashboardCost, DashboardSettledCost, Project, OrchestrationRun, RequestItem, QuotaObservation, TemporalTelemetryProjection } from "./models";
 import { InFlightGetRegistry } from "./in-flight-get-registry";
 import { Subject } from "rxjs";
 
@@ -67,6 +67,7 @@ export class RefreshService implements OnDestroy {
   readonly cost = signal<DashboardCost>({ status: 'no_data', providers: [], series: [] });
   readonly settledCost = signal<DashboardSettledCost | null>(null);
   readonly temporalTelemetry = signal<Record<string, TemporalTelemetryProjection>>({});
+  readonly configurationComparison = signal<ConfigurationComparisonProjection | null>(null);
   readonly telemetryWindowDays = signal<7 | 14 | 30 | 90>(30);
   readonly syncState = signal<'idle' | 'syncing' | 'error'>('idle');
   readonly updateCheckRequested = signal<number>(0);
@@ -371,8 +372,32 @@ export class RefreshService implements OnDestroy {
       }
       const quotas = await this.api.get<{ providers: QuotaObservation[] }>("/api/v1/providers/quotas");
       if (quotas.ok && quotas.data?.providers) this.quotas.set(quotas.data.providers);
+      await this.loadConfigurationComparison();
     } catch {
       // Keep the last complete dashboard snapshot on transient background errors.
+    }
+  }
+
+  async loadConfigurationComparison(filters?: {
+    windowDays?: number;
+    projectId?: string | null;
+    configKey?: string | null;
+    cohortId?: string | null;
+  }): Promise<void> {
+    const params = new URLSearchParams();
+    params.set('window_days', String(filters?.windowDays ?? this.telemetryWindowDays()));
+    if (filters?.projectId) params.set('project_id', filters.projectId);
+    if (filters?.configKey) params.set('config_key', filters.configKey);
+    if (filters?.cohortId) params.set('cohort_id', filters.cohortId);
+    try {
+      const res = await this.api.get<ConfigurationComparisonProjection>(
+        `/api/v1/dashboard/configuration-comparison?${params.toString()}`
+      );
+      if (res.ok && res.data) {
+        this.configurationComparison.set(res.data);
+      }
+    } catch {
+      // Keep last complete comparison snapshot on transient errors.
     }
   }
 

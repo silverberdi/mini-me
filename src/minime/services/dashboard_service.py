@@ -42,6 +42,10 @@ from minime.domain.models import (
 from minime.logging import redact_secrets
 from minime.services.capacity_lifecycle_service import CapacityLifecycleService
 from minime.services.efficiency_telemetry_service import EfficiencyTelemetryService
+from minime.services.configuration_comparison_service import (
+    ConfigurationComparisonProjectionDTO,
+    ConfigurationComparisonService,
+)
 from minime.services.provider_health_service import ProviderHealthService
 from minime.services.request_scoped_read_uow import RequestScopedReadUow
 from minime.services.settled_cost_projection import (
@@ -988,6 +992,22 @@ class OperationsDashboardService:
         """Return the single authenticated temporal telemetry read model."""
         return TemporalMultiseriesTelemetryService(self.uow).project(
             dimension=dimension, window_days=window_days, granularity=granularity
+        )
+
+    def get_configuration_comparison(
+        self,
+        *,
+        window_days: int = 30,
+        project_id: str | None = None,
+        config_key: str | None = None,
+        cohort_id: str | None = None,
+    ) -> ConfigurationComparisonProjectionDTO:
+        """Return the read-only configuration comparison scatter projection."""
+        return ConfigurationComparisonService(self.uow).project(
+            window_days=window_days,
+            project_id=project_id,
+            config_key=config_key,
+            cohort_id=cohort_id,
         )
 
     def get_cost_projection(self, project_id: str | None) -> DashboardCostDTO:
