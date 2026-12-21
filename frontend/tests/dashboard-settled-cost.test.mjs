@@ -37,7 +37,7 @@ test('DashboardComponent integrates settled-cost Chart.js view and preserves Tim
   assert.match(dashboardSrc, /costBreakdownMode = signal<'by_project' \| 'by_model'>\('by_project'\)/);
   assert.match(dashboardSrc, /effectiveSelectedCostBucket = computed/);
   assert.match(dashboardSrc, /Sin atribuir/);
-  assert.match(dashboardSrc, /\*ngIf="selectedDimension\(\) !== 'cost'"/);
+  assert.match(dashboardSrc, /\*ngIf="selectedDimension\(\) === 'autonomy' \|\| selectedDimension\(\) === 'time'"/);
   const settledSets = refreshSrc.match(/if \(res\.data\.settled_cost\) this\.settledCost\.set\(res\.data\.settled_cost\)/g) ?? [];
   assert.equal(settledSets.length, 2, 'both read() and refreshDashboard() must hydrate settledCost');
 });
