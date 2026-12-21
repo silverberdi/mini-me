@@ -464,6 +464,8 @@ def request_run_cmd(
     )
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.capacity_lifecycle_service import CapacityLifecycleService
+    from minime.services.agent_confinement import process_identity as local_process_identity
+    from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.worktree_manager import WorktreeManager
 
@@ -511,12 +513,42 @@ def request_run_cmd(
                 typer.echo(f"Verified F2 agent profiles unavailable: {exc}", err=True)
                 raise typer.Exit(code=1) from exc
 
+            dispatch_lease = None
+            active_runs = uow.orchestration_runs.list_runs(project_id=project_id, is_active=True)
+            if active_runs:
+                active_run = active_runs[0]
+                decision = DurableSequentialDispatcher(session).take(
+                    run_id=active_run.run_id,
+                    stage=active_run.current_stage.value,
+                    generation=getattr(active_run, "current_generation", None) or 1,
+                    candidate_sha=getattr(active_run, "current_candidate_sha", None),
+                    owner_instance_id=f"cli-request:{project_id}",
+                    process_identity=local_process_identity(),
+                )
+                uow.commit()
+                if decision.status != "DISPATCH":
+                    payload = {
+                        "status": "WAITING",
+                        "run_id": active_run.run_id,
+                        "current_stage": active_run.current_stage.value,
+                        "message": decision.reason,
+                    }
+                    if json_output:
+                        typer.echo(json.dumps(payload, indent=2))
+                    else:
+                        typer.echo(f"Status: {payload['status']}")
+                        typer.echo(f"Stage: {payload['current_stage']}")
+                        typer.echo(f"Message: {payload['message']}")
+                    return
+                dispatch_lease = decision.lease
+
             coordinator = NativeOrchestrationCoordinator(
                 uow_factory=uow_factory,
                 github_adapter=github,
                 worktree_manager=wt_manager,
                 agent_runner=agent_runner,
                 semantic_pr_agent=True,
+                dispatch_lease=dispatch_lease,
             )
             result = asyncio.run(
                 coordinator.execute_project_request(
