@@ -445,6 +445,35 @@ class DurableSequentialDispatcher:
             RecoveryClaimModel.released_at.is_(None),
         ).values(released_at=now))
 
+    def release_run(self, run_id: str) -> int:
+        """Release only dispatch claims owned by a terminally cancelled Run."""
+        now = datetime.now(UTC)
+        self.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": GLOBAL_CLAIM_KEY},
+        )
+        claims = self.session.scalars(
+            select(RecoveryClaimModel)
+            .where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{run_id}:%"),
+                RecoveryClaimModel.released_at.is_(None),
+            )
+            .with_for_update()
+        ).all()
+        global_claim = self.session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY, with_for_update=True)
+        released = 0
+        for claim in claims:
+            claim.released_at = now
+            released += 1
+            if (
+                global_claim is not None
+                and global_claim.released_at is None
+                and global_claim.owner_instance_id == claim.owner_instance_id
+            ):
+                global_claim.released_at = now
+        self.session.flush()
+        return released
+
     def _valid(self, lease: DispatchLease) -> bool:
         now = datetime.now(UTC)
         rows = self.session.scalars(

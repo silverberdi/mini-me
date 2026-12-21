@@ -21,6 +21,7 @@ from minime.services.agent_confinement import (
     process_identity_state,
 )
 from minime.services.worktree_manager import WorktreeManager
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 
 
 class RunCancellationError(ValueError):
@@ -142,6 +143,10 @@ class RunCancellationService:
                 actor=actor_identity,
             )
         )
+        released_dispatch_claims = 0
+        if hasattr(self.uow, "session"):
+            released_dispatch_claims = DurableSequentialDispatcher(self.uow.session).release_run(run_id)
+            result["released_dispatch_claims"] = released_dispatch_claims
         self.uow.commit()
 
         try:

@@ -126,6 +126,59 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
 
 
+def test_cancelled_run_releases_only_its_durable_dispatch_capacity():
+    suffix = uuid4().hex
+    project_id = f"issue753-project-{suffix}"
+    run_id = f"issue753-cancelled-{suffix}"
+    next_run_id = f"issue753-next-{suffix}"
+    owner = f"issue753-cancel-owner-{suffix}"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    try:
+        with manager.session() as session:
+            session.add(ProjectModel(id=project_id, display_name="Issue 753 cancellation", repository="issue753-test"))
+            for current_run_id in (run_id, next_run_id):
+                session.add(OrchestrationRunModel(
+                    id=current_run_id, project_id=project_id, change_name=current_run_id,
+                    base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                    current_generation=1, is_active=True,
+                ))
+            session.commit()
+
+        with manager.session() as session:
+            dispatcher = DurableSequentialDispatcher(session)
+            lease = dispatcher.take(
+                run_id=run_id, stage="ADMITTED", generation=1, candidate_sha=None,
+                owner_instance_id=owner,
+            ).lease
+            assert lease is not None
+            assert dispatcher.release_run(run_id) == 1
+            session.commit()
+
+        with manager.session() as session:
+            global_claim = session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY)
+            assert global_claim is not None and global_claim.released_at is not None
+            next_lease = DurableSequentialDispatcher(session).take(
+                run_id=next_run_id, stage="ADMITTED", generation=1, candidate_sha=None,
+                owner_instance_id=f"issue753-next-owner-{suffix}",
+            ).lease
+            assert next_lease is not None
+            DurableSequentialDispatcher(session).release(next_lease)
+            session.commit()
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id.in_([run_id, next_run_id])
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{run_id}:%")
+                | RecoveryClaimModel.claim_key.like(f"dispatch:{next_run_id}:%")
+            ))
+            session.execute(delete(OrchestrationRunModel).where(
+                OrchestrationRunModel.id.in_([run_id, next_run_id])
+            ))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+
+
 def test_late_owner_is_rejected_after_fencing_successor():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"
