@@ -6,8 +6,9 @@ import json
 import os
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import create_engine, delete, text
+from sqlalchemy import create_engine, delete, text, update
 from sqlalchemy.orm import sessionmaker
 
 from minime.db.models import (
@@ -19,6 +20,7 @@ from minime.db.models import (
     OrchestrationRunModel,
     OrchestrationStageEventModel,
     ProjectModel,
+    RecoveryClaimModel,
     WatchdogDiagnosisModel,
 )
 from minime.db.repository import PostgresPersistenceUnitOfWork
@@ -33,7 +35,7 @@ from minime.domain.models import (
     Project,
 )
 from minime.services.auth_service import SessionManager
-from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
+from minime.services.durable_sequential_dispatch import GLOBAL_CLAIM_KEY, DurableSequentialDispatcher
 
 
 def _engine():
@@ -106,21 +108,32 @@ def main() -> None:
             run.resumable_stage = stage
             uow.orchestration_runs.save(run)
             session.flush()
-            decision = DurableSequentialDispatcher(session).take(
+            dispatcher = DurableSequentialDispatcher(session)
+            first = dispatcher.take(
                 run_id=run_id,
                 stage=stage.value,
                 generation=run.current_generation or 1,
                 candidate_sha=run.current_candidate_sha,
                 owner_instance_id=f"reconnect-fixture:{run_id}",
             )
-            if decision.lease is None:
-                raise RuntimeError(f"Fixture could not durably admit dispatch: {decision.reason}")
-            DurableSequentialDispatcher(session).complete(
-                decision.lease,
+            if first.lease is None:
+                raise RuntimeError(f"Fixture could not durably admit dispatch: {first.reason}")
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([GLOBAL_CLAIM_KEY, first.lease.claim_key])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            recovered = dispatcher.reconcile_pending(
+                owner_instance_id=f"reconnect-recovery:{run_id}",
+                process_state=lambda _: "GONE",
+            )
+            successor = next((item.lease for item in recovered if item.lease is not None), None)
+            if successor is None:
+                raise RuntimeError("Fixture could not recover a durable successor dispatch")
+            dispatcher.complete(
+                successor,
                 status="PAUSED",
                 evidence={"fixture": "browser-reconnect", "observed": True},
             )
-            DurableSequentialDispatcher(session).release(decision.lease)
+            dispatcher.release(successor)
             uow.commit()
         elif command == "gate-create":
             run = uow.orchestration_runs.get_by_id(run_id)
