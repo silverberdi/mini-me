@@ -1914,6 +1914,9 @@ async def _execute_request_in_fresh_session(
                 mcp_connection_id=body.mcp_connection_id,
                 target_run_id=target_run_id or getattr(body, "target_run_id", None),
             )
+            # StageDelivery owns the lease after the coordinator starts; the
+            # outer cleanup is reserved for failures before that handoff.
+            dispatch_lease = None
             complete_gate_response(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
