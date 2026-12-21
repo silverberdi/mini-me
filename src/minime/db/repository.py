@@ -3271,6 +3271,22 @@ class PostgresOrchestrationStageEventRepository(OrchestrationStageEventRepositor
             orchestration_stage_event_model_to_domain(m) for m in self.session.scalars(stmt).all()
         ]
 
+    def list_by_runs(self, run_ids: list[str]) -> dict[str, list[OrchestrationStageEvent]]:
+        unique_ids = [rid for rid in dict.fromkeys(run_ids) if rid]
+        grouped: dict[str, list[OrchestrationStageEvent]] = {rid: [] for rid in unique_ids}
+        if not unique_ids:
+            return grouped
+        stmt = (
+            select(OrchestrationStageEventModel)
+            .where(OrchestrationStageEventModel.run_id.in_(unique_ids))
+            .order_by(OrchestrationStageEventModel.created_at.asc())
+        )
+        for model in self.session.scalars(stmt).all():
+            grouped.setdefault(model.run_id, []).append(
+                orchestration_stage_event_model_to_domain(model)
+            )
+        return grouped
+
     def get_by_transition_key(self, transition_key: str) -> OrchestrationStageEvent | None:
         stmt = select(OrchestrationStageEventModel).where(
             OrchestrationStageEventModel.transition_key == transition_key
@@ -4076,6 +4092,26 @@ class PostgresOperatorActionRepository(OperatorActionRepositoryInterface):
         )
         models = self.session.scalars(stmt).all()
         return [operator_action_record_model_to_domain(m) for m in models]
+
+    def list_by_runs(
+        self, run_ids: list[str], limit_per_run: int = 50
+    ) -> dict[str, list[OperatorActionRecord]]:
+        unique_ids = [rid for rid in dict.fromkeys(run_ids) if rid]
+        grouped: dict[str, list[OperatorActionRecord]] = {rid: [] for rid in unique_ids}
+        if not unique_ids:
+            return grouped
+        stmt = (
+            select(OperatorActionRecordModel)
+            .where(OperatorActionRecordModel.run_id.in_(unique_ids))
+            .order_by(desc(OperatorActionRecordModel.created_at))
+        )
+        for model in self.session.scalars(stmt).all():
+            if model.run_id is None:
+                continue
+            bucket = grouped.setdefault(model.run_id, [])
+            if len(bucket) < limit_per_run:
+                bucket.append(operator_action_record_model_to_domain(model))
+        return grouped
 
     def list_by_project(self, project_id: str, limit: int = 50) -> list[OperatorActionRecord]:
         stmt = (

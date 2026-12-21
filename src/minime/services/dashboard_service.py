@@ -43,6 +43,7 @@ from minime.logging import redact_secrets
 from minime.services.capacity_lifecycle_service import CapacityLifecycleService
 from minime.services.efficiency_telemetry_service import EfficiencyTelemetryService
 from minime.services.provider_health_service import ProviderHealthService
+from minime.services.request_scoped_read_uow import RequestScopedReadUow
 from minime.services.settled_cost_projection import (
     DashboardSettledCostDTO,
     SettledCostProjectionService,
@@ -429,6 +430,10 @@ class OperationsDashboardService:
         self, project_id: str | None = None, window_days: int = 30
     ) -> DashboardOverviewResponse:
         """Construct high-level operational overview."""
+        if not isinstance(self.uow, RequestScopedReadUow):
+            return OperationsDashboardService(
+                RequestScopedReadUow(self.uow), scheduler_observer=self.scheduler_observer
+            ).get_overview(project_id=project_id, window_days=window_days)
         # 1. Capacity & Scheduler Status
         cap_service = CapacityLifecycleService(self.uow)
         sched_status = cap_service.get_scheduler_status_pure()
@@ -461,6 +466,7 @@ class OperationsDashboardService:
 
         # 4. Orchestration Runs
         all_runs = self.uow.orchestration_runs.list_runs()
+        self.uow.preload_run_telemetry([r.run_id for r in all_runs if getattr(r, "run_id", None)])
         runs_by_change: dict[tuple[str, str], list[OrchestrationRun]] = {}
         for r in all_runs:
             key = (r.project_id, r.change_name)

@@ -9,6 +9,8 @@ from typing import Any, Iterable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from minime.services.request_scoped_read_uow import RequestScopedReadUow
+
 
 def _value(item: Any, name: str, default: Any = None) -> Any:
     return getattr(item, name, default)
@@ -87,6 +89,10 @@ class TemporalMultiseriesTelemetryService:
     ) -> TemporalTelemetryProjectionDTO:
         if dimension not in self.DIMENSIONS:
             raise ValueError(f"unsupported temporal telemetry dimension: {dimension}")
+        if not isinstance(self.uow, RequestScopedReadUow):
+            return TemporalMultiseriesTelemetryService(RequestScopedReadUow(self.uow)).project(
+                dimension=dimension, window_days=window_days, granularity=granularity
+            )
         window_days = max(1, min(int(window_days), 90))
         granularity = granularity or ("daily" if window_days <= 30 else "weekly")
         if granularity not in {"daily", "weekly"}:
@@ -97,6 +103,9 @@ class TemporalMultiseriesTelemetryService:
         projects = list(getattr(self.uow.projects, "list_all", lambda: [])())
         project_ids = [str(_value(p, "project_id")) for p in projects if _value(p, "project_id")]
         runs = list(getattr(self.uow.orchestration_runs, "list_runs", lambda: [])())
+        self.uow.preload_run_telemetry(
+            [str(_value(run, "run_id")) for run in runs if _value(run, "run_id")]
+        )
         known_project_ids = set(project_ids)
         for run in runs:
             project_id = _value(run, "project_id")
