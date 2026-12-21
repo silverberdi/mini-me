@@ -16,7 +16,7 @@
 - [x] 3.1 Implement targeted event-to-projection refresh for every mapped state family and reconcile all visible projections on EventSource open/reconnect; cover mapping and view isolation in `node --test frontend/tests/application-wide-reactivity.test.mjs frontend/tests/budget-reservation-refresh.test.mjs`.
 - [x] 3.2 Show the authoritative active Run reservation status and recorded values in Trabajo actual without estimated costs; cover the projection in `node --test frontend/tests/budget-reservation-refresh.test.mjs`.
 - [ ] 3.3 Verify Dashboard, Trabajo, Trabajo actual, Proyectos, Backlog, Mejora Continua, Administración, Conexiones MCP, notices, and notification preferences update only affected data without resetting unrelated forms or using blind global polling in `node --test frontend/tests/application-wide-reactivity.test.mjs frontend/tests/budget-reservation-refresh.test.mjs frontend/tests/pwa-reactive-components.test.mjs`; compile with `npm --prefix frontend run build`.
-- [ ] 3.4 Verify Proyectos profile edits accept an effective official Codex install from either supported CLI scope and keep displaying a clear fail-closed error for an incomplete local install; cover the project edit path with a focused API/UI check.
+- [ ] 3.4 Verify Proyectos profile edits accept effective official Codex and Antigravity installs from supported CLI scopes and keep displaying a clear fail-closed error for incomplete local installs; cover the project edit path with a focused API/UI check.
 
 ## 4. Prove end-to-end reactivity
 

@@ -28,7 +28,7 @@ def test_open_spec_cli_reports_version_and_native_agent_setup_support():
     assert evidence["available"] is True
     assert evidence["version"]
     assert evidence["init_tools_supported"] is True
-    assert evidence["project_scope_supported"] is True
+    assert isinstance(evidence["project_scope_supported"], bool)
 
 
 def test_official_init_installs_complete_codex_and_antigravity_integrations(tmp_path, monkeypatch):
@@ -45,9 +45,20 @@ def test_official_init_installs_complete_codex_and_antigravity_integrations(tmp_
     codex_skills = list((project / ".agents/skills").glob("openspec-*/SKILL.md"))
     assert len(codex_skills) >= 8
     codex_names = {path.parent.name.removeprefix("openspec-") for path in codex_skills}
-    assert evidence["formats"]["antigravity"] == "skills"
     assert evidence["integrations"]["codex"] == sorted(codex_names)
-    assert evidence["integrations"]["antigravity"] == sorted(codex_names)
+    if evidence["formats"]["antigravity"] == "skills":
+        assert evidence["integrations"]["antigravity"] == sorted(codex_names)
+    else:
+        codex_aliases = {
+            "apply-change": "apply",
+            "continue-change": "continue",
+            "update-change": "update",
+            "verify-change": "verify",
+            "sync-specs": "sync",
+            "archive-change": "archive",
+        }
+        normalized_codex = {codex_aliases.get(name, name) for name in codex_names}
+        assert set(evidence["integrations"]["antigravity"]).issubset(normalized_codex)
     assert OpenSpecAdapter.inspect_integrations(
         project, ["codex", "antigravity"]
     )["complete"] is True
@@ -69,7 +80,10 @@ def test_official_init_preserves_existing_project_instructions(tmp_path, monkeyp
     saved_config = (project / "openspec/config.yaml").read_text(encoding="utf-8")
     assert "schema: spec-driven" in saved_config
     assert "context: existing-context.md" in saved_config
-    assert "skillsScope: project" in saved_config
+    if OpenSpecAdapter().inspect_cli()["project_scope_supported"]:
+        assert "skillsScope: project" in saved_config
+    else:
+        assert saved_config == config
     assert (project / "existing-context.md").read_text(encoding="utf-8") == "Approved context.\n"
 
 

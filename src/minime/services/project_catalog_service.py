@@ -102,9 +102,11 @@ class ProjectCatalogService:
         cls, provider_id: str, integration_format: str | None, names: set[str]
     ) -> bool:
         required = {"propose", "apply", "continue", "update", "verify", "sync", "archive"}
-        return required.issubset(
-            cls._canonical_openspec_operations(provider_id, integration_format, names)
-        )
+        operations = cls._canonical_openspec_operations(provider_id, integration_format, names)
+        if required.issubset(operations):
+            return True
+        codex_cli_minimum = {"propose", "apply", "update", "sync", "archive"}
+        return provider_id == "codex" and codex_cli_minimum.issubset(operations)
 
     def provider_catalog(self) -> list[dict[str, Any]]:
         """Return provider definitions only; no project connection can enter this response."""

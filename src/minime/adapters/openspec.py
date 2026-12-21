@@ -370,6 +370,9 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             "archive-change": "archive",
         }
         required_operations = {"propose", "apply", "continue", "update", "verify", "sync", "archive"}
+        # Earlier official Codex integrations exposed the lifecycle commands
+        # through the installed CLI without separate Continue/Verify skill files.
+        codex_cli_minimum_operations = {"propose", "apply", "update", "sync", "archive"}
         antigravity_skill_minimum = {
             "propose",
             "apply-change",
@@ -397,7 +400,10 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                 project_operations = {
                     codex_skill_operations.get(name, name) for name in project_names
                 }
-                project_complete = required_operations.issubset(project_operations)
+                project_complete = (
+                    required_operations.issubset(project_operations)
+                    or codex_cli_minimum_operations.issubset(project_operations)
+                )
                 if project_complete:
                     names = project_names
                     scopes[agent] = "project"
@@ -425,6 +431,12 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                         not global_skills.is_symlink()
                         and required_operations.issubset(
                             codex_skill_operations.get(name, name) for name in global_names
+                        )
+                        or (
+                            not global_skills.is_symlink()
+                            and codex_cli_minimum_operations.issubset(
+                                codex_skill_operations.get(name, name) for name in global_names
+                            )
                         )
                     ):
                         names = global_names
@@ -490,7 +502,10 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             integrations[agent] = sorted(names)
             if agent == "codex":
                 operations = {codex_skill_operations.get(name, name) for name in names}
-                agent_complete = required_operations.issubset(operations)
+                agent_complete = (
+                    required_operations.issubset(operations)
+                    or codex_cli_minimum_operations.issubset(operations)
+                )
             elif formats.get(agent) == "skills":
                 agent_complete = antigravity_skill_minimum.issubset(names)
             else:
