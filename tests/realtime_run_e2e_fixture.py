@@ -83,6 +83,14 @@ def main() -> None:
             print(json.dumps({"token": token}))
         elif command == "transition":
             stage = OrchestrationStage(sys.argv[4])
+            # Other browser specs use the deterministic human-gate fixtures
+            # and may leave an async request finishing after their cleanup.
+            # Clear only those test-owned claims before exercising this
+            # isolated listener scenario; never release an unrelated Run.
+            dispatcher = DurableSequentialDispatcher(session)
+            dispatcher.release_run("e2e-human-gate-run")
+            dispatcher.release_run("e2e-pwa-human-gate-run")
+            session.flush()
             listener_ready = False
             for _ in range(100):
                 with engine.connect() as connection:
@@ -108,7 +116,6 @@ def main() -> None:
             run.resumable_stage = stage
             uow.orchestration_runs.save(run)
             session.flush()
-            dispatcher = DurableSequentialDispatcher(session)
             first = dispatcher.take(
                 run_id=run_id,
                 stage=stage.value,

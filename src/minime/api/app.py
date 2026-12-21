@@ -29,7 +29,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import or_, select, text
+from sqlalchemy import or_, select
 
 from minime.adapters.provider_adapter import (
     PROVIDER_DIAGNOSTIC_TIMEOUT_SECONDS,
@@ -1914,9 +1914,6 @@ async def _execute_request_in_fresh_session(
                 mcp_connection_id=body.mcp_connection_id,
                 target_run_id=target_run_id or getattr(body, "target_run_id", None),
             )
-            # StageDelivery owns the lease after the coordinator starts; the
-            # outer cleanup is reserved for failures before that handoff.
-            dispatch_lease = None
             complete_gate_response(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
@@ -1988,18 +1985,6 @@ async def _execute_request_in_fresh_session(
             except Exception as push_err:
                 logger.debug("Failed sending run.failed push: %s", push_err)
     finally:
-        if dispatch_lease is not None:
-            try:
-                session.rollback()
-                session.execute(text("SET LOCAL lock_timeout = '2s'"))
-                DurableSequentialDispatcher(session).release(dispatch_lease)
-                session.commit()
-            except Exception as release_err:
-                session.rollback()
-                logger.warning(
-                    "Unable to release asynchronous dispatch lease: %s",
-                    type(release_err).__name__,
-                )
         adapter_leases.close()
         session.close()
         if intent_key is not None:
