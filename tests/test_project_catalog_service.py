@@ -23,6 +23,7 @@ class _NativeSetup:
             "init_tools_supported": True,
             "project_scope_supported": True,
             "version": "test",
+            "runtime_compatible": True,
         }
 
     def inspect_integrations(self, root, agents):
@@ -35,10 +36,11 @@ class _NativeSetup:
         }
 
     def discover_official_integrations(self, agents):
-        integrations = {"codex": self.integrations}
+        integrations = {agent: self.integrations for agent in agents}
         return {
             "version": "test",
-            "integrations": {agent: integrations[agent] for agent in agents},
+            "runtime_compatible": True,
+            "integrations": integrations,
             "formats": {agent: "skills" for agent in agents},
         }
 
@@ -197,6 +199,9 @@ def test_opencode_catalog_advertises_only_exposed_models(monkeypatch):
     # Routes distinguish direct API from OpenRouter.
     assert routes["deepseek/deepseek-v4-pro"] == "deepseek_direct"
     assert routes["openrouter/deepseek/deepseek-v4-pro"] == "openrouter"
+    assert agent["native_openspec_setup"] is True
+    assert agent["openspec_version"] == "test"
+    assert all(item["command"].startswith("/openspec-") for item in agent["native_workflows"])
 
 
 def test_opencode_model_alias_translates_direct_api_ids():

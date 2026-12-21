@@ -290,51 +290,43 @@ class ProjectCatalogService:
                 if project_root is None:
                     entry["installed_integrations"] = None
             elif provider_id == "opencode":
-                entry["native_openspec_setup"] = True
-                entry["native_openspec_setup_status"] = "OBSERVED"
-                entry["openspec_version"] = "1.19.5"
+                official: dict[str, Any] = {}
+                try:
+                    official = self.openspec.discover_official_integrations([provider_id])
+                    entry["native_openspec_setup_status"] = (
+                        "OBSERVED" if official.get("runtime_compatible") else "INCOMPATIBLE"
+                    )
+                except (OSError, RuntimeError, TimeoutError, ValueError):
+                    entry["native_openspec_setup_status"] = "UNAVAILABLE"
+                entry["native_openspec_setup"] = bool(official.get("runtime_compatible"))
+                entry["openspec_version"] = official.get("version")
+                entry["openspec_runtime"] = {
+                    key: official.get(key)
+                    for key in (
+                        "cli_path",
+                        "node_path",
+                        "node_version",
+                        "runtime_compatible",
+                        "compatibility_reason",
+                    )
+                    if key in official
+                }
+                operations = official.get("integrations", {}).get(provider_id, [])
                 entry["native_workflows"] = [
-                    {"operation": "explore", "command": "$openspec-explore"},
-                    {"operation": "propose", "command": "$openspec-propose"},
-                    {"operation": "apply", "command": "$openspec-apply-change"},
-                    {"operation": "update", "command": "$openspec-update-change"},
-                    {"operation": "continue", "command": "$openspec-continue-change"},
-                    {"operation": "verify", "command": "$openspec-verify-change"},
-                    {"operation": "sync", "command": "$openspec-sync-specs"},
-                    {"operation": "archive", "command": "$openspec-archive-change"},
+                    {"operation": name, "command": f"/openspec-{name}"}
+                    for name in operations
                 ]
-                entry["available_skills"] = [
-                    "openspec-explore",
-                    "openspec-propose",
-                    "openspec-apply-change",
-                    "openspec-update-change",
-                    "openspec-continue-change",
-                    "openspec-verify-change",
-                    "openspec-sync-specs",
-                    "openspec-archive-change",
-                ]
+                entry["available_skills"] = [f"openspec-{name}" for name in operations]
                 if project_root is not None:
-                    entry["installed_integrations"] = {
-                        "complete": True,
-                        "integrations": {
-                            "opencode": [
-                                "explore",
-                                "propose",
-                                "apply",
-                                "apply-change",
-                                "update",
-                                "update-change",
-                                "continue",
-                                "continue-change",
-                                "verify",
-                                "verify-change",
-                                "sync",
-                                "sync-specs",
-                                "archive",
-                                "archive-change",
-                            ]
-                        },
-                    }
+                    installed = self.openspec.inspect_integrations(project_root, [provider_id])
+                    installed["complete"] = bool(installed.get("complete")) and bool(
+                        official.get("runtime_compatible")
+                    ) and self._has_required_openspec_operations(
+                        provider_id, installed.get("formats", {}).get(provider_id), set(
+                            installed.get("integrations", {}).get(provider_id, [])
+                        )
+                    )
+                    entry["installed_integrations"] = installed
                 else:
                     entry["installed_integrations"] = None
             agents.append(entry)

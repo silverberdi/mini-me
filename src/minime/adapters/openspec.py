@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,9 +13,9 @@ from typing import Any
 
 import yaml
 
-from minime.domain.enums import ChangeStatus, ReadinessState
+from minime.domain.enums import ChangeStatus, EventType, ReadinessState
 from minime.domain.interfaces import OpenSpecAdapterInterface
-from minime.domain.models import Change, Project, utc_now
+from minime.domain.models import Change, Event, Project, utc_now
 from minime.logging import get_logger
 
 logger = get_logger("adapters.openspec")
@@ -25,8 +28,12 @@ class OpenSpecConfigurationIncomplete(RuntimeError):
 class OpenSpecAdapter(OpenSpecAdapterInterface):
     """Adapter for interacting with OpenSpec CLI and structured files."""
 
-    def __init__(self, cli_command: str = "openspec"):
+    REQUIRED_OPENSPEC_VERSION = (2, 4, 1)
+    MIN_NODE_VERSION = (22, 20, 0)
+
+    def __init__(self, cli_command: str = "openspec", node_command: str = "node"):
         self.cli_command = cli_command
+        self.node_command = node_command
 
     def prepare_change(
         self,
@@ -136,7 +143,9 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
         return schema.strip() if isinstance(schema, str) and schema.strip() else None
 
     def inspect_cli(self) -> dict[str, Any]:
-        """Observe the installed CLI version and advertised setup options."""
+        """Observe the effective CLI/Node runtime and advertised setup options."""
+        cli_path = shutil.which(self.cli_command) or self.cli_command
+        node_path = shutil.which(self.node_command) or self.node_command
         try:
             version = subprocess.run(
                 [self.cli_command, "--version"], capture_output=True, text=True, timeout=10
@@ -147,28 +156,93 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                 text=True,
                 timeout=10,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return {"available": False, "version": None, "init_tools_supported": False}
+            node_version = subprocess.run(
+                [self.node_command, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return self._unavailable_runtime(cli_path, node_path, str(exc))
         output = f"{init_help.stdout}\n{init_help.stderr}"
+        version_text = version.stdout.strip() if version.returncode == 0 else None
+        node_version_text = node_version.stdout.strip() if node_version.returncode == 0 else None
+        parsed_openspec = self._parse_version(version_text)
+        parsed_node = self._parse_version(node_version_text)
+        openspec_compatible = parsed_openspec == self.REQUIRED_OPENSPEC_VERSION
+        node_compatible = parsed_node is not None and parsed_node >= self.MIN_NODE_VERSION
+        available = (
+            version.returncode == 0
+            and init_help.returncode == 0
+            and node_version.returncode == 0
+        )
+        reason = None
+        if not available:
+            reason = "OpenSpec or Node command failed"
+        elif not openspec_compatible:
+            reason = "OpenSpec version must be exactly 2.4.1"
+        elif not node_compatible:
+            reason = "Node version must be at least 22.20.0"
         return {
-            "available": version.returncode == 0 and init_help.returncode == 0,
-            "version": version.stdout.strip() if version.returncode == 0 else None,
+            "available": available,
+            "cli_path": cli_path,
+            "node_path": node_path,
+            "version": version_text,
+            "node_version": node_version_text,
+            "required_openspec_version": "2.4.1",
+            "minimum_node_version": "22.20.0",
+            "openspec_version_compatible": openspec_compatible,
+            "node_version_compatible": node_compatible,
+            "runtime_compatible": available and openspec_compatible and node_compatible,
+            "compatibility_reason": reason,
             "init_tools_supported": "--tools" in output,
             "project_scope_supported": "--scope" in output,
             "no_animation_supported": "--no-animation" in output,
             "help": output,
         }
 
+    @staticmethod
+    def _parse_version(value: str | None) -> tuple[int, int, int] | None:
+        if not isinstance(value, str):
+            return None
+        match = re.search(r"(?<!\d)(\d+)\.(\d+)\.(\d+)(?!\d)", value)
+        return tuple(int(part) for part in match.groups()) if match else None
+
+    @staticmethod
+    def _unavailable_runtime(cli_path: str, node_path: str, reason: str) -> dict[str, Any]:
+        return {
+            "available": False,
+            "cli_path": cli_path,
+            "node_path": node_path,
+            "version": None,
+            "node_version": None,
+            "required_openspec_version": "2.4.1",
+            "minimum_node_version": "22.20.0",
+            "openspec_version_compatible": False,
+            "node_version_compatible": False,
+            "runtime_compatible": False,
+            "compatibility_reason": reason,
+            "init_tools_supported": False,
+            "project_scope_supported": False,
+            "no_animation_supported": False,
+            "help": "",
+        }
+
     def install_official_integrations(
         self, project_root: str | Path, agents: list[str]
     ) -> dict[str, Any]:
         """Run the official OpenSpec initializer for selected supported agents."""
-        allowed = {"codex", "antigravity"}
+        allowed = {"codex", "antigravity", "opencode"}
         selected = sorted({agent.strip().lower() for agent in agents})
         if not selected or not set(selected).issubset(allowed):
-            raise ValueError("F2 OpenSpec setup supports only selected Codex and Antigravity agents")
+            raise ValueError(
+                "OpenSpec setup supports only selected Codex, Antigravity and OpenCode agents"
+            )
         capabilities = self.inspect_cli()
-        if not capabilities["available"] or not capabilities["init_tools_supported"]:
+        if not capabilities.get("available") or not capabilities.get("runtime_compatible"):
+            reason = capabilities.get("compatibility_reason") or "runtime is incompatible"
+            raise RuntimeError(f"Installed OpenSpec CLI runtime is incompatible: {reason}")
+        if not capabilities.get("init_tools_supported"):
             raise RuntimeError("Installed OpenSpec CLI does not advertise complete agent setup support")
         requested_root = Path(project_root).absolute()
         if requested_root.is_symlink():
@@ -206,6 +280,11 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                     )
         return {
             "version": capabilities["version"],
+            "cli_path": capabilities.get("cli_path"),
+            "node_path": capabilities.get("node_path"),
+            "node_version": capabilities.get("node_version"),
+            "runtime_compatible": capabilities.get("runtime_compatible", False),
+            "compatibility_reason": capabilities.get("compatibility_reason"),
             "agents": selected,
             "integrations": installed["integrations"],
             "scopes": installed["scopes"],
@@ -221,7 +300,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
         paths: list[Path] = []
         for agent in selected:
             names = reference.get("integrations", {}).get(agent, [])
-            if agent == "codex" or reference.get("formats", {}).get(agent) == "skills":
+            if agent in {"codex", "opencode"} or reference.get("formats", {}).get(agent) == "skills":
                 paths.extend(
                     Path(".agents/skills") / f"openspec-{name}" / "SKILL.md" for name in names
                 )
@@ -317,6 +396,136 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             project_root.mkdir(mode=0o700)
             return self.install_official_integrations(project_root, agents)
 
+    def preview_official_update(self, project_root: str | Path) -> dict[str, Any]:
+        """Run the official OpenSpec update preview without writing the workspace."""
+        root = Path(project_root).resolve()
+        if not root.is_dir() or Path(project_root).is_symlink():
+            return {"status": "FAIL", "reason": "preview target must be an existing non-symlink directory"}
+        before = self._workspace_digest(root)
+        command = [self.cli_command, "update", str(root), "--dry-run", "--json"]
+        try:
+            result = subprocess.run(
+                command,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"status": "UNKNOWN", "command": command, "reason": str(exc)}
+        after = self._workspace_digest(root)
+        if before != after:
+            return {
+                "status": "FAIL",
+                "command": command,
+                "reason": "official preview modified the workspace",
+                "workspace_unchanged": False,
+            }
+        try:
+            plan = json.loads(result.stdout) if result.stdout.strip() else None
+        except (TypeError, ValueError):
+            plan = None
+        return {
+            "status": "PASS" if result.returncode == 0 and isinstance(plan, (dict, list)) else "FAIL",
+            "command": command,
+            "returncode": result.returncode,
+            "plan": plan,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "workspace_unchanged": True,
+        }
+
+    @staticmethod
+    def _workspace_digest(root: Path) -> str:
+        digest = hashlib.sha256()
+        included = (".agents", ".agent", "openspec/config.yaml", "AGENTS.md")
+        paths: list[Path] = []
+        for relative in included:
+            candidate = root / relative
+            if candidate.is_file() and not candidate.is_symlink():
+                paths.append(candidate)
+            elif candidate.is_dir() and not candidate.is_symlink():
+                paths.extend(path for path in candidate.rglob("*") if path.is_file() and not path.is_symlink())
+        for path in sorted(paths):
+            digest.update(str(path.relative_to(root)).encode("utf-8"))
+            digest.update(path.read_bytes())
+        return digest.hexdigest()
+
+    @staticmethod
+    def rollback_verified_files(
+        project_root: str | Path,
+        predecessor_files: dict[str, bytes],
+        expected_current_hashes: dict[str, str],
+        *,
+        active_run: bool = False,
+    ) -> dict[str, Any]:
+        """Restore only hash-matched files; never mutate an active workspace run."""
+        root = Path(project_root).resolve()
+        if active_run:
+            return {"status": "BLOCKED", "reason": "workspace has an active run", "restored": []}
+        if set(predecessor_files) != set(expected_current_hashes):
+            return {"status": "FAIL", "reason": "rollback file set is incomplete", "restored": []}
+        resolved: list[tuple[Path, bytes]] = []
+        for relative, content in predecessor_files.items():
+            path = root / relative
+            if root not in path.resolve().parents or path.is_symlink() or not path.is_file():
+                return {"status": "FAIL", "reason": f"rollback target is unsafe: {relative}", "restored": []}
+            current_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            if current_hash != expected_current_hashes[relative]:
+                return {"status": "BLOCKED", "reason": f"rollback target changed: {relative}", "restored": []}
+            resolved.append((path, content))
+        for path, content in resolved:
+            temporary = path.with_name(f".{path.name}.minime-rollback")
+            temporary.write_bytes(content)
+            temporary.replace(path)
+        return {"status": "PASS", "restored": sorted(predecessor_files)}
+
+    @staticmethod
+    def record_runtime_evidence(
+        uow: Any,
+        *,
+        project_id: str,
+        workspace: str,
+        evidence: dict[str, Any],
+        change_id: str | None = None,
+        operation_id: str | None = None,
+    ) -> Event:
+        """Persist only allowlisted runtime evidence through the existing event ledger."""
+        allowed = {
+            "cli_path",
+            "node_path",
+            "version",
+            "node_version",
+            "required_openspec_version",
+            "minimum_node_version",
+            "openspec_version_compatible",
+            "node_version_compatible",
+            "runtime_compatible",
+            "compatibility_reason",
+            "preview_status",
+            "rollback_status",
+            "pilot_status",
+            "workflow_operations",
+            "workflow_results",
+            "effects",
+        }
+        sanitized = {key: evidence[key] for key in sorted(allowed) if key in evidence}
+        event = Event(
+            event_type=EventType.EVIDENCE_DIAGNOSTIC_RECORDED,
+            project_id=project_id,
+            change_id=change_id,
+            operation_id=operation_id,
+            payload={
+                "diagnostic_kind": "OPENSPEC_RUNTIME_COMPATIBILITY",
+                "workspace": workspace,
+                "evidence": sanitized,
+                "redacted": True,
+            },
+        )
+        uow.events.save(event)
+        return event
+
     @staticmethod
     def inspect_integrations(
         project_root: str | Path,
@@ -336,8 +545,8 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
         selected = sorted({agent.strip().lower() for agent in agents})
         aliases = {"agy": "antigravity"}
         selected = sorted({aliases.get(agent, agent) for agent in selected})
-        if not selected or not set(selected).issubset({"codex", "antigravity"}):
-            raise ValueError("OpenSpec integration inspection supports Codex and Antigravity")
+        if not selected or not set(selected).issubset({"codex", "antigravity", "opencode"}):
+            raise ValueError("OpenSpec integration inspection supports Codex, Antigravity and OpenCode")
 
         integrations: dict[str, list[str]] = {}
         scopes: dict[str, str | None] = {}
@@ -350,6 +559,15 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                 "verify-change",
                 "sync-specs",
                 "archive-change",
+            },
+            "opencode": {
+                "propose",
+                "apply",
+                "continue",
+                "update",
+                "verify",
+                "sync",
+                "archive",
             },
             "antigravity": {
                 "propose",
@@ -389,7 +607,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
         except ValueError:
             complete = False
         for agent in selected:
-            if agent == "codex":
+            if agent in {"codex", "opencode"}:
                 project_skills = root / ".agents/skills"
                 project_files = sorted(project_skills.glob("openspec-*/SKILL.md"))
                 project_names = {
@@ -500,7 +718,7 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
                             formats[agent] = "workflows"
                             scopes[agent] = None
             integrations[agent] = sorted(names)
-            if agent == "codex":
+            if agent in {"codex", "opencode"}:
                 operations = {codex_skill_operations.get(name, name) for name in names}
                 agent_complete = (
                     required_operations.issubset(operations)
