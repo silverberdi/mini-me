@@ -29,7 +29,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 
 from minime.adapters.provider_adapter import (
     PROVIDER_DIAGNOSTIC_TIMEOUT_SECONDS,
@@ -1988,6 +1988,7 @@ async def _execute_request_in_fresh_session(
         if dispatch_lease is not None:
             try:
                 session.rollback()
+                session.execute(text("SET LOCAL lock_timeout = '2s'"))
                 DurableSequentialDispatcher(session).release(dispatch_lease)
                 session.commit()
             except Exception as release_err:
