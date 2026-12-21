@@ -462,6 +462,62 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
               <div class="h-44 flex items-center justify-center text-xs font-mono text-slate-500">Cargando cuellos de botella por etapa...</div>
             </ng-template>
           </article>
+
+          <!-- Card 6: Cuota Disponible por Agente / Proveedor (4 relojes) -->
+          <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="capacity-gauges-section">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
+              <div>
+                <h3 class="text-sm font-semibold text-white">6. Cuota Disponible por Agente / Proveedor</h3>
+                <p class="text-[11px] text-slate-400" data-testid="capacity-reference-note">Cuando no hay porcentaje informado, el saldo USD usa $20 como referencia visual del 100%.</p>
+              </div>
+              <span class="text-[11px] text-slate-500 font-mono">Tiempo Real</span>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <app-analog-gauge
+                label="Codex"
+                unit="%"
+                color="emerald"
+                [value]="capacityGaugeValue('codex')"
+                [max]="100"
+                [textValue]="capacityTextValue('codex')"
+                [detail]="capacitySecondaryDetail('codex')"
+                [sublabel]="capacitySublabel('codex', 'Codex')">
+              </app-analog-gauge>
+
+              <app-analog-gauge
+                label="Antigravity"
+                unit="%"
+                color="sky"
+                [value]="capacityGaugeValue('antigravity')"
+                [max]="100"
+                [textValue]="capacityTextValue('antigravity')"
+                [detail]="capacitySecondaryDetail('antigravity')"
+                [sublabel]="capacitySublabel('antigravity', 'Antigravity')">
+              </app-analog-gauge>
+
+              <app-analog-gauge
+                label="DeepSeek"
+                unit="%"
+                color="amber"
+                [value]="capacityGaugeValue('deepseek')"
+                [max]="100"
+                [textValue]="capacityTextValue('deepseek')"
+                [detail]="capacitySecondaryDetail('deepseek')"
+                [sublabel]="capacitySublabel('deepseek', 'DeepSeek')">
+              </app-analog-gauge>
+
+              <app-analog-gauge
+                label="OpenRouter"
+                unit="%"
+                color="sky"
+                [value]="capacityGaugeValue('openrouter')"
+                [max]="100"
+                [textValue]="capacityTextValue('openrouter')"
+                [detail]="capacitySecondaryDetail('openrouter')"
+                [sublabel]="capacitySublabel('openrouter', 'OpenRouter')">
+              </app-analog-gauge>
+            </div>
+          </article>
         </div>
       </section>
 
@@ -553,60 +609,6 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
           </div>
         </ng-container>
       </dialog>
-
-      <!-- Telemetry Capacity Gauges (4 Providers) -->
-      <div class="space-y-3" data-testid="capacity-gauges-section">
-        <div class="flex items-center justify-between px-1">
-          <h2 class="text-sm font-bold text-white uppercase tracking-wider font-mono">Cuota Disponible por Agente / Proveedor</h2>
-          <span class="text-xs text-slate-500 font-mono">Telemetría de Capacidad en Tiempo Real</span>
-        </div>
-        <p class="px-1 text-xs text-slate-400" data-testid="capacity-reference-note">Cuando no hay porcentaje informado, el saldo USD usa $20 como referencia visual del 100%.</p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <app-analog-gauge
-            label="Codex"
-            unit="%"
-            color="emerald"
-            [value]="capacityGaugeValue('codex')"
-            [max]="100"
-            [textValue]="capacityTextValue('codex')"
-            [detail]="capacitySecondaryDetail('codex')"
-            [sublabel]="capacitySublabel('codex', 'Codex')">
-          </app-analog-gauge>
-
-          <app-analog-gauge
-            label="Antigravity"
-            unit="%"
-            color="sky"
-            [value]="capacityGaugeValue('antigravity')"
-            [max]="100"
-            [textValue]="capacityTextValue('antigravity')"
-            [detail]="capacitySecondaryDetail('antigravity')"
-            [sublabel]="capacitySublabel('antigravity', 'Antigravity')">
-          </app-analog-gauge>
-
-          <app-analog-gauge
-            label="DeepSeek"
-            unit="%"
-            color="amber"
-            [value]="capacityGaugeValue('deepseek')"
-            [max]="100"
-            [textValue]="capacityTextValue('deepseek')"
-            [detail]="capacitySecondaryDetail('deepseek')"
-            [sublabel]="capacitySublabel('deepseek', 'DeepSeek')">
-          </app-analog-gauge>
-
-          <app-analog-gauge
-            label="OpenRouter"
-            unit="%"
-            color="sky"
-            [value]="capacityGaugeValue('openrouter')"
-            [max]="100"
-            [textValue]="capacityTextValue('openrouter')"
-            [detail]="capacitySecondaryDetail('openrouter')"
-            [sublabel]="capacitySublabel('openrouter', 'OpenRouter')">
-          </app-analog-gauge>
-        </div>
-      </div>
     </div>
   `
 })
