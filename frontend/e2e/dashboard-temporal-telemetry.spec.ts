@@ -73,14 +73,7 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
 
   await page.getByRole('button', { name: '3. Costo liquidado (USD)' }).click();
-  await expect(page.getByRole('button', { name: /Restaurar/ })).toBeVisible();
-  const global = page.getByRole('button', { name: /Mostrar u ocultar Global/ });
-  if (await global.count()) {
-    await global.hover();
-    await global.click();
-    await page.getByRole('button', { name: /Aislar/ }).first().click();
-    await page.getByRole('button', { name: /Restaurar/ }).click();
-  }
+  await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
   await expect(page.getByTestId('active-change-card')).toBeVisible();
   } finally {
     runFixture('cleanup');

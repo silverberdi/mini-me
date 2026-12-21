@@ -140,6 +140,7 @@ class TemporalMultiseriesTelemetryService:
                 observations.get(project_id, {}),
                 axis,
                 percentage=dimension == "autonomy",
+                aggregate="sum" if dimension == "cost" else "average",
                 outcomes=outcome_observations.get(project_id, {}),
             )
             if dimension == "autonomy":
@@ -166,6 +167,7 @@ class TemporalMultiseriesTelemetryService:
                 global_points.append(
                     self._point(
                         bucket, values, percentage=dimension == "autonomy",
+                        aggregate="sum" if dimension == "cost" else "average",
                         outcomes=outcomes,
                     )
                 )
@@ -500,6 +502,7 @@ class TemporalMultiseriesTelemetryService:
         entries = list(repo.list_by_project(_value(run, "project_id"))) if repo and hasattr(repo, "list_by_project") else []
         total = Decimal("0")
         found = False
+        seen_keys: set[str] = set()
         for entry in entries:
             if _value(entry, "change_id") != _value(run, "change_name") and _value(entry, "job_id") != _value(run, "active_job_id"):
                 continue
@@ -508,11 +511,16 @@ class TemporalMultiseriesTelemetryService:
                 continue
             if not (_value(entry, "reservation_id") or _value(entry, "usage_identity")):
                 continue
+            dedupe_key = str(_value(entry, "usage_identity") or _value(entry, "entry_id") or _value(entry, "id") or "")
+            if dedupe_key and dedupe_key in seen_keys:
+                continue
             try:
                 amount = Decimal(str(_value(entry, "amount_usd")))
             except Exception:
                 continue
             if amount.is_finite() and amount >= 0:
+                if dedupe_key:
+                    seen_keys.add(dedupe_key)
                 total += amount
                 found = True
         return total if found else None
@@ -540,11 +548,13 @@ class TemporalMultiseriesTelemetryService:
         axis: list[str],
         *,
         percentage: bool = False,
+        aggregate: str = "average",
         outcomes: dict[str, dict[str, int]] | None = None,
     ) -> list[TemporalTelemetryPointDTO]:
         return [
                 TemporalMultiseriesTelemetryService._point(
                     bucket, values[bucket], percentage=percentage,
+                    aggregate=aggregate,
                     outcomes=(outcomes or {}).get(bucket, {}),
             )
             for bucket in axis
@@ -557,14 +567,19 @@ class TemporalMultiseriesTelemetryService:
         values: list[tuple[datetime, float, list[str], int, int, int]],
         *,
         percentage: bool = False,
+        aggregate: str = "average",
         outcomes: dict[str, int] | None = None,
     ) -> TemporalTelemetryPointDTO:
-        average = sum(value for _, value, _, _, _, _ in values) / len(values)
-        if percentage:
-            average *= 100
+        if aggregate == "sum":
+            metric_value = round(float(sum(Decimal(str(value)) for _, value, _, _, _, _ in values)), 6)
+        else:
+            average = sum(value for _, value, _, _, _, _ in values) / len(values)
+            if percentage:
+                average *= 100
+            metric_value = round(average, 3)
         return TemporalTelemetryPointDTO(
             timestamp=bucket,
-            value=round(average, 3),
+            value=metric_value,
             source_timestamps=sorted(
                 {source for _, _, sources, _, _, _ in values for source in sources}
             ),

@@ -3,18 +3,19 @@ import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { RefreshService } from '../../core/refresh.service';
 import { AnalogGaugeComponent } from '../../shared/analog-gauge.component';
+import { StackedBarChartComponent, type StackedBarDataset } from '../../shared/stacked-bar-chart/stacked-bar-chart.component';
 import {
   getStageBadgeClass,
   getStageIllustrationPath,
   getStagePanelClass,
   PIPELINE_STAGES,
 } from '../../shared/pipeline-stage-presentation';
-import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
+import type { OrchestrationRun, QuotaObservation, SettledCostDetail, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
 
 @Component({
   selector: 'app-dashboard',
   standalone: true,
-  imports: [CommonModule, RouterModule, AnalogGaugeComponent],
+  imports: [CommonModule, RouterModule, AnalogGaugeComponent, StackedBarChartComponent],
   template: `
     <div class="space-y-6">
 
@@ -203,10 +204,83 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
           <p *ngIf="currentProjection?.comparable_since" class="text-xs text-slate-400" data-testid="telemetry-comparable-baseline">Serie comparable desde {{ currentProjection?.comparable_since | date:'mediumDate' }}.</p>
           <p *ngIf="selectedDimension() === 'time'" class="text-xs text-slate-400" data-testid="temporal-measure-definitions">Medidas independientes: trabajo efectivo, tiempo total transcurrido y espera observada. Los tiempos sin evidencia completa aparecen como sin datos.</p>
 
-          <div class="relative w-full h-52">
+          <div *ngIf="selectedDimension() === 'cost'" class="space-y-4" data-testid="settled-cost-chart-panel">
+            <ng-container *ngIf="settledCostView() as sc; else noSettledCost">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span class="text-xs text-slate-400">Total liquidado en el período:</span>
+                  <span class="ml-2 text-lg font-bold font-mono text-amber-300" data-testid="settled-cost-total">&#36;{{ sc.totalUsd }} USD</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <div class="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs" role="group" aria-label="Desglose de costo">
+                    <button type="button" (click)="costBreakdownMode.set('by_project')" [ngClass]="costBreakdownMode() === 'by_project' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'" class="px-2.5 py-1 rounded-md transition-colors cursor-pointer">Por proyecto</button>
+                    <button type="button" (click)="costBreakdownMode.set('by_model')" [ngClass]="costBreakdownMode() === 'by_model' ? 'bg-amber-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'" class="px-2.5 py-1 rounded-md transition-colors cursor-pointer">Por proveedor / modelo</button>
+                  </div>
+                  <select
+                    aria-label="Filtrar costo por proyecto"
+                    [value]="costProjectFilter()"
+                    (change)="costProjectFilter.set($any($event.target).value)"
+                    class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200"
+                  >
+                    <option value="all">Todos los proyectos</option>
+                    <option *ngFor="let p of sc.projectOptions" [value]="p.key">{{ p.label }}</option>
+                  </select>
+                </div>
+              </div>
+
+              <app-stacked-bar-chart
+                [labels]="sc.axis"
+                [datasets]="sc.datasets"
+                [selectedBucket]="effectiveSelectedCostBucket()"
+                (bucketSelected)="selectedCostBucket.set($event)"
+                ariaLabel="Costo liquidado real por período"
+              ></app-stacked-bar-chart>
+
+              <div class="space-y-2" data-testid="settled-cost-details">
+                <div class="flex items-center justify-between text-xs text-slate-400">
+                  <span>Detalle por run, etapa y modelo efectivo{{ effectiveSelectedCostBucket() ? ' · Período: ' + effectiveSelectedCostBucket() : '' }}</span>
+                  <button *ngIf="effectiveSelectedCostBucket()" type="button" (click)="selectedCostBucket.set(null)" class="text-sky-300 underline cursor-pointer">Ver todo el período</button>
+                </div>
+                <div class="overflow-x-auto rounded-lg border border-slate-800">
+                  <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-900/80 text-slate-400 font-mono">
+                      <tr>
+                        <th class="px-3 py-2">Proyecto</th>
+                        <th class="px-3 py-2">Run / Estado</th>
+                        <th class="px-3 py-2">Etapa</th>
+                        <th class="px-3 py-2">Modelo efectivo</th>
+                        <th class="px-3 py-2 text-right">Importe USD</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-800/70">
+                      <tr *ngFor="let row of sc.filteredDetails" class="hover:bg-slate-900/40">
+                        <td class="px-3 py-2 text-slate-200">{{ row.project_label }}</td>
+                        <td class="px-3 py-2 font-mono text-slate-300">
+                          {{ row.run_id || row.change_name || 'Sin atribuir' }}
+                          <span class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">{{ row.run_status }}</span>
+                          <span *ngIf="row.is_retry" class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">Reintento</span>
+                        </td>
+                        <td class="px-3 py-2 font-mono" [ngClass]="row.stage === 'Sin atribuir' ? 'text-amber-300' : 'text-slate-300'">{{ row.stage }}</td>
+                        <td class="px-3 py-2 font-mono" [ngClass]="row.effective_model === 'Sin atribuir' ? 'text-amber-300' : 'text-slate-300'">{{ row.effective_model }}</td>
+                        <td class="px-3 py-2 text-right font-mono text-amber-300">&#36;{{ row.amount_usd }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </ng-container>
+            <ng-template #noSettledCost>
+              <div class="h-44 flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
+                <span class="text-sm font-medium text-slate-400">Sin datos de costo liquidado</span>
+                <span class="text-xs font-mono">No existe un importe verificable en el ledger.</span>
+              </div>
+            </ng-template>
+          </div>
+
+          <div *ngIf="selectedDimension() !== 'cost'" class="relative w-full h-52">
             <div *ngIf="!currentProjection || currentProjection.no_data" class="h-full flex flex-col items-center justify-center text-center p-6 text-slate-500 space-y-1" role="status" aria-live="polite">
-              <span class="text-sm font-medium text-slate-400">{{ selectedDimension() === 'cost' ? 'Sin datos de costo liquidado' : 'Sin datos verificables para esta dimensión' }}</span>
-              <span class="text-xs font-mono">{{ selectedDimension() === 'cost' ? 'No existe un importe verificable en el ledger.' : 'No se muestran ceros, estimaciones ni puntos inventados.' }}</span>
+              <span class="text-sm font-medium text-slate-400">Sin datos verificables para esta dimensión</span>
+              <span class="text-xs font-mono">No se muestran ceros, estimaciones ni puntos inventados.</span>
             </div>
 
             <svg *ngIf="currentProjection && !currentProjection.no_data" viewBox="0 0 600 170" preserveAspectRatio="none" class="w-full h-full overflow-visible" aria-label="Series temporales de telemetría">
@@ -258,7 +332,7 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
             </svg>
           </div>
 
-          <div class="flex flex-wrap gap-2" aria-label="Leyenda de series temporales">
+          <div *ngIf="selectedDimension() !== 'cost'" class="flex flex-wrap gap-2" aria-label="Leyenda de series temporales">
               <div *ngFor="let series of currentProjection?.series || []" class="flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 text-xs" [class.opacity-40]="!isSeriesVisible(series.series_id) || (hoveredSeriesId && hoveredSeriesId !== series.series_id)" (mouseenter)="hoveredSeriesId = series.series_id" (mouseleave)="hoveredSeriesId = null">
               <button type="button" class="inline-flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-sky-300" [attr.aria-pressed]="isSeriesVisible(series.series_id)" [attr.aria-label]="'Mostrar u ocultar ' + series.label" (click)="toggleSeries(series.series_id)">
                 <span class="w-2.5 h-2.5 rounded-full" [style.background-color]="series.color"></span>{{ series.label }} <span class="text-slate-500">· {{ telemetrySeriesEvidence(series) }}</span>
@@ -353,9 +427,62 @@ import type { OrchestrationRun, QuotaObservation, TemporalTelemetryProjection, T
 })
 export class DashboardComponent {
   readonly selectedDimension = signal<'autonomy' | 'time' | 'cost'>('autonomy');
+  readonly costBreakdownMode = signal<'by_project' | 'by_model'>('by_project');
+  readonly costProjectFilter = signal<string>('all');
+  readonly selectedCostBucket = signal<string | null>(null);
   readonly availableWindowDays: readonly (7 | 14 | 30 | 90)[] = [7, 14, 30, 90] as const;
   private readonly visibleSeriesIds = signal<Set<string>>(new Set());
   hoveredSeriesId: string | null = null;
+  private readonly chartPalette = ['#f59e0b', '#38bdf8', '#a78bfa', '#34d399', '#fb7185', '#e2e8f0'];
+
+  readonly effectiveSelectedCostBucket = computed(() => {
+    const selected = this.selectedCostBucket();
+    const axis = this.refresh.settledCost()?.axis ?? [];
+    return selected && axis.includes(selected) ? selected : null;
+  });
+
+  readonly settledCostView = computed(() => {
+    const sc = this.refresh.settledCost();
+    if (!sc || sc.status !== 'available' || !sc.details.length) return null;
+    const projectFilter = this.costProjectFilter();
+    const scopedDetails = projectFilter === 'all'
+      ? sc.details
+      : sc.details.filter((row) => row.project_id === projectFilter);
+    const selectedBucket = this.effectiveSelectedCostBucket();
+    const filteredDetails = selectedBucket
+      ? scopedDetails.filter((row) => row.bucket === selectedBucket)
+      : scopedDetails;
+    const axis = sc.axis.filter((bucket) => scopedDetails.some((row) => row.bucket === bucket));
+    const mode = this.costBreakdownMode();
+    const groups = new Map<string, { label: string; buckets: Map<string, number> }>();
+    let totalMicros = 0;
+    for (const row of scopedDetails) {
+      const val = Number(row.amount_usd || 0);
+      totalMicros += Math.round(val * 1_000_000);
+      const key = mode === 'by_project' ? row.project_id : row.effective_model;
+      const label = mode === 'by_project' ? row.project_label : row.effective_model;
+      let group = groups.get(key);
+      if (!group) {
+        group = { label, buckets: new Map() };
+        groups.set(key, group);
+      }
+      group.buckets.set(row.bucket, (group.buckets.get(row.bucket) ?? 0) + val);
+    }
+    const datasets: StackedBarDataset[] = [...groups.entries()].map(([_, group], idx) => ({
+      label: group.label,
+      data: axis.map((bucket) => Number((group.buckets.get(bucket) ?? 0).toFixed(6))),
+      backgroundColor: this.chartPalette[idx % this.chartPalette.length],
+    }));
+    const projectOptions = sc.by_project.map((p) => ({ key: p.key, label: p.label }));
+    const totalUsd = (totalMicros / 1_000_000).toFixed(6).replace(/\.?0+$/, '') || '0';
+    return {
+      axis,
+      datasets,
+      filteredDetails,
+      projectOptions,
+      totalUsd,
+    };
+  });
   readonly pipelineStages = PIPELINE_STAGES;
   readonly activeProjects = computed(() =>
     this.refresh.projects().filter(p => (p.status || 'ACTIVE') === 'ACTIVE')
