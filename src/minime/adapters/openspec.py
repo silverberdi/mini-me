@@ -201,6 +201,29 @@ class OpenSpecAdapter(OpenSpecAdapterInterface):
             "help": output,
         }
 
+    def inspect_application_runtime(self, application_node_command: str | None = None) -> dict[str, Any]:
+        """Observe an application's Node separately from the OpenSpec runtime.
+
+        The default is intentionally empty: mini me must not infer an
+        application's toolchain from the isolated OpenSpec probe. Callers with
+        an explicit application command may use this read-only observation.
+        """
+        command = (application_node_command or "").strip()
+        if not command:
+            return {"observed": False, "reason": "application Node command was not configured"}
+        path = shutil.which(command) or command
+        try:
+            result = subprocess.run(
+                [command, "--version"], capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"observed": False, "path": path, "reason": str(exc)}
+        return {
+            "observed": result.returncode == 0,
+            "path": path,
+            "version": result.stdout.strip() if result.returncode == 0 else None,
+        }
+
     @staticmethod
     def _parse_version(value: str | None) -> tuple[int, int, int] | None:
         if not isinstance(value, str):

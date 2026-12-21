@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from minime.adapters.github import GitHubAdapter, GitHubAuthorizationError, GitHubRemoteError
-from minime.domain.enums import EventType, ProjectOnboardingStatus
+from minime.domain.enums import EventType, ProjectOnboardingStatus, ProjectType
 from minime.domain.interfaces import PersistenceUnitOfWork
 from minime.domain.models import (
     Event,
@@ -64,6 +64,58 @@ class ProjectOnboardingService:
         if not callable(provider):
             return None
         return {**os.environ, **provider(remote_source)}
+
+    def set_openspec_preparation(self, project_id: str, decision: str) -> dict[str, object]:
+        """Record the operator's preparation disposition without claiming readiness.
+
+        ``pending`` is deliberately a pure durable decision. ``approve`` only
+        records approval for the native preparation coordinator; it does not
+        merge, deploy, start a run, or mark the project prepared.
+        """
+        project = self.uow.projects.get_by_id(project_id)
+        if project is None:
+            raise ValueError(f"Project '{project_id}' not found")
+        normalized = decision.strip().lower()
+        if normalized not in {"approve", "pending", "leave_pending"}:
+            raise ValueError("decision must be 'approve' or 'pending'")
+        disposition = "APPROVED" if normalized == "approve" else "PENDING"
+        preview: dict[str, object] = {}
+        if disposition == "APPROVED":
+            binding = self.uow.project_managed_repository_bindings.get_by_project_id(project_id)
+            if binding is not None:
+                from minime.adapters.openspec import OpenSpecAdapter
+
+                preview = OpenSpecAdapter().preview_official_update(
+                    binding.managed_repository_root
+                )
+                if preview.get("status") != "PASS":
+                    disposition = "PENDING"
+        checkpoint = dict(project.onboarding_checkpoint or {})
+        checkpoint["preparation"] = {
+            "disposition": disposition,
+            "reason": (
+                "Official OpenSpec preparation approved after a read-only preview; isolated branch/PR review remains pending."
+                if disposition == "APPROVED"
+                else (
+                    "Official OpenSpec preparation remains pending because its preview was not safely observable."
+                    if preview
+                    else "OpenSpec preparation remains pending by operator choice."
+                )
+            ),
+            "preview_status": preview.get("status") if preview else "NOT_REQUESTED",
+        }
+        project = project.model_copy(update={
+            "onboarding_checkpoint": checkpoint,
+            "updated_at": utc_now(),
+        })
+        self.uow.projects.save(project)
+        self.uow.commit()
+        return {
+            "project_id": project_id,
+            "preparation": checkpoint["preparation"],
+            "onboarding_status": project.onboarding_status.value,
+            "effects": [],
+        }
 
     def onboard_project(
         self,
@@ -683,24 +735,74 @@ class ProjectOnboardingService:
             verify_workflow_readiness,
         )
 
+        capability_checkpoint: dict[str, object] = {}
         try:
-            provision_canonical_capabilities(
-                Path(managed_root), profiles=getattr(project, "agent_profiles", None)
+            from minime.adapters.openspec import OpenSpecAdapter
+
+            adapter = OpenSpecAdapter()
+            runtime = adapter.inspect_cli()
+            selected_agents = sorted(
+                {
+                    str(profile.get("agent_id", "")).strip().lower()
+                    for profile in (getattr(project, "agent_profiles", {}) or {}).values()
+                    if isinstance(profile, dict) and profile.get("agent_id")
+                }
             )
-            is_ready, missing = verify_workflow_readiness(
-                Path(managed_root), profiles=getattr(project, "agent_profiles", {})
-            )
-            if not is_ready:
-                raise ValueError(
-                    f"Readiness verification failed for project '{project_id}': missing workflows: {', '.join(missing)}"
+            selected_agents = ["antigravity" if agent == "agy" else agent for agent in selected_agents]
+            integrations = adapter.inspect_integrations(Path(managed_root), selected_agents)
+            capability_checkpoint = {
+                "application_runtime": adapter.inspect_application_runtime(),
+                "openspec_runtime": {
+                    key: runtime.get(key)
+                    for key in (
+                        "cli_path", "node_path", "version", "node_version",
+                        "runtime_compatible", "compatibility_reason",
+                    )
+                    if key in runtime
+                },
+                "openspec_integrations": {
+                    key: integrations.get(key)
+                    for key in ("complete", "integrations", "formats", "scopes")
+                    if key in integrations
+                },
+                "preparation": {"disposition": "PENDING", "reason": "OpenSpec preparation has not been approved."},
+            }
+
+            # Brownfield admission is intentionally configuration-only. Native
+            # workflow readiness remains a dispatch-time gate and must not
+            # mutate or reject an otherwise valid repository registration.
+            if project.project_type == ProjectType.GREENFIELD:
+                provision_canonical_capabilities(
+                    Path(managed_root), profiles=getattr(project, "agent_profiles", None)
                 )
+                is_ready, missing = verify_workflow_readiness(
+                    Path(managed_root), profiles=getattr(project, "agent_profiles", {})
+                )
+                if not is_ready:
+                    raise ValueError(
+                        f"Readiness verification failed for project '{project_id}': missing workflows: {', '.join(missing)}"
+                    )
+            else:
+                if not runtime.get("runtime_compatible"):
+                    reasons.append(
+                        "OpenSpec preparation pending: "
+                        + str(runtime.get("compatibility_reason") or "isolated runtime unavailable")
+                    )
+                if not integrations.get("complete"):
+                    reasons.append(
+                        "OpenSpec preparation pending: official integration is incomplete or absent."
+                    )
+                onboarding_status = ProjectOnboardingStatus.CONTEXT_INCOMPLETE
         except Exception as exc:
-            mismatch_reasons.append(f"Failed to provision or verify capabilities: {exc}")
-            reasons.extend(mismatch_reasons)
-            onboarding_status = ProjectOnboardingStatus.BLOCKED
-            raise ValueError(
-                f"Project onboarding failed closed on capability readiness: {exc}"
-            ) from exc
+            if project.project_type == ProjectType.GREENFIELD:
+                mismatch_reasons.append(f"Failed to provision or verify capabilities: {exc}")
+                reasons.extend(mismatch_reasons)
+                onboarding_status = ProjectOnboardingStatus.BLOCKED
+                raise ValueError(
+                    f"Project onboarding failed closed on capability readiness: {exc}"
+                ) from exc
+            reasons.append(f"OpenSpec capability observation unavailable: {exc}")
+            onboarding_status = ProjectOnboardingStatus.CONTEXT_INCOMPLETE
 
         managed_binding_kwargs = {
             "project_id": project_id,
@@ -725,10 +827,13 @@ class ProjectOnboardingService:
         self.uow.project_managed_repository_bindings.save(managed_binding)
 
         assert existing_project is not None
+        checkpoint = dict(existing_project.onboarding_checkpoint or {})
+        checkpoint.update(capability_checkpoint)
         project = existing_project.model_copy(
             update={
                 "onboarding_status": onboarding_status,
                 "onboarding_reasons": reasons,
+                "onboarding_checkpoint": checkpoint,
                 "updated_at": now,
             }
         )

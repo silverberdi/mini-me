@@ -95,3 +95,21 @@ def test_rollback_restores_hash_verified_predecessor(tmp_path: Path):
 
     assert result["status"] == "PASS"
     assert target.read_bytes() == b"previous\n"
+
+
+def test_pending_preparation_is_durable_without_external_effects(in_memory_uow):
+    from minime.domain.models import Project
+    from minime.services.project_onboarding_service import ProjectOnboardingService
+
+    project = Project(project_id="pending", display_name="Pending", repository="example/pending")
+    in_memory_uow.projects.save(project)
+    in_memory_uow.commit()
+
+    result = ProjectOnboardingService(in_memory_uow).set_openspec_preparation(
+        "pending", "pending"
+    )
+
+    assert result["effects"] == []
+    saved = in_memory_uow.projects.get_by_id("pending")
+    assert saved.onboarding_checkpoint["preparation"]["disposition"] == "PENDING"
+    assert saved.onboarding_status.value == "CONFIGURED"

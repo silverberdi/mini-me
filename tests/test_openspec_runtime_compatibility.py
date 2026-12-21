@@ -86,6 +86,26 @@ def test_inspect_cli_fails_closed_when_node_is_unavailable(monkeypatch):
     assert "node" in evidence["compatibility_reason"].lower()
 
 
+def test_application_node_observation_is_separate_from_openspec_runtime(monkeypatch):
+    calls: list[list[str]] = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return _completed(command, "v18.19.0\n")
+
+    monkeypatch.setattr("minime.adapters.openspec.shutil.which", lambda command: f"/bin/{command}")
+    monkeypatch.setattr("minime.adapters.openspec.subprocess.run", run)
+
+    evidence = OpenSpecAdapter().inspect_application_runtime("node")
+
+    assert evidence == {"observed": True, "path": "/bin/node", "version": "v18.19.0"}
+    assert calls == [["node", "--version"]]
+    assert OpenSpecAdapter().inspect_application_runtime() == {
+        "observed": False,
+        "reason": "application Node command was not configured",
+    }
+
+
 def test_official_install_rejects_incompatible_runtime(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(
         OpenSpecAdapter,

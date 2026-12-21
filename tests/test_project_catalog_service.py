@@ -301,6 +301,38 @@ def test_profile_validation_fails_closed_when_runtime_is_not_compatible(monkeypa
         asyncio.run(service.validate_project_profiles(profiles))
 
 
+def test_profile_admission_tolerates_missing_openspec_but_workflow_preflight_does_not(monkeypatch):
+    import minime.services.project_catalog_service as catalog_module
+    from minime.domain.models import ProjectAgentProfile
+
+    monkeypatch.setattr(catalog_module.shutil, "which", lambda _: "/bin/fake-codex")
+    monkeypatch.setattr(
+        catalog_module,
+        "get_provider_adapter",
+        lambda provider_id, config: _Capabilities(
+            provider_id, {"models": {"live-codex": ["medium"]}}
+        ),
+    )
+    native = _NativeSetup()
+    native.discover_official_integrations = lambda agents: {
+        "version": "legacy",
+        "runtime_compatible": False,
+        "compatibility_reason": "isolated Node is unavailable",
+        "integrations": {},
+        "formats": {},
+    }
+    service = ProjectCatalogService(_config(), native)
+    profiles = {
+        "thinking": ProjectAgentProfile(
+            agent_id="codex", model_id="live-codex", effort="medium"
+        )
+    }
+
+    asyncio.run(service.validate_project_profiles(profiles, require_openspec=False))
+    with pytest.raises(ValueError, match="official OpenSpec setup"):
+        asyncio.run(service.validate_project_profiles(profiles, require_openspec=True))
+
+
 def test_project_profile_workflows_and_skills_must_exist_in_target_workspace(monkeypatch):
     import minime.services.project_catalog_service as catalog_module
     from minime.domain.models import ProjectAgentProfile

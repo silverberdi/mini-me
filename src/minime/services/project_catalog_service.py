@@ -232,6 +232,9 @@ class ProjectCatalogService:
                 "native_openspec_setup": False,
                 "native_openspec_setup_status": "UNOBSERVED",
                 "openspec_runtime": {},
+                # The application's Node/toolchain is deliberately a separate
+                # observation. It never satisfies the OpenSpec runtime gate.
+                "application_runtime": {},
             }
             if provider_id in {"codex", "antigravity"}:
                 official: dict[str, Any] = {}
@@ -259,6 +262,7 @@ class ProjectCatalogService:
                     if key in official
                 }
                 entry["openspec_runtime"] = runtime
+                entry["application_runtime"] = {}
                 entry["native_openspec_setup"] = bool(
                     official and official.get("runtime_compatible") is True
                 )
@@ -336,6 +340,7 @@ class ProjectCatalogService:
                     )
                     if key in official
                 }
+                entry["application_runtime"] = {}
                 operations = official.get("integrations", {}).get(provider_id, [])
                 if not entry["native_openspec_setup"]:
                     operations = []
@@ -366,9 +371,18 @@ class ProjectCatalogService:
         return result
 
     async def validate_project_profiles(
-        self, profiles: dict[str, Any], project_root: str | Path | None = None
+        self,
+        profiles: dict[str, Any],
+        project_root: str | Path | None = None,
+        *,
+        require_openspec: bool = True,
     ) -> None:
-        """Fail closed unless every selected profile is observed and usable locally."""
+        """Validate profile capability, optionally including OpenSpec workflow readiness.
+
+        Admission only needs an observed, usable agent profile. Native workflow
+        dispatch additionally requires the isolated OpenSpec runtime and the
+        complete official integration in the target workspace.
+        """
         catalog = await self.agent_catalog(project_root)
         agents = {item["id"]: item for item in catalog["agents"]}
         role_map = {
@@ -408,30 +422,31 @@ class ProjectCatalogService:
                     f"Effort '{profile.effort}' for profile '{profile_name}' "
                     f"is not in the live {provider_id} catalog"
                 )
-            if provider_id in {"codex", "antigravity"} and not agent["native_openspec_setup"]:
-                raise ValueError(
-                    f"Selected agent '{provider_id}' has no verified official OpenSpec setup"
-                )
             runtime = agent.get("openspec_runtime")
-            if provider_id in {"codex", "antigravity", "opencode"} and (
-                not isinstance(runtime, dict) or runtime.get("runtime_compatible") is not True
-            ):
-                raise ValueError(
-                    f"Selected agent '{provider_id}' has no compatible observed OpenSpec runtime"
-                )
             installed = agent.get("installed_integrations")
-            if project_root is not None and (
-                not isinstance(installed, dict) or not installed.get("complete")
-            ):
-                raise ValueError(
-                    f"Selected agent '{provider_id}' does not have a complete official OpenSpec installation in the project workspace or its supported machine-wide skill scope"
-                )
+            if require_openspec:
+                if provider_id in {"codex", "antigravity"} and not agent["native_openspec_setup"]:
+                    raise ValueError(
+                        f"Selected agent '{provider_id}' has no verified official OpenSpec setup"
+                    )
+                if provider_id in {"codex", "antigravity", "opencode"} and (
+                    not isinstance(runtime, dict) or runtime.get("runtime_compatible") is not True
+                ):
+                    raise ValueError(
+                        f"Selected agent '{provider_id}' has no compatible observed OpenSpec runtime"
+                    )
+                if project_root is not None and (
+                    not isinstance(installed, dict) or not installed.get("complete")
+                ):
+                    raise ValueError(
+                        f"Selected agent '{provider_id}' does not have a complete official OpenSpec installation in the project workspace or its supported machine-wide skill scope"
+                    )
             workflow_commands = {
                 item["command"] for item in agent.get("native_workflows", [])
             } | {
                 item["operation"] for item in agent.get("native_workflows", [])
             }
-            if project_root is not None:
+            if require_openspec and project_root is not None and isinstance(installed, dict):
                 installed_names = set(installed.get("integrations", {}).get(provider_id, []))
                 if provider_id in {"codex", "opencode"}:
                     prefixes = ["$openspec-"]
@@ -494,7 +509,7 @@ class ProjectCatalogService:
                     expanded_commands.add(f"{clean}-change")
 
             unsupported_workflows = set(profile.workflows) - expanded_commands
-            if unsupported_workflows:
+            if require_openspec and unsupported_workflows:
                 raise ValueError(
                     f"Profile '{profile_name}' requests unverified native workflows: "
                     + ", ".join(sorted(unsupported_workflows))

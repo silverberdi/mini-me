@@ -1220,7 +1220,17 @@ async def create_project_configuration(
     """Create an atomic multi-stage Brownfield registration; Greenfield needs ZIP bootstrap."""
     try:
         _validate_live_canonical_profiles(configuration.agent_profiles, uow)
-        await ProjectCatalogService().validate_project_profiles(configuration.agent_profiles)
+        catalog = ProjectCatalogService()
+        try:
+            await catalog.validate_project_profiles(
+                configuration.agent_profiles, require_openspec=False
+            )
+        except TypeError as exc:
+            # Keep compatibility with test doubles and older installed service
+            # adapters that expose the pre-split admission signature.
+            if "require_openspec" not in str(exc):
+                raise
+            await catalog.validate_project_profiles(configuration.agent_profiles)
         service = _project_service(uow)
         should_validate_live = os.environ.get("MINIME_AUTH_ENABLED", "true").lower() != "false"
         project = service.create_configured_project(configuration, validate_grants=should_validate_live)
@@ -1311,9 +1321,19 @@ async def update_project_configuration(
                 raise ValueError(
                     "Project agent profiles cannot be changed while its managed workspace identity is invalid"
                 )
-            await ProjectCatalogService().validate_project_profiles(
-                patch.agent_profiles, project_root=workspace_root
-            )
+            catalog = ProjectCatalogService()
+            try:
+                await catalog.validate_project_profiles(
+                    patch.agent_profiles,
+                    project_root=workspace_root,
+                    require_openspec=False,
+                )
+            except TypeError as exc:
+                if "require_openspec" not in str(exc):
+                    raise
+                await catalog.validate_project_profiles(
+                    patch.agent_profiles, project_root=workspace_root
+                )
         updated = service.update_configuration(project_id, patch)
         github_adapter_registry.reconcile_project(updated)
         return service.public_project_payload(updated)
@@ -1353,6 +1373,27 @@ def observe_project_bootstrap_merge(
         code = (
             status.HTTP_404_NOT_FOUND if message.endswith("not found") else status.HTTP_409_CONFLICT
         )
+        raise HTTPException(status_code=code, detail=message) from exc
+
+
+@app.post("/api/v1/projects/{project_id}/onboarding/openspec-preparation", tags=["projects"])
+def set_openspec_preparation(
+    project_id: str,
+    payload: dict[str, Any],
+    _operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Record approve/defer without merging, running, deploying, or closing work."""
+    from minime.services.project_onboarding_service import ProjectOnboardingService
+
+    try:
+        decision = payload.get("decision")
+        if not isinstance(decision, str):
+            raise ValueError("decision is required")
+        return ProjectOnboardingService(uow).set_openspec_preparation(project_id, decision)
+    except ValueError as exc:
+        message = str(exc)
+        code = status.HTTP_404_NOT_FOUND if message.endswith("not found") else status.HTTP_400_BAD_REQUEST
         raise HTTPException(status_code=code, detail=message) from exc
 
 

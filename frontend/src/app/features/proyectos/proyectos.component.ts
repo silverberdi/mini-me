@@ -89,6 +89,10 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
                 <span>Rama Base:</span>
                 <span class="font-mono text-slate-300">{{ proj.base_branch || 'main' }}</span>
               </div>
+              <div class="rounded-lg border border-amber-500/20 bg-amber-500/5 p-2" *ngIf="proj.onboarding_checkpoint?.preparation">
+                <div class="text-amber-300 font-semibold">OpenSpec: {{ proj.onboarding_checkpoint.preparation.disposition === 'APPROVED' ? 'aprobación pendiente de revisión' : 'preparación pendiente' }}</div>
+                <div class="mt-1 text-slate-400">{{ proj.onboarding_checkpoint.preparation.reason }}</div>
+              </div>
             </div>
           </div>
 
@@ -199,6 +203,16 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
               <span class="text-slate-400 font-sans">Fallback (Agotamiento):</span>
               <span class="text-purple-300 font-bold">{{ getRoleModel('fallback') }}</span>
             </div>
+          </div>
+        </div>
+        <div class="bg-slate-900/60 p-4 rounded-xl border border-slate-800 space-y-3" *ngIf="refresh.activeProject().onboarding_checkpoint?.preparation">
+          <div class="text-slate-300 font-bold uppercase font-sans">Preparación oficial OpenSpec</div>
+          <p class="text-xs text-slate-400">{{ refresh.activeProject().onboarding_checkpoint.preparation.reason }}</p>
+          <div class="flex gap-2">
+            <button type="button" (click)="setOpenSpecPreparation('approve')" [disabled]="isActionRunning()"
+                    class="px-3 py-2 rounded-lg bg-sky-600 text-white text-xs font-semibold">Aprobar preparación revisable</button>
+            <button type="button" (click)="setOpenSpecPreparation('pending')" [disabled]="isActionRunning()"
+                    class="px-3 py-2 rounded-lg border border-slate-700 text-slate-300 text-xs font-semibold">Dejar pendiente</button>
           </div>
         </div>
       </div>
@@ -702,6 +716,23 @@ export class ProyectosComponent implements OnInit {
     } catch (error: any) {
       this.actionOk.set(false);
       this.actionMsg.set(`Error: ${error.message || error}`);
+      await this.refresh.refreshProjects();
+    } finally {
+      this.isActionRunning.set(false);
+    }
+  }
+
+  async setOpenSpecPreparation(decision: 'approve' | 'pending'): Promise<void> {
+    const project = this.refresh.activeProject();
+    if (!project) return;
+    this.isActionRunning.set(true);
+    try {
+      const response = await this.api.post(
+        `/api/v1/projects/${encodeURIComponent(project.project_id)}/onboarding/openspec-preparation`,
+        { decision },
+      );
+      this.actionOk.set(response.ok);
+      this.actionMsg.set(response.ok ? 'Decisión registrada; no se inició ningún run ni merge.' : (response.error || 'No se pudo registrar la decisión'));
       await this.refresh.refreshProjects();
     } finally {
       this.isActionRunning.set(false);

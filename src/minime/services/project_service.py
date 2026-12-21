@@ -752,6 +752,10 @@ class ProjectService:
                 )
                 if pending.get(key) is not None
             }
+        for key in ("application_runtime", "openspec_runtime", "openspec_integrations", "preparation"):
+            value = project.onboarding_checkpoint.get(key)
+            if isinstance(value, dict):
+                checkpoint[key] = value
         return {
             "project_id": project.project_id,
             "project_type": project.project_type.value,
