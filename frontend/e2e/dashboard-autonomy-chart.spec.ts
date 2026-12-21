@@ -44,16 +44,18 @@ test('Dashboard Calidad / Autonomía renders with Chart.js 4 preserving parity a
     const canvas = page.getByTestId('autonomy-line-chart-panel').locator('canvas');
     await canvas.focus();
     await canvas.press('ArrowRight');
+    await page.getByTestId('open-autonomy-modal-btn').click();
     await expect(page.getByTestId('autonomy-selected-point-detail')).toBeVisible();
     const selectedLabel = (await page.getByTestId('autonomy-selected-point-detail').textContent()) || '';
     await page.getByRole('dialog', { name: 'Desglose de Calidad / Autonomía' }).getByRole('button', { name: 'Cerrar' }).click();
 
     // Switch series isolation and restore, keeping parity
-    const globalToggle = page.getByRole('button', { name: /Mostrar u ocultar Global/ });
+    const globalToggle = page.getByTestId('chart-card-autonomy').getByRole('button', { name: /Mostrar u ocultar Global/ });
     if (await globalToggle.count()) {
       await globalToggle.click();
-      await page.getByRole('button', { name: /Restaurar/ }).click();
+      await page.getByTestId('chart-card-autonomy').getByRole('button', { name: /Restaurar/ }).click();
     }
+    await page.getByTestId('open-autonomy-modal-btn').click();
     await expect(page.getByTestId('autonomy-selected-point-detail')).toHaveText(selectedLabel);
   } finally {
     runFixture('cleanup');

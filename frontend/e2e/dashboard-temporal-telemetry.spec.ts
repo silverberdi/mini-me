@@ -73,7 +73,6 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await expect(elapsedToggle.locator('..')).not.toHaveClass(/opacity-40/);
   await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
 
-  await page.getByRole('button', { name: '3. Costo liquidado (USD)' }).click();
   await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
   await expect(page.getByTestId('active-change-card')).toBeVisible();
   } finally {
