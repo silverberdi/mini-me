@@ -1115,6 +1115,7 @@ def scheduler_run_cmd(
                     if active_runs:
                         active_run = active_runs[0]
                         dispatch_lease = recovered_leases.get(active_run.run_id)
+                        recovered_dispatch_lease = dispatch_lease is not None
                         watchdog_repo = getattr(uow, "watchdog", None)
                         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
                         if watchdog_repo is not None and stage_events_repo is not None:
@@ -1368,7 +1369,15 @@ def scheduler_run_cmd(
                                     continue
                             continue
 
-                    if active_runs and dispatch_lease is None:
+                    if (
+                        active_runs
+                        and dispatch_lease is None
+                        and (
+                            accepted_gate_action is not None
+                            or accepted_recovery_action is not None
+                            or watchdog_observation is not None
+                        )
+                    ):
                         decision = DurableSequentialDispatcher(session).take(
                             project_id=project_id, run_id=active_run.run_id,
                             stage=active_run.current_stage.value,
@@ -1382,12 +1391,25 @@ def scheduler_run_cmd(
                             continue
                         dispatch_lease = decision.lease
 
+                    if (
+                        active_run is not None
+                        and not recovered_dispatch_lease
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and watchdog_observation is None
+                    ):
+                        # An active Run already owned by another execution path is
+                        # observed, not re-entered by the scheduler. Recovery is
+                        # the only path that may re-submit it.
+                        continue
+
                     # The admission transaction is complete.  Provider/native
                     # execution belongs to an independent worker so one slow
                     # project cannot hold the scheduler sweep or block other
                     # projects from reaching their own FIFO authority.
                     if (
                         active_run is not None
+                        and recovered_dispatch_lease
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
                         and watchdog_observation is None
