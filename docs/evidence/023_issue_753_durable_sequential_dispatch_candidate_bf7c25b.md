@@ -3,8 +3,8 @@
 ## Identity
 
 - Change: `issue-753-durable-sequential-dispatch`
-- Implementation candidate SHA tested: `9b96d455`
-- Evidence attachment: this document is committed immediately after that implementation candidate; the immutable code/test target is the SHA above.
+- Implementation candidate SHA tested: `35218fae5446d242983798be20f708962b53f1b6`
+- Evidence attachment: this document records the immutable code/test target above.
 - Base: `origin/main` / `6ab2bedb`
 - Branch: `request-issue-753-durable-sequential-dispatch`
 - Repository state at implementation test time: clean; candidate was rebased on `origin/main` before Apply.
@@ -22,14 +22,14 @@ Change 'issue-753-durable-sequential-dispatch' is valid
 MINIME_DATABASE_URL=<redacted> .venv/bin/alembic upgrade head
 success on PostgreSQL 16 sandbox
 
-MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q tests/test_issue_753_durable_sequential_dispatch.py tests/test_human_gate_current_payload_postgres_e2e.py::test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler
-14 passed, 1 warning in 3.40s
+MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q tests/test_issue_753_durable_sequential_dispatch.py tests/test_watchdog_postgres_e2e.py::test_scheduler_does_not_diagnose_or_mutate_a_progressing_run tests/test_human_gate_current_payload_postgres_e2e.py::test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler
+18 passed, 1 warning in 4.05s
 
 git diff --check origin/main...HEAD
 success
 ```
 
-The focused PostgreSQL run exercised same-project exclusion, independent project parallel admission, stable FIFO re-observation, scheduler selection of idle projects beside active projects, recovery across a live project, fencing, pre-executor intent visibility, recovery after proven process absence, ambiguous external reconciliation, notification reconciliation, persisted current-work projection, and accepted manual-gate recovery exactly once with stale-candidate rejection.
+The focused PostgreSQL run exercised same-project exclusion, independent project parallel admission, stable FIFO re-observation, scheduler selection of idle projects beside active projects, real scheduler dispatch of a recovered retry to an independent worker, recovery across a live project, recovery of B while A has an ambiguous external effect, fencing, pre-executor intent visibility, recovery after proven process absence, ambiguous external reconciliation, notification reconciliation, persisted current-work projection, scheduler-only exclusion of `DOC_CLOSING`, and accepted manual-gate recovery exactly once with stale-candidate rejection.
 
 ## Source-to-evidence mapping
 
