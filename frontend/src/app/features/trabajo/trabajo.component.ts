@@ -78,14 +78,19 @@ import {
         </div>
 
         <!-- 2. Último Terminado -->
-        <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 backdrop-blur-sm flex flex-col justify-between gap-2.5">
+        <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 backdrop-blur-sm flex flex-col justify-between gap-2">
           <div>
             <div class="flex items-center justify-between mb-1.5">
               <span class="text-xs uppercase font-semibold tracking-wider text-emerald-400">Último Terminado</span>
               <span class="text-xs text-slate-500">{{ lastCompletedRun()?.project_id || 'Histórico' }}</span>
             </div>
-            <div *ngIf="lastCompletedRun()" class="space-y-1">
-              <div class="text-sm font-semibold text-white truncate">{{ lastCompletedRun()?.change_name || 'Sin cambio' }}</div>
+            <div *ngIf="lastCompletedRun()" class="space-y-1.5">
+              <a [routerLink]="['/trabajo-actual']"
+                 [queryParams]="{ run: lastCompletedRun()!.run_id, project: lastCompletedRun()!.project_id }"
+                 data-testid="last-completed-run-link"
+                 class="block text-sm font-semibold text-sky-400 hover:text-sky-300 hover:underline truncate">
+                {{ lastCompletedRun()?.change_name || 'Sin cambio' }}
+              </a>
               <div class="flex items-center gap-2">
                 <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                   {{ lastCompletedRun()?.status }}
@@ -96,14 +101,6 @@ import {
             <div *ngIf="!lastCompletedRun()" class="text-xs text-slate-500 py-1">
               Sin entregas terminadas aún.
             </div>
-          </div>
-
-          <div *ngIf="lastCompletedRun()" class="pt-2 border-t border-slate-800">
-            <button
-              (click)="openRun(lastCompletedRun()!.run_id, lastCompletedRun()!.project_id)"
-              class="w-full py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold text-xs transition-colors cursor-pointer">
-              Ver Evidencias
-            </button>
           </div>
         </div>
 
