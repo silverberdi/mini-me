@@ -63,6 +63,7 @@ test('committed provider, MCP, notice, and operator preference changes reach the
     await expect.poll(() => catalogResponses.some((value: any) =>
       value?.models?.some((model: any) => model.provider_id === `e2e-${projectId}` && model.canonical_model_id === 'realtime-model')
     )).toBeTruthy();
+    await page.getByTestId('admin-tab-settings').click();
     await expect(watchdogThresholdInput).toHaveValue('42');
 
     await page.goto('/conexiones-mcp');
