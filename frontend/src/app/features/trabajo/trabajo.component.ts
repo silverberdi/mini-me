@@ -1,41 +1,30 @@
 import { Component, computed, signal, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { FormsModule } from '@angular/forms';
 import { RouterModule, Router } from '@angular/router';
+import { AgGridAngular } from 'ag-grid-angular';
+import type { ColDef, RowClickedEvent } from 'ag-grid-community';
 import { RefreshService } from '../../core/refresh.service';
 import { ApiService } from '../../core/api.service';
 import { OrchestrationRun } from '../../core/models';
+import {
+  MINIME_AG_GRID_DEFAULT_COL_DEF,
+  MINIME_AG_GRID_LOCALE_ES,
+  minimeAgGridTheme,
+} from '../../shared/ag-grid-theme';
 
 @Component({
   selector: 'app-trabajo',
   standalone: true,
-  imports: [CommonModule, RouterModule, FormsModule],
+  imports: [CommonModule, RouterModule, AgGridAngular],
   template: `
     <div class="space-y-6">
-      <!-- Header (compact, without outer card or explanatory subtitle) -->
+      <!-- Header (compact, without outer card, project selector, or explanatory subtitle) -->
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-testid="trabajo-header">
         <h1 class="text-xl font-bold tracking-tight text-white flex items-center gap-3">
           <span>Cola de Trabajo</span>
-          <span *ngIf="refresh.activeProject()" class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20">
-            {{ refresh.activeProject().project_id }}
-          </span>
         </h1>
 
         <div class="flex flex-wrap items-center gap-3">
-          <div class="flex items-center gap-2">
-            <label for="trabajoProjectSelector" class="text-xs text-slate-400 font-medium">Proyecto:</label>
-            <select id="trabajoProjectSelector"
-                    data-testid="trabajo-project-selector"
-                    [ngModel]="refresh.activeProject().project_id || ''"
-                    (ngModelChange)="onProjectChange($event)"
-                    class="bg-slate-900 border border-slate-700 text-xs rounded-xl px-3 py-2 text-slate-200 focus:outline-none focus:border-sky-500">
-              <option *ngFor="let p of refresh.projects()"
-                      [value]="p.project_id"
-                      [selected]="p.project_id === (refresh.activeProject().project_id || '')">
-                {{ p.project_id }}{{ p.status && p.status !== 'ACTIVE' ? ' (' + p.status + ')' : '' }}
-              </option>
-            </select>
-          </div>
           <button
             (click)="toggleSystemPause()"
             [disabled]="isActionRunning()"
@@ -139,66 +128,28 @@ import { OrchestrationRun } from '../../core/models';
         </div>
       </div>
 
-      <!-- Execution History Table -->
+      <!-- Execution History Grid (AG Grid, all projects, 10/page) -->
       <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 overflow-hidden backdrop-blur-sm shadow-xl">
         <div class="p-4 border-b border-slate-700/60 flex items-center justify-between">
-          <h2 class="text-base font-semibold text-white">Historial de Ejecuciones del Proyecto</h2>
-          <span class="text-xs font-mono text-slate-400">{{ refresh.runs().length }} ejecuciones registradas</span>
+          <h2 class="text-base font-semibold text-white">Historial de Ejecuciones</h2>
+          <span class="text-xs font-mono text-slate-400" data-testid="trabajo-total-runs">{{ sortedAllRuns().length }} ejecuciones registradas</span>
         </div>
 
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm text-slate-300">
-            <thead class="bg-slate-900/60 text-xs uppercase font-semibold text-slate-400 border-b border-slate-700/60">
-              <tr>
-                <th class="px-6 py-3.5">Run ID</th>
-                <th class="px-6 py-3.5">Proyecto</th>
-                <th class="px-6 py-3.5">Cambio OpenSpec</th>
-                <th class="px-6 py-3.5">Etapa (Stage)</th>
-                <th class="px-6 py-3.5">Estado</th>
-                <th class="px-6 py-3.5">Última Actualización</th>
-                <th class="px-6 py-3.5 text-right">Acción</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-800/60">
-              <tr *ngFor="let run of refresh.runs()"
-                  (click)="openRun(run.run_id, run.project_id)"
-                  class="hover:bg-slate-800/50 transition-colors cursor-pointer group">
-                <td class="px-6 py-4 font-mono text-xs font-bold text-sky-400 group-hover:underline">{{ run.run_id }}</td>
-                <td class="px-6 py-4 font-medium text-slate-200">{{ run.project_id }}</td>
-                <td class="px-6 py-4 text-xs font-mono text-slate-300">{{ run.change_name || 'N/A' }}</td>
-                <td class="px-6 py-4">
-                  <span class="px-2.5 py-1 text-xs font-medium rounded-full bg-slate-800 border border-slate-700 text-slate-300">
-                    {{ run.stage }}
-                  </span>
-                </td>
-                <td class="px-6 py-4">
-                  <span class="px-2.5 py-1 text-xs font-semibold rounded-lg"
-                        [ngClass]="{
-                          'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20': run.status === 'SUCCEEDED' || run.status === 'COMPLETED',
-                          'bg-sky-500/10 text-sky-400 border border-sky-500/20': run.status === 'RUNNING' || run.status === 'IN_PROGRESS',
-                          'bg-rose-500/10 text-rose-400 border border-rose-500/20': run.status === 'FAILED' || run.status === 'ERRORED',
-                          'bg-amber-500/10 text-amber-400 border border-amber-500/20': run.status === 'PAUSED' || run.status === 'WAITING' || run.status === 'HUMAN_REQUIRED'
-                        }">
-                    {{ run.status }}
-                  </span>
-                </td>
-                <td class="px-6 py-4 text-xs text-slate-500 font-mono">{{ run.updated_at || 'Reciente' }}</td>
-                <td class="px-6 py-4 text-right">
-                  <span class="text-xs text-sky-400 group-hover:text-sky-300 font-semibold flex items-center justify-end gap-1">
-                    <span>Supervisar</span>
-                    <span>&rarr;</span>
-                  </span>
-                </td>
-              </tr>
-
-              <tr *ngIf="refresh.runs().length === 0">
-                <td colspan="7" class="px-6 py-12 text-center text-slate-500 text-sm">
-                  No se encontraron ejecuciones registradas para el proyecto actual.
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <ag-grid-angular
+          data-testid="trabajo-runs-grid"
+          class="w-full"
+          [theme]="gridTheme"
+          [rowData]="sortedAllRuns()"
+          [columnDefs]="columnDefs"
+          [defaultColDef]="defaultColDef"
+          [localeText]="localeText"
+          [pagination]="true"
+          [paginationPageSize]="10"
+          [paginationPageSizeSelector]="false"
+          [domLayout]="'autoHeight'"
+          [animateRows]="false"
+          (rowClicked)="onRowClicked($event)">
+        </ag-grid-angular>
       </div>
     </div>
   `
@@ -208,18 +159,79 @@ export class TrabajoComponent {
   private api = inject(ApiService);
   public refresh = inject(RefreshService);
 
+  readonly gridTheme = minimeAgGridTheme;
+  readonly defaultColDef = MINIME_AG_GRID_DEFAULT_COL_DEF;
+  readonly localeText = MINIME_AG_GRID_LOCALE_ES;
+  readonly columnDefs: ColDef<OrchestrationRun>[] = [
+    {
+      headerName: 'Proyecto',
+      field: 'project_id',
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      flex: 1,
+      cellClass: 'font-medium text-slate-200',
+    },
+    {
+      headerName: 'Cambio OpenSpec',
+      field: 'change_name',
+      filter: false,
+      flex: 1.4,
+      valueFormatter: (params) => params.value || 'N/A',
+      cellClass: 'text-xs font-mono text-slate-300',
+    },
+    {
+      headerName: 'Etapa (Stage)',
+      field: 'stage',
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      flex: 1,
+      cellClass: 'text-xs font-medium text-slate-300',
+    },
+    {
+      headerName: 'Estado',
+      field: 'status',
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      flex: 1,
+      cellClassRules: {
+        'text-emerald-400 font-semibold': (p) => p.value === 'SUCCEEDED' || p.value === 'COMPLETED',
+        'text-sky-400 font-semibold': (p) => p.value === 'RUNNING' || p.value === 'IN_PROGRESS',
+        'text-rose-400 font-semibold': (p) => p.value === 'FAILED' || p.value === 'ERRORED',
+        'text-amber-400 font-semibold': (p) =>
+          p.value === 'PAUSED' || p.value === 'WAITING' || p.value === 'HUMAN_REQUIRED',
+      },
+    },
+    {
+      headerName: 'Última Actualización',
+      field: 'updated_at',
+      filter: false,
+      flex: 1.2,
+      valueGetter: (params) => params.data?.updated_at || params.data?.created_at || 'Reciente',
+      cellClass: 'text-xs text-slate-400 font-mono',
+    },
+  ];
+
   readonly isActionRunning = signal<boolean>(false);
   readonly actionMsg = signal<string | null>(null);
   readonly actionOk = signal<boolean>(false);
   readonly isSystemPaused = signal<boolean>(false);
 
+  readonly sortedAllRuns = computed(() => {
+    const timestamp = (run: OrchestrationRun): number => {
+      const raw = run.updated_at || run.created_at || '';
+      const ms = Date.parse(raw);
+      return Number.isNaN(ms) ? 0 : ms;
+    };
+    return [...this.refresh.allRuns()].sort((a, b) => timestamp(b) - timestamp(a));
+  });
+
   readonly activeRun = computed(() => {
-    const runs = this.refresh.runs();
+    const runs = this.sortedAllRuns();
     return runs.find(r => r.is_active || r.status === 'RUNNING' || r.status === 'IN_PROGRESS' || r.status === 'HUMAN_REQUIRED') || null;
   });
 
   readonly lastCompletedRun = computed(() => {
-    const runs = this.refresh.runs();
+    const runs = this.sortedAllRuns();
     return runs.filter(r => !r.is_active && (r.status === 'COMPLETED' || r.status === 'SUCCEEDED' || r.status === 'FAILED'))[0] || null;
   });
 
@@ -227,6 +239,12 @@ export class TrabajoComponent {
     const reqs = this.refresh.requests();
     return reqs.find(r => r.status === 'ELIGIBLE') || null;
   });
+
+  onRowClicked(event: RowClickedEvent<OrchestrationRun>) {
+    if (event.data) {
+      this.openRun(event.data.run_id, event.data.project_id);
+    }
+  }
 
   openRun(runId: string, projectId: string) {
     void this.router.navigate(['/trabajo-actual'], {
@@ -265,13 +283,6 @@ export class TrabajoComponent {
       this.actionMsg.set(`Error de conexión: ${e.message || e}`);
     } finally {
       this.isActionRunning.set(false);
-    }
-  }
-
-  onProjectChange(value: any): void {
-    const pid = typeof value === 'string' ? value : value?.target?.value;
-    if (pid && pid !== this.refresh.selectedProjectId()) {
-      this.refresh.setSelectedProject(pid);
     }
   }
 }

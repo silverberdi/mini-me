@@ -31,3 +31,22 @@ dialog::backdrop {
   background: rgb(2 6 23 / 0.72);
   backdrop-filter: blur(4px);
 }
+
+.ag-root-wrapper {
+  border: 0 !important;
+}
+
+.ag-header-cell-text {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ag-paging-panel {
+  border-top: 1px solid rgba(51, 65, 85, 0.65);
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.ag-row {
+  cursor: pointer;
+}
