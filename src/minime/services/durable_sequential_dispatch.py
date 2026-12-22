@@ -332,8 +332,9 @@ class DurableSequentialDispatcher:
                 run.project_id, run_id, claim.claim_key, decision.status, "owner_absent", decision.lease
             ))
             return observations
-        if observations:
-            return observations
+        # A live/indeterminate claim in one project must not prevent recovery
+        # of waiting work in another project.  Keep the observations as
+        # evidence, but continue evaluating every project FIFO head.
         for project_id, runs in self._waiting_by_project().items():
             run = runs[0]
             decision = self.take(project_id=project_id, run_id=run.id, stage=run.current_stage,
@@ -341,10 +342,11 @@ class DurableSequentialDispatcher:
                                  candidate_sha=run.current_candidate_sha,
                                  owner_instance_id=owner_instance_id, process_identity=local_identity())
             if decision.lease:
-                return [RecoveryObservation(run.project_id, run.id, decision.lease.claim_key,
-                                            "DISPATCH", "capacity_available", decision.lease)]
-            break
-        return []
+                observations.append(RecoveryObservation(
+                    run.project_id, run.id, decision.lease.claim_key,
+                    "DISPATCH", "capacity_available", decision.lease,
+                ))
+        return observations
 
     def _waiting(self, project_id: str | None = None):
         event = OrchestrationStageEventModel

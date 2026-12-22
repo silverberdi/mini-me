@@ -206,6 +206,30 @@ async def _reconcile_durable_dispatches() -> None:
         observations = dispatcher.reconcile_pending(
             owner_instance_id=f"api-recovery:{uuid4()}"
         )
+        recovery_uow = PostgresPersistenceUnitOfWork(session)
+
+        def accepted_gate_action_for(run: Any) -> Any | None:
+            payload = (run.stop_details or {}).get("human_payload")
+            if not isinstance(payload, dict) or getattr(run.current_stage, "value", run.current_stage) == OrchestrationStage.DOC_CLOSING.value:
+                return None
+            fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
+            return next(
+                (
+                    action
+                    for action in recovery_uow.operator_actions.list_by_run(run.run_id, limit=100)
+                    if action.action_type == OperatorActionType.RESOLVE_GATE
+                    and getattr(action.status, "value", action.status) == "ACCEPTED"
+                    and action.precondition_stage == getattr(run.current_stage, "value", run.current_stage)
+                    and action.parameters_json.get("gate_fingerprint") == fingerprint
+                    and (
+                        "candidate_sha" not in action.parameters_json
+                        or action.parameters_json.get("candidate_sha") == getattr(run, "current_candidate_sha", None)
+                    )
+                    and isinstance(action.parameters_json.get("accepted_response"), str)
+                ),
+                None,
+            )
+
         session.commit()
         dispatched_run_ids = {
             observation.run_id
@@ -214,10 +238,20 @@ async def _reconcile_durable_dispatches() -> None:
         }
         for observation in observations:
             if observation.status == "DISPATCH":
+                run = recovery_uow.orchestration_runs.get_by_id(observation.run_id)
+                accepted_action = accepted_gate_action_for(run) if run is not None else None
                 task = asyncio.create_task(
                     _execute_request_in_fresh_session(
                         observation.project_id,
-                        ProjectRequestRunPayload(target_run_id=observation.run_id),
+                        ProjectRequestRunPayload(
+                            target_run_id=observation.run_id,
+                            idempotency_key=(accepted_action.action_request_id if accepted_action else None),
+                            operator_clarification=(
+                                accepted_action.parameters_json["accepted_response"]
+                                if accepted_action else None
+                            ),
+                        ),
+                        intent_key=(accepted_action.action_request_id if accepted_action else None),
                         target_run_id=observation.run_id,
                         dispatch_lease=observation.lease,
                     )
@@ -237,12 +271,11 @@ async def _reconcile_durable_dispatches() -> None:
         # Accepted manual gate responses are durable intents, not HTTP-local
         # work.  Re-evaluate them after restart/capacity release and bind the
         # response to the exact current Run, gate, candidate and fingerprint.
-        recovery_uow = PostgresPersistenceUnitOfWork(session)
         for run in recovery_uow.orchestration_runs.list_runs(is_active=True):
-            if run.run_id in dispatched_run_ids:
-                continue
             payload = (run.stop_details or {}).get("human_payload")
             if not isinstance(payload, dict):
+                continue
+            if run.run_id in dispatched_run_ids:
                 continue
             # DOC_CLOSING remains owned by the scheduler's native Sync/Archive
             # path; the API acknowledges that gate but must not consume it.
@@ -2008,7 +2041,8 @@ async def _execute_request_in_fresh_session(
                 mcp_connection_id=body.mcp_connection_id,
                 target_run_id=target_run_id or getattr(body, "target_run_id", None),
             )
-            complete_gate_response(worker_uow, intent_key, result)
+            if intent_key is not None:
+                complete_gate_response(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
                 await event_broker.publish(

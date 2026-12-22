@@ -189,6 +189,91 @@ def test_independent_projects_dispatch_without_sharing_fifo_capacity():
             session.execute(delete(ProjectModel).where(ProjectModel.id.in_(project_ids)))
 
 
+def test_reconcile_does_not_stop_at_live_project_when_another_project_is_waiting():
+    suffix = uuid4().hex
+    project_a = f"issue753-project-{suffix}-a"
+    project_b = f"issue753-project-{suffix}-b"
+    run_a = f"issue753-run-{suffix}-a"
+    run_b = f"issue753-run-{suffix}-b"
+    run_c = f"issue753-run-{suffix}-c"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    try:
+        with manager.session() as session:
+            for project_id in (project_a, project_b):
+                session.add(ProjectModel(
+                    id=project_id, display_name=project_id, repository="issue753-test",
+                ))
+            for project_id, run_id in ((project_a, run_a), (project_b, run_b), (project_b, run_c)):
+                session.add(OrchestrationRunModel(
+                    id=run_id, project_id=project_id, change_name=run_id,
+                    base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                    current_generation=1, is_active=True,
+                ))
+            session.commit()
+
+        with manager.session() as session:
+            dispatcher = DurableSequentialDispatcher(session)
+            active = dispatcher.take(
+                project_id=project_a, run_id=run_a, stage="ADMITTED", generation=1,
+                candidate_sha=None, owner_instance_id=f"issue753-live-{suffix}",
+            )
+            assert active.status == "DISPATCH"
+            blocker = dispatcher.take(
+                project_id=project_b, run_id=run_b, stage="ADMITTED", generation=1,
+                candidate_sha=None, owner_instance_id=f"issue753-blocker-{suffix}",
+            )
+            assert blocker.status == "DISPATCH"
+            waiting = dispatcher.take(
+                project_id=project_b, run_id=run_c, stage="ADMITTED", generation=1,
+                candidate_sha=None, owner_instance_id=f"issue753-wait-{suffix}",
+            )
+            assert waiting.status == "WAIT"
+            session.commit()
+
+        with manager.session() as session:
+            dispatcher = DurableSequentialDispatcher(session)
+            blocked = dispatcher.reconcile_pending(owner_instance_id=f"issue753-recovery-{suffix}")
+            assert any(item.run_id == run_a and item.status == "LIVE" for item in blocked)
+            assert not any(item.run_id == run_c and item.status == "DISPATCH" for item in blocked)
+            dispatcher.release(active.lease)
+            dispatcher.release(blocker.lease)
+            session.commit()
+
+        with manager.session() as session:
+            recovered = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue753-recovery-{suffix}"
+            )
+            assert any(item.run_id == run_c and item.status == "DISPATCH" for item in recovered)
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id.in_([run_a, run_b, run_c])
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_a}:%")
+                | RecoveryClaimModel.claim_key.like(f"dispatch:{project_b}:%")
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_a))
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_b))
+            ))
+            session.execute(delete(OrchestrationRunModel).where(
+                OrchestrationRunModel.id.in_([run_a, run_b, run_c])
+            ))
+            session.execute(delete(ProjectModel).where(ProjectModel.id.in_([project_a, project_b])))
+
+
+def test_scheduler_selection_includes_idle_projects_alongside_active_projects():
+    from minime.cli.main import _select_active_scheduler_projects
+
+    active = SimpleNamespace(project_id="active", is_active=True, status="ACTIVE", execution_policy={})
+    idle = SimpleNamespace(project_id="idle", is_active=True, status="ACTIVE", execution_policy={})
+    runs = {"active": [object()], "idle": []}
+    repository = SimpleNamespace(list_runs=lambda *, project_id, is_active=True: runs[project_id])
+
+    selected = _select_active_scheduler_projects([active, idle], repository)
+
+    assert [project.project_id for project in selected] == ["idle", "active"]
+
+
 def test_cancelled_run_releases_only_its_durable_dispatch_capacity():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"

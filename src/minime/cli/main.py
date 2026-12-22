@@ -923,7 +923,7 @@ def _is_project_paused(p: Any) -> bool:
 
 
 def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> list[Any]:
-    """Select eligible non-paused projects with active runs, or next rotation project."""
+    """Select active work and idle projects that may be admitted concurrently."""
     from minime.services.project_rotation_selector import ProjectRotationSelector
 
     eligible_projects = [p for p in projects if not _is_project_paused(p)]
@@ -933,7 +933,11 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
         if runs_repo.list_runs(project_id=p.project_id, is_active=True)
     ]
     if active_run_projects:
-        return active_run_projects
+        active_ids = {p.project_id for p in active_run_projects}
+        idle_projects = [p for p in eligible_projects if p.project_id not in active_ids]
+        # Start idle projects before entering a potentially long active Run.
+        # Their admission is then independent of the active project's executor.
+        return idle_projects + active_run_projects
     selected_project = ProjectRotationSelector().choose(eligible_projects, runs_repo)
     return [selected_project] if selected_project else []
 
@@ -950,6 +954,7 @@ def scheduler_run_cmd(
     import signal
     from contextlib import ExitStack
     from threading import Event
+    from concurrent.futures import Future, ThreadPoolExecutor
 
     from minime.services.github_adapter_registry import GitHubAdapterRegistry
     from minime.domain.enums import OperatorActionStatus, OperatorActionType, OrchestrationStage
@@ -975,6 +980,11 @@ def scheduler_run_cmd(
     github_adapter_registry.start()
     prior_signal_handlers: dict[int, Any] = {}
     runtime_closed = False
+    background_project_futures: dict[str, Future[Any]] = {}
+    background_executor = ThreadPoolExecutor(
+        max_workers=max(2, int(os.environ.get("MINIME_SCHEDULER_PROJECT_WORKERS", "4"))),
+        thread_name_prefix="minime-project-worker",
+    )
 
     def request_shutdown(_signum: int, _frame: Any) -> None:
         shutdown_requested.set()
@@ -989,10 +999,42 @@ def scheduler_run_cmd(
             wakeup.stop()
         finally:
             try:
-                github_adapter_registry.close_all()
+                background_executor.shutdown(wait=True, cancel_futures=False)
             finally:
-                for signum, handler in prior_signal_handlers.items():
-                    signal.signal(signum, handler)
+                try:
+                    github_adapter_registry.close_all()
+                finally:
+                    for signum, handler in prior_signal_handlers.items():
+                        signal.signal(signum, handler)
+
+    def submit_project_worker(
+        project_id: str,
+        *,
+        target_run_id: str | None = None,
+        dispatch_lease: Any | None = None,
+        operator_clarification: str | None = None,
+        intent_key: str | None = None,
+    ) -> Future[Any]:
+        def run_project() -> None:
+            from minime.api.app import (
+                ProjectRequestRunPayload,
+                _execute_request_in_fresh_session,
+            )
+
+            asyncio.run(
+                _execute_request_in_fresh_session(
+                    project_id,
+                    ProjectRequestRunPayload(
+                        target_run_id=target_run_id,
+                        operator_clarification=operator_clarification,
+                    ),
+                    intent_key=intent_key,
+                    target_run_id=target_run_id,
+                    dispatch_lease=dispatch_lease,
+                )
+            )
+
+        return background_executor.submit(run_project)
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         prior_signal_handlers[signum] = signal.signal(signum, request_shutdown)
@@ -1016,6 +1058,15 @@ def scheduler_run_cmd(
             atexit.unregister(close_scheduler_runtime)
             break
         iterations += 1
+
+        for project_id, future in list(background_project_futures.items()):
+            if not future.done():
+                continue
+            background_project_futures.pop(project_id, None)
+            try:
+                future.result()
+            except Exception as exc:
+                typer.echo(f"[{project_id}] Background project execution failed: {exc}", err=True)
 
         active_work_progress = False
         try:
@@ -1050,6 +1101,13 @@ def scheduler_run_cmd(
 
                     # Check if there is an active run
                     active_runs = uow.orchestration_runs.list_runs(project_id=project_id, is_active=True)
+                    if project_id in background_project_futures:
+                        continue
+                    if not active_runs:
+                        background_project_futures[project_id] = submit_project_worker(project_id)
+                        active_work_progress = True
+                        typer.echo(f"[{project_id}] Dispatched independent project worker.")
+                        continue
                     watchdog_settings = None
                     watchdog_observation = None
                     accepted_gate_action = None
@@ -1323,6 +1381,25 @@ def scheduler_run_cmd(
                         if decision.status != "DISPATCH":
                             continue
                         dispatch_lease = decision.lease
+
+                    # The admission transaction is complete.  Provider/native
+                    # execution belongs to an independent worker so one slow
+                    # project cannot hold the scheduler sweep or block other
+                    # projects from reaching their own FIFO authority.
+                    if (
+                        active_run is not None
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and watchdog_observation is None
+                    ):
+                        background_project_futures[project_id] = submit_project_worker(
+                            project_id,
+                            target_run_id=active_run.run_id,
+                            dispatch_lease=dispatch_lease,
+                        )
+                        active_work_progress = True
+                        typer.echo(f"[{project_id}] Dispatched admitted Run to independent worker.")
+                        continue
 
                     repo_root = Path(binding.managed_repository_root)
                     try:
