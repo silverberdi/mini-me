@@ -204,7 +204,8 @@ async def _reconcile_durable_dispatches() -> None:
     try:
         dispatcher = DurableSequentialDispatcher(session)
         observations = dispatcher.reconcile_pending(
-            owner_instance_id=f"api-recovery:{uuid4()}"
+            owner_instance_id=f"api-recovery:{uuid4()}",
+            excluded_stages={OrchestrationStage.DOC_CLOSING.value},
         )
         recovery_uow = PostgresPersistenceUnitOfWork(session)
 
@@ -2032,7 +2033,7 @@ async def _execute_request_in_fresh_session(
                 code_review_recovery_authorization_id=body.code_review_recovery_authorization_id,
                 operator_action_id=(
                     intent_key
-                    if body.operator_clarification or body.operator_response or body.operator_ack
+                    if intent_key is not None
                     else None
                 ),
                 thinker_provider=runner.provider_for_role("thinker"),

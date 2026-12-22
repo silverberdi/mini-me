@@ -263,6 +263,7 @@ class DurableSequentialDispatcher:
         *,
         owner_instance_id: str,
         process_state: Callable[[dict[str, Any]], str] = process_identity_state,
+        excluded_stages: set[str] | None = None,
     ) -> list[RecoveryObservation]:
         """Rediscover durable dispatches and recover only proven-dead owners.
 
@@ -270,6 +271,7 @@ class DurableSequentialDispatcher:
         treats an expired database lease as proof that an external call ended.
         """
         now = datetime.now(UTC)
+        excluded_stages = excluded_stages or set()
         observations: list[RecoveryObservation] = []
         claims = self.session.scalars(
             select(RecoveryClaimModel)
@@ -283,6 +285,8 @@ class DurableSequentialDispatcher:
         for claim in claims:
             project_id, run_id, stage, generation, candidate_sha = self._identity_from_claim_key(claim.claim_key)
             if run_id is None:
+                continue
+            if stage in excluded_stages:
                 continue
             run = self.session.get(OrchestrationRunModel, run_id)
             if run is None or not run.is_active:
@@ -316,7 +320,12 @@ class DurableSequentialDispatcher:
                     or project_claim.lease_expires_at > now):
                 continue
             if not self._effects_resolved(run_id, stage, claim.claim_key):
-                return [RecoveryObservation(run.project_id, run_id, claim.claim_key, "WAIT", "ambiguous_external_effect")]
+                observations.append(
+                    RecoveryObservation(
+                        run.project_id, run_id, claim.claim_key, "WAIT", "ambiguous_external_effect"
+                    )
+                )
+                continue
             claim.released_at = project_claim.released_at = now
             self.session.flush()
             self._event(run_id, stage, "DISPATCH_RECOVERY_STARTED", {
@@ -331,12 +340,14 @@ class DurableSequentialDispatcher:
             observations.append(RecoveryObservation(
                 run.project_id, run_id, claim.claim_key, decision.status, "owner_absent", decision.lease
             ))
-            return observations
+            continue
         # A live/indeterminate claim in one project must not prevent recovery
         # of waiting work in another project.  Keep the observations as
         # evidence, but continue evaluating every project FIFO head.
         for project_id, runs in self._waiting_by_project().items():
             run = runs[0]
+            if run.current_stage in excluded_stages:
+                continue
             decision = self.take(project_id=project_id, run_id=run.id, stage=run.current_stage,
                                  generation=run.current_generation or 1,
                                  candidate_sha=run.current_candidate_sha,

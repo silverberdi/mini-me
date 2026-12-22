@@ -1012,7 +1012,13 @@ def scheduler_run_cmd(
         *,
         target_run_id: str | None = None,
         dispatch_lease: Any | None = None,
+        idempotency_key: str | None = None,
         operator_clarification: str | None = None,
+        explore_recovery_authorization_id: str | None = None,
+        propose_recovery_authorization_id: str | None = None,
+        validating_recovery_authorization_id: str | None = None,
+        proposal_review_recovery_authorization_id: str | None = None,
+        code_review_recovery_authorization_id: str | None = None,
         intent_key: str | None = None,
     ) -> Future[Any]:
         def run_project() -> None:
@@ -1026,7 +1032,13 @@ def scheduler_run_cmd(
                     project_id,
                     ProjectRequestRunPayload(
                         target_run_id=target_run_id,
+                        idempotency_key=idempotency_key,
                         operator_clarification=operator_clarification,
+                        explore_recovery_authorization_id=explore_recovery_authorization_id,
+                        propose_recovery_authorization_id=propose_recovery_authorization_id,
+                        validating_recovery_authorization_id=validating_recovery_authorization_id,
+                        proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
+                        code_review_recovery_authorization_id=code_review_recovery_authorization_id,
                     ),
                     intent_key=intent_key,
                     target_run_id=target_run_id,
@@ -1403,21 +1415,59 @@ def scheduler_run_cmd(
                         # the only path that may re-submit it.
                         continue
 
-                    # The admission transaction is complete.  Provider/native
+                    # The admission transaction is complete. Provider/native
                     # execution belongs to an independent worker so one slow
                     # project cannot hold the scheduler sweep or block other
-                    # projects from reaching their own FIFO authority.
+                    # projects from reaching their own FIFO authority. This
+                    # includes recovered retries and accepted gate/recovery
+                    # actions; DOC_CLOSING remains scheduler-owned.
                     if (
                         active_run is not None
-                        and recovered_dispatch_lease
-                        and accepted_gate_action is None
-                        and accepted_recovery_action is None
-                        and watchdog_observation is None
+                        and dispatch_lease is not None
+                        and active_run.current_stage != OrchestrationStage.DOC_CLOSING
+                        and (
+                            recovered_dispatch_lease
+                            or accepted_gate_action is not None
+                            or accepted_recovery_action is not None
+                        )
                     ):
+                        recovery_stage = (
+                            str(accepted_recovery_action.parameters_json.get("stage") or "")
+                            .strip().lower().replace("proposing", "propose").replace("exploring", "explore")
+                            if accepted_recovery_action else None
+                        )
+                        action_id = (
+                            accepted_gate_action.action_request_id
+                            if accepted_gate_action else (
+                                accepted_recovery_action.action_request_id
+                                if accepted_recovery_action else None
+                            )
+                        )
                         background_project_futures[project_id] = submit_project_worker(
                             project_id,
                             target_run_id=active_run.run_id,
                             dispatch_lease=dispatch_lease,
+                            idempotency_key=action_id,
+                            operator_clarification=(
+                                accepted_gate_action.parameters_json.get("accepted_response")
+                                if accepted_gate_action else None
+                            ),
+                            explore_recovery_authorization_id=(
+                                action_id if recovery_stage == "explore" else None
+                            ),
+                            propose_recovery_authorization_id=(
+                                action_id if recovery_stage == "propose" else None
+                            ),
+                            validating_recovery_authorization_id=(
+                                action_id if recovery_stage == "validating" else None
+                            ),
+                            proposal_review_recovery_authorization_id=(
+                                action_id if recovery_stage == "proposal_review" else None
+                            ),
+                            code_review_recovery_authorization_id=(
+                                action_id if recovery_stage == "code_review" else None
+                            ),
+                            intent_key=action_id,
                         )
                         active_work_progress = True
                         typer.echo(f"[{project_id}] Dispatched admitted Run to independent worker.")

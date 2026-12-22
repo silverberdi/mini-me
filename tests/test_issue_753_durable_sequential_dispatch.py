@@ -261,6 +261,105 @@ def test_reconcile_does_not_stop_at_live_project_when_another_project_is_waiting
             session.execute(delete(ProjectModel).where(ProjectModel.id.in_([project_a, project_b])))
 
 
+def test_ambiguous_recovery_in_one_project_does_not_block_waiting_work_in_another_project():
+    suffix = uuid4().hex
+    project_a = f"issue753-project-{suffix}-ambiguous"
+    project_b = f"issue753-project-{suffix}-waiting"
+    run_a = f"issue753-run-{suffix}-ambiguous"
+    run_b_blocker = f"issue753-run-{suffix}-blocker"
+    run_b_waiting = f"issue753-run-{suffix}-waiting"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    try:
+        with manager.session() as session:
+            session.add_all([
+                ProjectModel(id=project_a, display_name=project_a, repository="issue753-test"),
+                ProjectModel(id=project_b, display_name=project_b, repository="issue753-test"),
+                OrchestrationRunModel(
+                    id=run_a, project_id=project_a, change_name=run_a,
+                    base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                    current_generation=1, is_active=True,
+                ),
+                OrchestrationRunModel(
+                    id=run_b_blocker, project_id=project_b, change_name=run_b_blocker,
+                    base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                    current_generation=1, is_active=True,
+                ),
+                OrchestrationRunModel(
+                    id=run_b_waiting, project_id=project_b, change_name=run_b_waiting,
+                    base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                    current_generation=1, is_active=True,
+                ),
+            ])
+            session.commit()
+
+        with manager.session() as session:
+            dispatcher = DurableSequentialDispatcher(session)
+            ambiguous = dispatcher.take(
+                project_id=project_a, run_id=run_a, stage="ADMITTED", generation=1,
+                candidate_sha=None, owner_instance_id=f"issue753-ambiguous-{suffix}",
+                process_identity={"status": "GONE"},
+            )
+            blocker = dispatcher.take(
+                project_id=project_b, run_id=run_b_blocker, stage="ADMITTED", generation=1,
+                candidate_sha=None, owner_instance_id=f"issue753-blocker-{suffix}",
+            )
+            waiting = dispatcher.take(
+                project_id=project_b, run_id=run_b_waiting, stage="ADMITTED", generation=1,
+                candidate_sha=None, owner_instance_id=f"issue753-waiting-{suffix}",
+            )
+            assert ambiguous.lease and blocker.lease and waiting.status == "WAIT"
+            session.add(OrchestrationExternalActionModel(
+                id=f"issue753-ambiguous-action-{suffix}", run_id=run_a,
+                action_key=f"issue753-ambiguous-action-{suffix}",
+                action_type=ExternalActionType.ISSUE_CREATE.value,
+                target_identity="issue753-ambiguous-target", request_fingerprint="a" * 64,
+                status=ExternalActionStatus.EXECUTING.value,
+                remote_identifier="remote-ambiguous", result_payload={},
+            ))
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([
+                    ambiguous.lease.claim_key,
+                    DurableSequentialDispatcher.project_claim_key(project_a),
+                ])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            dispatcher.release(blocker.lease)
+            session.commit()
+
+        with manager.session() as session:
+            observations = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue753-recovery-{suffix}",
+                process_state=lambda _identity: "GONE",
+            )
+            assert any(
+                item.run_id == run_a
+                and item.status == "WAIT"
+                and item.reason == "ambiguous_external_effect"
+                for item in observations
+            )
+            recovered = next(item for item in observations if item.run_id == run_b_waiting)
+            assert recovered.status == "DISPATCH"
+            DurableSequentialDispatcher(session).release(recovered.lease)
+            session.commit()
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id.in_([run_a, run_b_blocker, run_b_waiting])
+            ))
+            session.execute(delete(OrchestrationExternalActionModel).where(
+                OrchestrationExternalActionModel.run_id == run_a
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_a}:%")
+                | RecoveryClaimModel.claim_key.like(f"dispatch:{project_b}:%")
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_a))
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_b))
+            ))
+            session.execute(delete(OrchestrationRunModel).where(
+                OrchestrationRunModel.id.in_([run_a, run_b_blocker, run_b_waiting])
+            ))
+            session.execute(delete(ProjectModel).where(ProjectModel.id.in_([project_a, project_b])))
+
+
 def test_scheduler_selection_includes_idle_projects_alongside_active_projects():
     from minime.cli.main import _select_active_scheduler_projects
 
@@ -795,4 +894,144 @@ def test_accepted_gate_wait_recovers_once_after_restart(monkeypatch):
                 OperatorActionRecordModel.action_request_id == action_id
             ))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+
+
+def test_scheduler_only_doc_closing_wait_is_not_claimed_by_generic_recovery():
+    suffix = uuid4().hex
+    project_id = f"issue753-project-{suffix}-doc"
+    run_id = f"issue753-run-{suffix}-doc"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    try:
+        with manager.session() as session:
+            session.add(ProjectModel(id=project_id, display_name=project_id, repository="issue753-test"))
+            session.add(OrchestrationRunModel(
+                id=run_id, project_id=project_id, change_name=run_id,
+                base_sha="0" * 40, current_stage="DOC_CLOSING", resumable_stage="DOC_CLOSING",
+                current_generation=1, is_active=True,
+            ))
+            session.add(OrchestrationStageEventModel(
+                id=str(uuid4()),
+                run_id=run_id, event_type="DISPATCH_WAITING", from_stage="DOC_CLOSING",
+                to_stage="DOC_CLOSING", evidence_references={
+                    "stage": "DOC_CLOSING", "generation": 1, "candidate_sha": None,
+                },
+            ))
+            session.commit()
+            observations = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue753-api-recovery-{suffix}",
+                excluded_stages={"DOC_CLOSING"},
+            )
+            assert observations == []
+            assert session.get(
+                RecoveryClaimModel, DurableSequentialDispatcher.project_claim_key(project_id)
+            ) is None
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:%")
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id))
+            ))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+
+
+def test_scheduler_dispatches_recovered_retry_to_independent_worker(monkeypatch, tmp_path):
+    from minime.api import app as app_module
+    from minime.cli import main as cli_main
+    from minime.services import watchdog_service
+
+    suffix = uuid4().hex
+    project_id = f"issue753-project-{suffix}-scheduler"
+    run_id = f"issue753-run-{suffix}-scheduler"
+    action_id = f"issue753-retry-{suffix}"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    calls = []
+
+    class Wakeup:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def wait(self, *_args, **_kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    class Registry:
+        def start(self):
+            pass
+
+        def close_all(self):
+            pass
+
+    async def fake_execute(project_id, body, **kwargs):
+        calls.append((project_id, body, kwargs))
+
+    monkeypatch.setattr(cli_main, "db_manager", manager)
+    monkeypatch.setattr("minime.services.scheduler_wakeup.SchedulerWakeupBridge", Wakeup)
+    monkeypatch.setattr("minime.services.github_adapter_registry.GitHubAdapterRegistry", Registry)
+    monkeypatch.setattr(watchdog_service, "fetch_pr1_state_for_watchdog", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(watchdog_service.WatchdogObservationService, "observe", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(watchdog_service.WatchdogObservationService, "observe_human_gate", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app_module, "_execute_request_in_fresh_session", fake_execute)
+    try:
+        with manager.session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name=project_id, repository="issue753-test",
+            ))
+            uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
+                project_id=project_id, canonical_repository_identity="github.com/issue753-test",
+                managed_repository_root=str(tmp_path), worktree_parent_dir=str(tmp_path / "worktrees"),
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name=run_id,
+                base_sha="0" * 40, current_stage="EXPLORING", resumable_stage="EXPLORING",
+                current_generation=1, current_candidate_sha="a" * 40, is_active=True,
+            ))
+            uow.operator_actions.save(OperatorActionRecord(
+                action_request_id=action_id, project_id=project_id, change_name=run_id,
+                run_id=run_id, action_type=OperatorActionType.RETRY,
+                status="ACCEPTED", precondition_stage="EXPLORING",
+                parameters_json={"stage": "explore"},
+            ))
+            session.flush()
+            session.add(OrchestrationStageEventModel(
+                id=str(uuid4()), run_id=run_id, from_stage="EXPLORING", to_stage="EXPLORING",
+                event_type="DISPATCH_WAITING", evidence_references={
+                    "stage": "EXPLORING", "generation": 1, "candidate_sha": "a" * 40,
+                },
+            ))
+            session.commit()
+
+        cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
+
+        assert len(calls) == 1
+        assert calls[0][0] == project_id
+        assert calls[0][1].target_run_id == run_id
+        assert calls[0][1].explore_recovery_authorization_id == action_id
+        assert calls[0][2]["intent_key"] == action_id
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:%")
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id))
+            ))
+            session.execute(delete(OperatorActionRecordModel).where(
+                OperatorActionRecordModel.action_request_id == action_id
+            ))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectManagedRepositoryBindingModel).where(
+                ProjectManagedRepositoryBindingModel.project_id == project_id
+            ))
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
