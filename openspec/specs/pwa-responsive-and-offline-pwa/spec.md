@@ -48,7 +48,7 @@ The system SHALL provide a valid W3C Web App Manifest (`manifest.webmanifest`) s
 - **THEN** the manifest SHALL validate successfully and provide standalone display mode metadata.
 
 ### Requirement: Service Worker Static Shell Caching and Offline Resilience
-The system SHALL cache only public static shell resources and SHALL NOT cache authenticated operational responses, decisions, credentials or Request bodies in service-worker storage or persistent browser stores. Network failure SHALL preserve a usable shell with explicit offline/stale status and observed timestamps; mutations SHALL be unavailable offline and SHALL NOT be queued for later replay. Reconnection SHALL refresh reads before permitting authority-dependent actions. A future Angular frontend and its service worker SHALL preserve these cache boundaries and SHALL not expose secrets or authenticated responses through offline behavior. The system SHALL reactively notify connected clients of newly released versions by emitting an `app.version` event over the Server-Sent Events stream (`/api/v1/events`) on connection and startup. The frontend SHALL automatically trigger a background Service Worker update check upon receiving a version change event or upon stream reconnection without requiring blind manual refreshes. When a new static shell version is ready, the PWA SHALL present a clear Spanish update notice with an operator action to load it; it SHALL NOT silently reload an active session.
+The system SHALL cache only public static shell resources and SHALL NOT cache authenticated responses or credentials. Network failure SHALL preserve a usable shell with offline/stale status; reconnection SHALL refresh reads without replaying mutations. API version metadata SHALL be independent from PWA `version.json`/`ngsw.json`. SSE `app.version` and reconnects SHALL only reconcile data without calling Service Worker update checks; an open PWA SHALL detect UI updates via visibility and bounded periodic checks.
 
 #### Scenario: Backend disconnection handling
 - **WHEN** the loaded application cannot reach the backend during the next polling cycle
@@ -77,9 +77,18 @@ The system SHALL cache only public static shell resources and SHALL NOT cache au
 - **THEN** the PWA does not display a false update notice and the existing shell remains usable.
 
 #### Scenario: Reactive version event triggers background update check
-- **WHEN** the connected frontend receives an `app.version` event with a commit SHA different from its active version, or the SSE stream reconnects after a service restart
-- **THEN** the frontend automatically invokes the Service Worker update check in the background without user intervention or page reload
+- **WHEN** the PWA detects a newer UI shell build via `version.json` or `ngsw.json` without a backend restart
+- **THEN** the frontend invokes the Service Worker update check in the background without user intervention or page reload
 - **AND** begins downloading new static assets without disrupting the active user session.
+
+#### Scenario: SSE reconnect or API version event reconciles data without SW check
+- **WHEN** the connected frontend receives an `app.version` event from the backend or the `/api/v1/events` SSE stream reconnects after an API restart
+- **THEN** the frontend reconciles visible operational projections and updates its API version signal without invoking `SwUpdate.checkForUpdate()` or reloading the page.
+
+#### Scenario: Open PWA detects UI release via periodic and visibility check
+- **WHEN** a new PWA static release is published while the PWA is open and API/SSE remain intact
+- **THEN** the frontend checks `ngsw.json` via `SwUpdate.checkForUpdate()` on document visibility/focus regain and on a bounded 60-second interval
+- **AND** presents the Spanish update notice upon `VERSION_READY` without silent reload.
 
 #### Scenario: Immediate Spanish update notice upon version readiness
 - **WHEN** the Service Worker completes downloading the new version assets and emits `VERSION_READY`
