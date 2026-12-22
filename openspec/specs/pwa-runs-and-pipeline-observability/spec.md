@@ -6,7 +6,7 @@ TBD - created by archiving change 017-pwa-control-center. Update Purpose after a
 ## Requirements
 
 ### Requirement: Orchestration Runs Table and Filtering
-The system SHALL expose Trabajo as the independent sequence Último terminado → En ejecución → Siguiente trabajo, using verified project/Request/Change/Run identities, observed results and evidence links. Siguiente SHALL reflect remote FIFO eligibility and current-work closure dependency. The view SHALL NOT duplicate Backlog or select work in the browser.
+The system SHALL expose Trabajo as the sequence Último terminado → En ejecución → Siguiente trabajo with a themed AG Grid execution history across all projects sorted newest-first without a header project selector. The grid SHALL paginate at 10 rows per page, omit Run ID and Acción columns, and support filtering by Proyecto, Etapa, and Estado while preserving row navigation to Trabajo actual and never duplicating Backlog.
 
 #### Scenario: Filter runs by NEEDS_HUMAN status
 - **WHEN** the operator follows a human-attention link for a Run whose legacy status is NEEDS_HUMAN and whose current authority exposes an unresolved HUMAN_REQUIRED
@@ -19,6 +19,24 @@ The system SHALL expose Trabajo as the independent sequence Último terminado �
 #### Scenario: A moment is absent or blocked
 - **WHEN** no verified last completed or next eligible Request exists, or the current Request is blocked
 - **THEN** the corresponding moment explains the absence or block without inventing a result, choosing an alternative or admitting a new Request.
+
+#### Scenario: Cargar ejecuciones de todos los proyectos sin selector superior
+- **GIVEN** the operator navigates to Trabajo
+- **WHEN** the page renders
+- **THEN** no project selector is shown in the header
+- **AND** the AG Grid displays runs from all projects sorted from most recent to oldest.
+
+#### Scenario: Paginación y columnas del grid
+- **GIVEN** more than 10 orchestration runs exist in history
+- **WHEN** the AG Grid renders in Trabajo
+- **THEN** it displays 10 rows per page with themed pagination controls
+- **AND** omits the "Acción" and "Run ID" columns.
+
+#### Scenario: Filtrar por proyecto, etapa y estado dentro de la tabla
+- **GIVEN** runs across multiple projects, stages, and statuses
+- **WHEN** the operator filters in the grid by Proyecto, Etapa, or Estado
+- **THEN** the grid updates visible rows to match the active filters
+- **AND** preserves the mini me visual theme across headers, rows, filters, and pagination.
 
 ### Requirement: Visual Pipeline Phase Stepper
 The system SHALL display Trabajo actual as an independent route with actual OpenSpec stages, applicable tasks and observed status. Completion SHALL require evidence; stage position SHALL NOT imply preceding completion. Selecting a stage SHALL show verified task/attempt outputs, actual agent/model assignments and observed timestamps, distinguishing active, waiting, failed and unknown states. When no Run is explicitly selected, Trabajo actual SHALL select only an active Run and SHALL NOT fall back to an inactive historical Run. The UI SHALL NOT narrate agent thoughts. When the selected Run exposes `stop_details.complexity` with the value `high`, `moderate` or `low`, the stepper SHALL display that assigned complexity. When `stop_details.complexity_evidence` exists, the stepper SHALL display the evidence. When no complexity evaluation exists, the stepper SHALL display “Pendiente” and SHALL NOT infer or invent a complexity value. For `high`, the UI SHALL indicate that proposal and code review are mandatory according to the existing Run data and SHALL NOT re-evaluate complexity. Trabajo actual SHALL present the selected Run summary, visual pipeline and assigned complexity/status as one compact responsive composition. The selected Run ID SHALL appear only once across its top summary. The current stage SHALL have one explicit textual summary; the stepper MAY continue to indicate it visually, but a second textual “Etapa actual observada” summary SHALL NOT be shown. The separate “Identidad & Control de Versiones” card SHALL NOT be rendered; any technical identifier retained for context SHALL be compact and SHALL NOT repeat the Run ID. This composition SHALL preserve the prominent HUMAN_REQUIRED question, its existing response path, and applicable recovery actions.
