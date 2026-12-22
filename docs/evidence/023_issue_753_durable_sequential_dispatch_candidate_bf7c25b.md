@@ -3,7 +3,7 @@
 ## Identity
 
 - Change: `issue-753-durable-sequential-dispatch`
-- Implementation candidate SHA tested: `11cd50e3212545bb0f09b8a42695c74fe13eecb7`
+- Implementation candidate SHA tested: `45b103d1a6761426716e6df144afc164f245e1ce`
 - Evidence attachment: this document is committed immediately after that implementation candidate; the immutable code/test target is the SHA above.
 - Base: `origin/main` / `b1251a80`
 - Branch: `request-issue-753-durable-sequential-dispatch`
@@ -22,8 +22,8 @@ Change 'issue-753-durable-sequential-dispatch' is valid
 MINIME_DATABASE_URL=<redacted> .venv/bin/alembic upgrade head
 success on PostgreSQL 16 sandbox
 
-MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q tests/test_issue_753_durable_sequential_dispatch.py
-11 passed, 1 warning in 2.39s
+MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q tests/test_issue_753_durable_sequential_dispatch.py tests/test_human_gate_current_payload_postgres_e2e.py::test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler
+12 passed, 1 warning in 3.43s
 
 git diff --check origin/main...HEAD
 success
