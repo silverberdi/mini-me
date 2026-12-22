@@ -2412,7 +2412,11 @@ def prepare_gate_response(
                 }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             if (
                 current_gate_fingerprint != accepted_action.parameters_json.get("gate_fingerprint")
-                or accepted_action.parameters_json.get("candidate_sha") != current_run.current_candidate_sha
+                or (
+                    "candidate_sha" in accepted_action.parameters_json
+                    and accepted_action.parameters_json.get("candidate_sha")
+                    != getattr(current_run, "current_candidate_sha", None)
+                )
             ):
                 # The prior worker may have resolved the gate before a restart.
                 # Re-enter the same run without replaying that response into a later stage.
@@ -2493,7 +2497,7 @@ def prepare_gate_response(
                 parameters_json={
                     "gate_fingerprint": gate_fingerprint,
                     "response_fingerprint": response_fingerprint,
-                    "candidate_sha": active_run.current_candidate_sha,
+                    "candidate_sha": getattr(active_run, "current_candidate_sha", None),
                     "accepted_response": redact_secrets(response_text.strip()),
                 },
             )
@@ -2560,7 +2564,7 @@ def _take_request_dispatch(
         project_id=run.project_id, run_id=run.run_id,
         stage=run.current_stage.value,
         generation=run.current_generation or 1,
-        candidate_sha=run.current_candidate_sha,
+        candidate_sha=getattr(run, "current_candidate_sha", None),
         owner_instance_id=f"api-request:{intent_key}",
         process_identity=local_process_identity(),
     )
