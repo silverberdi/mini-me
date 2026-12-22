@@ -42,6 +42,8 @@ test('Trabajo summary cards omit internal run_id and backend eligibility filler,
   assert.doesNotMatch(cardsSection, /activeRun\(\)\?\.run_id/);
   assert.doesNotMatch(cardsSection, /lastCompletedRun\(\)\?\.run_id/);
   assert.doesNotMatch(cardsSection, /La elegibilidad se determina estrictamente en el backend\./);
+  assert.doesNotMatch(cardsSection, /Ver Evidencias/);
+  assert.match(cardsSection, /data-testid="last-completed-run-link"/);
   const colDefsBlock = trabajoSource.match(/readonly columnDefs:[\s\S]*?\];/)?.[0] ?? '';
   assert.doesNotMatch(colDefsBlock, /text-xs|font-mono/);
 });
