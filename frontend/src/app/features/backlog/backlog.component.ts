@@ -1,4 +1,4 @@
-import { Component, signal, computed, inject } from '@angular/core';
+import { Component, ElementRef, ViewChild, signal, computed, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RefreshService } from '../../core/refresh.service';
@@ -11,17 +11,14 @@ import { RequestItem } from '../../core/models';
   imports: [CommonModule, FormsModule],
   template: `
     <div class="space-y-6">
-      <!-- Header -->
-      <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-800/40 p-6 rounded-2xl border border-slate-700/50 backdrop-blur-sm">
-        <div>
-          <h1 class="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
-            <span>Backlog de Solicitudes</span>
-            <span *ngIf="refresh.activeProject()" class="text-sm font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20">
-              {{ refresh.activeProject().project_id }}
-            </span>
-          </h1>
-          <p class="text-sm text-slate-400 mt-1">Gestión y observabilidad de solicitudes remotas sincronizadas desde GitHub Issues.</p>
-        </div>
+      <!-- Header (compact, without outer card or subtitle) -->
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-testid="backlog-header">
+        <h1 class="text-xl font-bold tracking-tight text-white flex items-center gap-2">
+          <span>Backlog de Solicitudes</span>
+          <span *ngIf="refresh.activeProject()" class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20">
+            {{ refresh.activeProject().project_id }}
+          </span>
+        </h1>
 
         <div class="flex flex-wrap items-center gap-3">
           <div class="flex items-center gap-2">
@@ -160,11 +157,15 @@ import { RequestItem } from '../../core/models';
       <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 overflow-hidden backdrop-blur-sm shadow-xl">
         <!-- PENDING REQUESTS TAB -->
         <div *ngIf="activeTab() === 'pending'" class="divide-y divide-slate-800/60">
-          <div *ngFor="let req of backlogRequests()" class="p-5 hover:bg-slate-800/30 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div *ngFor="let req of pagedPendingRequests()" class="p-5 hover:bg-slate-800/30 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div class="min-w-0 pr-4">
               <div class="flex items-center gap-2.5 flex-wrap">
                 <span *ngIf="req.issue_number" class="text-sm font-mono font-bold text-sky-400">#{{ req.issue_number }}</span>
-                <h3 class="text-base font-semibold text-white">{{ req.title }}</h3>
+                <button type="button"
+                        (click)="openIssueModal(req)"
+                        class="text-left text-base font-semibold text-white hover:text-sky-300 transition-colors cursor-pointer">
+                  {{ req.title }}
+                </button>
                 <span class="px-2 py-0.5 text-[11px] font-semibold rounded-md font-mono"
                       [ngClass]="req.status === 'DISABLED' ? 'bg-slate-800 text-slate-400 border border-slate-700' : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'">
                   {{ req.status === 'DISABLED' ? 'Desactivado' : 'Activo' }}
@@ -180,6 +181,14 @@ import { RequestItem } from '../../core/models';
 
             <!-- Actions Per Request -->
             <div class="flex items-center gap-2 shrink-0 self-end md:self-center">
+              <button
+                type="button"
+                (click)="openIssueModal(req)"
+                data-testid="backlog-view-issue"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer">
+                Ver detalle
+              </button>
+
               <button
                 *ngIf="req.issue_number && req.status === 'ELIGIBLE'"
                 (click)="runRequest(req.issue_number)"
@@ -208,6 +217,26 @@ import { RequestItem } from '../../core/models';
             </div>
           </div>
 
+          <div *ngIf="backlogRequests().length > pageSize"
+               data-testid="backlog-pagination-pending"
+               class="flex items-center justify-between gap-3 px-5 py-3 bg-slate-900/40 text-xs text-slate-400">
+            <span>Página {{ currentPendingPage() }} de {{ pendingTotalPages() }} · {{ backlogRequests().length }} solicitudes</span>
+            <div class="flex items-center gap-2">
+              <button type="button"
+                      (click)="setPendingPage(currentPendingPage() - 1)"
+                      [disabled]="currentPendingPage() <= 1"
+                      class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 font-semibold cursor-pointer disabled:cursor-not-allowed">
+                Anterior
+              </button>
+              <button type="button"
+                      (click)="setPendingPage(currentPendingPage() + 1)"
+                      [disabled]="currentPendingPage() >= pendingTotalPages()"
+                      class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 font-semibold cursor-pointer disabled:cursor-not-allowed">
+                Siguiente
+              </button>
+            </div>
+          </div>
+
           <div *ngIf="backlogRequests().length === 0 && refresh.requestObservationState()[refresh.activeProject().project_id] === 'available'" class="text-center py-16 text-slate-500 text-sm space-y-1">
             <div class="text-2xl mb-1">📭</div>
             <div class="font-medium text-slate-400">No hay solicitudes pendientes en este proyecto</div>
@@ -217,11 +246,15 @@ import { RequestItem } from '../../core/models';
 
         <!-- CLOSED REQUESTS TAB -->
         <div *ngIf="activeTab() === 'closed'" class="divide-y divide-slate-800/60">
-          <div *ngFor="let req of refresh.closedRequests()" class="p-5 hover:bg-slate-800/30 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div *ngFor="let req of pagedClosedRequests()" class="p-5 hover:bg-slate-800/30 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div class="min-w-0 pr-4">
               <div class="flex items-center gap-2.5 flex-wrap">
                 <span *ngIf="req.issue_number" class="text-sm font-mono font-bold text-slate-500">#{{ req.issue_number }}</span>
-                <h3 class="text-base font-semibold text-slate-300 line-through">{{ req.title }}</h3>
+                <button type="button"
+                        (click)="openIssueModal(req)"
+                        class="text-left text-base font-semibold text-slate-300 line-through hover:text-sky-300 transition-colors cursor-pointer">
+                  {{ req.title }}
+                </button>
                 <span class="px-2 py-0.5 text-[11px] font-semibold rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
                   COMPLETED / CLOSED
                 </span>
@@ -231,8 +264,35 @@ import { RequestItem } from '../../core/models';
                 <span>Cerrado en repositorio remoto</span>
               </div>
             </div>
-            <div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                (click)="openIssueModal(req)"
+                data-testid="backlog-view-issue"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors cursor-pointer">
+                Ver detalle
+              </button>
               <span class="text-xs font-mono text-emerald-400 font-semibold">✓ Entregado</span>
+            </div>
+          </div>
+
+          <div *ngIf="refresh.closedRequests().length > pageSize"
+               data-testid="backlog-pagination-closed"
+               class="flex items-center justify-between gap-3 px-5 py-3 bg-slate-900/40 text-xs text-slate-400">
+            <span>Página {{ currentClosedPage() }} de {{ closedTotalPages() }} · {{ refresh.closedRequests().length }} solicitudes</span>
+            <div class="flex items-center gap-2">
+              <button type="button"
+                      (click)="setClosedPage(currentClosedPage() - 1)"
+                      [disabled]="currentClosedPage() <= 1"
+                      class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 font-semibold cursor-pointer disabled:cursor-not-allowed">
+                Anterior
+              </button>
+              <button type="button"
+                      (click)="setClosedPage(currentClosedPage() + 1)"
+                      [disabled]="currentClosedPage() >= closedTotalPages()"
+                      class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 font-semibold cursor-pointer disabled:cursor-not-allowed">
+                Siguiente
+              </button>
             </div>
           </div>
 
@@ -243,6 +303,59 @@ import { RequestItem } from '../../core/models';
           </div>
         </div>
       </div>
+
+      <!-- Issue Detail Modal -->
+      <dialog #issueModal
+              closedby="any"
+              data-testid="backlog-issue-modal"
+              (close)="onIssueModalClosed()"
+              class="m-auto w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl backdrop:bg-slate-950/70 backdrop:backdrop-blur-xs">
+        <div *ngIf="selectedIssue() as issue" class="flex flex-col max-h-[82vh]">
+          <div class="flex items-start justify-between gap-3 border-b border-slate-800 px-6 py-4">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span *ngIf="issue.issue_number" class="text-sm font-mono font-bold text-sky-400">#{{ issue.issue_number }}</span>
+                <span class="px-2 py-0.5 text-[11px] font-semibold rounded-md font-mono"
+                      [ngClass]="issue.status === 'DISABLED' ? 'bg-slate-800 text-slate-400 border border-slate-700' : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'">
+                  {{ issue.status === 'DISABLED' ? 'Desactivado' : issue.status === 'ELIGIBLE' ? 'Activo' : issue.status }}
+                </span>
+              </div>
+              <h2 class="text-lg font-bold text-white mt-1">{{ issue.title }}</h2>
+            </div>
+            <button type="button"
+                    (click)="closeIssueModal()"
+                    data-testid="backlog-issue-modal-close"
+                    aria-label="Cerrar detalle del issue"
+                    class="rounded-lg px-2 py-1 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer">
+              ✕
+            </button>
+          </div>
+
+          <div class="overflow-y-auto px-6 py-4 space-y-4 text-sm">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400 font-mono">
+              <span>ID: {{ issue.request_id || issue.issue_number }}</span>
+              <span>Proyecto: {{ issue.project_id || refresh.activeProject().project_id }}</span>
+              <span>Actualizado: {{ issue.updated_at || issue.created_at || 'Reciente' }}</span>
+            </div>
+
+            <div *ngIf="issue.reason" class="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+              Motivo: {{ issue.reason }}
+            </div>
+
+            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs sm:text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">
+              {{ issue.body?.trim() ? issue.body : 'Este issue no tiene descripción detallada registrada.' }}
+            </div>
+          </div>
+
+          <div class="flex items-center justify-end gap-2 border-t border-slate-800 px-6 py-3">
+            <button type="button"
+                    (click)="closeIssueModal()"
+                    class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer">
+              Cerrar
+            </button>
+          </div>
+        </div>
+      </dialog>
     </div>
   `
 })
@@ -250,7 +363,12 @@ export class BacklogComponent {
   private api = inject(ApiService);
   public refresh = inject(RefreshService);
 
+  readonly pageSize = 5;
   readonly activeTab = signal<'pending' | 'closed'>('pending');
+  readonly pendingPage = signal<number>(1);
+  readonly closedPage = signal<number>(1);
+  readonly selectedIssue = signal<RequestItem | null>(null);
+  @ViewChild('issueModal') private issueModal?: ElementRef<HTMLDialogElement>;
   readonly showCreateModal = signal<boolean>(false);
   readonly isSubmitting = signal<boolean>(false);
   readonly actionMessage = signal<string | null>(null);
@@ -271,6 +389,18 @@ export class BacklogComponent {
       .map(request => this.withIssueNumber(request))
       .filter(request => request.issue_number != null && !issueNumbers.has(request.issue_number));
     return [...eligible, ...disabled];
+  });
+  readonly pendingTotalPages = computed(() => Math.max(1, Math.ceil(this.backlogRequests().length / this.pageSize)));
+  readonly currentPendingPage = computed(() => Math.min(this.pendingPage(), this.pendingTotalPages()));
+  readonly pagedPendingRequests = computed(() => {
+    const start = (this.currentPendingPage() - 1) * this.pageSize;
+    return this.backlogRequests().slice(start, start + this.pageSize);
+  });
+  readonly closedTotalPages = computed(() => Math.max(1, Math.ceil(this.refresh.closedRequests().length / this.pageSize)));
+  readonly currentClosedPage = computed(() => Math.min(this.closedPage(), this.closedTotalPages()));
+  readonly pagedClosedRequests = computed(() => {
+    const start = (this.currentClosedPage() - 1) * this.pageSize;
+    return this.refresh.closedRequests().slice(start, start + this.pageSize);
   });
 
   newTitle = '';
@@ -389,9 +519,41 @@ export class BacklogComponent {
     }
   }
 
+  setPendingPage(page: number): void {
+    this.pendingPage.set(Math.max(1, Math.min(page, this.pendingTotalPages())));
+  }
+
+  setClosedPage(page: number): void {
+    this.closedPage.set(Math.max(1, Math.min(page, this.closedTotalPages())));
+  }
+
+  openIssueModal(issue: RequestItem): void {
+    this.selectedIssue.set(this.withIssueNumber(issue));
+    queueMicrotask(() => {
+      const dialog = this.issueModal?.nativeElement;
+      if (dialog && !dialog.open) {
+        dialog.showModal();
+      }
+    });
+  }
+
+  closeIssueModal(): void {
+    const dialog = this.issueModal?.nativeElement;
+    if (dialog?.open) {
+      dialog.close();
+    }
+    this.selectedIssue.set(null);
+  }
+
+  onIssueModalClosed(): void {
+    this.selectedIssue.set(null);
+  }
+
   onProjectChange(value: any): void {
     const pid = typeof value === 'string' ? value : value?.target?.value;
     if (pid && pid !== this.refresh.selectedProjectId()) {
+      this.pendingPage.set(1);
+      this.closedPage.set(1);
       this.refresh.setSelectedProject(pid);
     }
   }
