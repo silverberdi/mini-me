@@ -9,7 +9,8 @@ El contrato de este Change está en `proposal.md` y `specs/durable-sequential-di
 **Goals:**
 
 - Hacer durable la unidad `Run + etapa + candidato + intento` y su propietario antes de invocar al ejecutor.
-- Mantener una única autoridad de admisión secuencial global, FIFO y con el límite efectivo vigente de una ejecución.
+- Mantener una autoridad de admisión secuencial por proyecto, con FIFO estable y como máximo una ejecución efectiva por proyecto.
+- Permitir que proyectos independientes avancen en paralelo; modelar cualquier límite global separado como capacidad de un recurso compartido, nunca como la cola FIFO de todos los proyectos.
 - Hacer que wake-up, ciclo periódico y recuperación de startup lean la misma autoridad PostgreSQL y sean idempotentes.
 - Fijar fencing en toma, heartbeat, resultado y liberación; preservar resultados tardíos solo como evidencia no autoritativa.
 - Reutilizar el runner nativo y las proyecciones/SSE existentes, exponiendo únicamente hechos observados.
@@ -17,7 +18,7 @@ El contrato de este Change está en `proposal.md` y `specs/durable-sequential-di
 
 **Non-Goals:**
 
-- No habilitar modo paralelo, una segunda cola de tickets, un runner de agentes nuevo, un scheduler de scoring ni una política nueva de costos.
+- No crear una segunda cola de tickets, un runner de agentes nuevo, un scheduler de scoring ni una política nueva de costos. El paralelismo entre proyectos es parte de este Change; no se habilita paralelismo de dos Runs dentro del mismo proyecto.
 - No prometer exactamente una vez para PR, publicación, consumo o cualquier mutación externa.
 - No cambiar la semántica humana de gates ni el contrato de OpenSpec nativo.
 - No desplegar, reiniciar el scheduler, llamar proveedores facturables ni cambiar la UI a una tabla multiproyecto.
@@ -26,19 +27,19 @@ El contrato de este Change está en `proposal.md` y `specs/durable-sequential-di
 
 ### 1. Usar el registro durable existente como cola de trabajo por etapa
 
-La fuente de trabajo será la combinación de Run, stage events y el registro de claim/attempt existente, con un identificador determinista de Run, etapa, generación y candidato. El planificador consultará pendientes por FIFO y escribirá una toma antes de entregar la etapa; el ejecutor recibirá solo esa identidad y devolverá el resultado a través de la misma frontera.
+La fuente de trabajo será la combinación de proyecto, Run, stage events y el registro de claim/attempt existente, con un identificador determinista de proyecto, Run, etapa, generación y candidato. El planificador consultará pendientes agrupados por proyecto y ordenados por FIFO dentro de cada grupo; escribirá una toma antes de entregar la etapa; el ejecutor recibirá solo esa identidad y devolverá el resultado a través de la misma frontera.
 
 Alternativa descartada: introducir una tabla o cola nueva de tickets. Duplicaría la autoridad remota de GitHub y violaría el contrato; también haría que la recuperación tuviera dos fuentes que reconciliar.
 
 ### 2. El claim de despacho será por etapa, no solo por Run
 
-Se reutilizará `RecoveryClaim` y su fencing monotónico, pero la clave canónica de la toma será `run/etapa/generación/candidato`. La transacción corta de toma comprobará el límite global, el estado actual del Run, el gate y la ausencia de una toma no expirada; después persistirá el intento y el evento de inicio. La llamada lenta del agente ocurrirá fuera de la transacción. Resultado, heartbeat y liberación usarán CAS contra propietario, token y lease.
+Se reutilizará `RecoveryClaim` y su fencing monotónico, pero la clave canónica de la toma será `project/run/etapa/generación/candidato`. La transacción corta de toma comprobará el límite del proyecto, el estado actual del Run, el gate y la ausencia de una toma no expirada; después persistirá el intento y el evento de inicio. La llamada lenta del agente ocurrirá fuera de la transacción. Resultado, heartbeat y liberación usarán CAS contra propietario, token y lease. La coordinación de proyectos distintos no compartirá una claim global de FIFO; una capacidad global opcional se evaluará como recurso separado.
 
 Alternativa descartada: confiar en el semáforo local del API. No coordina procesos independientes ni sobrevive al reinicio; además el código declara `_RUN_WORKER_LIMIT = 2` mientras el contrato de concurrencia exige una ejecución global efectiva.
 
 ### 3. Separar planificación, entrega y ejecución conservando el runner nativo
 
-El planificador decidirá `WAIT`, `DISPATCH` o `RECOVER` y terminará su ciclo después de registrar la decisión/intent y entregar una sola etapa. El ejecutor continuará usando el coordinador y los workflows nativos de OpenSpec, pero no será invocado desde el bucle que selecciona la siguiente etapa ni mantendrá la toma de planificación durante I/O lento. Una finalización válida habilitará el siguiente ciclo mediante wake-up post-commit; no se encadenará una segunda etapa dentro de la misma llamada lenta.
+El planificador decidirá `WAIT`, `DISPATCH` o `RECOVER` por proyecto y terminará su ciclo después de registrar la decisión/intent y entregar como máximo una etapa por proyecto. El ejecutor continuará usando el coordinador y los workflows nativos de OpenSpec, pero no será invocado desde el bucle que selecciona la siguiente etapa ni mantendrá la toma de planificación durante I/O lento. Una finalización válida habilitará el siguiente ciclo mediante wake-up post-commit; no se encadenará una segunda etapa dentro de la misma llamada lenta. La planificación de A no podrá retener el ciclo de B o C.
 
 Alternativa descartada: dividir cada workflow OpenSpec en un runner nuevo. Eso duplicaría la semántica oficial y ampliaría el Change más allá del Issue.
 
@@ -64,7 +65,13 @@ La API compondrá el estado de despacho desde el intento y los eventos emparejad
 
 Alternativa descartada: inferir `RUNNING` desde `current_stage`. Ya existe una spec que prohíbe inferir actividad, proveedor, modelo o progreso sin evidencia de invocación.
 
-### 7. Migración conservadora y consumidores
+### 7. Orden FIFO y aislamiento entre proyectos
+
+La proyección de pendientes conservará la primera observación durable de una identidad `(project_id, run_id, stage, generation, candidate)` y no sustituirá su antigüedad por cada `DISPATCH_WAITING` repetido. La selección será FIFO por proyecto; los locks/advisory keys de admisión de proyectos distintos serán independientes. Las pruebas deberán demostrar A ejecutando mientras B y C progresan, y dos Runs del mismo proyecto esperando en orden.
+
+Alternativa descartada: mantener `dispatch:global:sequential` como autoridad única. Eso hace que un Run de A bloquee B y C y contradice el paralelismo entre proyectos.
+
+### 8. Migración conservadora y consumidores
 
 Primero se mapearán los campos que ya representan intento y fencing. Si falta una columna durable para la identidad de etapa, se añadirá a la tabla existente de eventos/attempts con valor nullable para filas históricas y una migración reversible; no se eliminarán registros anteriores. Los escritores actuales del coordinador, startup, scheduler wake-up y endpoints de supervisión se migrarán juntos para evitar dos autoridades. Se retirará únicamente la ruta que ejecuta el Run completo desde el bucle de planificación y el límite local contradictorio, después de que el nuevo dispatcher esté cubierto por pruebas.
 
@@ -75,7 +82,8 @@ Primero se mapearán los campos que ya representan intento y fencing. Si falta u
 - [Riesgo] Un proveedor no ofrece consulta fiable del efecto → Marcar `AMBIGUOUS`, bloquear el redisparo automático y proyectar el diagnóstico/acción humana disponible.
 - [Riesgo] Wake-ups duplicados o perdidos → Usar clave idempotente y lectura periódica de PostgreSQL; el listener nunca será la única fuente.
 - [Riesgo] La migración puede encontrarse con datos históricos incompletos → Mantener campos opcionales para historia, etiquetar evidencia no disponible y fallar cerrado ante identidad actual incompleta.
-- [Riesgo] La ruta existente permite dos tareas API locales → Eliminar la dependencia de ese semáforo como autoridad y demostrar con dos sesiones PostgreSQL que solo una toma/ejecución efectiva progresa.
+- [Riesgo] La ruta existente permite dos tareas API locales → Eliminar la dependencia de ese semáforo como autoridad y demostrar con dos sesiones PostgreSQL que solo una toma/ejecución efectiva progresa por proyecto, mientras proyectos distintos pueden progresar en paralelo.
+- [Riesgo] Un lock global residual serializa proyectos sin intención → Retirar la claim global de FIFO, derivar locks por `project_id` y probar explícitamente que la actividad de A no cambia la admisión ni el orden de B/C.
 - [Riesgo] El contrato vigente y comentarios heredados describen startup de forma distinta → Tratar `docs/CONTRATO_RECTOR.md` y el Issue como autoridad, conservar la contradicción en evidencia y no ejecutar startup/scheduler durante la planificación.
 
 ## Migration Plan

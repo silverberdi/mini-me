@@ -30,3 +30,12 @@
 - [x] 5.3 Rediscover `DISPATCH_WAITING` work in FIFO order when capacity becomes available and reconcile external effects before successor delivery, preserving confirmed references and ambiguous outcomes.
 - [x] 5.4 Replace synthetic notification-only coverage with PostgreSQL commit/rollback, reconnect and lost-wake-up integration evidence; extend the browser assertion to the durable dispatch projection.
 - [x] 5.5 Re-run the scoped PostgreSQL suite, affected browser spec and native Verify against the new immutable candidate SHA; do not run full-repository suites or billable providers.
+
+## 6. Per-project parallel dispatch correction
+
+- [ ] 6.1 Replace the global sequential claim/FIFO authority with project-scoped admission identity and preserve the configured single-active-run rule within each project; add a negative test proving a second Run of one project waits.
+- [ ] 6.2 Permit independent projects to dispatch concurrently without sharing a FIFO lock; prove with PostgreSQL sessions that project A running does not block eligible work in projects B and C.
+- [ ] 6.3 Preserve the first durable FIFO position for a project/run/stage/generation/candidate when `DISPATCH_WAITING` is reobserved after duplicate notifications or restart; prove `A1, A2` remains ordered `A1, A2`.
+- [ ] 6.4 Separate optional global shared-resource capacity from project FIFO and document the observable refusal reason; it SHALL NOT be the default scheduler authority.
+- [ ] 6.5 Update scheduler, API, recovery and projection callers to use project-scoped admission without reimplementing OpenSpec workflows; verify targeted PostgreSQL tests for cross-project parallelism, same-project exclusion and recovery.
+- [ ] 6.6 Re-run native OpenSpec Verify against the revised candidate and record the exact SHA; do not start Apply, scheduler, deployment or billable provider calls as part of this planning update.

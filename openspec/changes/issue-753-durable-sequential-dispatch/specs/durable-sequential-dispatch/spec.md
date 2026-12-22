@@ -2,22 +2,28 @@
 
 ## Purpose
 
-Define cómo el sistema entrega cada etapa de un Run mediante una unidad durable y recuperable, conservando la exclusión secuencial global y una proyección honesta del estado después de reinicios, pérdidas de notificaciones o resultados tardíos.
+Define cómo el sistema entrega cada etapa de un Run mediante una unidad durable y recuperable, conservando la exclusión secuencial dentro de cada proyecto, permitiendo el progreso paralelo de proyectos independientes y manteniendo una proyección honesta del estado después de reinicios, pérdidas de notificaciones o resultados tardíos.
 
 ## ADDED Requirements
 
 ### Requirement: Durable sequential stage dispatch
-El sistema SHALL persistir una unidad de despacho por Run, etapa e intento antes de entregarla al ejecutor y SHALL permitir como máximo una ejecución efectiva global en el modo secuencial vigente.
+El sistema SHALL persistir una unidad de despacho por proyecto, Run, etapa e intento antes de entregarla al ejecutor y SHALL permitir como máximo una ejecución efectiva por proyecto. Un límite global SHALL existir únicamente cuando corresponda a un recurso compartido explícitamente configurado; no SHALL imponer una cola FIFO global ni bloquear proyectos independientes por defecto.
 
-#### Scenario: Planner delivers one eligible stage
-- **GIVEN** un Run activo tiene una única etapa elegible y no hay otra ejecución efectiva global
+#### Scenario: Planner delivers one eligible stage per project
+- **GIVEN** un Run activo tiene una única etapa elegible y no hay otra ejecución efectiva en su proyecto
 - **WHEN** el planificador procesa el estado durable
 - **THEN** persiste la toma de esa etapa, la entrega al ejecutor y conserva la identidad de Run, etapa e intento sin esperar a que termine la llamada del agente
 
-#### Scenario: Sequential capacity refuses a second stage
-- **GIVEN** una etapa ya está en ejecución efectiva y otra etapa o Run queda elegible
+#### Scenario: Project capacity refuses a second stage
+- **GIVEN** una etapa ya está en ejecución efectiva dentro de un proyecto y otra etapa o Run del mismo proyecto queda elegible
 - **WHEN** el planificador intenta procesar la segunda unidad
-- **THEN** la deja en espera durable con una razón observable y no inicia ejecución paralela ni crea un segundo intento efectivo
+- **THEN** la deja en espera durable con una razón observable y no inicia ejecución paralela dentro de ese proyecto ni crea un segundo intento efectivo
+
+#### Scenario: Independent projects progress in parallel
+- **GIVEN** el proyecto A tiene una etapa en ejecución y los proyectos B y C tienen etapas elegibles en sus propias colas
+- **WHEN** el planificador evalúa B y C
+- **THEN** puede admitir una etapa de B y una de C sin esperar a que termine A, sujeto únicamente a sus límites de proyecto y a recursos globales compartidos explícitamente configurados
+- **AND** ningún evento de espera o reobservación de A SHALL cambiar el orden FIFO de B o C
 
 #### Scenario: Every execution path is admitted durably
 - **GIVEN** una solicitud nueva o un Run existente puede iniciar trabajo lento
@@ -56,9 +62,14 @@ El sistema SHALL redescubrir despachos pendientes al iniciar y en ciclos periód
 - **THEN** no se abandona, limpia ni redispara la etapa y se conserva una razón observable para la posterior reconciliación
 
 #### Scenario: Waiting work is rediscovered after capacity changes
-- **GIVEN** una etapa quedó en `DISPATCH_WAITING` sin claim porque la capacidad secuencial estaba ocupada
+- **GIVEN** una etapa quedó en `DISPATCH_WAITING` sin claim porque la capacidad de su proyecto estaba ocupada
 - **WHEN** un ciclo posterior observa que la capacidad está disponible
-- **THEN** selecciona esa etapa en orden FIFO, crea su claim durable y la entrega sin requerir una solicitud nueva
+- **THEN** selecciona esa etapa en el FIFO de su proyecto, crea su claim durable y la entrega sin requerir una solicitud nueva
+
+#### Scenario: Reobserving a wait preserves project FIFO
+- **GIVEN** A1 y A2 esperan en el mismo proyecto y A1 vuelve a ser observado sin cambiar `stage`, generación o candidato
+- **WHEN** el planificador reconstruye la cola después de una notificación duplicada o reinicio
+- **THEN** A1 conserva su posición anterior delante de A2 y la reobservación no actualiza artificialmente su antigüedad
 
 #### Scenario: Reconnect restores authoritative state
 - **GIVEN** el canal de notificaciones se interrumpe o se pierde un aviso
