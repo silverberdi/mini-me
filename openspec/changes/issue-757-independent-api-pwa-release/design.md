@@ -11,7 +11,8 @@
 - Decouple backend version (`api-version.json` / `MINIME_API_VERSION_FILE`) from PWA version (`version.json` + `ngsw.json`).
 - Decouple SSE `app.version` / reconnect from Service Worker checks: SSE only reconciles data; open PWAs detect UI releases via `visibilitychange`/`focus` + a bounded 60s interval calling `SwUpdate.checkForUpdate()`.
 - Preserve prior hashed PWA chunks during transition so open `PWA(n-1)` clients never receive `404`.
-- Separate private pre-production validation from explicit production activation, and detect component changes against each component's last deployed SHA.
+- Verify each component independently after activation (API: `/health` + API SHA; PWA: same-origin `/version.json` SHA, `/ngsw.json`, and manifest assets) and roll back only the failing component.
+- Promote the exact immutable tarball validated in private pre-production to production (verified by component, commit SHA, and package SHA-256 digest) without rebuilding, rejecting unverified or tampered candidates even via `workflow_dispatch`.
 
 **Non-Goals:**
 - Splitting the monorepo or PostgreSQL database.
@@ -31,20 +32,19 @@
 ### 3. Compatibility Matrix, Release Ordering & Hashed Asset Retention
 - **Supported matrix**: `API(n) + PWA(n-1)` and `API(n-1) + PWA(n)` for backward-compatible changes.
 - **Mixed release ordering**: Always deploy and health-check `API(n)` first (keeping backward compatibility with `PWA(n-1)`), then activate `PWA(n)`.
-- **PostgreSQL migrations**: `API(n)` migrations eligible for independent rollback MUST follow expand-and-contract (additive columns/tables/nullable steps so `API(n-1)` continues operating against the migrated schema without destructive `alembic downgrade`). Incompatible breaking changes are flagged as coordinated/non-independent.
-- **Hashed chunk retention**: `scripts/deploy_release.sh` deploys PWA into `$DEPLOY_PATH/releases/pwa/<tag>` and syncs retained hashed assets (`*.js`, `*.css`) from the previous active `current-pwa` into a shared asset layer (or keeps the previous release's hashed chunks linked alongside `current-pwa` for at least 3 releases) before atomically flipping `current-pwa`, ensuring open `PWA(n-1)` tabs never get `404` on lazy chunks.
+- **PostgreSQL migrations**: `API(n)` migrations eligible for independent rollback MUST follow expand-and-contract (additive columns/tables/nullable steps so `API(n-1)` continues operating against the migrated schema without destructive `alembic downgrade`).
+- **Hashed chunk retention**: `scripts/deploy_release.sh` deploys PWA into `$DEPLOY_PATH/releases/pwa/<tag>` and retains hashed chunks (`*.js`, `*.css`) from the previous active `current-pwa` (up to 3 recent releases) before atomically flipping `current-pwa`, ensuring open `PWA(n-1)` tabs never get `404` on lazy chunks.
 
-### 4. Change Detection Against Last Deployed SHA & Pre-Prod vs Prod Gate
+### 4. Change Detection Against Last Deployed SHA & Immutable Pre-Prod -> Prod Promotion
 - Host/state tracks `.deployed-api-sha` and `.deployed-pwa-sha` (written on successful deploy).
-- A component decision script (`scripts/release_component.py`) computes `git diff --name-only <last_sha>..HEAD`:
-  - API paths: `src/`, `alembic/`, `alembic.ini`, `pyproject.toml`, `config/systemd/`.
-  - PWA paths: `frontend/`.
-  - Shared paths (`scripts/`, `.github/workflows/release-and-deploy.yml`): trigger the affected component(s) explicitly.
-  - Docs-only (`docs/`, `openspec/`, `*.md`): no build/deploy.
-- **Pre-prod vs Prod**: `push` to `main` builds and validates in private pre-production (`preprod` environment). Production activation (`deploy_production` job) requires explicit `environment: production` approval or `workflow_dispatch` confirmation, protecting the initial production cutover.
+- `scripts/release_component.py` computes `git diff --name-only <last_sha>..HEAD` for API (`src/`, `alembic/`, `alembic.ini`, `pyproject.toml`, `config/systemd/`), PWA (`frontend/`), shared paths (`scripts/`, `.github/workflows/release-and-deploy.yml`), and skips docs-only changes (`docs/`, `openspec/`, `*.md`).
+- **Immutable promotion evidence**: Pre-production validation writes a signed/hashed promotion record (`promotion-evidence.json` containing `environment: "preprod"`, `component`, `tag`, `commit_sha`, `artifact_sha256`, `verified_at`). Production deployment downloads that exact artifact, enforces `environment: production` manual approval, and runs `scripts/release_component.py verify-promotion` before activation—failing closed if evidence is missing, `environment != "preprod"`, or the artifact's SHA-256 / commit SHA mismatches (including on `workflow_dispatch`).
 
-### 5. Real-Script Rollback on Health Failure
-- `scripts/deploy_release.sh` atomically switches `current-api` or `current-pwa` symlinks, restarts `minime-api`/`minime-scheduler` **only** when API changes, runs health verification, and on health failure automatically flips the symlink back to the previous release (and restarts API only if API was the failing component), leaving the counterpart SHA untouched.
+### 5. Per-Component Post-Activation Verification & Rollback
+- `scripts/deploy_release.sh` verifies:
+  - **API**: `/health` reports `healthy` and the expected `commit_sha` / `version`.
+  - **PWA**: same-origin `/version.json` matches expected `commit_sha` / `version`, `/ngsw.json` parses cleanly, and all manifest-declared assets in `ngsw.json` (`hashTable` / `assetGroups`) return HTTP 200 on the active release.
+- On verification failure for either component, `scripts/deploy_release.sh` flips only that component's symlink back to the previous release (restarting `minime-api`/`minime-scheduler` only if API failed), leaving the other component's PIDs and deployed SHA untouched.
 
 ## Risks / Trade-offs
 

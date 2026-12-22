@@ -1,7 +1,7 @@
 # independent-api-pwa-release Specification
 
 ## Purpose
-Define independent packaging, versioning, same-origin routing, compatibility, pre-prod/prod activation control, and rollback for the FastAPI backend and Angular PWA within the same monorepo and domain.
+Define independent packaging, versioning, same-origin routing, compatibility, pre-prod/prod promotion integrity, and rollback for the FastAPI backend and Angular PWA within the same monorepo and domain.
 
 ## ADDED Requirements
 
@@ -36,10 +36,25 @@ The system SHALL serve API and PWA under the same origin preserving `/api/*`, `/
 - **AND** `minime-api` and `minime-scheduler` keep their running PIDs without restarting or interrupting the active run
 - **AND** requests for hashed chunks from the prior `PWA(n-1)` release continue to succeed without `404`.
 
-### Requirement: Compatibility, Pre-Prod Separation, and Independent Rollback
-The system SHALL separate pre-production validation from explicit production activation, publish compatible `API(n)` before `PWA(n)` in mixed releases, require expand-and-contract DB migrations for rollback-safe API releases, and roll back a failing artifact independently.
+### Requirement: Component Post-Activation Verification and Independent Rollback
+The system SHALL verify each component after activation (`/health` and API SHA for backend; same-origin `/version.json` SHA, `/ngsw.json`, and manifest assets for PWA), publish compatible `API(n)` before `PWA(n)`, require expand-and-contract DB migrations, and roll back only the failing component independently.
 
-#### Scenario: Revertir por separado
-- **GIVEN** a compatible API or PWA release fails post-activation health verification
-- **WHEN** the deployment script rolls back only that failing artifact to its previous release
-- **THEN** the PWA is not uninstalled, the healthy counterpart retains its deployed SHA, and the rolled-back API remains compatible with the database schema.
+#### Scenario: Revertir API por fallo de salud
+- **GIVEN** an API release fails post-activation `/health` or expected SHA verification
+- **WHEN** the deployment script rolls back only the API artifact to its previous release
+- **THEN** the API reverts to its prior SHA and remains compatible with the database schema
+- **AND** the PWA keeps its current deployed SHA without being uninstalled or reverted.
+
+#### Scenario: Revertir PWA por fallo de manifiesto o asset con API sana
+- **GIVEN** a PWA release fails post-activation verification of `/version.json`, `/ngsw.json`, or manifest assets while the API remains healthy
+- **WHEN** the deployment script rolls back only the PWA artifact to its previous release
+- **THEN** the PWA reverts to its prior SHA without uninstalling the PWA
+- **AND** `minime-api` and `minime-scheduler` do not restart and the API retains its deployed SHA.
+
+### Requirement: Immutable Artifact Promotion from Private Pre-Prod to Production
+The system SHALL record per-environment, per-component verification evidence (component, SHA, and package SHA-256 digest) in private pre-production and promote that exact immutable package to production without rebuilding, rejecting unverified or digest-mismatched candidates including via `workflow_dispatch`.
+
+#### Scenario: Reject unverified or digest-mismatched production promotion
+- **GIVEN** a candidate package lacking matching private pre-production verification evidence or having a different SHA-256 digest
+- **WHEN** production promotion is requested directly or via `workflow_dispatch`
+- **THEN** promotion fails closed and production activation does not occur.
