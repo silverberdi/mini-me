@@ -4,6 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { RefreshService } from '../../core/refresh.service';
 import { ApiService } from '../../core/api.service';
 import { RequestItem } from '../../core/models';
+import { renderMarkdownToHtml } from '../../shared/markdown';
 
 @Component({
   selector: 'app-backlog',
@@ -342,8 +343,9 @@ import { RequestItem } from '../../core/models';
               Motivo: {{ issue.reason }}
             </div>
 
-            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs sm:text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">
-              {{ issue.body?.trim() ? issue.body : 'Este issue no tiene descripción detallada registrada.' }}
+            <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 text-xs sm:text-sm text-slate-200 leading-relaxed"
+                 data-testid="backlog-issue-markdown"
+                 [innerHTML]="renderedIssueBody()">
             </div>
           </div>
 
@@ -368,6 +370,7 @@ export class BacklogComponent {
   readonly pendingPage = signal<number>(1);
   readonly closedPage = signal<number>(1);
   readonly selectedIssue = signal<RequestItem | null>(null);
+  readonly renderedIssueBody = computed(() => renderMarkdownToHtml(this.selectedIssue()?.body));
   @ViewChild('issueModal') private issueModal?: ElementRef<HTMLDialogElement>;
   readonly showCreateModal = signal<boolean>(false);
   readonly isSubmitting = signal<boolean>(false);
