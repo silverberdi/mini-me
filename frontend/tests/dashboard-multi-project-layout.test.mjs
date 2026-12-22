@@ -24,8 +24,8 @@ describe('Dashboard multi-project layout and header cleanup', () => {
     assert.ok(appSource.includes('overflow-x-clip'));
     assert.ok(backlogSource.includes('id="backlogProjectSelector"'));
     assert.ok(backlogSource.includes('data-testid="backlog-project-selector"'));
-    assert.ok(trabajoSource.includes('id="trabajoProjectSelector"'));
-    assert.ok(trabajoSource.includes('data-testid="trabajo-project-selector"'));
+    assert.ok(!trabajoSource.includes('id="trabajoProjectSelector"'));
+    assert.ok(!trabajoSource.includes('data-testid="trabajo-project-selector"'));
   });
 
   it('orders Dashboard sections as active change, active project progress, charts, and quota gauges', () => {
