@@ -48,10 +48,11 @@ test('unknown or absent stage has no guessed fallback image', () => {
   assert.match(component, /\*ngIf="stageIllustrationPath\(\) as illustrationPath"/);
 });
 
-test('current-work card keeps navigation and puts it after supervision text', () => {
-  const description = component.indexOf('Supervisión detallada de la ejecución');
+test('current-work header removes outer card and explanatory subtitle while keeping navigation and stage illustration', () => {
+  const heading = component.indexOf('<span>Trabajo Actual</span>');
   const link = component.indexOf('routerLink="/trabajo"');
-  assert.ok(description >= 0 && link > description);
+  assert.ok(heading >= 0 && link > heading);
+  assert.doesNotMatch(component, /Supervisión detallada de la ejecución, avance de fases y resolución de atención humana\./);
   assert.match(component, /routerLink="\/trabajo"[^>]*data-testid="back-to-work"/);
   assert.match(component, /whitespace-nowrap/);
   assert.match(component, /<img \[src\]="illustrationPath" alt=""/);
