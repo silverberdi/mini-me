@@ -10,6 +10,7 @@ Group=minime
 WorkingDirectory=/opt/minime/app
 EnvironmentFile=/etc/minime/minime.env
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/minime/app/current-api/src
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/minime/runtime/playwright-browsers
 Environment=PLAYWRIGHT_SKIP_BROWSER_GC=1
 Environment=PATH=/opt/minime/runtime/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
