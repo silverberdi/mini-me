@@ -91,10 +91,22 @@ class DurableSequentialDispatcher:
             return DispatchDecision("WAIT", "run_inactive")
         project_claim_key = self.project_claim_key(project_id)
         # The transaction-scoped lock serializes admission only within a project.
-        self.session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        project_lock_acquired = self.session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": project_claim_key},
         )
+        if not project_lock_acquired:
+            # Admission must never wait behind an unrelated request/repair
+            # transaction.  The next durable reconciliation will retry this
+            # identity; record the refusal now so FIFO position is preserved.
+            self._event(run_id, stage, "DISPATCH_WAITING", {
+                "dispatch_status": "WAITING",
+                "reason": "project_concurrency_capacity",
+                "stage": stage,
+                "generation": generation,
+                "candidate_sha": candidate_sha,
+            })
+            return DispatchDecision("WAIT", "project_concurrency_capacity")
         run = self.session.scalars(
             select(OrchestrationRunModel)
             .where(OrchestrationRunModel.id == run_id)

@@ -244,6 +244,10 @@ async def _reconcile_durable_dispatches() -> None:
             payload = (run.stop_details or {}).get("human_payload")
             if not isinstance(payload, dict):
                 continue
+            # DOC_CLOSING remains owned by the scheduler's native Sync/Archive
+            # path; the API acknowledges that gate but must not consume it.
+            if getattr(run.current_stage, "value", run.current_stage) == OrchestrationStage.DOC_CLOSING.value:
+                continue
             current_fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
             accepted_action = next(
                 (
