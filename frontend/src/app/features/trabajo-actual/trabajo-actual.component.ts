@@ -46,14 +46,13 @@ interface RunWatchdogData {
   imports: [CommonModule, RouterModule, FormsModule],
   template: `
     <div class="space-y-6">
-      <!-- Header -->
-      <div class="grid gap-0 bg-slate-800/40 p-2 rounded-2xl border border-slate-700/50 backdrop-blur-sm md:grid-cols-[minmax(0,1fr)_minmax(8rem,10rem)] md:items-center">
+      <!-- Header (compact, without outer card or explanatory subtitle) -->
+      <div class="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(8rem,10rem)] md:items-center" data-testid="trabajo-actual-header">
         <div class="min-w-0">
-          <h1 class="text-2xl font-bold tracking-tight text-white flex items-center gap-3">
+          <h1 class="text-xl font-bold tracking-tight text-white flex items-center gap-3">
             <span>Trabajo Actual</span>
           </h1>
-          <p class="text-sm text-slate-400 mt-1">Supervisión detallada de la ejecución, avance de fases y resolución de atención humana.</p>
-          <a routerLink="/trabajo" data-testid="back-to-work" class="mt-1 inline-flex max-w-full shrink-0 items-center gap-1.5 whitespace-nowrap px-3.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-300 transition-colors">
+          <a routerLink="/trabajo" data-testid="back-to-work" class="mt-1.5 inline-flex max-w-full shrink-0 items-center gap-1.5 whitespace-nowrap px-3.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-300 transition-colors">
             <span>&larr;</span>
             <span>Volver a Trabajo</span>
           </a>
