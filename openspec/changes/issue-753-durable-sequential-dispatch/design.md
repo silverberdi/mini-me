@@ -11,6 +11,7 @@ El contrato de este Change está en `proposal.md` y `specs/durable-sequential-di
 - Hacer durable la unidad `Run + etapa + candidato + intento` y su propietario antes de invocar al ejecutor.
 - Mantener una autoridad de admisión secuencial por proyecto, con FIFO estable y como máximo una ejecución efectiva por proyecto.
 - Permitir que proyectos independientes avancen en paralelo; modelar cualquier límite global separado como capacidad de un recurso compartido, nunca como la cola FIFO de todos los proyectos.
+- Persistir y reanudar respuestas manuales aceptadas durante `WAIT` sin repetir POST ni aplicar una respuesta a otro Run o gate.
 - Hacer que wake-up, ciclo periódico y recuperación de startup lean la misma autoridad PostgreSQL y sean idempotentes.
 - Fijar fencing en toma, heartbeat, resultado y liberación; preservar resultados tardíos solo como evidencia no autoritativa.
 - Reutilizar el runner nativo y las proyecciones/SSE existentes, exponiendo únicamente hechos observados.
@@ -74,6 +75,14 @@ Alternativa descartada: mantener `dispatch:global:sequential` como autoridad ún
 ### 8. Migración conservadora y consumidores
 
 Primero se mapearán los campos que ya representan intento y fencing. Si falta una columna durable para la identidad de etapa, se añadirá a la tabla existente de eventos/attempts con valor nullable para filas históricas y una migración reversible; no se eliminarán registros anteriores. Los escritores actuales del coordinador, startup, scheduler wake-up y endpoints de supervisión se migrarán juntos para evitar dos autoridades. Se retirará únicamente la ruta que ejecuta el Run completo desde el bucle de planificación y el límite local contradictorio, después de que el nuevo dispatcher esté cubierto por pruebas.
+
+### 9. Frontera con Issue #754
+
+Este Change es responsable de la autoridad durable de admisión y recuperación: un FIFO y un límite de Run efectivo por proyecto, más la separación entre proyectos. #754 será responsable del ciclo completo en paralelo, la configuración operativa de recursos globales y la proyección multiproyecto del dashboard. #753 no crea un segundo scheduler para #754 ni inventa una capacidad global: si un recurso compartido aún no está configurado, su estado es `NOT_CONFIGURED`/`WAIT`, no una serialización global silenciosa.
+
+### 10. Respuesta manual pendiente de capacidad
+
+La acción de gate aceptada se tratará como una intención durable independiente de la notificación. La recuperación consultará la acción pendiente, validará exactamente `run_id`, etapa, gate, candidato y huella contra el Run actual, y solo entonces entregará la respuesta al coordinador mediante la misma autoridad de despacho. Una acción aplicada se marca consumida de forma CAS/idempotente; una acción obsoleta queda visible y no se reinterpreta.
 
 ## Risks / Trade-offs
 

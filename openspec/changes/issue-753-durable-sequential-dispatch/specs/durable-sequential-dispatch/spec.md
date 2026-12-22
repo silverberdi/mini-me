@@ -6,6 +6,40 @@ Define cómo el sistema entrega cada etapa de un Run mediante una unidad durable
 
 ## ADDED Requirements
 
+### Requirement: Project-scoped admission contract
+La admisión ordinaria SHALL usar `project_id` como ámbito de exclusión y FIFO: SHALL permitir como máximo un Run efectivo por proyecto, SHALL conservar el orden de los Runs dentro de ese proyecto y SHALL permitir que proyectos independientes progresen en paralelo. `max_global_jobs = 1` SHALL NOT actuar como cola transversal por defecto. Una capacidad global SHALL bloquear admisión solo cuando exista un recurso compartido explícitamente configurado, identificado y observable.
+
+#### Scenario: Global sequential fallback is explicit and non-destructive
+- **GIVEN** una migración o configuración declara temporalmente un modo secuencial global de respaldo
+- **WHEN** ya existen Runs activos en proyectos distintos
+- **THEN** el respaldo no cancela, revierte ni reordena esos Runs
+- **AND** la razón `GLOBAL_SHARED_RESOURCE_WAIT` y la condición durable de salida quedan visibles
+- **AND** el sistema vuelve a la admisión por proyecto únicamente después de observar la liberación o desconfiguración del recurso compartido
+
+#### Scenario: Project admission does not depend on another project
+- **GIVEN** A tiene un Run efectivo y B tiene un Run elegible sin conflicto de recurso compartido
+- **WHEN** se evalúa la admisión de B
+- **THEN** B puede ser admitido sin esperar a A
+- **AND** la claim, advisory key y FIFO usados para B no son los de A
+
+### Requirement: Manual gate response survives capacity wait
+Cuando una respuesta manual sea aceptada mientras el Run esté en `WAIT` por capacidad, el sistema SHALL persistir la acción, su huella del Run/gate y la intención de entrega; la recuperación SHALL reanudar esa misma respuesta una sola vez cuando la capacidad aplicable esté disponible, sin requerir otro POST.
+
+#### Scenario: Persist and resume a manual response after capacity wait
+- **GIVEN** el Run A está detenido en un gate humano y la capacidad de su proyecto está ocupada por otro Run
+- **WHEN** la API acepta una respuesta manual válida para A
+- **THEN** persiste la acción como aceptada con `run_id`, identidad del gate, huella y respuesta
+- **AND** devuelve `ACCEPTED` sin ejecutar una segunda solicitud externa
+- **WHEN** el proceso se reinicia o se pierde el aviso y la capacidad se libera
+- **THEN** la recuperación entrega la respuesta persistida al gate correcto exactamente una vez
+- **AND** no exige otro POST del operador
+
+#### Scenario: Manual response is rejected when its authority changed
+- **GIVEN** existe una respuesta manual persistida en espera
+- **WHEN** el Run, gate, candidato o huella vigente no coincide con la acción aceptada
+- **THEN** la recuperación no aplica la respuesta
+- **AND** conserva la acción como rechazada/obsoleta con una razón observable y exige una nueva decisión humana
+
 ### Requirement: Durable sequential stage dispatch
 El sistema SHALL persistir una unidad de despacho por proyecto, Run, etapa e intento antes de entregarla al ejecutor y SHALL permitir como máximo una ejecución efectiva por proyecto. Un límite global SHALL existir únicamente cuando corresponda a un recurso compartido explícitamente configurado; no SHALL imponer una cola FIFO global ni bloquear proyectos independientes por defecto.
 
