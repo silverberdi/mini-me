@@ -12,17 +12,14 @@ import { OrchestrationRun } from '../../core/models';
   imports: [CommonModule, RouterModule, FormsModule],
   template: `
     <div class="space-y-6">
-      <!-- Header -->
-      <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-800/40 p-6 rounded-2xl border border-slate-700/50 backdrop-blur-sm">
-        <div>
-          <h1 class="text-2xl font-bold tracking-tight text-white flex items-center gap-3">
-            <span>Cola de Trabajo</span>
-            <span *ngIf="refresh.activeProject()" class="text-sm font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20">
-              {{ refresh.activeProject().project_id }}
-            </span>
-          </h1>
-          <p class="text-sm text-slate-400 mt-1">Supervisión operativa de ejecuciones activas, historial de entregas y control del planificador.</p>
-        </div>
+      <!-- Header (compact, without outer card or explanatory subtitle) -->
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-testid="trabajo-header">
+        <h1 class="text-xl font-bold tracking-tight text-white flex items-center gap-3">
+          <span>Cola de Trabajo</span>
+          <span *ngIf="refresh.activeProject()" class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20">
+            {{ refresh.activeProject().project_id }}
+          </span>
+        </h1>
 
         <div class="flex flex-wrap items-center gap-3">
           <div class="flex items-center gap-2">
