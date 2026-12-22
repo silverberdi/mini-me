@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Service Worker Static Shell Caching and Offline Resilience
-The system SHALL cache only public static shell resources and SHALL NOT cache authenticated responses or credentials. Network failure SHALL preserve a usable shell with offline/stale status; reconnection SHALL refresh reads without replaying mutations. API version metadata SHALL be independent from PWA `version.json`/`ngsw.json`. A compatible API restart SHALL reconnect `/api/v1/events` and refresh data without changing the UI version or reloading; when a new PWA shell is ready, a Spanish update notice SHALL offer an operator reload action.
+The system SHALL cache only public static shell resources and SHALL NOT cache authenticated responses or credentials. Network failure SHALL preserve a usable shell with offline/stale status; reconnection SHALL refresh reads without replaying mutations. API version metadata SHALL be independent from PWA `version.json`/`ngsw.json`. SSE `app.version` and reconnects SHALL only reconcile data without calling Service Worker update checks; an open PWA SHALL detect UI updates via visibility and bounded periodic checks.
 
 #### Scenario: Backend disconnection handling
 - **WHEN** the loaded application cannot reach the backend during the next polling cycle
@@ -30,9 +30,18 @@ The system SHALL cache only public static shell resources and SHALL NOT cache au
 - **THEN** the PWA does not display a false update notice and the existing shell remains usable.
 
 #### Scenario: Reactive version event triggers background update check
-- **WHEN** the connected frontend receives an `app.version` event with a commit SHA different from its active version, or the SSE stream reconnects after a service restart
-- **THEN** the frontend automatically invokes the Service Worker update check in the background without user intervention or page reload
+- **WHEN** the PWA detects a newer UI shell build via `version.json` or `ngsw.json` without a backend restart
+- **THEN** the frontend invokes the Service Worker update check in the background without user intervention or page reload
 - **AND** begins downloading new static assets without disrupting the active user session.
+
+#### Scenario: SSE reconnect or API version event reconciles data without SW check
+- **WHEN** the connected frontend receives an `app.version` event from the backend or the `/api/v1/events` SSE stream reconnects after an API restart
+- **THEN** the frontend reconciles visible operational projections and updates its API version signal without invoking `SwUpdate.checkForUpdate()` or reloading the page.
+
+#### Scenario: Open PWA detects UI release via periodic and visibility check
+- **WHEN** a new PWA static release is published while the PWA is open and API/SSE remain intact
+- **THEN** the frontend checks `ngsw.json` via `SwUpdate.checkForUpdate()` on document visibility/focus regain and on a bounded 60-second interval
+- **AND** presents the Spanish update notice upon `VERSION_READY` without silent reload.
 
 #### Scenario: Immediate Spanish update notice upon version readiness
 - **WHEN** the Service Worker completes downloading the new version assets and emits `VERSION_READY`
@@ -42,13 +51,3 @@ The system SHALL cache only public static shell resources and SHALL NOT cache au
 #### Scenario: Resilient offline behavior
 - **WHEN** the network is disconnected or the backend is unreachable
 - **THEN** the Service Worker update check fails gracefully without throwing unhandled exceptions or disrupting offline shell usage.
-
-#### Scenario: Compatible API restart does not force PWA update
-- **WHEN** the backend API restarts or deploys a compatible version while the PWA is open
-- **THEN** the SSE stream reconnects and reconciles visible projections without changing the installed UI version or reloading the page
-- **AND** the Service Worker does not display a false UI update notice when `ngsw.json` has not changed.
-
-#### Scenario: PWA-only release offers update without API restart
-- **WHEN** only the static PWA artifact changes (`ngsw.json` / `version.json`)
-- **THEN** the Service Worker detects the new UI version and emits `VERSION_READY`
-- **AND** the PWA displays the Spanish update notice with an operator action to reload into the new UI version.
