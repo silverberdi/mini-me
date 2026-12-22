@@ -3935,8 +3935,44 @@ class NativeOrchestrationCoordinator:
         uow.commit()
         return True
 
+    @staticmethod
+    def pending_auto_gate_response(uow: Any, project_id: str, run_id: str) -> tuple[str, str] | None:
+        """Recover only the audited, current deterministic action for this Run."""
+        run = uow.orchestration_runs.get_by_id(run_id)
+        if run is None or not run.is_active or run.project_id != project_id:
+            return None
+        payload = get_active_human_payload(run)
+        if not isinstance(payload, dict) or payload.get("gate") != "explore_clarification":
+            return None
+        option = GateAutoApplyPolicy.option_to_apply(payload)
+        if option is None:
+            return None
+        gate_hash = human_gate_fingerprint(run_id, run.current_stage, payload)
+        history = (run.stop_details or {}).get("auto_applied_gates") or []
+        for item in reversed(history):
+            if not isinstance(item, dict) or item.get("gate_id") != payload.get("gate_id"):
+                continue
+            action_id = item.get("operator_action_id")
+            if not isinstance(action_id, str):
+                continue
+            action = uow.operator_actions.get_by_request_id(action_id)
+            if (
+                action is not None
+                and action.project_id == project_id
+                and action.run_id == run_id
+                and action.action_type == OperatorActionType.RESOLVE_GATE
+                and action.status == OperatorActionStatus.ACCEPTED
+                and action.actor_identity == "system:gate_auto_apply_policy"
+                and action.precondition_stage == run.current_stage.value
+                and action.precondition_gate == "explore_clarification"
+                and action.parameters_json.get("gate_fingerprint") == gate_hash
+                and action.parameters_json.get("accepted_response") == option
+            ):
+                return action_id, option
+        return None
+
     def _prepare_auto_gate_response(
-        self, result: OrchestrationCoordinationResult
+        self, result: OrchestrationCoordinationResult, *, commit: bool = True
     ) -> tuple[str, str] | None:
         """Persist one policy-approved auto response before it can resume a stage."""
         option = GateAutoApplyPolicy.option_to_apply(result.human_payload)
@@ -4016,7 +4052,8 @@ class NativeOrchestrationCoordinator:
                 "policy_version": GateAutoApplyPolicy.POLICY_VERSION,
             },
         ))
-        uow.commit()
+        if commit:
+            uow.commit()
         return action_id, option
 
     async def execute_project_request(
@@ -4061,7 +4098,17 @@ class NativeOrchestrationCoordinator:
                 result = OrchestrationCoordinationResult(
                     "PAUSED", self._run.run_id, self._run.current_stage, "Next stage queued")
             if self._dispatch:
-                self._dispatch.finish(result.status, queue_next=result.message == "Next stage queued")
+                # Commit the audit/response, pending delivery and release together.
+                # The next admission, not this delivery, resumes the same gate.
+                auto_action = self._prepare_auto_gate_response(result, commit=False)
+                self._dispatch.finish(
+                    result.status, queue_next=bool(auto_action) or result.message == "Next stage queued"
+                )
+                if auto_action:
+                    return OrchestrationCoordinationResult(
+                        "WAITING_CAPACITY", result.run_id, result.current_stage,
+                        "Policy-approved gate response queued for the next delivery.",
+                    )
             return result
         finally:
             if self._dispatch:

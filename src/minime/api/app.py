@@ -1876,6 +1876,14 @@ async def _execute_request_in_fresh_session(
             from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
             from minime.services.worktree_manager import WorktreeManager
 
+            if dispatch_lease is not None and target_run_id is not None and intent_key is None:
+                auto_response = NativeOrchestrationCoordinator.pending_auto_gate_response(
+                    worker_uow, project_id, target_run_id
+                )
+                if auto_response:
+                    intent_key, response = auto_response
+                    body = body.model_copy(update={"operator_clarification": response})
+
             runner = CliAgentRunner.for_project_profiles(
                 project.agent_profiles,
                 capacity_service=CapacityLifecycleService(worker_uow),
