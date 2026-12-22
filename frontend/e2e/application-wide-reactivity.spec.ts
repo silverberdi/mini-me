@@ -119,7 +119,7 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     const projectNameDraft = page.locator('input[name="display_name"]');
     await projectNameDraft.fill('Unsaved project form draft');
     fixture('project-rename', projectId, runId);
-    await expect(page.getByRole('heading', { name: 'Project changed by independent writer', exact: true })).toBeVisible();
+    await expect(page.getByTestId('proyectos-grid').getByRole('gridcell', { name: 'Project changed by independent writer', exact: true })).toBeVisible();
     await expect(projectNameDraft).toHaveValue('Unsaved project form draft');
 
     await page.goto('/dashboard');

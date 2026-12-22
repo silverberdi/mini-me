@@ -2,31 +2,96 @@ import { Component, signal, inject, OnInit, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterModule, Router } from '@angular/router';
+import { AgGridAngular, ICellRendererAngularComp } from 'ag-grid-angular';
+import type { ColDef, GetRowIdParams, ICellRendererParams, RowClickedEvent } from 'ag-grid-community';
 import { RefreshService } from '../../core/refresh.service';
 import { ApiService } from '../../core/api.service';
 import { ProjectAgentProfile, ProjectExecutionPolicy } from '../../core/models';
 import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox.component';
+import {
+  MINIME_AG_GRID_DEFAULT_COL_DEF,
+  MINIME_AG_GRID_LOCALE_ES,
+  minimeAgGridTheme,
+} from '../../shared/ag-grid-theme';
+
+interface ProjectActiveCellParams extends ICellRendererParams<any> {
+  isActive: (project: any) => boolean;
+  isBusy: () => boolean;
+  onToggle: (project: any, event: Event) => void;
+}
+
+@Component({
+  selector: 'app-project-active-cell',
+  standalone: true,
+  imports: [CommonModule],
+  template: `
+    <label
+      *ngIf="project"
+      (click)="$event.stopPropagation()"
+      class="inline-flex items-center gap-2 cursor-pointer"
+      [attr.aria-label]="(active() ? 'Desactivar ' : 'Activar ') + (project.display_name || project.project_id)">
+      <input
+        type="checkbox"
+        data-testid="project-active-checkbox"
+        [checked]="active()"
+        [disabled]="isBusy()"
+        (click)="$event.stopPropagation()"
+        (change)="handleToggle($event)"
+        class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-sky-500">
+      <span [ngClass]="active() ? 'text-emerald-400 font-medium' : 'text-slate-400'">
+        {{ active() ? 'Activo' : 'Pausado' }}
+      </span>
+    </label>
+  `,
+})
+export class ProjectActiveCellComponent implements ICellRendererAngularComp {
+  project: any = null;
+  private params?: ProjectActiveCellParams;
+
+  agInit(params: ProjectActiveCellParams): void {
+    this.params = params;
+    this.project = params.data ?? null;
+  }
+
+  refresh(params: ProjectActiveCellParams): boolean {
+    this.params = params;
+    this.project = params.data ?? null;
+    return true;
+  }
+
+  active(): boolean {
+    return this.project ? Boolean(this.params?.isActive(this.project)) : false;
+  }
+
+  isBusy(): boolean {
+    return Boolean(this.params?.isBusy());
+  }
+
+  handleToggle(event: Event): void {
+    event.stopPropagation();
+    if (this.project && this.params) {
+      this.params.onToggle(this.project, event);
+    }
+  }
+}
 
 @Component({
   selector: 'app-proyectos',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterModule, ModelComboboxComponent],
+  imports: [CommonModule, FormsModule, RouterModule, ModelComboboxComponent, AgGridAngular],
   template: `
-    <div class="space-y-6">
-      <!-- Header -->
-      <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-800/40 p-6 rounded-2xl border border-slate-700/50 backdrop-blur-sm">
-        <div>
-          <h1 class="text-2xl font-bold tracking-tight text-white">Proyectos Administrados</h1>
-          <p class="text-sm text-slate-400 mt-1">Configuración, vinculaciones y estado administrativo de repositorios bajo la autoridad mini me.</p>
-        </div>
+    <div class="space-y-5">
+      <!-- Header (compact, without outer card or subtitle) -->
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-testid="proyectos-header">
+        <h1 class="text-xl font-bold tracking-tight text-white">Proyectos Administrados</h1>
         <div class="flex items-center gap-3">
-          <label class="inline-flex items-center gap-2 text-xs text-slate-300">
+          <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
             <span>Rotación automática</span>
             <input type="checkbox" [checked]="isRotationEnabled()" (change)="toggleRotation($event)"
                    [disabled]="isActionRunning()" aria-label="Rotación automática">
           </label>
           <button (click)="openCreateModal()"
-                  class="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs tracking-wide shadow-lg shadow-sky-500/20 transition-all flex items-center gap-2 cursor-pointer">
+                  class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs tracking-wide shadow-lg shadow-sky-500/20 transition-all flex items-center gap-2 cursor-pointer">
             <span>+</span>
             <span>Nuevo Proyecto</span>
           </button>
@@ -48,63 +113,29 @@ import { ModelComboboxComponent, ModelOption } from '../../shared/model-combobox
         Pausado globalmente
       </div>
 
-      <!-- Projects Grid -->
-      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        <div *ngFor="let proj of refresh.projects()"
-             (click)="openProjectDetail(proj.project_id)"
-             class="group cursor-pointer p-6 rounded-2xl bg-slate-800/40 border transition-all duration-200 flex flex-col justify-between"
-             [ngClass]="refresh.activeProject()?.project_id === proj.project_id ? 'border-sky-500 bg-slate-800/80 shadow-lg shadow-sky-500/10' : 'border-slate-700/50 hover:border-slate-600 hover:bg-slate-800/60'">
-          <div>
-            <div class="flex items-center justify-between">
-              <h2 class="text-lg font-bold text-white group-hover:text-sky-400 transition-colors">{{ proj.display_name || proj.project_id }}</h2>
-              <span class="px-2.5 py-0.5 text-xs font-semibold rounded-full uppercase font-mono"
-                    [ngClass]="proj.status === 'ACTIVE' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'">
-                {{ proj.status || 'ACTIVE' }}
-              </span>
-            </div>
-            <span class="inline-flex mt-2 px-2.5 py-0.5 text-xs rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/20">
-              {{ proj.execution_policy?.is_executor ? 'Participa en rotación' : 'Solo manual' }}
-            </span>
-            <span *ngIf="proj.active_run" class="inline-flex mt-2 ml-1 px-2.5 py-0.5 text-xs rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">En ejecución</span>
-            <span *ngIf="proj.deferred_transitions?.length" class="inline-flex mt-2 ml-1 px-2.5 py-0.5 text-xs rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20">Pausa pendiente</span>
-            <button type="button" (click)="toggleParticipation(proj, $event)"
-                    class="mt-3 w-full rounded-lg border border-slate-700 px-2 py-1.5 text-xs text-slate-300 hover:border-sky-500 hover:text-sky-300">
-              {{ proj.execution_policy?.is_executor ? 'Retirar de rotación' : 'Autorizar participación' }}
-            </button>
-            <span *ngIf="proj.execution_policy?.effective_pause === true"
-                  class="inline-flex mt-2 px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30"
-                  role="status">
-              Pausado
-            </span>
-
-            <p class="text-xs text-slate-400 font-mono mt-1 text-[11px]">ID: {{ proj.project_id }}</p>
-            <p class="text-xs text-slate-400 font-mono mt-2 truncate">{{ proj.repo_path || proj.repository || 'Ruta local no especificada' }}</p>
-
-            <div class="mt-4 pt-4 border-t border-slate-700/50 space-y-2 text-xs text-slate-400">
-              <div class="flex items-center justify-between">
-                <span>GitHub:</span>
-                <span class="font-mono text-slate-300 truncate max-w-[180px]">{{ proj.repository || proj.github_repo || 'No vinculado' }}</span>
-              </div>
-              <div class="flex items-center justify-between">
-                <span>Rama Base:</span>
-                <span class="font-mono text-slate-300">{{ proj.base_branch || 'main' }}</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="mt-4 pt-4 border-t border-slate-700/50 flex items-center justify-between">
-            <span *ngIf="refresh.activeProject()?.project_id === proj.project_id" class="text-xs font-semibold text-sky-400 flex items-center gap-1.5">
-              <span class="w-2 h-2 rounded-full bg-sky-400 animate-pulse"></span> Proyecto en Foco
-            </span>
-            <span *ngIf="refresh.activeProject()?.project_id !== proj.project_id" class="text-xs text-slate-500 group-hover:text-slate-300">
-              Clic para enfocar
-            </span>
-          </div>
+      <!-- Projects Grid (AG Grid, 10/page) -->
+      <div class="bg-slate-800/40 rounded-2xl border border-slate-700/50 overflow-hidden backdrop-blur-sm shadow-xl">
+        <div class="p-4 border-b border-slate-700/60 flex items-center justify-between">
+          <h2 class="text-base font-semibold text-white">Proyectos</h2>
+          <span class="text-xs font-mono text-slate-400" data-testid="proyectos-total-count">{{ refresh.projects().length }} proyectos registrados</span>
         </div>
 
-        <div *ngIf="refresh.projects().length === 0" class="col-span-full text-center py-16 text-slate-500 text-sm bg-slate-800/20 rounded-2xl border border-slate-800">
-          No hay proyectos registrados en la autoridad duradera.
-        </div>
+        <ag-grid-angular
+          data-testid="proyectos-grid"
+          class="w-full"
+          [theme]="gridTheme"
+          [rowData]="refresh.projects()"
+          [columnDefs]="columnDefs"
+          [defaultColDef]="defaultColDef"
+          [localeText]="localeText"
+          [getRowId]="getRowId"
+          [pagination]="true"
+          [paginationPageSize]="10"
+          [paginationPageSizeSelector]="false"
+          [domLayout]="'autoHeight'"
+          [animateRows]="false"
+          (rowClicked)="onRowClicked($event)">
+        </ag-grid-angular>
       </div>
 
       <!-- Active Project Detail Panel -->
@@ -602,6 +633,135 @@ export class ProyectosComponent implements OnInit {
   readonly actionMsg = signal<string | null>(null);
   readonly actionOk = signal<boolean>(false);
 
+  readonly gridTheme = minimeAgGridTheme;
+  readonly defaultColDef = MINIME_AG_GRID_DEFAULT_COL_DEF;
+  readonly localeText = MINIME_AG_GRID_LOCALE_ES;
+  readonly getRowId = (params: GetRowIdParams<any>) => params.data.project_id;
+  readonly columnDefs: ColDef<any>[] = [
+    {
+      headerName: 'Proyecto',
+      colId: 'project_name',
+      valueGetter: (p) => (p.data ? p.data.display_name || p.data.project_id : ''),
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      flex: 1.4,
+      cellClass: 'font-medium text-slate-200',
+    },
+    {
+      headerName: 'Repositorio',
+      colId: 'repository',
+      valueGetter: (p) => p.data?.repository || p.data?.github_repo || 'No vinculado',
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      flex: 1.5,
+      cellClass: 'text-slate-300',
+    },
+    {
+      headerName: 'Rama',
+      colId: 'base_branch',
+      valueGetter: (p) => p.data?.base_branch || 'main',
+      filter: false,
+      flex: 0.7,
+      cellClass: 'text-slate-400',
+    },
+    {
+      headerName: 'Estado',
+      colId: 'operational_state',
+      valueGetter: (p) => {
+        const d = p.data;
+        if (!d) return '';
+        if (d.active_run) return 'En ejecución';
+        if (d.deferred_transitions?.length) return 'Pausa pendiente';
+        if (d.execution_policy?.effective_pause === true || d.status === 'PAUSED') return 'Pausado';
+        return d.status || 'ACTIVE';
+      },
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      flex: 0.9,
+      cellClassRules: {
+        'text-emerald-400 font-semibold': (p) => p.value === 'ACTIVE' || p.value === 'En ejecución',
+        'text-amber-400 font-semibold': (p) => p.value === 'Pausado' || p.value === 'Pausa pendiente' || p.value === 'PAUSED',
+      },
+    },
+    {
+      headerName: 'Activo',
+      colId: 'is_active',
+      filter: 'agTextColumnFilter',
+      floatingFilter: true,
+      filterValueGetter: (p) => (this.isProjectActive(p.data) ? 'Activo' : 'Pausado'),
+      cellRenderer: ProjectActiveCellComponent,
+      cellRendererParams: {
+        isActive: (project: any) => this.isProjectActive(project),
+        isBusy: () => this.isActionRunning(),
+        onToggle: (project: any, event: Event) => void this.toggleProjectActive(project, event),
+      },
+      flex: 0.9,
+    },
+  ];
+
+  isProjectActive(project: any): boolean {
+    if (!project) return false;
+    return project.status !== 'PAUSED' && project.execution_policy?.is_executor === true;
+  }
+
+  onRowClicked(event: RowClickedEvent<any>): void {
+    if (event.data?.project_id) {
+      this.openProjectDetail(event.data.project_id);
+    }
+  }
+
+  async toggleProjectActive(project: any, event: Event): Promise<void> {
+    event.stopPropagation();
+    const targetEnabled = (event.target as HTMLInputElement).checked;
+    this.isActionRunning.set(true);
+    this.actionMsg.set(null);
+    try {
+      if (targetEnabled) {
+        if (project.status === 'PAUSED') {
+          const resumeRes = await this.api.post(
+            `/api/v1/projects/${encodeURIComponent(project.project_id)}/resume`,
+            {}
+          );
+          if (!resumeRes.ok) throw new Error(resumeRes.error || 'No se pudo reanudar el proyecto');
+        }
+        if (project.execution_policy?.is_executor !== true) {
+          const partRes = await this.api.post(
+            `/api/v1/projects/${encodeURIComponent(project.project_id)}/participation?enabled=true`,
+            {}
+          );
+          if (!partRes.ok) throw new Error(partRes.error || 'No se pudo activar el proyecto');
+        }
+        this.actionOk.set(true);
+        this.actionMsg.set(`Proyecto ${project.project_id} activado.`);
+      } else {
+        if (project.status !== 'PAUSED') {
+          const pauseRes = await this.api.post(
+            `/api/v1/projects/${encodeURIComponent(project.project_id)}/pause`,
+            {}
+          );
+          if (!pauseRes.ok) throw new Error(pauseRes.error || 'No se pudo pausar el proyecto');
+        }
+        if (project.execution_policy?.is_executor === true) {
+          const partRes = await this.api.post(
+            `/api/v1/projects/${encodeURIComponent(project.project_id)}/participation?enabled=false`,
+            {}
+          );
+          if (!partRes.ok) throw new Error(partRes.error || 'No se pudo desactivar el proyecto');
+        }
+        this.actionOk.set(true);
+        this.actionMsg.set(`Proyecto ${project.project_id} pausado.`);
+      }
+      await this.refresh.refreshProjects();
+    } catch (error: any) {
+      (event.target as HTMLInputElement).checked = this.isProjectActive(project);
+      this.actionOk.set(false);
+      this.actionMsg.set(`Error: ${error.message || error}`);
+      await this.refresh.refreshProjects();
+    } finally {
+      this.isActionRunning.set(false);
+    }
+  }
+
   createStages = [
     { key: 'connection', label: '1. Conexión GitHub & Grants', desc: 'Validación de acceso al repositorio y permisos (issues, contents, PRs)' },
     { key: 'repository', label: '2. Repositorio Gestionado', desc: 'Aprovisionamiento de clon base y binding duradero' },
@@ -974,25 +1134,6 @@ export class ProyectosComponent implements OnInit {
   @HostListener('document:keydown.escape')
   onEscapeKey(): void {
     if (this.showDetailModal) this.closeProjectDetail();
-  }
-
-  async toggleParticipation(project: any, event: Event): Promise<void> {
-    event.stopPropagation();
-    const enabled = project.execution_policy?.is_executor !== true;
-    this.isActionRunning.set(true);
-    try {
-      const res = await this.api.post(`/api/v1/projects/${encodeURIComponent(project.project_id)}/participation?enabled=${enabled}`, {});
-      if (!res.ok) throw new Error(res.error || 'No se pudo cambiar la autorización');
-      this.actionOk.set(true);
-      this.actionMsg.set(enabled ? 'Proyecto autorizado para participar.' : 'Proyecto retirado de la rotación.');
-      await this.refresh.refreshProjects();
-    } catch (error: any) {
-      this.actionOk.set(false);
-      this.actionMsg.set(`Error: ${error.message || error}`);
-      await this.refresh.refreshProjects();
-    } finally {
-      this.isActionRunning.set(false);
-    }
   }
 
   openBacklog() {

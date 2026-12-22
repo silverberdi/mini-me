@@ -16,8 +16,8 @@ test.describe('Project Pause and Resume Lifecycle', () => {
     await page.goto('/proyectos');
     await waitForAppMounted(page);
 
-    // 2. Select the E2E project card if not already focused
-    const projectCard = page.getByRole('heading', { name: 'E2E Test Project', exact: true });
+    // 2. Select the E2E project row in the grid
+    const projectCard = page.getByTestId('proyectos-grid').getByRole('gridcell', { name: 'E2E Test Project', exact: true });
     await expect(projectCard).toBeVisible({ timeout: 10000 });
     await projectCard.click();
 
