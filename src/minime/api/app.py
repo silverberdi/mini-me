@@ -232,6 +232,48 @@ async def _reconcile_durable_dispatches() -> None:
                 None,
             )
 
+        def accepted_recovery_action_for(run: Any) -> Any | None:
+            current_stage = getattr(run.current_stage, "value", run.current_stage)
+            return next(
+                (
+                    action
+                    for action in recovery_uow.operator_actions.list_by_run(run.run_id, limit=100)
+                    if getattr(action.action_type, "value", action.action_type) == OperatorActionType.RETRY.value
+                    and getattr(action.status, "value", action.status) == "ACCEPTED"
+                    and action.precondition_stage == current_stage
+                    and str(action.parameters_json.get("stage") or "").strip().lower().replace(
+                        "proposing", "propose"
+                    ).replace("exploring", "explore") in {
+                        "explore", "propose", "proposal_review", "code_review", "validating"
+                    }
+                ),
+                None,
+            )
+
+        def recovery_stage_for(run: Any) -> str:
+            current_stage = getattr(run.current_stage, "value", run.current_stage)
+            normalized = str(current_stage).strip().lower().replace("proposing", "propose").replace("exploring", "explore")
+            return {
+                "exploring": "explore",
+                "proposing": "propose",
+                "validating": "validating",
+                "proposal_review": "proposal_review",
+                "code_review": "code_review",
+            }.get(normalized, normalized)
+
+        def recovery_payload_for(run: Any, action: Any) -> ProjectRequestRunPayload:
+            stage = recovery_stage_for(run)
+            action_id = action.action_request_id
+            return ProjectRequestRunPayload(
+                target_run_id=run.run_id,
+                idempotency_key=action_id,
+                explore_recovery_authorization_id=action_id if stage == "explore" else None,
+                propose_recovery_authorization_id=action_id if stage == "propose" else None,
+                validating_recovery_authorization_id=action_id if stage == "validating" else None,
+                proposal_review_recovery_authorization_id=action_id if stage == "proposal_review" else None,
+                code_review_recovery_authorization_id=action_id if stage == "code_review" else None,
+            )
+
         session.commit()
         dispatched_run_ids = {
             observation.run_id
@@ -242,18 +284,28 @@ async def _reconcile_durable_dispatches() -> None:
             if observation.status == "DISPATCH":
                 run = recovery_uow.orchestration_runs.get_by_id(observation.run_id)
                 accepted_action = accepted_gate_action_for(run) if run is not None else None
+                accepted_recovery_action = accepted_recovery_action_for(run) if run is not None else None
+                recovery_payload = (
+                    recovery_payload_for(run, accepted_recovery_action)
+                    if accepted_recovery_action is not None
+                    else ProjectRequestRunPayload(
+                        target_run_id=observation.run_id,
+                        idempotency_key=(accepted_action.action_request_id if accepted_action else None),
+                        operator_clarification=(
+                            accepted_action.parameters_json["accepted_response"]
+                            if accepted_action else None
+                        ),
+                    )
+                )
                 task = asyncio.create_task(
                     _execute_request_in_fresh_session(
                         observation.project_id,
-                        ProjectRequestRunPayload(
-                            target_run_id=observation.run_id,
-                            idempotency_key=(accepted_action.action_request_id if accepted_action else None),
-                            operator_clarification=(
-                                accepted_action.parameters_json["accepted_response"]
-                                if accepted_action else None
-                            ),
+                        recovery_payload,
+                        intent_key=(
+                            accepted_recovery_action.action_request_id
+                            if accepted_recovery_action
+                            else accepted_action.action_request_id if accepted_action else None
                         ),
-                        intent_key=(accepted_action.action_request_id if accepted_action else None),
                         target_run_id=observation.run_id,
                         dispatch_lease=observation.lease,
                     )
@@ -275,13 +327,57 @@ async def _reconcile_durable_dispatches() -> None:
         # response to the exact current Run, gate, candidate and fingerprint.
         for run in recovery_uow.orchestration_runs.list_runs(is_active=True):
             payload = (run.stop_details or {}).get("human_payload")
-            if not isinstance(payload, dict):
-                continue
             if run.run_id in dispatched_run_ids:
                 continue
             # DOC_CLOSING remains owned by the scheduler's native Sync/Archive
             # path; the API acknowledges that gate but must not consume it.
             if getattr(run.current_stage, "value", run.current_stage) == OrchestrationStage.DOC_CLOSING.value:
+                continue
+            accepted_recovery_action = accepted_recovery_action_for(run)
+            if accepted_recovery_action is not None:
+                current_stage = getattr(run.current_stage, "value", run.current_stage)
+                claim_key = dispatcher.claim_key(
+                    run.project_id, run.run_id, current_stage,
+                    run.current_generation or 1, run.current_candidate_sha,
+                )
+                existing_claim = session.get(RecoveryClaimModel, claim_key)
+                if (
+                    existing_claim is not None
+                    and existing_claim.released_at is None
+                    and existing_claim.lease_expires_at > datetime.now(UTC)
+                ):
+                    continue
+                decision = dispatcher.take(
+                    project_id=run.project_id,
+                    run_id=run.run_id,
+                    stage=current_stage,
+                    generation=run.current_generation or 1,
+                    candidate_sha=run.current_candidate_sha,
+                    owner_instance_id=f"api-retry-recovery:{accepted_recovery_action.action_request_id}",
+                    process_identity=local_process_identity(),
+                )
+                if decision.status != "DISPATCH" or decision.lease is None:
+                    session.commit()
+                    continue
+                recovery_payload = recovery_payload_for(run, accepted_recovery_action)
+                session.commit()
+                task = asyncio.create_task(
+                    _execute_request_in_fresh_session(
+                        run.project_id,
+                        recovery_payload,
+                        intent_key=accepted_recovery_action.action_request_id,
+                        target_run_id=run.run_id,
+                        dispatch_lease=decision.lease,
+                    )
+                )
+                _run_tasks.add(task)
+                task.add_done_callback(_run_tasks.discard)
+                await event_broker.publish(
+                    "run.recovered",
+                    {"project_id": run.project_id, "run_id": run.run_id},
+                )
+                continue
+            if not isinstance(payload, dict):
                 continue
             current_fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
             accepted_action = next(
@@ -2598,9 +2694,12 @@ def complete_recovery_action(uow: Any, action_request_id: str, result: Any) -> N
     action = action_repo.get_by_request_id(action_request_id) if action_repo else None
     if action is None or getattr(action.action_type, "value", action.action_type) != OperatorActionType.RETRY.value:
         return
-    if getattr(action.status, "value", action.status) != OperatorActionStatus.ACCEPTED.value:
-        return
-    if getattr(result, "status", None) == "PAUSED":
+    action_status = getattr(action.status, "value", action.status)
+    already_consumed = (
+        action_status == OperatorActionStatus.COMPLETED.value
+        and (action.result_payload_json or {}).get("consumed") is True
+    )
+    if action_status != OperatorActionStatus.ACCEPTED.value and not already_consumed:
         return
     action.status = OperatorActionStatus.COMPLETED
     action.summary = "Accepted recovery processed by the independent worker."

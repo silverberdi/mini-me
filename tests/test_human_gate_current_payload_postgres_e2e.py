@@ -661,7 +661,16 @@ def test_recreated_worker_consumes_persisted_retry_through_real_worker_closure(m
                 action_request_id=action_id, project_id=project_id, change_name="recreated-worker",
                 run_id=run_id, action_type=OperatorActionType.RETRY, status="ACCEPTED",
                 precondition_stage=OrchestrationStage.EXPLORING.value,
-                parameters_json={"stage": "explore"},
+                parameters_json={
+                    "single_use": True,
+                    "stage": "explore",
+                    "issue_number": 753,
+                    "provider": "test-thinker",
+                    "prior_attempt_id": None,
+                    "legacy_missing_attempt": True,
+                    "prior_context_sha256": None,
+                    "prior_workflow_sha256": None,
+                },
             ))
             session.flush()
             lease = DurableSequentialDispatcher(session).take(
@@ -700,6 +709,174 @@ def test_recreated_worker_consumes_persisted_retry_through_real_worker_closure(m
             )).all()
             assert [event.event_type for event in events].count("DISPATCH_COMMITTED") == 1
             assert [event.event_type for event in events].count("DISPATCH_COMPLETED") == 1
+    finally:
+        with session_factory() as session:
+            DurableSequentialDispatcher(session).release_run(run_id)
+            session.execute(text("delete from operator_action_records where action_request_id = :action_id"), {"action_id": action_id})
+            session.execute(text("delete from orchestration_stage_events where run_id = :run_id"), {"run_id": run_id})
+            session.execute(text("delete from orchestration_runs where id = :run_id"), {"run_id": run_id})
+            session.execute(text("delete from project_managed_repository_bindings where project_id = :project_id"), {"project_id": project_id})
+            session.execute(text("delete from projects where id = :project_id"), {"project_id": project_id})
+            session.commit()
+        engine.dispose()
+
+
+def test_reconciliation_rediscovers_retry_and_delivers_without_injected_lease(monkeypatch, tmp_path):
+    """The real recovery loop recreates delivery from PostgreSQL-only state."""
+    from minime.api import app as app_module
+    from minime.domain.enums import OperatorActionType
+    from minime.services.agent_runner import AgentExecutionResult, ResolvedWorkflow
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = str(uuid4())
+    run_id = str(uuid4())
+    action_id = f"issue753-reconcile-retry-{uuid4()}"
+    external_calls = []
+
+    class FakeRunner:
+        @classmethod
+        def for_project_profiles(cls, *_args, **_kwargs):
+            return cls()
+
+        @staticmethod
+        def provider_for_role(role):
+            return f"test-{role}"
+
+        @staticmethod
+        def resolve_workflow(**kwargs):
+            return ResolvedWorkflow(
+                provider=kwargs["provider"], operation=kwargs["operation"],
+                workflow_name="controlled-external", workflow_path="controlled",
+                workflow_sha256="c" * 64, change_name=kwargs["change_name"],
+                dispatch_command="controlled-external",
+            )
+
+    @contextmanager
+    def fake_adapter(*_args, **_kwargs):
+        yield object()
+
+    async def controlled_external_executor(self, *args, **kwargs):
+        external_calls.append({"run_id": kwargs.get("run_id"), "stage": "explore"})
+        return {
+            "status": "READY_TO_PROPOSE",
+            "execution": AgentExecutionResult(
+                exit_code=0, timed_out=False, stdout=[], stderr=[], duration_ms=1,
+                final_response="READY_TO_PROPOSE",
+                final_response_status="COMPLETE",
+            ),
+        }
+
+    async def fake_create_worktree(self, **_kwargs):
+        return WorktreeInfo(
+            path=Path(__file__).resolve().parents[1],
+            branch_name="controlled",
+            base_sha="0" * 40,
+        )
+
+    async def fake_stage_budget(self, uow, active_run, **_kwargs):
+        return active_run, SimpleNamespace(
+            budget=None, eligibility=None, provider_base_url=None, durable_reserver=None,
+        ), None
+
+    try:
+        with session_factory() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name=project_id,
+                repository="org/issue753-reconcile-worker",
+                provider_connections=_project_connections("org/issue753-reconcile-worker"),
+            ))
+            uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
+                project_id=project_id, canonical_repository_identity="github.com/org/issue753-reconcile-worker",
+                managed_repository_root=str(tmp_path), worktree_parent_dir=str(tmp_path / "worktrees"),
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name="reconcile-worker",
+                base_sha="0" * 40, current_stage=OrchestrationStage.EXPLORING,
+                resumable_stage=OrchestrationStage.EXPLORING, current_generation=1,
+                current_candidate_sha="c" * 40, is_active=True,
+                stop_details={
+                    "issue_number": 753,
+                    "issue_title": "Issue 753",
+                    "request_normalization": {
+                        "normalized": True,
+                        "normalized_body": "Feature: durable retry\nScenario: recovered stage\nGiven persisted state\nWhen recovered\nThen complete once",
+                    },
+                },
+            ))
+            uow.operator_actions.save(OperatorActionRecord(
+                action_request_id=action_id, project_id=project_id,
+                change_name="reconcile-worker", run_id=run_id,
+                action_type=OperatorActionType.RETRY, status="ACCEPTED",
+                precondition_stage=OrchestrationStage.EXPLORING.value,
+                parameters_json={
+                    "single_use": True,
+                    "stage": "explore",
+                    "issue_number": 753,
+                    "provider": "test-thinker",
+                    "prior_attempt_id": None,
+                    "legacy_missing_attempt": True,
+                    "prior_context_sha256": None,
+                    "prior_workflow_sha256": None,
+                },
+            ))
+            session.add(OrchestrationStageEventModel(
+                id=str(uuid4()), run_id=run_id,
+                from_stage=OrchestrationStage.EXPLORING.value,
+                to_stage=OrchestrationStage.EXPLORING.value,
+                event_type="DISPATCH_WAITING",
+                evidence_references={
+                    "stage": OrchestrationStage.EXPLORING.value,
+                    "generation": 1, "candidate_sha": "c" * 40,
+                    "reason": "lost_notification",
+                },
+            ))
+            session.commit()
+
+        monkeypatch.setattr(app_module.db_manager, "_sessionmaker", session_factory)
+        monkeypatch.setattr(app_module.github_adapter_registry, "acquire", fake_adapter)
+        monkeypatch.setattr("minime.services.agent_runner.CliAgentRunner.for_project_profiles", FakeRunner.for_project_profiles)
+        monkeypatch.setattr("minime.services.agent_runner.CliAgentRunner.resolve_workflow", FakeRunner.resolve_workflow)
+        monkeypatch.setattr("minime.services.worktree_manager.WorktreeManager.create_request_worktree", fake_create_worktree)
+        monkeypatch.setattr(NativeOrchestrationCoordinator, "_prepare_opencode_stage_budget_context", fake_stage_budget)
+        monkeypatch.setattr(NativeOrchestrationCoordinator, "_run_explore", controlled_external_executor)
+        with session_factory() as session:
+            check_uow = PostgresPersistenceUnitOfWork(session)
+            check_run = check_uow.orchestration_runs.get_by_id(run_id)
+            check_action = check_uow.operator_actions.get_by_request_id(action_id)
+            assert check_run.is_active and check_run.current_stage.value == OrchestrationStage.EXPLORING.value
+            assert getattr(check_action.action_type, "value", check_action.action_type) == OperatorActionType.RETRY.value
+            assert getattr(check_action.status, "value", check_action.status) == "ACCEPTED"
+            assert check_action.precondition_stage == OrchestrationStage.EXPLORING.value
+
+        async def reconcile_and_wait_for_worker():
+            await app_module._reconcile_durable_dispatches()
+            tasks = tuple(app_module._run_tasks)
+            if tasks:
+                await asyncio.gather(*tasks)
+
+        asyncio.run(reconcile_and_wait_for_worker())
+        assert external_calls == [{"run_id": run_id, "stage": "explore"}]
+        with session_factory() as session:
+            action = PostgresPersistenceUnitOfWork(session).operator_actions.get_by_request_id(action_id)
+            assert action.status == "COMPLETED"
+            first_result = dict(action.result_payload_json)
+            assert first_result["run_id"] == run_id
+            assert first_result["status"] == "PAUSED"
+            assert first_result["message"] == "Next stage queued"
+            events = session.scalars(select(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id
+            )).all()
+            assert [event.event_type for event in events].count("DISPATCH_COMMITTED") == 1
+            assert [event.event_type for event in events].count("DISPATCH_COMPLETED") == 1
+
+        asyncio.run(reconcile_and_wait_for_worker())
+        assert len(external_calls) == 1
+        with session_factory() as session:
+            action = PostgresPersistenceUnitOfWork(session).operator_actions.get_by_request_id(action_id)
+            assert action.status == "COMPLETED"
+            assert action.result_payload_json == first_result
     finally:
         with session_factory() as session:
             DurableSequentialDispatcher(session).release_run(run_id)
