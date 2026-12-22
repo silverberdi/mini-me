@@ -27,8 +27,8 @@ test.describe('Observable Error Feedback and Runtime Resilience', () => {
     await page.goto('/proyectos');
     await waitForAppMounted(page);
 
-    // 4. Select project card and locate pause button
-    const projectCard = page.getByRole('heading', { name: 'E2E Test Project', exact: true });
+    // 4. Select project row and locate pause button
+    const projectCard = page.getByTestId('proyectos-grid').getByRole('gridcell', { name: 'E2E Test Project', exact: true });
     await expect(projectCard).toBeVisible({ timeout: 10000 });
     await projectCard.click();
 

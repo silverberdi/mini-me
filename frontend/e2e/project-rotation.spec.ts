@@ -31,7 +31,7 @@ test.describe('Project rotation controls', () => {
     await expect(rotation).toBeChecked();
     await page.reload({ waitUntil: 'networkidle' });
     await waitForAppMounted(page);
-    const card = page.getByRole('heading', { name: 'E2E Test Project', exact: true });
+    const card = page.getByTestId('proyectos-grid').getByRole('gridcell', { name: 'E2E Test Project', exact: true });
     await expect(card).toBeVisible({ timeout: 15000 });
     await expect(page.getByRole('checkbox', { name: 'Rotación automática' })).toBeChecked();
 
