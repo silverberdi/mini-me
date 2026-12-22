@@ -164,6 +164,97 @@ def _run_notification_fingerprint(result: Any, run: Any) -> str:
     ).hexdigest()
 
 
+_STAGE_TRANSITION_LABELS: dict[str, str] = {
+    "ADMITTED": "Admisión",
+    "PREPARING_EXECUTION": "Preparación",
+    "EXPLORING": "Explore",
+    "PROPOSING": "Propose",
+    "VALIDATING": "Validación",
+    "PROPOSAL_REVIEW": "Revisión de propuesta",
+    "READY_TO_APPLY": "Listo para Apply",
+    "IMPLEMENTING": "Apply",
+    "RUNNING_TESTS": "Ejecución de pruebas",
+    "VERIFYING": "Verify",
+    "CODE_REVIEW": "Revisión de código",
+    "READY_FOR_PR": "Listo para PR",
+    "PR1_PENDING": "PR1 pendiente",
+    "PR1_MERGED": "PR1 fusionado",
+    "POST_PR1_E2E_PENDING": "E2E post-PR1",
+    "DOC_CLOSING": "Cierre documental",
+    "PR2_PENDING": "PR2 pendiente",
+    "PR2_MERGED": "PR2 fusionado",
+    "EVALUATING_ATTEMPT": "Evaluación de intento",
+    "RUNNING_CHECKS": "Ejecución de checks",
+}
+
+
+def _stage_transition_label(stage: Any) -> str:
+    """Return an operator-facing stage label without exposing raw Enum reprs."""
+    raw = getattr(stage, "value", stage)
+    normalized = str(raw or "").strip().removeprefix("OrchestrationStage.")
+    return _STAGE_TRANSITION_LABELS.get(normalized, normalized or "Desconocida")
+
+
+def _claim_stage_transition_notification(uow: Any, result: Any) -> str | None:
+    """Require durable Run/transition evidence and deduplicate stage_transitions push."""
+    if getattr(result, "status", None) == "IDLE":
+        return None
+    run_id = getattr(result, "run_id", None)
+    runs = getattr(uow, "orchestration_runs", None)
+    if not run_id or runs is None or not hasattr(runs, "get_by_id"):
+        return None
+    run = runs.get_by_id(run_id)
+    if run is None:
+        return None
+
+    stage = getattr(result, "current_stage", None) or getattr(run, "current_stage", None)
+    stage_value = str(getattr(stage, "value", stage) or "").strip().removeprefix("OrchestrationStage.")
+    if not stage_value:
+        return None
+
+    events_repo = getattr(uow, "orchestration_stage_events", None)
+    matching_events: list[Any] = []
+    if events_repo is not None and callable(getattr(events_repo, "list_by_run", None)):
+        for event in events_repo.list_by_run(run_id):
+            to_stage = getattr(event, "to_stage", None)
+            to_stage_value = str(getattr(to_stage, "value", to_stage) or "").strip().removeprefix("OrchestrationStage.")
+            if to_stage_value == stage_value:
+                matching_events.append(event)
+
+    stage_transitions = [
+        ev for ev in matching_events if getattr(ev, "event_type", None) == "STAGE_TRANSITION"
+    ]
+    selected_events = stage_transitions or matching_events
+    if selected_events:
+        latest = selected_events[-1]
+        event_identity = (
+            getattr(latest, "transition_key", None)
+            or getattr(latest, "id", None)
+            or getattr(latest, "event_id", None)
+            or stage_value
+        )
+        transition_identity = f"stage-transition:{run_id}:{stage_value}:{event_identity}"
+    else:
+        run_stage = getattr(run, "current_stage", None)
+        run_stage_value = str(getattr(run_stage, "value", run_stage) or "").strip().removeprefix("OrchestrationStage.")
+        if run_stage_value != stage_value:
+            return None
+        transition_identity = f"stage-transition:{run_id}:{stage_value}"
+
+    details = dict(getattr(run, "stop_details", {}) or {})
+    notified = list(details.get("notified_stage_transitions") or [])
+    if transition_identity in notified:
+        return None
+    notified.append(transition_identity)
+    details["notified_stage_transitions"] = notified
+    run.stop_details = details
+    if hasattr(runs, "save"):
+        runs.save(run)
+    if hasattr(uow, "commit"):
+        uow.commit()
+    return _stage_transition_label(stage_value)
+
+
 def _should_publish_run_notification(uow: Any, result: Any) -> bool:
     """Publish only a new durable Run outcome; preserve explicit re-entry paths."""
     run_id = getattr(result, "run_id", None)
@@ -2181,17 +2272,18 @@ async def _execute_request_in_fresh_session(
                     except Exception as push_err:
                         logger.debug("Failed sending terminal_outcomes push: %s", push_err)
                 else:
-                    try:
-                        stage_name = getattr(result, "current_stage", result.status)
-                        web_push_service.broadcast_to_active_operators(
-                            uow=worker_uow,
-                            title="Avance de Etapa — mini me",
-                            body=f"[{project_id}] Etapa actual: {stage_name}",
-                            data={"url": f"/trabajo-actual?run={result.run_id}&project={project_id}"},
-                            category="stage_transitions",
-                        )
-                    except Exception as push_err:
-                        logger.debug("Failed sending stage_transitions push: %s", push_err)
+                    stage_label = _claim_stage_transition_notification(worker_uow, result)
+                    if stage_label:
+                        try:
+                            web_push_service.broadcast_to_active_operators(
+                                uow=worker_uow,
+                                title="Avance de Etapa — mini me",
+                                body=f"[{project_id}] Etapa actual: {stage_label}",
+                                data={"url": f"/trabajo-actual?run={result.run_id}&project={project_id}"},
+                                category="stage_transitions",
+                            )
+                        except Exception as push_err:
+                            logger.debug("Failed sending stage_transitions push: %s", push_err)
             # Persist subscription mutations (deactivation on 404/410, last_success_at)
             # applied by the broadcast above; the worker's earlier commit predates them.
             session.commit()
