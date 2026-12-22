@@ -46,6 +46,7 @@ test('committed provider, MCP, notice, and operator preference changes reach the
     await page.goto('/administracion/modelos-proveedores');
     await waitForAppMounted(page);
     await waitForEvents(page);
+    await page.getByTestId('admin-tab-settings').click();
 
     const watchdogThresholdInput = page.getByLabel('Umbral de inactividad (minutos)');
     await expect(watchdogThresholdInput).toBeVisible();
@@ -57,6 +58,7 @@ test('committed provider, MCP, notice, and operator preference changes reach the
       if (response.ok()) catalogResponses.push(await response.json());
     });
     writeFixture('provider', projectId);
+    await page.getByTestId('admin-tab-models').click();
     await expect(page.getByText(`e2e-${projectId} / realtime-model`)).toBeVisible();
     await expect.poll(() => catalogResponses.some((value: any) =>
       value?.models?.some((model: any) => model.provider_id === `e2e-${projectId}` && model.canonical_model_id === 'realtime-model')
@@ -83,6 +85,7 @@ test('committed provider, MCP, notice, and operator preference changes reach the
     await page.goto('/administracion/modelos-proveedores');
     await waitForAppMounted(page);
     await waitForEvents(page);
+    await page.getByTestId('admin-tab-settings').click();
     await expect.poll(() => preferenceResponses.length).toBeGreaterThan(0);
     await expect(page.getByTestId('admin-external-delivery-toggle')).toBeChecked();
     writeFixture('preferences', projectId);

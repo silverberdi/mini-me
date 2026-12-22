@@ -93,8 +93,9 @@ test.describe('Operational notices bell inbox & Admin notifications preferences 
     await expect(page.getByTestId('notices-unread-badge')).toHaveCount(0);
     await expect(page.getByText('Leído')).toBeVisible();
 
-    // Navigate to Administración -> Notificaciones and disable external delivery
+    // Navigate to Administración -> Watchdog & Notificaciones and disable external delivery
     await page.goto('/administracion/modelos-proveedores');
+    await page.getByTestId('admin-tab-settings').click();
     await expect(page.getByTestId('admin-notifications-section')).toBeVisible();
     const toggle = page.getByTestId('admin-external-delivery-toggle');
     await expect(toggle).toBeChecked();
