@@ -4,6 +4,24 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag to promote or deploy (optional)
+        required: false
+        default: ''
+      deploy_api:
+        description: Deploy API component
+        type: boolean
+        default: true
+      deploy_pwa:
+        description: Deploy PWA component
+        type: boolean
+        default: true
+      promote_production:
+        description: Promote preprod-verified immutable artifacts to production
+        type: boolean
+        default: false
 
 concurrency:
   group: production-release
@@ -30,25 +48,86 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --force --tags
-          latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | head -n 1)"
-          if [[ -z "$latest" ]]; then
-            latest="v0.1.0"
-          fi
-          base="${latest#v}"
-          IFS=. read -r major minor patch <<< "$base"
-          next="v${major}.${minor}.$((patch + 1))"
-          if git rev-parse -q --verify "refs/tags/$next" >/dev/null; then
-            echo "Tag $next already exists; refusing to guess a version." >&2
-            exit 1
+          if [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            next="${{ github.event.inputs.release_tag }}"
+          else
+            git fetch --force --tags
+            latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | head -n 1)"
+            if [[ -z "$latest" ]]; then
+              latest="v0.1.0"
+            fi
+            base="${latest#v}"
+            IFS=. read -r major minor patch <<< "$base"
+            next="v${major}.${minor}.$((patch + 1))"
           fi
           echo "tag=$next" >> "$GITHUB_OUTPUT"
           echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          echo "Release: $next ($GITHUB_SHA)"
 
-  build:
-    name: Build immutable deployment artifact
+  detect:
+    name: Detect changed components against last deployed SHAs
     needs: version
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_api: ${{ steps.detect.outputs.deploy_api }}
+      deploy_pwa: ${{ steps.detect.outputs.deploy_pwa }}
+    steps:
+      - name: Checkout commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed components
+        id: detect
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "deploy_api=${{ github.event.inputs.deploy_api }}" >> "$GITHUB_OUTPUT"
+            echo "deploy_pwa=${{ github.event.inputs.deploy_pwa }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          api_sha="${{ vars.LAST_DEPLOYED_API_SHA }}"
+          pwa_sha="${{ vars.LAST_DEPLOYED_PWA_SHA }}"
+          if [[ -z "$api_sha" ]]; then api_sha="$(git rev-parse HEAD~1 2>/dev/null || true)"; fi
+          if [[ -z "$pwa_sha" ]]; then pwa_sha="$(git rev-parse HEAD~1 2>/dev/null || true)"; fi
+          res="$(python3 scripts/release_component.py detect-changes --repo . --api-sha "$api_sha" --pwa-sha "$pwa_sha" --head "${{ needs.version.outputs.sha }}")"
+          echo "$res"
+          deploy_api="$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1])["deploy_api"]).lower())' "$res")"
+          deploy_pwa="$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1])["deploy_pwa"]).lower())' "$res")"
+          echo "deploy_api=$deploy_api" >> "$GITHUB_OUTPUT"
+          echo "deploy_pwa=$deploy_pwa" >> "$GITHUB_OUTPUT"
+
+  build_api:
+    name: Build immutable API artifact
+    needs: [version, detect]
+    if: needs.detect.outputs.deploy_api == 'true' && github.event.inputs.promote_production != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout released commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Generate API version metadata
+        env:
+          VERSION: ${{ needs.version.outputs.tag }}
+        run: python3 scripts/generate_version.py --component api --commit-sha "${{ needs.version.outputs.sha }}"
+
+      - name: Package API artifact
+        run: python3 scripts/release_component.py package --repo . --component api --tag "${{ needs.version.outputs.tag }}" --output-dir release-artifacts
+
+      - name: Upload API artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minime-api-${{ needs.version.outputs.tag }}
+          path: release-artifacts/minime-api-${{ needs.version.outputs.tag }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  build_pwa:
+    name: Build immutable PWA artifact
+    needs: [version, detect]
+    if: needs.detect.outputs.deploy_pwa == 'true' && github.event.inputs.promote_production != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout released commit
@@ -64,10 +143,10 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Generate release metadata
+      - name: Generate PWA version metadata
         env:
           VERSION: ${{ needs.version.outputs.tag }}
-        run: python scripts/generate_version.py frontend/public/version.json
+        run: python3 scripts/generate_version.py --component pwa --commit-sha "${{ needs.version.outputs.sha }}"
 
       - name: Build frontend
         working-directory: frontend
@@ -76,150 +155,163 @@ jobs:
           npm test
           npm run build
 
-      - name: Provision shared Playwright Chromium runtime
-        working-directory: frontend
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
-          PLAYWRIGHT_SKIP_BROWSER_GC: '1'
-        run: |
-          npx playwright install --only-shell chromium
-          tar -czf "$RUNNER_TEMP/playwright-browsers.tar.gz" -C "$PLAYWRIGHT_BROWSERS_PATH" .
+      - name: Package PWA artifact
+        run: python3 scripts/release_component.py package --repo . --component pwa --tag "${{ needs.version.outputs.tag }}" --output-dir release-artifacts
 
-      - name: Assemble deployment tree
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf src/minime/static
-          mkdir -p src/minime/static
-          cp -a frontend/dist/minime-frontend/browser/. src/minime/static/
-          tar --sort=name --owner=0 --group=0 --numeric-owner \
-            --exclude='*.pyc' --exclude='__pycache__' --exclude='.pytest_cache' \
-            --exclude='frontend' --exclude='.git' \
-            -czf "minime-${{ needs.version.outputs.tag }}.tar.gz" \
-            src alembic alembic.ini pyproject.toml config/systemd
-          mkdir -p release-artifacts
-          mv "minime-${{ needs.version.outputs.tag }}.tar.gz" release-artifacts/
-          mv "$RUNNER_TEMP/playwright-browsers.tar.gz" release-artifacts/
-
-      - name: Upload deployment artifact
+      - name: Upload PWA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: minime-${{ needs.version.outputs.tag }}
-          path: release-artifacts/*
+          name: minime-pwa-${{ needs.version.outputs.tag }}
+          path: release-artifacts/minime-pwa-${{ needs.version.outputs.tag }}.tar.gz
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Create incremental release
-    needs: [version, build]
-    runs-on: ubuntu-latest
+  deploy_preprod:
+    name: Validate in private pre-production
+    needs: [version, detect, build_api, build_pwa]
+    if: always() && (needs.detect.outputs.deploy_api == 'true' || needs.detect.outputs.deploy_pwa == 'true') && github.event.inputs.promote_production != 'true' && (needs.build_api.result == 'success' || needs.build_api.result == 'skipped') && (needs.build_pwa.result == 'success' || needs.build_pwa.result == 'skipped')
+    runs-on: [self-hosted, linux, x64, mini-me-prod]
+    environment: preprod
     steps:
-      - name: Checkout released commit
+      - name: Checkout scripts
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.version.outputs.sha }}
           fetch-depth: 1
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: gh release create "$RELEASE_TAG" --target "${{ needs.version.outputs.sha }}" --generate-notes --title "$RELEASE_TAG"
+      - name: Download API artifact
+        if: needs.detect.outputs.deploy_api == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: minime-api-${{ needs.version.outputs.tag }}
+          path: release-artifacts
 
-  deploy:
-    name: Deploy production release
-    needs: [version, build, release]
+      - name: Download PWA artifact
+        if: needs.detect.outputs.deploy_pwa == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: minime-pwa-${{ needs.version.outputs.tag }}
+          path: release-artifacts
+
+      - name: Deploy and verify preprod (API first, then PWA)
+        env:
+          PREPROD_DEPLOY_PATH: ${{ vars.PREPROD_DEPLOY_PATH || '/opt/minime/preprod' }}
+          PREPROD_ORIGIN_URL: ${{ vars.PREPROD_ORIGIN_URL || 'http://127.0.0.1:8001' }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          COMMIT_SHA: ${{ needs.version.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p promotion-evidence
+          if [[ "${{ needs.detect.outputs.deploy_api }}" == "true" ]]; then
+            bash scripts/deploy_release.sh \
+              --component api \
+              --archive "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
+              --deploy-path "$PREPROD_DEPLOY_PATH" \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --origin-url "$PREPROD_ORIGIN_URL" \
+              --skip-systemd
+            python3 scripts/release_component.py record-promotion \
+              --environment preprod \
+              --component api \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --archive "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
+              --evidence-file "promotion-evidence/api.json"
+          fi
+          if [[ "${{ needs.detect.outputs.deploy_pwa }}" == "true" ]]; then
+            bash scripts/deploy_release.sh \
+              --component pwa \
+              --archive "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
+              --deploy-path "$PREPROD_DEPLOY_PATH" \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --origin-url "$PREPROD_ORIGIN_URL" \
+              --skip-systemd
+            python3 scripts/release_component.py record-promotion \
+              --environment preprod \
+              --component pwa \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --archive "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
+              --evidence-file "promotion-evidence/pwa.json"
+          fi
+
+      - name: Upload preprod promotion evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-evidence-${{ needs.version.outputs.tag }}
+          path: promotion-evidence/*.json
+          if-no-files-found: error
+          retention-days: 14
+
+  deploy_production:
+    name: Promote verified artifacts to production
+    needs: [version, detect, deploy_preprod]
+    if: always() && (needs.detect.outputs.deploy_api == 'true' || needs.detect.outputs.deploy_pwa == 'true') && (needs.deploy_preprod.result == 'success' || github.event.inputs.promote_production == 'true')
     runs-on: [self-hosted, linux, x64, mini-me-prod]
     environment: production
     steps:
-      - name: Download deployment artifact
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Download immutable promotion evidence
         uses: actions/download-artifact@v4
         with:
-          name: minime-${{ needs.version.outputs.tag }}
+          name: promotion-evidence-${{ needs.version.outputs.tag }}
+          path: promotion-evidence
+
+      - name: Download API artifact
+        if: needs.detect.outputs.deploy_api == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: minime-api-${{ needs.version.outputs.tag }}
           path: release-artifacts
 
-      - name: Verify downloaded release files
-        env:
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          test -s "release-artifacts/minime-${RELEASE_TAG}.tar.gz"
-          test -s "release-artifacts/playwright-browsers.tar.gz"
+      - name: Download PWA artifact
+        if: needs.detect.outputs.deploy_pwa == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: minime-pwa-${{ needs.version.outputs.tag }}
+          path: release-artifacts
 
-      - name: Configure SSH trust
-        shell: bash
+      - name: Verify immutable promotion and activate production
         env:
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          test -n "$DEPLOY_KNOWN_HOSTS"
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/known_hosts"
-          install -m 600 /dev/null "$HOME/.ssh/minime_deploy"
-          printf '%s\n' '${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}' > "$HOME/.ssh/minime_deploy"
-
-      - name: Upload release
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/minime/app' }}
+          PROD_ORIGIN_URL: ${{ vars.PROD_ORIGIN_URL || 'https://mini-me.silverman.pro' }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          COMMIT_SHA: ${{ needs.version.outputs.sha }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOY_HOST"
-          test -n "$DEPLOY_USER"
-          test -n "$DEPLOY_PATH"
-          scp -i "$HOME/.ssh/minime_deploy" \
-            "release-artifacts/minime-${RELEASE_TAG}.tar.gz" \
-            "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/minime-${RELEASE_TAG}.tar.gz"
-          scp -i "$HOME/.ssh/minime_deploy" \
-            "release-artifacts/playwright-browsers.tar.gz" \
-            "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/minime-${RELEASE_TAG}-playwright-browsers.tar.gz"
-
-      - name: Install and verify release
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          ssh -i "$HOME/.ssh/minime_deploy" "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "RELEASE_TAG='$RELEASE_TAG' DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'REMOTE'
-          set -euo pipefail
-          : "${RELEASE_TAG:?missing RELEASE_TAG}"
-          : "${DEPLOY_PATH:?missing DEPLOY_PATH}"
-          archive="/tmp/minime-${RELEASE_TAG}.tar.gz"
-          browser_archive="/tmp/minime-${RELEASE_TAG}-playwright-browsers.tar.gz"
-          test -s "$archive"
-          test -s "$browser_archive"
-          test -d "$DEPLOY_PATH"
-          sudo tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$DEPLOY_PATH"
-          sudo install -m 0644 "$DEPLOY_PATH/config/systemd/minime-api.service" /etc/systemd/system/minime-api.service
-          sudo install -m 0644 "$DEPLOY_PATH/config/systemd/minime-scheduler.service" /etc/systemd/system/minime-scheduler.service
-          sudo systemctl daemon-reload
-          sudo install -d -o minime -g minime -m 0755 /opt/minime/runtime/playwright-browsers
-          sudo tar --no-same-owner --no-same-permissions -xzf "$browser_archive" -C /opt/minime/runtime/playwright-browsers
-          sudo chown -R minime:minime /opt/minime/runtime/playwright-browsers
-          sudo chown -R minime:minime "$DEPLOY_PATH/src/minime/static" "$DEPLOY_PATH/src/minime" 
-          (cd "$DEPLOY_PATH" && sudo -u minime /opt/minime/runtime/venv/bin/alembic -c "$DEPLOY_PATH/alembic.ini" upgrade head)
-          sudo systemctl restart minime-api
-          sudo systemctl restart minime-scheduler
-          browser="$(find /opt/minime/runtime/playwright-browsers -type f \( -name headless_shell -o -name chrome-headless-shell \) -perm /111 -print -quit)"
-          test -n "$browser"
-          sudo -u minime "$browser" --no-sandbox --headless --disable-gpu --dump-dom about:blank >/dev/null
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent --show-error --max-time 5 https://mini-me.silverman.pro/health >/tmp/minime-health.json; then
-              grep -q '"status":"healthy"' /tmp/minime-health.json
-              break
-            fi
-            if [[ "$attempt" == 30 ]]; then
-              cat /tmp/minime-health.json 2>/dev/null || true
-              exit 1
-            fi
-            sleep 2
-          done
-          rm -f "$archive"
-          rm -f "$browser_archive"
-          REMOTE
+          if [[ "${{ needs.detect.outputs.deploy_api }}" == "true" ]]; then
+            python3 scripts/release_component.py verify-promotion \
+              --component api \
+              --commit-sha "$COMMIT_SHA" \
+              --archive "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
+              --evidence-file "promotion-evidence/api.json"
+            bash scripts/deploy_release.sh \
+              --component api \
+              --archive "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
+              --deploy-path "$DEPLOY_PATH" \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --origin-url "$PROD_ORIGIN_URL" \
+              --migrate-cmd "/opt/minime/runtime/venv/bin/alembic -c $DEPLOY_PATH/current-api/alembic.ini upgrade head"
+          fi
+          if [[ "${{ needs.detect.outputs.deploy_pwa }}" == "true" ]]; then
+            python3 scripts/release_component.py verify-promotion \
+              --component pwa \
+              --commit-sha "$COMMIT_SHA" \
+              --archive "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
+              --evidence-file "promotion-evidence/pwa.json"
+            bash scripts/deploy_release.sh \
+              --component pwa \
+              --archive "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
+              --deploy-path "$DEPLOY_PATH" \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --origin-url "$PROD_ORIGIN_URL"
+          fi

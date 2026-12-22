@@ -1,4 +1,4 @@
-import { Component, HostListener, OnInit, effect } from '@angular/core';
+import { Component, HostListener, OnDestroy, OnInit, effect } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule, Router } from '@angular/router';
 import { SwUpdate } from '@angular/service-worker';
@@ -6,6 +6,8 @@ import { AuthService } from './core/auth.service';
 import { NoticesService } from './core/notices.service';
 import { RefreshService } from './core/refresh.service';
 import { VersionService } from './core/version.service';
+
+export const PWA_UPDATE_CHECK_INTERVAL_MS = 60_000;
 
 @Component({
   selector: 'app-root',
@@ -296,10 +298,11 @@ import { VersionService } from './core/version.service';
     </ng-container>
   `
 })
-export class AppComponent implements OnInit {
+export class AppComponent implements OnInit, OnDestroy {
   showNoticesInbox = false;
   updateAvailable = false;
   mobileNavigationOpen = false;
+  private updateCheckTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     public auth: AuthService,
@@ -325,6 +328,9 @@ export class AppComponent implements OnInit {
           this.updateAvailable = true;
         }
       });
+      this.updateCheckTimer = setInterval(() => {
+        void this.checkForUpdate();
+      }, PWA_UPDATE_CHECK_INTERVAL_MS);
     }
 
     this.version.load();
@@ -346,6 +352,25 @@ export class AppComponent implements OnInit {
 
   closeMobileNavigation(): void {
     this.mobileNavigationOpen = false;
+  }
+
+  ngOnDestroy(): void {
+    if (this.updateCheckTimer !== null) {
+      clearInterval(this.updateCheckTimer);
+      this.updateCheckTimer = null;
+    }
+  }
+
+  @HostListener('window:focus')
+  onWindowFocus(): void {
+    void this.checkForUpdate();
+  }
+
+  @HostListener('document:visibilitychange')
+  onVisibilityChange(): void {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      void this.checkForUpdate();
+    }
   }
 
   @HostListener('document:keydown.escape')

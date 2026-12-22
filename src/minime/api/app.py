@@ -392,8 +392,15 @@ def get_context_service(uow: UowDep) -> ContextDiscoveryService:
 ContextServiceDep = Annotated[ContextDiscoveryService, Depends(get_context_service)]
 
 
-_STATIC_ROOT = Path(__file__).parent.parent / "static"
-STATIC_DIR = _STATIC_ROOT / "browser" if (_STATIC_ROOT / "browser").is_dir() else _STATIC_ROOT
+def _resolve_static_dir() -> Path:
+    override = os.environ.get("MINIME_STATIC_DIR", "").strip()
+    if override:
+        return Path(override)
+    default_root = Path(__file__).parent.parent / "static"
+    return default_root / "browser" if (default_root / "browser").is_dir() else default_root
+
+
+STATIC_DIR = _resolve_static_dir()
 
 PUBLIC_EXEMPT_PATHS = {
     "/health",
@@ -2528,15 +2535,22 @@ async def reconcile_orphaned_run_stage(
 
 
 def _load_version_metadata() -> dict[str, Any]:
-    """Load the shipped version.json so /health, SSE and the frontend report the same artifact."""
-    version_file = STATIC_DIR / "version.json"
-    if version_file.is_file():
-        try:
-            data = json.loads(version_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except (ValueError, OSError):
-            pass
+    """Load backend api-version.json independently from the PWA static version.json."""
+    candidates: list[Path] = []
+    override = os.environ.get("MINIME_API_VERSION_FILE", "").strip()
+    if override:
+        candidates.append(Path(override))
+    candidates.append(Path(__file__).resolve().parent.parent / "api-version.json")
+    candidates.append(STATIC_DIR / "version.json")
+
+    for version_file in candidates:
+        if version_file.is_file():
+            try:
+                data = json.loads(version_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (ValueError, OSError):
+                continue
     return {}
 
 
@@ -3943,8 +3957,6 @@ def update_notification_preferences(
 # Static UI Mounting & Index
 # -----------------------------------------------------------------------------
 
-STATIC_DIR = Path(__file__).parent.parent / "static"
-
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 else:
@@ -4195,7 +4207,7 @@ def get_static_root_file(file_name: str) -> Response:
             elif file_name.endswith(".ico"):
                 media_type = "image/x-icon"
             headers = None
-            if file_name in {"ngsw-worker.js", "ngsw.json"}:
+            if file_name in {"ngsw-worker.js", "ngsw.json", "version.json"}:
                 headers = {"Cache-Control": "no-cache, no-store, must-revalidate"}
             return FileResponse(target, media_type=media_type, headers=headers)
     raise HTTPException(status_code=404)
