@@ -16,8 +16,8 @@ test.describe('Provider Model Administration Toggle', () => {
     await page.goto('/administracion/modelos-proveedores');
     await waitForAppMounted(page);
 
-    // 2. Locate the row for deepseek-chat
-    const modelRow = page.locator('tr', { hasText: 'deepseek-chat' }).first();
+    // 2. Locate the AG Grid row for deepseek-chat
+    const modelRow = page.getByTestId('admin-models-grid').locator('.ag-row', { hasText: 'deepseek-chat' }).first();
     await expect(modelRow).toBeVisible({ timeout: 10000 });
 
     // 3. Locate the toggle switch / checkbox inside the row

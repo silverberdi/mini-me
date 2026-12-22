@@ -8,15 +8,12 @@ const component = read('features/admin-models/admin-models.component.ts');
 const routes = read('app.routes.ts');
 const shell = read('app.component.ts');
 
-test('administration route reads the real catalogs and renders observed harness results', () => {
-  assert.match(routes, /path: 'administracion\/modelos-proveedores', component: AdminModelsComponent/);
+test('administration route reads the real catalogs and renders AG Grid models in the first tab', () => {
+  assert.match(routes, /path: 'administracion\/modelos-proveedores'[\s\S]*?AdminModelsComponent/);
   assert.match(shell, /routerLink="\/administracion\/modelos-proveedores"[\s\S]*?Administración/);
   assert.match(component, /\/api\/v1\/admin\/providers\/catalog/);
-  assert.match(component, /\/api\/v1\/admin\/providers\/refresh/);
-  assert.match(component, /this\.harnessResults = response\.data\.results/);
-  assert.match(component, /\.\.\.\(this\.harnessResults \|\| \[\]\)\.map/);
-  assert.match(component, /observed\?\.status \|\| ''/);
-  assert.match(component, /Actualiza el estado para obtener una observación real/);
+  assert.match(component, /<ag-grid-angular/);
+  assert.doesNotMatch(component, /Harnesses instalados/);
 });
 
 test('model toggle sends the row version and changes UI state only from server success', () => {

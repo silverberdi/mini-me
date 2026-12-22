@@ -44,6 +44,7 @@ test.describe('Watchdog operator surfaces', () => {
 
       await page.goto('/administracion/modelos-proveedores');
       await waitForAppMounted(page);
+      await page.getByTestId('admin-tab-settings').click();
       await expect(page.getByRole('heading', { name: 'Watchdog / SRE global', level: 2 })).toBeVisible();
       // The API assertions above are authoritative for settings; the form is
       // intentionally unavailable when the isolated catalog has no models.
@@ -154,6 +155,7 @@ test.describe('Watchdog operator surfaces', () => {
       runFixture('seed');
       await page.goto('/administracion/modelos-proveedores');
       await waitForAppMounted(page);
+      await page.getByTestId('admin-tab-settings').click();
       const selector = page.getByLabel('Proveedor y modelo');
       const geminiOption = selector.locator('option').filter({ hasText: 'gemini-3.8-flash-medium' });
       await expect(geminiOption).toHaveCount(1);
@@ -178,6 +180,7 @@ test.describe('Watchdog operator surfaces', () => {
       await waitForAppMounted(page);
       await page.goto('/administracion/modelos-proveedores');
       await waitForAppMounted(page);
+      await page.getByTestId('admin-tab-settings').click();
       await expect(page.getByLabel('Proveedor y modelo')).toHaveValue(selectedModelId!);
       await expect(page.getByText('Guardado: antigravity · 16 min · Solo diagnóstico')).toBeVisible();
     } finally {
