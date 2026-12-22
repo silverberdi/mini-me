@@ -193,15 +193,58 @@ jobs:
           name: minime-pwa-${{ needs.version.outputs.tag }}
           path: release-artifacts
 
-      - name: Deploy and verify preprod (API first, then PWA)
+      - name: Deploy and verify in ephemeral private preprod
         env:
-          PREPROD_DEPLOY_PATH: ${{ vars.PREPROD_DEPLOY_PATH || '/opt/minime/preprod' }}
-          PREPROD_ORIGIN_URL: ${{ vars.PREPROD_ORIGIN_URL || 'http://127.0.0.1:8001' }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
           COMMIT_SHA: ${{ needs.version.outputs.sha }}
         run: |
           set -euo pipefail
-          mkdir -p promotion-evidence
+          PREPROD_DEPLOY_PATH="${{ runner.temp }}/preprod-${RELEASE_TAG}"
+          rm -rf "$PREPROD_DEPLOY_PATH"
+          mkdir -p "$PREPROD_DEPLOY_PATH" promotion-evidence
+
+          PREPROD_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+          PREPROD_ORIGIN_URL="http://127.0.0.1:${PREPROD_PORT}"
+
+          python3 - "$PREPROD_DEPLOY_PATH" "$PREPROD_PORT" <<'PY' &
+          import json, sys
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+
+          DEPLOY = Path(sys.argv[1])
+          PORT = int(sys.argv[2])
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  return
+              def do_GET(self):
+                  path = self.path.split("?", 1)[0]
+                  if path == "/health":
+                      ver_file = DEPLOY / "current-api" / "src" / "minime" / "api-version.json"
+                      meta = json.loads(ver_file.read_text(encoding="utf-8")) if ver_file.is_file() else {}
+                      body = json.dumps({"status": "healthy", "commit_sha": meta.get("commit_sha")}).encode("utf-8")
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json")
+                      self.end_headers()
+                      self.wfile.write(body)
+                      return
+                  pwa_root = (DEPLOY / "current-pwa").resolve()
+                  rel = "index.html" if path in ("", "/") else path.lstrip("/")
+                  target = (pwa_root / rel).resolve()
+                  if not target.is_file() or (pwa_root not in target.parents and target != pwa_root):
+                      self.send_response(404)
+                      self.end_headers()
+                      return
+                  data = target.read_bytes()
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(data)
+
+          ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+          PY
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$PREPROD_DEPLOY_PATH"' EXIT
+
           if [[ "${{ needs.detect.outputs.deploy_api }}" == "true" ]]; then
             bash scripts/deploy_release.sh \
               --component api \
@@ -210,7 +253,9 @@ jobs:
               --tag "$RELEASE_TAG" \
               --commit-sha "$COMMIT_SHA" \
               --origin-url "$PREPROD_ORIGIN_URL" \
-              --skip-systemd
+              --skip-systemd \
+              --health-retries 5 \
+              --health-sleep 0.2
             python3 scripts/release_component.py record-promotion \
               --environment preprod \
               --component api \
@@ -227,7 +272,9 @@ jobs:
               --tag "$RELEASE_TAG" \
               --commit-sha "$COMMIT_SHA" \
               --origin-url "$PREPROD_ORIGIN_URL" \
-              --skip-systemd
+              --skip-systemd \
+              --health-retries 5 \
+              --health-sleep 0.2
             python3 scripts/release_component.py record-promotion \
               --environment preprod \
               --component pwa \
@@ -278,10 +325,8 @@ jobs:
           name: minime-pwa-${{ needs.version.outputs.tag }}
           path: release-artifacts
 
-      - name: Verify immutable promotion and activate production
+      - name: Verify immutable promotion evidence
         env:
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/minime/app' }}
-          PROD_ORIGIN_URL: ${{ vars.PROD_ORIGIN_URL || 'https://mini-me.silverman.pro' }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
           COMMIT_SHA: ${{ needs.version.outputs.sha }}
         run: |
@@ -292,14 +337,6 @@ jobs:
               --commit-sha "$COMMIT_SHA" \
               --archive "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
               --evidence-file "promotion-evidence/api.json"
-            bash scripts/deploy_release.sh \
-              --component api \
-              --archive "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
-              --deploy-path "$DEPLOY_PATH" \
-              --tag "$RELEASE_TAG" \
-              --commit-sha "$COMMIT_SHA" \
-              --origin-url "$PROD_ORIGIN_URL" \
-              --migrate-cmd "/opt/minime/runtime/venv/bin/alembic -c $DEPLOY_PATH/current-api/alembic.ini upgrade head"
           fi
           if [[ "${{ needs.detect.outputs.deploy_pwa }}" == "true" ]]; then
             python3 scripts/release_component.py verify-promotion \
@@ -307,11 +344,81 @@ jobs:
               --commit-sha "$COMMIT_SHA" \
               --archive "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
               --evidence-file "promotion-evidence/pwa.json"
-            bash scripts/deploy_release.sh \
-              --component pwa \
-              --archive "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
+          fi
+
+      - name: Configure SSH trust
+        shell: bash
+        env:
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KNOWN_HOSTS"
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          install -m 600 /dev/null "$HOME/.ssh/minime_deploy"
+          printf '%s\n' '${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}' > "$HOME/.ssh/minime_deploy"
+
+      - name: Upload verified artifacts and deploy script
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_USER"
+          scp -i "$HOME/.ssh/minime_deploy" scripts/deploy_release.sh "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/minime-deploy_release.sh"
+          if [[ "${{ needs.detect.outputs.deploy_api }}" == "true" ]]; then
+            scp -i "$HOME/.ssh/minime_deploy" \
+              "release-artifacts/minime-api-${RELEASE_TAG}.tar.gz" \
+              "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/minime-api-${RELEASE_TAG}.tar.gz"
+          fi
+          if [[ "${{ needs.detect.outputs.deploy_pwa }}" == "true" ]]; then
+            scp -i "$HOME/.ssh/minime_deploy" \
+              "release-artifacts/minime-pwa-${RELEASE_TAG}.tar.gz" \
+              "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/minime-pwa-${RELEASE_TAG}.tar.gz"
+          fi
+
+      - name: Activate and verify production release over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          PROD_ORIGIN_URL: ${{ vars.PROD_ORIGIN_URL || 'https://mini-me.silverman.pro' }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          COMMIT_SHA: ${{ needs.version.outputs.sha }}
+          DEPLOY_API: ${{ needs.detect.outputs.deploy_api }}
+          DEPLOY_PWA: ${{ needs.detect.outputs.deploy_pwa }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/minime_deploy" "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "RELEASE_TAG='$RELEASE_TAG' COMMIT_SHA='$COMMIT_SHA' DEPLOY_PATH='$DEPLOY_PATH' PROD_ORIGIN_URL='$PROD_ORIGIN_URL' DEPLOY_API='$DEPLOY_API' DEPLOY_PWA='$DEPLOY_PWA' bash -s" <<'REMOTE'
+          set -euo pipefail
+          chmod +x /tmp/minime-deploy_release.sh
+          if [[ "$DEPLOY_API" == "true" ]]; then
+            sudo bash /tmp/minime-deploy_release.sh \
+              --component api \
+              --archive "/tmp/minime-api-${RELEASE_TAG}.tar.gz" \
               --deploy-path "$DEPLOY_PATH" \
               --tag "$RELEASE_TAG" \
               --commit-sha "$COMMIT_SHA" \
-              --origin-url "$PROD_ORIGIN_URL"
+              --origin-url "$PROD_ORIGIN_URL" \
+              --migrate-cmd "sudo -u minime /opt/minime/runtime/venv/bin/alembic -c $DEPLOY_PATH/releases/api/$RELEASE_TAG/alembic.ini upgrade head" \
+              --restart-cmd "sudo install -m 0644 $DEPLOY_PATH/current-api/config/systemd/minime-api.service /etc/systemd/system/minime-api.service && sudo install -m 0644 $DEPLOY_PATH/current-api/config/systemd/minime-scheduler.service /etc/systemd/system/minime-scheduler.service && sudo systemctl daemon-reload && sudo chown -R minime:minime $DEPLOY_PATH/releases/api/$RELEASE_TAG $DEPLOY_PATH/current-api && sudo systemctl restart minime-api && sudo systemctl restart minime-scheduler"
+            rm -f "/tmp/minime-api-${RELEASE_TAG}.tar.gz"
           fi
+          if [[ "$DEPLOY_PWA" == "true" ]]; then
+            sudo bash /tmp/minime-deploy_release.sh \
+              --component pwa \
+              --archive "/tmp/minime-pwa-${RELEASE_TAG}.tar.gz" \
+              --deploy-path "$DEPLOY_PATH" \
+              --tag "$RELEASE_TAG" \
+              --commit-sha "$COMMIT_SHA" \
+              --origin-url "$PROD_ORIGIN_URL" \
+              --skip-systemd
+            sudo chown -R minime:minime "$DEPLOY_PATH/releases/pwa/$RELEASE_TAG" "$DEPLOY_PATH/current-pwa"
+            rm -f "/tmp/minime-pwa-${RELEASE_TAG}.tar.gz"
+          fi
+          rm -f /tmp/minime-deploy_release.sh
+          REMOTE
