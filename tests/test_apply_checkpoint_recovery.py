@@ -39,6 +39,7 @@ from minime.services.apply_checkpoint_recovery import (
     human_gate_fingerprint,
     recovery_gate_payload,
 )
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 from minime.services.orchestration_coordinator import ApplyOutcome, NativeOrchestrationCoordinator
 from minime.services.worktree_manager import WorktreeInfo
 
@@ -401,7 +402,8 @@ def test_postgres_api_presents_evidence_and_atomically_records_rebaseline(
 ):
     engine = create_engine(DATABASE_URL, pool_pre_ping=True)
     project_id, run_id = str(uuid4()), str(uuid4())
-    session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)()
+    sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    session = sessions()
     worktree = tmp_path / "candidate"
     worktree.mkdir()
     action_ids = ["prior-disposition", "noop-update"]
@@ -521,13 +523,21 @@ def test_postgres_api_presents_evidence_and_atomically_records_rebaseline(
         uow.commit()
 
         operator = AuthorizedOperator(email="operator@example.test", name="Operator", roles=["admin"])
-        app.dependency_overrides[get_uow] = lambda: uow
+
+        def request_uow():
+            with sessions() as request_session:
+                yield PostgresPersistenceUnitOfWork(request_session)
+
+        app.dependency_overrides[get_uow] = request_uow
         app.dependency_overrides[get_current_operator] = lambda: operator
         scheduled = []
-        monkeypatch.setattr(
-            "minime.api.app._schedule_request_worker",
-            lambda project, body, key: scheduled.append((project, body, key)) or "recovery-operation",
-        )
+
+        def record_schedule(project, body, key, dispatch_lease):
+            assert dispatch_lease.run_id == run_id
+            scheduled.append(dispatch_lease)
+            return "recovery-operation"
+
+        monkeypatch.setattr("minime.api.app._schedule_request_worker", record_schedule)
         with TestClient(app) as client:
             projected_response = client.get(
                 "/api/v1/orchestration/runs",
@@ -579,6 +589,7 @@ def test_postgres_api_presents_evidence_and_atomically_records_rebaseline(
     finally:
         app.dependency_overrides.clear()
         session.rollback()
+        DurableSequentialDispatcher(session).release_run(run_id)
         session.execute(text("DELETE FROM orchestration_stage_events WHERE run_id = :run_id"), {"run_id": run_id})
         session.execute(text("DELETE FROM operator_action_records WHERE run_id = :run_id"), {"run_id": run_id})
         session.execute(text("DELETE FROM orchestration_runs WHERE id = :run_id"), {"run_id": run_id})

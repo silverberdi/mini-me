@@ -28,6 +28,7 @@ from minime.domain.models import (
     ProjectManagedRepositoryBinding,
 )
 from minime.services.apply_checkpoint_recovery import human_gate_fingerprint
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 from minime.services.gate_auto_apply_policy import GateAutoApplyPolicy
 from minime.services.orchestration_coordinator import (
     NativeOrchestrationCoordinator,
@@ -160,6 +161,8 @@ def test_accepted_response_clears_gate_at_durable_resume_claim(tmp_path):
         assert action.parameters_json["accepted_response"] == "Continue after evidence review"
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
@@ -210,6 +213,8 @@ def test_unmatched_response_keeps_pending_gate_and_does_not_claim_resume(tmp_pat
         ) is None
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
@@ -350,6 +355,8 @@ def test_repeated_auto_gate_at_run_limit_remains_pending_in_postgres(tmp_path):
         assert uow.operator_actions.list_by_run(run_id) == []
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
         if project_id:
@@ -406,6 +413,8 @@ def test_eligible_auto_gate_is_audited_before_durable_resume_claim(tmp_path):
         assert action.parameters_json["accepted_response"] == answer
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
         if project_id:

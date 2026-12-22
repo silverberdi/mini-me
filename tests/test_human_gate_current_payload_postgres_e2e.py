@@ -133,7 +133,12 @@ def test_persisted_current_gate_reaches_operator_response_api(monkeypatch, tmp_p
         assert current_payload["review_findings"][0]["location"] == "Design Decision #2"
 
         operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
-        app.dependency_overrides[get_uow] = lambda: run_uow
+
+        def request_uow():
+            with session_factory() as request_session:
+                yield PostgresPersistenceUnitOfWork(request_session)
+
+        app.dependency_overrides[get_uow] = request_uow
         app.dependency_overrides[get_current_operator] = lambda: operator
         scheduled: list[tuple[str, object, str, DispatchLease]] = []
 
@@ -203,7 +208,7 @@ def test_persisted_current_gate_reaches_operator_response_api(monkeypatch, tmp_p
         persisted_run.stop_outcome = None
         run_uow.orchestration_runs.save(persisted_run)
         run_uow.commit()
-        app.dependency_overrides[get_uow] = lambda: run_uow
+        app.dependency_overrides[get_uow] = request_uow
         app.dependency_overrides[get_current_operator] = lambda: operator
         with TestClient(app) as client:
             completed_duplicate = client.post(
@@ -299,6 +304,7 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
         setup_uow.commit()
 
         operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
+
         def request_uow():
             # Match the API's request-scoped transaction lifecycle. In particular,
             # an idempotent replay can return while still holding a row lock.
@@ -911,7 +917,8 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
         ["git", "-C", str(candidate), "rev-parse", "HEAD"], text=True
     ).strip()
 
-    session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)()
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    session = session_factory()
     uow = PostgresPersistenceUnitOfWork(session)
     run = OrchestrationRun(
         run_id=run_id,
@@ -994,7 +1001,12 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
     uow.commit()
 
     operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
-    app.dependency_overrides[get_uow] = lambda: uow
+
+    def request_uow():
+        with session_factory() as request_session:
+            yield PostgresPersistenceUnitOfWork(request_session)
+
+    app.dependency_overrides[get_uow] = request_uow
     app.dependency_overrides[get_current_operator] = lambda: operator
     scheduled: list[DispatchLease] = []
 
