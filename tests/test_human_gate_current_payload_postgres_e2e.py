@@ -32,6 +32,7 @@ from minime.domain.enums import (
 from minime.domain.models import (
     AuthorizedOperator,
     ExternalActionResult,
+    OperatorActionRecord,
     OrchestrationRun,
     Project,
     ProjectManagedRepositoryBinding,
@@ -587,6 +588,124 @@ def test_api_wait_then_reconcile_consumes_manual_response_once(monkeypatch, tmp_
             session.execute(text("delete from operator_action_records where project_id = :project_id"), {"project_id": project_id})
             session.execute(text("delete from orchestration_stage_events where run_id in (:gate, :blocker)"), {"gate": gate_run_id, "blocker": blocker_run_id})
             session.execute(text("delete from orchestration_runs where project_id = :project_id"), {"project_id": project_id})
+            session.execute(text("delete from project_managed_repository_bindings where project_id = :project_id"), {"project_id": project_id})
+            session.execute(text("delete from projects where id = :project_id"), {"project_id": project_id})
+            session.commit()
+        engine.dispose()
+
+
+def test_recreated_worker_consumes_persisted_retry_through_real_worker_closure(monkeypatch, tmp_path):
+    """Recreate only the worker from persisted state; replace only external execution."""
+    from minime.api import app as app_module
+    from minime.domain.enums import OperatorActionType
+    from minime.services.durable_sequential_dispatch import StageDelivery
+
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = str(uuid4())
+    run_id = str(uuid4())
+    action_id = f"issue753-recreated-retry-{uuid4()}"
+    calls = []
+
+    class FakeRunner:
+        @classmethod
+        def for_project_profiles(cls, *_args, **_kwargs):
+            return cls()
+
+        @staticmethod
+        def provider_for_role(role):
+            return f"test-{role}"
+
+    class ControlledCoordinator(NativeOrchestrationCoordinator):
+        async def execute_project_request(self, project_id_arg, **kwargs):
+            calls.append(kwargs)
+            uow = self.uow_factory()
+            run = uow.orchestration_runs.get_by_id(kwargs["target_run_id"])
+            self._run = run
+            self._dispatch = StageDelivery(uow.session, run)
+            assert self._dispatch.start(self.dispatch_lease)
+            result = SimpleNamespace(
+                status="RESOLVED", run_id=run_id,
+                current_stage=OrchestrationStage.EXPLORING,
+                message="controlled external executor result", human_payload=None,
+            )
+            self._dispatch.finish("COMPLETED")
+            self._dispatch.close()
+            self._dispatch = None
+            return result
+
+    @contextmanager
+    def fake_adapter(*_args, **_kwargs):
+        yield object()
+
+    try:
+        with session_factory() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name=project_id,
+                repository="org/issue753-recreated-worker",
+                provider_connections=_project_connections("org/issue753-recreated-worker"),
+            ))
+            uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
+                project_id=project_id, canonical_repository_identity="github.com/org/issue753-recreated-worker",
+                managed_repository_root=str(tmp_path / "managed-repo"),
+                worktree_parent_dir=str(tmp_path / "worktrees"),
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name="recreated-worker",
+                base_sha="0" * 40, current_stage=OrchestrationStage.EXPLORING,
+                resumable_stage=OrchestrationStage.EXPLORING, current_generation=1,
+                current_candidate_sha="c" * 40, is_active=True,
+            ))
+            uow.operator_actions.save(OperatorActionRecord(
+                action_request_id=action_id, project_id=project_id, change_name="recreated-worker",
+                run_id=run_id, action_type=OperatorActionType.RETRY, status="ACCEPTED",
+                precondition_stage=OrchestrationStage.EXPLORING.value,
+                parameters_json={"stage": "explore"},
+            ))
+            session.flush()
+            lease = DurableSequentialDispatcher(session).take(
+                project_id=project_id, run_id=run_id,
+                stage=OrchestrationStage.EXPLORING.value, generation=1,
+                candidate_sha="c" * 40, owner_instance_id="issue753-recreated-consumer",
+            ).lease
+            assert lease is not None
+            session.commit()
+
+        monkeypatch.setattr(app_module.db_manager, "_sessionmaker", session_factory)
+        monkeypatch.setattr(app_module.github_adapter_registry, "acquire", fake_adapter)
+        monkeypatch.setattr("minime.services.agent_runner.CliAgentRunner.for_project_profiles", FakeRunner.for_project_profiles)
+        monkeypatch.setattr("minime.services.worktree_manager.WorktreeManager", lambda **_: object())
+        monkeypatch.setattr("minime.services.capacity_lifecycle_service.CapacityLifecycleService", lambda _: object())
+        monkeypatch.setattr("minime.services.orchestration_coordinator.NativeOrchestrationCoordinator", ControlledCoordinator)
+
+        asyncio.run(app_module._execute_request_in_fresh_session(
+            project_id,
+            app_module.ProjectRequestRunPayload(
+                target_run_id=run_id,
+                explore_recovery_authorization_id=action_id,
+            ),
+            intent_key=action_id,
+            target_run_id=run_id,
+            dispatch_lease=lease,
+        ))
+        assert len(calls) == 1
+        with session_factory() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            action = uow.operator_actions.get_by_request_id(action_id)
+            assert action.status == "COMPLETED"
+            assert action.result_payload_json["run_id"] == run_id
+            events = session.scalars(select(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id
+            )).all()
+            assert [event.event_type for event in events].count("DISPATCH_COMMITTED") == 1
+            assert [event.event_type for event in events].count("DISPATCH_COMPLETED") == 1
+    finally:
+        with session_factory() as session:
+            DurableSequentialDispatcher(session).release_run(run_id)
+            session.execute(text("delete from operator_action_records where action_request_id = :action_id"), {"action_id": action_id})
+            session.execute(text("delete from orchestration_stage_events where run_id = :run_id"), {"run_id": run_id})
+            session.execute(text("delete from orchestration_runs where id = :run_id"), {"run_id": run_id})
             session.execute(text("delete from project_managed_repository_bindings where project_id = :project_id"), {"project_id": project_id})
             session.execute(text("delete from projects where id = :project_id"), {"project_id": project_id})
             session.commit()
