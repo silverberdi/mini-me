@@ -2760,8 +2760,9 @@ async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
             coordinator._run_automated_tests = AsyncMock(return_value=(True, "1 passed"))
 
             final_res = None
-            for _ in range(5):
-                final_res = await coordinator._execute_project_request_once(
+            # Drive the public delivery boundary; each call owns at most one stage.
+            for _ in range(10):
+                final_res = await coordinator.execute_project_request(
                     project_id,
                     target_run_id=run_id,
                     thinker_provider="opencode",

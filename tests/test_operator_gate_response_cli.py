@@ -170,6 +170,14 @@ def test_request_run_cli_passes_the_accepted_current_gate_action(monkeypatch):
         def provider_for_role(role):
             return role
 
+    class FakeDispatcher:
+        def __init__(self, _session):
+            pass
+
+        def take(self, **kwargs):
+            seen["dispatch_take"] = kwargs
+            return SimpleNamespace(status="DISPATCH", lease="cli-lease")
+
     monkeypatch.setattr(cli_main.db_manager, "session", session)
     monkeypatch.setattr(cli_main, "PostgresPersistenceUnitOfWork", lambda _: uow)
     monkeypatch.setattr("minime.adapters.github.GitHubAdapter", lambda: object())
@@ -183,8 +191,12 @@ def test_request_run_cli_passes_the_accepted_current_gate_action(monkeypatch):
         lambda *_, **__: FakeRunner(),
     )
     monkeypatch.setattr(
+        "minime.services.durable_sequential_dispatch.DurableSequentialDispatcher",
+        FakeDispatcher,
+    )
+    monkeypatch.setattr(
         "minime.services.orchestration_coordinator.NativeOrchestrationCoordinator",
-        lambda **_: FakeCoordinator(),
+        lambda **kwargs: (seen.update(dispatch_constructor=kwargs), FakeCoordinator())[1],
     )
 
     cli_main.request_run_cmd(
@@ -197,6 +209,8 @@ def test_request_run_cli_passes_the_accepted_current_gate_action(monkeypatch):
     )
 
     assert seen["target_run_id"] == run.run_id
+    assert seen["dispatch_constructor"]["dispatch_lease"] == "cli-lease"
+    assert seen["dispatch_take"]["process_identity"]
     assert seen["operator_clarification"] == "Continue from this gate"
     assert seen["operator_action_id"] in uow.operator_actions.actions
     assert uow.operator_actions.actions[seen["operator_action_id"]].status == "COMPLETED"

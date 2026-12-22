@@ -37,7 +37,12 @@ from minime.adapters.provider_adapter import (
     get_provider_adapter,
 )
 from minime.config import load_config
-from minime.db.models import MCPConnectionModel
+from minime.db.models import (
+    MCPConnectionModel,
+    OrchestrationStageEventModel,
+    OrchestrationRunModel,
+    RecoveryClaimModel,
+)
 from minime.db.notifications import notify_scheduler_wakeup
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.db.session import db_manager
@@ -47,6 +52,7 @@ from minime.domain.enums import (
     ExternalOutcome,
     HumanGate,
     OperatorActionType,
+    OperatorActionStatus,
     OperatorAuthDecision,
     OrchestrationStage,
     OrchestrationStopOutcome,
@@ -60,6 +66,7 @@ from minime.domain.models import (
     Event,
     OperatorActionRecord,
     OperatorIdentityDTO,
+    OrchestrationRun,
     ProjectConfigurationInput,
     ProjectConfigurationPatch,
     ProviderHealth,
@@ -79,6 +86,7 @@ from minime.services.apply_checkpoint_recovery import (
 )
 from minime.services.apply_checkpoint_recovery import (
     diagnose_lost_apply_checkpoint,
+    human_gate_fingerprint,
     recovery_gate_payload,
 )
 from minime.services.auth_service import (
@@ -114,14 +122,17 @@ from minime.services.provider_registry import (
 )
 from minime.services.quota_telemetry import quota_telemetry
 from minime.services.run_cancellation_service import RunCancellationError, RunCancellationService
-from minime.services.run_recovery import RunRecoveryService
+from minime.services.durable_sequential_dispatch import (
+    DispatchDecision,
+    DispatchLease,
+    DurableSequentialDispatcher,
+)
+from minime.services.agent_confinement import process_identity as local_process_identity
 from minime.services.status_service import StatusService
 from minime.services.web_push_service import web_push_service
 
 logger = logging.getLogger(__name__)
 
-_RUN_WORKER_LIMIT = 2
-_run_worker_semaphore = asyncio.Semaphore(_RUN_WORKER_LIMIT)
 _run_tasks: set[asyncio.Task[None]] = set()
 _accepted_operations: dict[tuple[str, str], str] = {}
 _mcp_oauth_states = OAuthStateStore()
@@ -186,6 +197,316 @@ async def _publish_quota_observations() -> None:
         except Exception as exc:
             logger.warning("Provider quota observation unavailable: %s", type(exc).__name__)
         await asyncio.sleep(quota_telemetry.ttl_seconds)
+
+
+async def _reconcile_durable_dispatches() -> None:
+    """Periodic durable resync; NOTIFY only accelerates this observation."""
+    session = db_manager.sessionmaker()
+    try:
+        dispatcher = DurableSequentialDispatcher(session)
+        observations = dispatcher.reconcile_pending(
+            owner_instance_id=f"api-recovery:{uuid4()}",
+            excluded_stages={OrchestrationStage.DOC_CLOSING.value},
+        )
+        recovery_uow = PostgresPersistenceUnitOfWork(session)
+
+        def accepted_gate_action_for(run: Any) -> Any | None:
+            payload = (run.stop_details or {}).get("human_payload")
+            if not isinstance(payload, dict) or getattr(run.current_stage, "value", run.current_stage) == OrchestrationStage.DOC_CLOSING.value:
+                return None
+            fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
+            return next(
+                (
+                    action
+                    for action in recovery_uow.operator_actions.list_by_run(run.run_id, limit=100)
+                    if action.action_type == OperatorActionType.RESOLVE_GATE
+                    and getattr(action.status, "value", action.status) == "ACCEPTED"
+                    and action.precondition_stage == getattr(run.current_stage, "value", run.current_stage)
+                    and action.parameters_json.get("gate_fingerprint") == fingerprint
+                    and (
+                        "candidate_sha" not in action.parameters_json
+                        or action.parameters_json.get("candidate_sha") == getattr(run, "current_candidate_sha", None)
+                    )
+                    and isinstance(action.parameters_json.get("accepted_response"), str)
+                ),
+                None,
+            )
+
+        def accepted_recovery_action_for(run: Any) -> Any | None:
+            current_stage = getattr(run.current_stage, "value", run.current_stage)
+            return next(
+                (
+                    action
+                    for action in recovery_uow.operator_actions.list_by_run(run.run_id, limit=100)
+                    if getattr(action.action_type, "value", action.action_type) == OperatorActionType.RETRY.value
+                    and getattr(action.status, "value", action.status) == "ACCEPTED"
+                    and action.precondition_stage == current_stage
+                    and str(action.parameters_json.get("stage") or "").strip().lower().replace(
+                        "proposing", "propose"
+                    ).replace("exploring", "explore") in {
+                        "explore", "propose", "proposal_review", "code_review", "validating"
+                    }
+                ),
+                None,
+            )
+
+        def recovery_stage_for(run: Any) -> str:
+            current_stage = getattr(run.current_stage, "value", run.current_stage)
+            normalized = str(current_stage).strip().lower().replace("proposing", "propose").replace("exploring", "explore")
+            return {
+                "exploring": "explore",
+                "proposing": "propose",
+                "validating": "validating",
+                "proposal_review": "proposal_review",
+                "code_review": "code_review",
+            }.get(normalized, normalized)
+
+        def recovery_payload_for(run: Any, action: Any) -> ProjectRequestRunPayload:
+            stage = recovery_stage_for(run)
+            action_id = action.action_request_id
+            return ProjectRequestRunPayload(
+                target_run_id=run.run_id,
+                idempotency_key=action_id,
+                explore_recovery_authorization_id=action_id if stage == "explore" else None,
+                propose_recovery_authorization_id=action_id if stage == "propose" else None,
+                validating_recovery_authorization_id=action_id if stage == "validating" else None,
+                proposal_review_recovery_authorization_id=action_id if stage == "proposal_review" else None,
+                code_review_recovery_authorization_id=action_id if stage == "code_review" else None,
+            )
+
+        session.commit()
+        dispatched_run_ids = {
+            observation.run_id
+            for observation in observations
+            if observation.status == "DISPATCH"
+        }
+        for observation in observations:
+            if observation.status == "DISPATCH":
+                run = recovery_uow.orchestration_runs.get_by_id(observation.run_id)
+                accepted_action = accepted_gate_action_for(run) if run is not None else None
+                accepted_recovery_action = accepted_recovery_action_for(run) if run is not None else None
+                recovery_payload = (
+                    recovery_payload_for(run, accepted_recovery_action)
+                    if accepted_recovery_action is not None
+                    else ProjectRequestRunPayload(
+                        target_run_id=observation.run_id,
+                        idempotency_key=(accepted_action.action_request_id if accepted_action else None),
+                        operator_clarification=(
+                            accepted_action.parameters_json["accepted_response"]
+                            if accepted_action else None
+                        ),
+                    )
+                )
+                task = asyncio.create_task(
+                    _execute_request_in_fresh_session(
+                        observation.project_id,
+                        recovery_payload,
+                        intent_key=(
+                            accepted_recovery_action.action_request_id
+                            if accepted_recovery_action
+                            else accepted_action.action_request_id if accepted_action else None
+                        ),
+                        target_run_id=observation.run_id,
+                        dispatch_lease=observation.lease,
+                    )
+                )
+                _run_tasks.add(task)
+                task.add_done_callback(_run_tasks.discard)
+                await event_broker.publish(
+                    "run.recovered",
+                    {"project_id": observation.project_id, "run_id": observation.run_id},
+                )
+            elif observation.status == "WAIT":
+                await event_broker.publish(
+                    "run.recovery_blocked",
+                    {"run_id": observation.run_id, "reason": observation.reason},
+                )
+
+        # Accepted manual gate responses are durable intents, not HTTP-local
+        # work.  Re-evaluate them after restart/capacity release and bind the
+        # response to the exact current Run, gate, candidate and fingerprint.
+        for run in recovery_uow.orchestration_runs.list_runs(is_active=True):
+            payload = (run.stop_details or {}).get("human_payload")
+            if run.run_id in dispatched_run_ids:
+                continue
+            # DOC_CLOSING remains owned by the scheduler's native Sync/Archive
+            # path; the API acknowledges that gate but must not consume it.
+            if getattr(run.current_stage, "value", run.current_stage) == OrchestrationStage.DOC_CLOSING.value:
+                continue
+            accepted_recovery_action = accepted_recovery_action_for(run)
+            if accepted_recovery_action is not None:
+                current_stage = getattr(run.current_stage, "value", run.current_stage)
+                claim_key = dispatcher.claim_key(
+                    run.project_id, run.run_id, current_stage,
+                    run.current_generation or 1, run.current_candidate_sha,
+                )
+                existing_claim = session.get(RecoveryClaimModel, claim_key)
+                if (
+                    existing_claim is not None
+                    and existing_claim.released_at is None
+                    and existing_claim.lease_expires_at > datetime.now(UTC)
+                ):
+                    continue
+                decision = dispatcher.take(
+                    project_id=run.project_id,
+                    run_id=run.run_id,
+                    stage=current_stage,
+                    generation=run.current_generation or 1,
+                    candidate_sha=run.current_candidate_sha,
+                    owner_instance_id=f"api-retry-recovery:{accepted_recovery_action.action_request_id}",
+                    process_identity=local_process_identity(),
+                )
+                if decision.status != "DISPATCH" or decision.lease is None:
+                    session.commit()
+                    continue
+                recovery_payload = recovery_payload_for(run, accepted_recovery_action)
+                session.commit()
+                task = asyncio.create_task(
+                    _execute_request_in_fresh_session(
+                        run.project_id,
+                        recovery_payload,
+                        intent_key=accepted_recovery_action.action_request_id,
+                        target_run_id=run.run_id,
+                        dispatch_lease=decision.lease,
+                    )
+                )
+                _run_tasks.add(task)
+                task.add_done_callback(_run_tasks.discard)
+                await event_broker.publish(
+                    "run.recovered",
+                    {"project_id": run.project_id, "run_id": run.run_id},
+                )
+                continue
+            if not isinstance(payload, dict):
+                continue
+            current_fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
+            accepted_action = next(
+                (
+                    action
+                    for action in recovery_uow.operator_actions.list_by_run(run.run_id, limit=100)
+                    if action.action_type == OperatorActionType.RESOLVE_GATE
+                    and getattr(action.status, "value", action.status) == "ACCEPTED"
+                    and action.precondition_stage == getattr(run.current_stage, "value", run.current_stage)
+                    and action.parameters_json.get("gate_fingerprint") == current_fingerprint
+                    and action.parameters_json.get("candidate_sha") == run.current_candidate_sha
+                    and isinstance(action.parameters_json.get("accepted_response"), str)
+                ),
+                None,
+            )
+            if accepted_action is None:
+                continue
+            claim_key = dispatcher.claim_key(
+                run.project_id,
+                run.run_id,
+                getattr(run.current_stage, "value", run.current_stage),
+                run.current_generation or 1,
+                run.current_candidate_sha,
+            )
+            existing_claim = session.get(RecoveryClaimModel, claim_key)
+            if (
+                existing_claim is not None
+                and existing_claim.released_at is None
+                and existing_claim.lease_expires_at > datetime.now(UTC)
+            ):
+                continue
+            decision = dispatcher.take(
+                project_id=run.project_id,
+                run_id=run.run_id,
+                stage=getattr(run.current_stage, "value", run.current_stage),
+                generation=run.current_generation or 1,
+                candidate_sha=run.current_candidate_sha,
+                owner_instance_id=f"api-gate-recovery:{accepted_action.action_request_id}",
+                process_identity=local_process_identity(),
+            )
+            if decision.status != "DISPATCH" or decision.lease is None:
+                session.commit()
+                continue
+            session.commit()
+            task = asyncio.create_task(
+                _execute_request_in_fresh_session(
+                    run.project_id,
+                    ProjectRequestRunPayload(
+                        target_run_id=run.run_id,
+                        idempotency_key=accepted_action.action_request_id,
+                        operator_clarification=accepted_action.parameters_json["accepted_response"],
+                    ),
+                    intent_key=accepted_action.action_request_id,
+                    target_run_id=run.run_id,
+                    dispatch_lease=decision.lease,
+                )
+            )
+            _run_tasks.add(task)
+            task.add_done_callback(_run_tasks.discard)
+            await event_broker.publish(
+                "run.gate_recovered",
+                {"project_id": run.project_id, "run_id": run.run_id},
+            )
+    except Exception as exc:
+        session.rollback()
+        logger.warning("Durable dispatch reconciliation unavailable: %s", type(exc).__name__)
+    finally:
+        session.close()
+
+
+async def _durable_reconciliation_loop() -> None:
+    while True:
+        await asyncio.sleep(5)
+        await _reconcile_durable_dispatches()
+
+
+def _durable_dispatch_projection(session: Any, run_id: str) -> dict[str, Any] | None:
+    """Project only persisted dispatch evidence; absent facts stay absent."""
+    run = session.get(OrchestrationRunModel, run_id)
+    if run is None:
+        return None
+    current_stage = getattr(run.current_stage, "value", run.current_stage)
+    current_generation = run.current_generation or 1
+    current_candidate = run.current_candidate_sha
+    event_query = (
+        select(OrchestrationStageEventModel)
+        .where(OrchestrationStageEventModel.run_id == run_id)
+        .where(OrchestrationStageEventModel.event_type.in_(
+            [
+                "DISPATCH_WAITING", "DISPATCH_COMMITTED", "DISPATCH_COMPLETED",
+                "DISPATCH_RECOVERY_STARTED", "DISPATCH_RECOVERY_BLOCKED",
+                "DISPATCH_EXTERNAL_RECONCILED",
+            ]
+        ))
+        .where(OrchestrationStageEventModel.evidence_references["stage"].as_string() == current_stage)
+        .where(OrchestrationStageEventModel.evidence_references["generation"].as_integer() == current_generation)
+    )
+    candidate_expression = OrchestrationStageEventModel.evidence_references["candidate_sha"].as_string()
+    event_query = event_query.where(
+        candidate_expression.is_(None) if current_candidate is None
+        else candidate_expression == current_candidate
+    ).order_by(OrchestrationStageEventModel.created_at.desc())
+    events = session.scalars(event_query).all()
+    if not events:
+        return None
+    event = events[0]
+    evidence = dict(event.evidence_references or {})
+    projection: dict[str, Any] = {
+        "status": {
+            "DISPATCH_WAITING": "WAITING",
+            "DISPATCH_COMMITTED": "EXECUTING",
+            "DISPATCH_COMPLETED": evidence.get("dispatch_status", "COMPLETED"),
+            "DISPATCH_RECOVERY_STARTED": "RECOVERING",
+            "DISPATCH_RECOVERY_BLOCKED": "RECOVERY_BLOCKED",
+            "DISPATCH_EXTERNAL_RECONCILED": "RECONCILING",
+        }.get(event.event_type, "UNAVAILABLE"),
+        "observed_at": event.created_at.isoformat(),
+    }
+    for key in ("reason", "attempt_id", "attempt_number", "claim_key", "action_key", "remote_identifier", "process_state"):
+        if evidence.get(key) is not None:
+            projection[key] = evidence[key]
+    claim_key = evidence.get("claim_key")
+    if isinstance(claim_key, str):
+        claim = session.get(RecoveryClaimModel, claim_key)
+        if claim is not None and claim.released_at is None:
+            projection["owner"] = claim.owner_instance_id
+            projection["fence_token"] = claim.fence_token
+            projection["lease_expires_at"] = claim.lease_expires_at.isoformat()
+    return projection
 
 
 @asynccontextmanager
@@ -261,21 +582,9 @@ async def lifespan(app: FastAPI):
                             )
         except Exception as exc:
             logger.warning(f"Error initializing authorized operators: {exc}")
-        # Recovery is discovery + fenced claim only; provider work is scheduled after
-        # the startup transaction and therefore never shares this session.
-        try:
-            recovered = RunRecoveryService(uow).discover_and_claim()
-            for project_id, run_id in recovered:
-                task = asyncio.create_task(
-                    _execute_request_in_fresh_session(
-                        project_id, ProjectRequestRunPayload(target_run_id=run_id), target_run_id=run_id
-                    )
-                )
-                _run_tasks.add(task)
-                task.add_done_callback(_run_tasks.discard)
-                await event_broker.publish("run.recovered", {"project_id": project_id, "run_id": run_id})
-        except Exception as exc:
-            logger.warning("Run startup recovery unavailable: %s", type(exc).__name__)
+        # Startup recovery reads only durable dispatch identity. It does not
+        # infer ownership from an expired lease or a process-local task.
+        await _reconcile_durable_dispatches()
     except Exception as exc:
         logger.warning(f"Error during startup reconciliation: {exc}")
     finally:
@@ -283,12 +592,18 @@ async def lifespan(app: FastAPI):
             sess.close()
     listener = None
     quota_observer = None
+    reconciliation_observer = None
     try:
         database_url = db_manager.engine.url.set(drivername="postgresql").render_as_string(
             hide_password=False
         )
-        listener = PostgresRunEventListener(database_url, event_broker.publish)
+        listener = PostgresRunEventListener(
+            database_url, event_broker.publish, reconcile=_reconcile_durable_dispatches
+        )
         await listener.start()
+        reconciliation_observer = asyncio.create_task(
+            _durable_reconciliation_loop(), name="durable-dispatch-reconciliation"
+        )
         quota_observer = asyncio.create_task(
             _publish_quota_observations(), name="provider-quota-observer"
         )
@@ -301,6 +616,10 @@ async def lifespan(app: FastAPI):
             quota_observer.cancel()
             with suppress(asyncio.CancelledError):
                 await quota_observer
+        if reconciliation_observer is not None:
+            reconciliation_observer.cancel()
+            with suppress(asyncio.CancelledError):
+                await reconciliation_observer
         if listener is not None:
             await listener.stop()
         await asyncio.to_thread(github_adapter_registry.close_all)
@@ -1753,14 +2072,14 @@ async def _execute_request_in_fresh_session(
     body: ProjectRequestRunPayload,
     intent_key: str | None = None,
     target_run_id: str | None = None,
+    dispatch_lease: DispatchLease | None = None,
 ) -> None:
     """Run long provider work after the HTTP transaction has closed."""
-    async with _run_worker_semaphore:
-        await event_broker.publish("run.accepted", {"project_id": project_id})
-        session = db_manager.sessionmaker()
-        worker_uow = PostgresPersistenceUnitOfWork(session)
-        adapter_leases = ExitStack()
-        try:
+    await event_broker.publish("run.accepted", {"project_id": project_id})
+    session = db_manager.sessionmaker()
+    worker_uow = PostgresPersistenceUnitOfWork(session)
+    adapter_leases = ExitStack()
+    try:
             project = worker_uow.projects.get_by_id(project_id)
             if project is None:
                 return
@@ -1771,6 +2090,14 @@ async def _execute_request_in_fresh_session(
             from minime.services.capacity_lifecycle_service import CapacityLifecycleService
             from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
             from minime.services.worktree_manager import WorktreeManager
+
+            if dispatch_lease is not None and target_run_id is not None and intent_key is None:
+                auto_response = NativeOrchestrationCoordinator.pending_auto_gate_response(
+                    worker_uow, project_id, target_run_id
+                )
+                if auto_response:
+                    intent_key, response = auto_response
+                    body = body.model_copy(update={"operator_clarification": response})
 
             runner = CliAgentRunner.for_project_profiles(
                 project.agent_profiles,
@@ -1791,6 +2118,7 @@ async def _execute_request_in_fresh_session(
                 agent_runner=runner,
                 semantic_pr_agent=True,
                 ticket_adapter=ticket_adapter,
+                dispatch_lease=dispatch_lease,
             ).execute_project_request(
                 project_id,
                 operator_ack=body.operator_ack,
@@ -1802,7 +2130,7 @@ async def _execute_request_in_fresh_session(
                 code_review_recovery_authorization_id=body.code_review_recovery_authorization_id,
                 operator_action_id=(
                     intent_key
-                    if body.operator_clarification or body.operator_response or body.operator_ack
+                    if intent_key is not None
                     else None
                 ),
                 thinker_provider=runner.provider_for_role("thinker"),
@@ -1811,7 +2139,9 @@ async def _execute_request_in_fresh_session(
                 mcp_connection_id=body.mcp_connection_id,
                 target_run_id=target_run_id or getattr(body, "target_run_id", None),
             )
-            complete_gate_response(worker_uow, intent_key, result)
+            if intent_key is not None:
+                complete_gate_response(worker_uow, intent_key, result)
+                complete_recovery_action(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
                 await event_broker.publish(
@@ -1865,7 +2195,7 @@ async def _execute_request_in_fresh_session(
             # Persist subscription mutations (deactivation on 404/410, last_success_at)
             # applied by the broadcast above; the worker's earlier commit predates them.
             session.commit()
-        except Exception as exc:
+    except Exception as exc:
             session.rollback()
             logger.exception("Asynchronous run worker failed: %s", type(exc).__name__)
             await event_broker.publish(
@@ -1881,15 +2211,28 @@ async def _execute_request_in_fresh_session(
                 )
             except Exception as push_err:
                 logger.debug("Failed sending run.failed push: %s", push_err)
-        finally:
-            adapter_leases.close()
-            session.close()
-            if intent_key is not None:
-                _accepted_operations.pop((project_id, intent_key), None)
+    finally:
+        adapter_leases.close()
+        session.close()
+        if intent_key is not None:
+            _accepted_operations.pop((project_id, intent_key), None)
 
 
-def _schedule_request_worker(project_id: str, body: ProjectRequestRunPayload, intent_key: str) -> str:
-    task = asyncio.create_task(_execute_request_in_fresh_session(project_id, body, intent_key))
+def _schedule_request_worker(
+    project_id: str,
+    body: ProjectRequestRunPayload,
+    intent_key: str,
+    dispatch_lease: DispatchLease | None = None,
+) -> str:
+    task = asyncio.create_task(
+        _execute_request_in_fresh_session(
+            project_id,
+            body,
+            intent_key,
+            target_run_id=body.target_run_id,
+            dispatch_lease=dispatch_lease,
+        )
+    )
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
     return str(uuid4())
@@ -2204,7 +2547,14 @@ def prepare_gate_response(
                     "question": current_payload.get("question"),
                     "options": current_payload.get("options"),
                 }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            if current_gate_fingerprint != accepted_action.parameters_json.get("gate_fingerprint"):
+            if (
+                current_gate_fingerprint != accepted_action.parameters_json.get("gate_fingerprint")
+                or (
+                    "candidate_sha" in accepted_action.parameters_json
+                    and accepted_action.parameters_json.get("candidate_sha")
+                    != getattr(current_run, "current_candidate_sha", None)
+                )
+            ):
                 # The prior worker may have resolved the gate before a restart.
                 # Re-enter the same run without replaying that response into a later stage.
                 body.operator_clarification = None
@@ -2284,6 +2634,7 @@ def prepare_gate_response(
                 parameters_json={
                     "gate_fingerprint": gate_fingerprint,
                     "response_fingerprint": response_fingerprint,
+                    "candidate_sha": getattr(active_run, "current_candidate_sha", None),
                     "accepted_response": redact_secrets(response_text.strip()),
                 },
             )
@@ -2335,6 +2686,51 @@ def complete_gate_response(uow: Any, action_request_id: str, result: Any) -> Non
                 details["human_payload"] = new_payload
                 run.stop_details = details
                 uow.orchestration_runs.save(run)
+
+
+def complete_recovery_action(uow: Any, action_request_id: str, result: Any) -> None:
+    """Consume one accepted RETRY intent after its worker result is durable."""
+    action_repo = getattr(uow, "operator_actions", None)
+    action = action_repo.get_by_request_id(action_request_id) if action_repo else None
+    if action is None or getattr(action.action_type, "value", action.action_type) != OperatorActionType.RETRY.value:
+        return
+    action_status = getattr(action.status, "value", action.status)
+    already_consumed = (
+        action_status == OperatorActionStatus.COMPLETED.value
+        and (action.result_payload_json or {}).get("consumed") is True
+    )
+    if action_status != OperatorActionStatus.ACCEPTED.value and not already_consumed:
+        return
+    action.status = OperatorActionStatus.COMPLETED
+    action.summary = "Accepted recovery processed by the independent worker."
+    action.result_payload_json = {
+        "status": result.status,
+        "run_id": result.run_id,
+        "current_stage": result.current_stage.value if result.current_stage else None,
+        "message": result.message,
+    }
+    action_repo.save(action)
+
+
+def _take_request_dispatch(
+    uow: PersistenceUnitOfWork, run: OrchestrationRun, intent_key: str
+) -> DispatchDecision:
+    session = getattr(uow, "session", None)
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Durable dispatch persistence is unavailable.",
+        )
+    decision = DurableSequentialDispatcher(session).take(
+        project_id=run.project_id, run_id=run.run_id,
+        stage=run.current_stage.value,
+        generation=run.current_generation or 1,
+        candidate_sha=getattr(run, "current_candidate_sha", None),
+        owner_instance_id=f"api-request:{intent_key}",
+        process_identity=local_process_identity(),
+    )
+    uow.commit()
+    return decision
 
 
 @app.post("/api/v1/projects/{project_id}/requests/run", status_code=status.HTTP_202_ACCEPTED, tags=["requests"])
@@ -2451,7 +2847,22 @@ async def run_project_request(
     operation_id = _accepted_operations.get((project_id, intent_key))
     newly_scheduled = operation_id is None
     if operation_id is None:
-        operation_id = _schedule_request_worker(project_id, body, intent_key)
+        dispatch_lease = None
+        if active_run_id is not None:
+            decision = _take_request_dispatch(uow, active_runs[0], intent_key)
+            if decision.status != "DISPATCH":
+                await event_broker.publish(
+                    "run.dispatch_waiting",
+                    {"project_id": project_id, "run_id": active_run_id, "reason": decision.reason},
+                )
+                operation_id = f"dispatch-wait:{active_run_id}"
+            else:
+                dispatch_lease = decision.lease
+                operation_id = _schedule_request_worker(project_id, body, intent_key, dispatch_lease)
+        else:
+            # The coordinator creates the first durable Run identity. Its
+            # StageDelivery admits that bootstrap stage before native I/O.
+            operation_id = _schedule_request_worker(project_id, body, intent_key)
         # The map is deliberately bounded to active intent identities; terminal
         # state remains authoritative in PostgreSQL and recovery can reconcile it.
         _accepted_operations[(project_id, intent_key)] = operation_id
@@ -3167,8 +3578,16 @@ def list_orchestration_runs(
         is_active=is_active,
     )
     results: list[dict[str, Any]] = []
+    dispatch_session = getattr(uow, "session", None)
     for r in runs:
         d = r.model_dump()
+        dispatch_projection = (
+            _durable_dispatch_projection(dispatch_session, r.run_id)
+            if dispatch_session is not None
+            else None
+        )
+        if dispatch_projection is not None:
+            d["dispatch"] = dispatch_projection
         stop_details = d.get("stop_details") or {}
         current_stage = getattr(r.current_stage, "value", r.current_stage)
         active_payload = get_active_human_payload(r)

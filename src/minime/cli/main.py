@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import getpass
 import json
+import os
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -463,6 +464,8 @@ def request_run_cmd(
     )
     from minime.services.agent_runner import CliAgentRunner
     from minime.services.capacity_lifecycle_service import CapacityLifecycleService
+    from minime.services.agent_confinement import process_identity as local_process_identity
+    from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
     from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
     from minime.services.worktree_manager import WorktreeManager
 
@@ -510,12 +513,42 @@ def request_run_cmd(
                 typer.echo(f"Verified F2 agent profiles unavailable: {exc}", err=True)
                 raise typer.Exit(code=1) from exc
 
+            dispatch_lease = None
+            active_runs = uow.orchestration_runs.list_runs(project_id=project_id, is_active=True)
+            if active_runs:
+                active_run = active_runs[0]
+                decision = DurableSequentialDispatcher(session).take(
+                    project_id=project_id, run_id=active_run.run_id,
+                    stage=active_run.current_stage.value,
+                    generation=getattr(active_run, "current_generation", None) or 1,
+                    candidate_sha=getattr(active_run, "current_candidate_sha", None),
+                    owner_instance_id=f"cli-request:{project_id}",
+                    process_identity=local_process_identity(),
+                )
+                uow.commit()
+                if decision.status != "DISPATCH":
+                    payload = {
+                        "status": "WAITING",
+                        "run_id": active_run.run_id,
+                        "current_stage": active_run.current_stage.value,
+                        "message": decision.reason,
+                    }
+                    if json_output:
+                        typer.echo(json.dumps(payload, indent=2))
+                    else:
+                        typer.echo(f"Status: {payload['status']}")
+                        typer.echo(f"Stage: {payload['current_stage']}")
+                        typer.echo(f"Message: {payload['message']}")
+                    return
+                dispatch_lease = decision.lease
+
             coordinator = NativeOrchestrationCoordinator(
                 uow_factory=uow_factory,
                 github_adapter=github,
                 worktree_manager=wt_manager,
                 agent_runner=agent_runner,
                 semantic_pr_agent=True,
+                dispatch_lease=dispatch_lease,
             )
             result = asyncio.run(
                 coordinator.execute_project_request(
@@ -890,7 +923,7 @@ def _is_project_paused(p: Any) -> bool:
 
 
 def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> list[Any]:
-    """Select eligible non-paused projects with active runs, or next rotation project."""
+    """Select active work and idle projects that may be admitted concurrently."""
     from minime.services.project_rotation_selector import ProjectRotationSelector
 
     eligible_projects = [p for p in projects if not _is_project_paused(p)]
@@ -900,7 +933,11 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
         if runs_repo.list_runs(project_id=p.project_id, is_active=True)
     ]
     if active_run_projects:
-        return active_run_projects
+        active_ids = {p.project_id for p in active_run_projects}
+        idle_projects = [p for p in eligible_projects if p.project_id not in active_ids]
+        # Start idle projects before entering a potentially long active Run.
+        # Their admission is then independent of the active project's executor.
+        return idle_projects + active_run_projects
     selected_project = ProjectRotationSelector().choose(eligible_projects, runs_repo)
     return [selected_project] if selected_project else []
 
@@ -917,6 +954,7 @@ def scheduler_run_cmd(
     import signal
     from contextlib import ExitStack
     from threading import Event
+    from concurrent.futures import Future, ThreadPoolExecutor
 
     from minime.services.github_adapter_registry import GitHubAdapterRegistry
     from minime.domain.enums import OperatorActionStatus, OperatorActionType, OrchestrationStage
@@ -929,6 +967,8 @@ def scheduler_run_cmd(
         fetch_pr1_state_for_watchdog,
     )
     from minime.services.worktree_manager import WorktreeManager
+    from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
+    from minime.services.agent_confinement import process_identity as local_process_identity
 
     iterations = 0
     shutdown_requested = Event()
@@ -940,6 +980,11 @@ def scheduler_run_cmd(
     github_adapter_registry.start()
     prior_signal_handlers: dict[int, Any] = {}
     runtime_closed = False
+    background_project_futures: dict[str, Future[Any]] = {}
+    background_executor = ThreadPoolExecutor(
+        max_workers=max(2, int(os.environ.get("MINIME_SCHEDULER_PROJECT_WORKERS", "4"))),
+        thread_name_prefix="minime-project-worker",
+    )
 
     def request_shutdown(_signum: int, _frame: Any) -> None:
         shutdown_requested.set()
@@ -954,10 +999,54 @@ def scheduler_run_cmd(
             wakeup.stop()
         finally:
             try:
-                github_adapter_registry.close_all()
+                background_executor.shutdown(wait=True, cancel_futures=False)
             finally:
-                for signum, handler in prior_signal_handlers.items():
-                    signal.signal(signum, handler)
+                try:
+                    github_adapter_registry.close_all()
+                finally:
+                    for signum, handler in prior_signal_handlers.items():
+                        signal.signal(signum, handler)
+
+    def submit_project_worker(
+        project_id: str,
+        *,
+        target_run_id: str | None = None,
+        dispatch_lease: Any | None = None,
+        idempotency_key: str | None = None,
+        operator_clarification: str | None = None,
+        explore_recovery_authorization_id: str | None = None,
+        propose_recovery_authorization_id: str | None = None,
+        validating_recovery_authorization_id: str | None = None,
+        proposal_review_recovery_authorization_id: str | None = None,
+        code_review_recovery_authorization_id: str | None = None,
+        intent_key: str | None = None,
+    ) -> Future[Any]:
+        def run_project() -> None:
+            from minime.api.app import (
+                ProjectRequestRunPayload,
+                _execute_request_in_fresh_session,
+            )
+
+            asyncio.run(
+                _execute_request_in_fresh_session(
+                    project_id,
+                    ProjectRequestRunPayload(
+                        target_run_id=target_run_id,
+                        idempotency_key=idempotency_key,
+                        operator_clarification=operator_clarification,
+                        explore_recovery_authorization_id=explore_recovery_authorization_id,
+                        propose_recovery_authorization_id=propose_recovery_authorization_id,
+                        validating_recovery_authorization_id=validating_recovery_authorization_id,
+                        proposal_review_recovery_authorization_id=proposal_review_recovery_authorization_id,
+                        code_review_recovery_authorization_id=code_review_recovery_authorization_id,
+                    ),
+                    intent_key=intent_key,
+                    target_run_id=target_run_id,
+                    dispatch_lease=dispatch_lease,
+                )
+            )
+
+        return background_executor.submit(run_project)
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         prior_signal_handlers[signum] = signal.signal(signum, request_shutdown)
@@ -969,6 +1058,7 @@ def scheduler_run_cmd(
         atexit.unregister(close_scheduler_runtime)
         raise
     typer.echo(f"Autonomous SDLC scheduler started (poll_interval={poll_interval}s).")
+    scheduler_owner = f"cli-scheduler:{os.getpid()}"
 
     while True:
         if shutdown_requested.is_set():
@@ -981,6 +1071,15 @@ def scheduler_run_cmd(
             break
         iterations += 1
 
+        for project_id, future in list(background_project_futures.items()):
+            if not future.done():
+                continue
+            background_project_futures.pop(project_id, None)
+            try:
+                future.result()
+            except Exception as exc:
+                typer.echo(f"[{project_id}] Background project execution failed: {exc}", err=True)
+
         active_work_progress = False
         try:
             with db_manager.session() as session:
@@ -988,6 +1087,15 @@ def scheduler_run_cmd(
                     return PostgresPersistenceUnitOfWork(session)
 
                 uow = uow_factory()
+                recovered = DurableSequentialDispatcher(session).reconcile_pending(
+                    owner_instance_id=scheduler_owner
+                )
+                session.commit()
+                recovered_leases = {
+                    observation.run_id: observation.lease
+                    for observation in recovered
+                    if observation.status == "DISPATCH" and observation.lease is not None
+                }
                 projects = uow.projects.list_all()
                 active_projects = _select_active_scheduler_projects(projects, uow.orchestration_runs)
 
@@ -1005,12 +1113,21 @@ def scheduler_run_cmd(
 
                     # Check if there is an active run
                     active_runs = uow.orchestration_runs.list_runs(project_id=project_id, is_active=True)
+                    if project_id in background_project_futures:
+                        continue
+                    if not active_runs:
+                        background_project_futures[project_id] = submit_project_worker(project_id)
+                        active_work_progress = True
+                        typer.echo(f"[{project_id}] Dispatched independent project worker.")
+                        continue
                     watchdog_settings = None
                     watchdog_observation = None
                     accepted_gate_action = None
                     accepted_recovery_action = None
                     if active_runs:
                         active_run = active_runs[0]
+                        dispatch_lease = recovered_leases.get(active_run.run_id)
+                        recovered_dispatch_lease = dispatch_lease is not None
                         watchdog_repo = getattr(uow, "watchdog", None)
                         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
                         if watchdog_repo is not None and stage_events_repo is not None:
@@ -1264,6 +1381,111 @@ def scheduler_run_cmd(
                                     continue
                             continue
 
+                    if (
+                        active_runs
+                        and dispatch_lease is None
+                        and (
+                            accepted_gate_action is not None
+                            or accepted_recovery_action is not None
+                            or watchdog_observation is not None
+                        )
+                    ):
+                        decision = DurableSequentialDispatcher(session).take(
+                            project_id=project_id, run_id=active_run.run_id,
+                            stage=active_run.current_stage.value,
+                            generation=active_run.current_generation or 1,
+                            candidate_sha=active_run.current_candidate_sha,
+                            owner_instance_id=scheduler_owner,
+                            process_identity=local_process_identity(),
+                        )
+                        session.commit()
+                        if decision.status != "DISPATCH":
+                            continue
+                        dispatch_lease = decision.lease
+
+                    if (
+                        active_run is not None
+                        and not recovered_dispatch_lease
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and watchdog_observation is None
+                    ):
+                        # An active Run already owned by another execution path is
+                        # observed, not re-entered by the scheduler. Recovery is
+                        # the only path that may re-submit it.
+                        continue
+
+                    if (
+                        active_run is not None
+                        and watchdog_observation is not None
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and active_run.current_stage != OrchestrationStage.DOC_CLOSING
+                    ):
+                        # Watchdog observation/diagnosis is scheduler work; do
+                        # not re-enter the native executor unless it produced
+                        # an explicit accepted recovery action. The next sweep
+                        # will observe the durable result.
+                        continue
+
+                    # The admission transaction is complete. Provider/native
+                    # execution belongs to an independent worker so one slow
+                    # project cannot hold the scheduler sweep or block other
+                    # projects from reaching their own FIFO authority. This
+                    # includes recovered retries and accepted gate/recovery
+                    # actions; DOC_CLOSING remains scheduler-owned.
+                    if (
+                        active_run is not None
+                        and dispatch_lease is not None
+                        and active_run.current_stage != OrchestrationStage.DOC_CLOSING
+                        and (
+                            recovered_dispatch_lease
+                            or accepted_gate_action is not None
+                            or accepted_recovery_action is not None
+                        )
+                    ):
+                        recovery_stage = (
+                            str(accepted_recovery_action.parameters_json.get("stage") or "")
+                            .strip().lower().replace("proposing", "propose").replace("exploring", "explore")
+                            if accepted_recovery_action else None
+                        )
+                        action_id = (
+                            accepted_gate_action.action_request_id
+                            if accepted_gate_action else (
+                                accepted_recovery_action.action_request_id
+                                if accepted_recovery_action else None
+                            )
+                        )
+                        background_project_futures[project_id] = submit_project_worker(
+                            project_id,
+                            target_run_id=active_run.run_id,
+                            dispatch_lease=dispatch_lease,
+                            idempotency_key=action_id,
+                            operator_clarification=(
+                                accepted_gate_action.parameters_json.get("accepted_response")
+                                if accepted_gate_action else None
+                            ),
+                            explore_recovery_authorization_id=(
+                                action_id if recovery_stage == "explore" else None
+                            ),
+                            propose_recovery_authorization_id=(
+                                action_id if recovery_stage == "propose" else None
+                            ),
+                            validating_recovery_authorization_id=(
+                                action_id if recovery_stage == "validating" else None
+                            ),
+                            proposal_review_recovery_authorization_id=(
+                                action_id if recovery_stage == "proposal_review" else None
+                            ),
+                            code_review_recovery_authorization_id=(
+                                action_id if recovery_stage == "code_review" else None
+                            ),
+                            intent_key=action_id,
+                        )
+                        active_work_progress = True
+                        typer.echo(f"[{project_id}] Dispatched admitted Run to independent worker.")
+                        continue
+
                     repo_root = Path(binding.managed_repository_root)
                     try:
                         agent_runner = CliAgentRunner.for_project_profiles(
@@ -1299,6 +1521,7 @@ def scheduler_run_cmd(
                             worktree_manager=wt_manager,
                             agent_runner=agent_runner,
                             semantic_pr_agent=True,
+                            dispatch_lease=dispatch_lease,
                             watchdog_mechanical_remediation=bool(
                                 watchdog_settings
                                 and watchdog_settings.get("mode") == "mechanical_remediation"

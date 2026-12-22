@@ -1040,6 +1040,8 @@ def test_operator_response_endpoint_keeps_existing_run_response_path(
     app.dependency_overrides[get_uow] = lambda: in_memory_uow
     app.dependency_overrides[get_current_operator] = lambda: operator
     schedule = MagicMock(return_value="operation-human-gate")
+    decision = MagicMock(status="DISPATCH", lease=None)
+    monkeypatch.setattr("minime.api.app._take_request_dispatch", MagicMock(return_value=decision))
     monkeypatch.setattr("minime.api.app._schedule_request_worker", schedule)
     try:
         with TestClient(app) as client:
@@ -1166,6 +1168,8 @@ def test_explore_checkpoint_accepts_response_without_409_and_resolves(
     app.dependency_overrides[get_uow] = lambda: in_memory_uow
     app.dependency_overrides[get_current_operator] = lambda: operator
     schedule = MagicMock(return_value="operation-explore-gate")
+    decision = MagicMock(status="DISPATCH", lease=None)
+    monkeypatch.setattr("minime.api.app._take_request_dispatch", MagicMock(return_value=decision))
     monkeypatch.setattr("minime.api.app._schedule_request_worker", schedule)
 
     try:

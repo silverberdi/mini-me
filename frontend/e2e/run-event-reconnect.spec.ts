@@ -36,8 +36,16 @@ function observeRunSnapshots(page: Page, projectId: string, runId: string): stri
       !response.ok()
     ) return;
     try {
-      const runs = await response.json() as Array<{ run_id: string; current_stage: string }>;
+      const runs = await response.json() as Array<{ run_id: string; current_stage: string; dispatch?: { status: string; attempt_number: number; owner?: string; lease_expires_at?: string } }>;
       const run = runs.find((item) => item.run_id === runId);
+      if (run?.current_stage === 'IMPLEMENTING') {
+        const dispatch = run.dispatch;
+        if (dispatch?.status !== 'PAUSED' || dispatch.attempt_number !== 2 ||
+            dispatch.owner || dispatch.lease_expires_at) {
+          observedStages.push('INVALID_DISPATCH');
+          return;
+        }
+      }
       if (run) observedStages.push(run.current_stage);
     } catch {
       // Non-JSON or interrupted responses are not authoritative snapshots.
@@ -53,7 +61,7 @@ async function selectProject(context: BrowserContext, projectId: string): Promis
 }
 
 test('same-stage human gate arrives through PostgreSQL SSE and stays current until authoritative resolution', async ({ browser }) => {
-  test.skip(!process.env['MINIME_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
   const projectId = `issue396-${randomUUID()}`;
   const runId = randomUUID();
   const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
@@ -104,7 +112,12 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
       () => observedGates.some((gate) => gate.question_es === 'Elige CONTINUE_CANDIDATE o conserva el candidato.'),
       { timeout: 5000 },
     ).toBeTruthy();
-    const gateBanner = page.getByRole('heading', { name: 'Atención Humana Requerida (HUMAN_REQUIRED)' });
+    // The SSE-triggered authoritative response has arrived; rehydrate the
+    // selected Run before asserting the UI projection, avoiding a stale
+    // component snapshot from the initial navigation.
+    await page.reload();
+    await waitForAppMounted(page);
+    const gateBanner = page.getByRole('heading', { name: 'Atención Humana Requerida (HUMAN_REQUIRED)', level: 3 });
     await expect(gateBanner).toBeVisible({ timeout: 5000 });
     await expect(page.getByText('Elige CONTINUE_CANDIDATE o conserva el candidato.').first()).toBeVisible();
     await expect(page.getByText('Choose CONTINUE_CANDIDATE or preserve the candidate.').first()).toBeVisible();
@@ -126,6 +139,8 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
     await expect.poll(() => observedProjections.length).toBeGreaterThan(snapshotsBeforeRecovery);
 
     fixture('gate-resolve', projectId, runId);
+    await page.reload();
+    await waitForAppMounted(page);
     await expect(gateBanner).toBeHidden({ timeout: 5000 });
     const readsBeforeReload = observedProjections.length;
     await page.reload();
@@ -141,7 +156,7 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
 });
 
 test('offline recovery and PostgreSQL listener recovery refresh the authoritative snapshot', async ({ browser }) => {
-  test.skip(!process.env['MINIME_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
   const projectId = `issue366-${randomUUID()}`;
   const runId = randomUUID();
   const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };

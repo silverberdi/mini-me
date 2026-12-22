@@ -28,6 +28,7 @@ from minime.domain.models import (
     ProjectManagedRepositoryBinding,
 )
 from minime.services.apply_checkpoint_recovery import human_gate_fingerprint
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher, StageDelivery
 from minime.services.gate_auto_apply_policy import GateAutoApplyPolicy
 from minime.services.orchestration_coordinator import (
     NativeOrchestrationCoordinator,
@@ -160,6 +161,8 @@ def test_accepted_response_clears_gate_at_durable_resume_claim(tmp_path):
         assert action.parameters_json["accepted_response"] == "Continue after evidence review"
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
@@ -210,6 +213,8 @@ def test_unmatched_response_keeps_pending_gate_and_does_not_claim_resume(tmp_pat
         ) is None
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from orchestration_stage_events where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
@@ -350,6 +355,8 @@ def test_repeated_auto_gate_at_run_limit_remains_pending_in_postgres(tmp_path):
         assert uow.operator_actions.list_by_run(run_id) == []
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
         if project_id:
@@ -388,14 +395,71 @@ def test_eligible_auto_gate_is_audited_before_durable_resume_claim(tmp_path):
             current_stage=OrchestrationStage.EXPLORING,
             message="The deterministic response resumed Explore.",
         )
-        coordinator._execute_project_request_once = AsyncMock(side_effect=[first, resumed])
-        result = asyncio.run(coordinator.execute_project_request(project_id, target_run_id=run_id))
+        async def first_stage(*_args, **_kwargs):
+            initial_run = uow.orchestration_runs.get_by_id(run_id)
+            coordinator._dispatch = StageDelivery(uow.session, initial_run)
+            assert coordinator._dispatch.start(None)
+            return first
 
-        assert result.status == "RUNNING"
-        assert coordinator._execute_project_request_once.await_count == 2
-        resume_kwargs = coordinator._execute_project_request_once.await_args_list[1].kwargs
-        action_id = resume_kwargs["operator_action_id"]
-        answer = resume_kwargs["operator_clarification"]
+        coordinator._execute_project_request_once = AsyncMock(side_effect=first_stage)
+        result = asyncio.run(coordinator.execute_project_request(project_id, target_run_id=run_id))
+        assert result.status == "WAITING_CAPACITY"
+        assert result.human_payload is None
+        assert coordinator._execute_project_request_once.await_count == 1
+
+        # A fresh process/session can recover the next delivery and its exact audited response.
+        with sessions() as recovery_session:
+            recovery_uow = PostgresPersistenceUnitOfWork(recovery_session)
+            found = DurableSequentialDispatcher(recovery_session).reconcile_pending(
+                owner_instance_id=f"auto-explore-test:{run_id}"
+            )
+            recovery_session.commit()
+            assert len(found) == 1 and found[0].run_id == run_id and found[0].lease is not None
+            assert NativeOrchestrationCoordinator.pending_auto_gate_response(
+                recovery_uow, "wrong-project", run_id
+            ) is None
+            auto = NativeOrchestrationCoordinator.pending_auto_gate_response(
+                recovery_uow, project_id, run_id
+            )
+            assert auto is not None
+            action_id, answer = auto
+            pending_run = recovery_uow.orchestration_runs.get_by_id(run_id)
+            original_details = dict(pending_run.stop_details)
+            pending_run.stop_details = {
+                **original_details,
+                "human_payload": {**original_details["human_payload"], "question": "Changed"},
+            }
+            recovery_uow.orchestration_runs.save(pending_run)
+            recovery_uow.commit()
+            assert NativeOrchestrationCoordinator.pending_auto_gate_response(
+                recovery_uow, project_id, run_id
+            ) is None
+            pending_run.stop_details = original_details
+            recovery_uow.orchestration_runs.save(pending_run)
+            recovery_uow.commit()
+            successor = NativeOrchestrationCoordinator(
+                uow_factory=lambda: recovery_uow,
+                github_adapter=MagicMock(),
+                worktree_manager=MagicMock(),
+                agent_runner=MagicMock(),
+                dispatch_lease=found[0].lease,
+            )
+
+            async def next_stage(*_args, **kwargs):
+                assert kwargs["operator_action_id"] == action_id
+                assert kwargs["operator_clarification"] == answer
+                successor._dispatch = StageDelivery(recovery_session, pending_run)
+                assert successor._dispatch.start(found[0].lease)
+                return resumed
+
+            successor._execute_project_request_once = AsyncMock(side_effect=next_stage)
+            outcome = asyncio.run(successor.execute_project_request(
+                project_id, target_run_id=run_id,
+                operator_action_id=action_id, operator_clarification=answer,
+            ))
+            assert outcome.status == "RUNNING"
+            assert successor._execute_project_request_once.await_count == 1
+
         persisted = uow.orchestration_runs.get_by_id(run_id)
         action = uow.operator_actions.get_by_request_id(action_id)
         assert answer == payload["options"][0]
@@ -406,6 +470,8 @@ def test_eligible_auto_gate_is_audited_before_durable_resume_claim(tmp_path):
         assert action.parameters_json["accepted_response"] == answer
     finally:
         if run_id:
+            uow.session.rollback()
+            DurableSequentialDispatcher(uow.session).release_run(run_id)
             uow.session.execute(text("delete from operator_action_records where run_id=:id"), {"id": run_id})
             uow.session.execute(text("delete from orchestration_runs where id=:id"), {"id": run_id})
         if project_id:

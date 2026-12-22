@@ -11,6 +11,7 @@ from tests.conftest import setup_managed_repository_fixture
 
 from minime.domain.enums import HumanGate, OrchestrationStage, OrchestrationStopOutcome
 from minime.domain.models import AuthorizedOperator, OrchestrationRun, Project
+from minime.services.durable_sequential_dispatch import DispatchDecision
 from minime.services.event_broker import EventBroker
 
 api_module = importlib.import_module("minime.api.app")
@@ -177,10 +178,14 @@ async def test_gate_acknowledgement_reaches_sse_before_coordinator_finishes(
     )
     in_memory_uow.orchestration_runs.save(run)
     scheduled = []
+    # This test exercises the SSE boundary; real dispatch is covered against PostgreSQL.
+    monkeypatch.setattr(
+        api_module, "_take_request_dispatch", lambda *_: DispatchDecision("DISPATCH", "test")
+    )
     monkeypatch.setattr(
         api_module,
         "_schedule_request_worker",
-        lambda project, body, intent: scheduled.append((project, body, intent)) or "operation-287",
+        lambda project, body, intent, lease: scheduled.append((project, body, intent, lease)) or "operation-287",
     )
     api_module._accepted_operations.pop((project_id, f"{project_id}:active"), None)
 

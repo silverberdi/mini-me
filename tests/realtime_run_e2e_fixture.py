@@ -6,8 +6,9 @@ import json
 import os
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import create_engine, delete, text
+from sqlalchemy import create_engine, delete, text, update
 from sqlalchemy.orm import sessionmaker
 
 from minime.db.models import (
@@ -17,7 +18,9 @@ from minime.db.models import (
     JobModel,
     OpenRouterPricingSnapshotModel,
     OrchestrationRunModel,
+    OrchestrationStageEventModel,
     ProjectModel,
+    RecoveryClaimModel,
     WatchdogDiagnosisModel,
 )
 from minime.db.repository import PostgresPersistenceUnitOfWork
@@ -32,10 +35,11 @@ from minime.domain.models import (
     Project,
 )
 from minime.services.auth_service import SessionManager
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 
 
 def _engine():
-    database_url = os.environ.get("MINIME_DATABASE_URL")
+    database_url = os.environ.get("MINIME_TEST_DATABASE_URL")
     if not database_url:
         raise RuntimeError("MINIME_DATABASE_URL is required for the PostgreSQL browser E2E")
     engine = create_engine(database_url, pool_pre_ping=True)
@@ -79,6 +83,14 @@ def main() -> None:
             print(json.dumps({"token": token}))
         elif command == "transition":
             stage = OrchestrationStage(sys.argv[4])
+            # Other browser specs use the deterministic human-gate fixtures
+            # and may leave an async request finishing after their cleanup.
+            # Clear only those test-owned claims before exercising this
+            # isolated listener scenario; never release an unrelated Run.
+            dispatcher = DurableSequentialDispatcher(session)
+            dispatcher.release_run("e2e-human-gate-run")
+            dispatcher.release_run("e2e-pwa-human-gate-run")
+            session.flush()
             listener_ready = False
             for _ in range(100):
                 with engine.connect() as connection:
@@ -103,6 +115,35 @@ def main() -> None:
             run.current_stage = stage
             run.resumable_stage = stage
             uow.orchestration_runs.save(run)
+            session.flush()
+            first = dispatcher.take(
+                run_id=run_id,
+                stage=stage.value,
+                generation=run.current_generation or 1,
+                candidate_sha=run.current_candidate_sha,
+                owner_instance_id=f"reconnect-fixture:{run_id}",
+                process_identity={"pid": 2147483647},
+            )
+            if first.lease is None:
+                raise RuntimeError(f"Fixture could not durably admit dispatch: {first.reason}")
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), first.lease.claim_key
+                ])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            recovered = dispatcher.reconcile_pending(
+                owner_instance_id=f"reconnect-recovery:{run_id}",
+                process_state=lambda _: "GONE",
+            )
+            successor = next((item.lease for item in recovered if item.lease is not None), None)
+            if successor is None:
+                raise RuntimeError("Fixture could not recover a durable successor dispatch")
+            dispatcher.complete(
+                successor,
+                status="PAUSED",
+                evidence={"fixture": "browser-reconnect", "observed": True},
+            )
+            dispatcher.release(successor)
             uow.commit()
         elif command == "gate-create":
             run = uow.orchestration_runs.get_by_id(run_id)
@@ -243,6 +284,8 @@ def main() -> None:
                     raise RuntimeError("PostgreSQL refused to terminate the test listener")
         elif command == "cleanup":
             session.rollback()
+            DurableSequentialDispatcher(session).release_run(run_id)
+            session.flush()
             session.execute(
                 delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id)
             )

@@ -10,12 +10,17 @@ from typing import Any
 
 from psycopg import AsyncConnection
 
-from minime.db.notifications import PROJECTION_CHANGED_CHANNEL, RUN_TRANSITION_CHANNEL
+from minime.db.notifications import (
+    PROJECTION_CHANGED_CHANNEL,
+    RUN_TRANSITION_CHANNEL,
+    SCHEDULER_WAKEUP_CHANNEL,
+)
 from minime.domain.enums import OrchestrationStage
 
 logger = logging.getLogger(__name__)
 
 EventPublisher = Callable[[str, dict[str, Any]], Awaitable[None]]
+ReconcileCallback = Callable[[], Awaitable[None]]
 
 
 class PostgresRunEventListener:
@@ -25,10 +30,15 @@ class PostgresRunEventListener:
     _MAX_RETRY_SECONDS = 30.0
     _MAX_PAYLOAD_BYTES = 512
 
-    def __init__(self, database_url: str, publish: EventPublisher) -> None:
+    def __init__(
+        self, database_url: str, publish: EventPublisher,
+        reconcile: ReconcileCallback | None = None,
+    ) -> None:
         self._database_url = database_url
         self._publish = publish
+        self._reconcile = reconcile
         self._task: asyncio.Task[None] | None = None
+        self._wakeups_seen: set[str] = set()
 
     async def start(self) -> None:
         if self._task is None:
@@ -54,14 +64,18 @@ class PostgresRunEventListener:
                     autocommit=True,
                     application_name="minime-api-run-event-listener",
                 ) as connection:
+                    self._wakeups_seen.clear()
                     await connection.execute(f"LISTEN {RUN_TRANSITION_CHANNEL}")
                     await connection.execute(f"LISTEN {PROJECTION_CHANGED_CHANNEL}")
+                    await connection.execute(f"LISTEN {SCHEDULER_WAKEUP_CHANNEL}")
                     logger.info("PostgreSQL Run event listener connected")
                     # Reconcile streams that connected while LISTEN was unavailable,
                     # including the API's first successful listener connection.
                     await self._publish("run.resync", {"scope": "selected_project"})
                     await self._publish("state.resync", {"scope": "visible_projections"})
                     retry_seconds = self._INITIAL_RETRY_SECONDS
+                    if self._reconcile is not None:
+                        await self._reconcile()
 
                     async for notification in connection.notifies():
                         await self._handle_notification(
@@ -79,11 +93,26 @@ class PostgresRunEventListener:
                 retry_seconds = min(retry_seconds * 2, self._MAX_RETRY_SECONDS)
 
     async def _handle_notification(self, channel: str, payload: str) -> None:
-        if channel not in {RUN_TRANSITION_CHANNEL, PROJECTION_CHANGED_CHANNEL} or len(payload.encode("utf-8")) > self._MAX_PAYLOAD_BYTES:
+        if channel not in {RUN_TRANSITION_CHANNEL, PROJECTION_CHANGED_CHANNEL, SCHEDULER_WAKEUP_CHANNEL} or len(payload.encode("utf-8")) > self._MAX_PAYLOAD_BYTES:
             logger.warning("Rejected malformed PostgreSQL Run transition notification")
             return
         try:
             data = json.loads(payload)
+            if channel == SCHEDULER_WAKEUP_CHANNEL:
+                if (
+                    not isinstance(data, dict)
+                    or set(data) != {"project_id", "run_id", "action_id", "reason"}
+                    or any(not isinstance(data[key], str) or not data[key] for key in data)
+                ):
+                    raise ValueError("invalid scheduler wake-up")
+                wakeup_key = json.dumps(data, sort_keys=True, separators=(",", ":"))
+                if wakeup_key in self._wakeups_seen:
+                    return
+                self._wakeups_seen.add(wakeup_key)
+                if self._reconcile is not None:
+                    await self._reconcile()
+                await self._publish("scheduler.wakeup", data)
+                return
             if channel == PROJECTION_CHANGED_CHANNEL:
                 if (
                     not isinstance(data, dict)
