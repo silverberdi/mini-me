@@ -280,7 +280,9 @@ class DurableSequentialDispatcher:
                 ~RecoveryClaimModel.claim_key.like(f"{PROJECT_CLAIM_PREFIX}%"),
                 RecoveryClaimModel.released_at.is_(None),
             )
-            .order_by(RecoveryClaimModel.claimed_at.asc()).with_for_update().execution_options(populate_existing=True)
+            .order_by(RecoveryClaimModel.claimed_at.asc())
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         ).all()
         for claim in claims:
             project_id, run_id, stage, generation, candidate_sha = self._identity_from_claim_key(claim.claim_key)
@@ -290,6 +292,9 @@ class DurableSequentialDispatcher:
                 continue
             run = self.session.get(OrchestrationRunModel, run_id)
             if run is None or not run.is_active:
+                continue
+            current_stage = getattr(run.current_stage, "value", run.current_stage)
+            if current_stage in excluded_stages:
                 continue
             if claim.lease_expires_at > now:
                 observations.append(RecoveryObservation(run.project_id, run_id, claim.claim_key, "LIVE", "lease_active"))
@@ -313,9 +318,11 @@ class DurableSequentialDispatcher:
                 }, transition_key=self._recovery_transition_key(claim.claim_key, claim.fence_token, state))
                 observations.append(RecoveryObservation(run.project_id, run_id, claim.claim_key, "WAIT", reason))
                 continue
-            project_claim = self.session.get(
-                RecoveryClaimModel, self.project_claim_key(project_id), with_for_update=True
-            )
+            project_claim = self.session.scalars(
+                select(RecoveryClaimModel)
+                .where(RecoveryClaimModel.claim_key == self.project_claim_key(project_id))
+                .with_for_update(skip_locked=True)
+            ).first()
             if (not project_claim or project_claim.owner_instance_id != claim.owner_instance_id
                     or project_claim.lease_expires_at > now):
                 continue
@@ -368,26 +375,32 @@ class DurableSequentialDispatcher:
                 ["DISPATCH_WAITING", "DISPATCH_COMMITTED", "DISPATCH_COMPLETED"]))
             .order_by(event.created_at, event.id)
         )
-        state = {}
+        state: dict[tuple[str, str, int | None, str | None], tuple[Any, Any, Any, dict[str, Any]]] = {}
         for current, item in rows:
             data = item.evidence_references or {}
+            identity = (
+                current.id,
+                str(data.get("stage", getattr(current.current_stage, "value", current.current_stage))),
+                data.get("generation", current.current_generation or 1),
+                data.get("candidate_sha", current.current_candidate_sha),
+            )
             if item.event_type == "DISPATCH_WAITING":
                 # A duplicate observation is only a wake-up hint.  Keep the
-                # first durable position for this Run identity.
-                state.setdefault(current.id, (current, item.created_at, item.id, data))
+                # first durable position for this stage/generation/candidate.
+                state.setdefault(identity, (current, item.created_at, item.id, data))
             elif item.event_type == "DISPATCH_COMMITTED":
-                waiting = state.get(current.id)
+                waiting = state.get(identity)
                 if waiting and (item.created_at, item.id) > (waiting[1], waiting[2]):
-                    state.pop(current.id, None)
+                    state.pop(identity, None)
             elif item.event_type == "DISPATCH_COMPLETED":
-                waiting = state.get(current.id)
+                waiting = state.get(identity)
                 data = item.evidence_references or {}
                 if (
                     waiting
                     and data.get("dispatch_status") == "COMPLETED"
                     and (item.created_at, item.id) > (waiting[1], waiting[2])
                 ):
-                    state.pop(current.id, None)
+                    state.pop(identity, None)
         pending = []
         for current, created_at, event_id, data in state.values():
             if ((project_id is None or current.project_id == project_id)

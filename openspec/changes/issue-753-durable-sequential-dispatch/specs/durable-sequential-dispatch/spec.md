@@ -7,14 +7,7 @@ Define cómo el sistema entrega cada etapa de un Run mediante una unidad durable
 ## ADDED Requirements
 
 ### Requirement: Project-scoped admission contract
-La admisión ordinaria SHALL usar `project_id` como ámbito de exclusión y FIFO: SHALL permitir como máximo un Run efectivo por proyecto, SHALL conservar el orden de los Runs dentro de ese proyecto y SHALL permitir que proyectos independientes progresen en paralelo. `max_global_jobs = 1` SHALL NOT actuar como cola transversal por defecto. Una capacidad global SHALL bloquear admisión solo cuando exista un recurso compartido explícitamente configurado, identificado y observable.
-
-#### Scenario: Global sequential fallback is explicit and non-destructive
-- **GIVEN** una migración o configuración declara temporalmente un modo secuencial global de respaldo
-- **WHEN** ya existen Runs activos en proyectos distintos
-- **THEN** el respaldo no cancela, revierte ni reordena esos Runs
-- **AND** la razón `GLOBAL_SHARED_RESOURCE_WAIT` y la condición durable de salida quedan visibles
-- **AND** el sistema vuelve a la admisión por proyecto únicamente después de observar la liberación o desconfiguración del recurso compartido
+La admisión ordinaria SHALL usar `project_id` como ámbito de exclusión y FIFO: SHALL permitir como máximo un Run efectivo por proyecto, SHALL conservar el orden de los Runs dentro de ese proyecto y SHALL permitir que proyectos independientes progresen en paralelo. `max_global_jobs = 1` SHALL NOT actuar como cola transversal por defecto. Este Change no implementa cuotas por recurso compartido ni respaldo secuencial configurable; esas capacidades quedan fuera de #753.
 
 #### Scenario: Project admission does not depend on another project
 - **GIVEN** A tiene un Run efectivo y B tiene un Run elegible sin conflicto de recurso compartido

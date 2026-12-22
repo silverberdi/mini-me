@@ -52,6 +52,7 @@ from minime.domain.enums import (
     ExternalOutcome,
     HumanGate,
     OperatorActionType,
+    OperatorActionStatus,
     OperatorAuthDecision,
     OrchestrationStage,
     OrchestrationStopOutcome,
@@ -2044,6 +2045,7 @@ async def _execute_request_in_fresh_session(
             )
             if intent_key is not None:
                 complete_gate_response(worker_uow, intent_key, result)
+                complete_recovery_action(worker_uow, intent_key, result)
             session.commit()
             if _should_publish_run_notification(worker_uow, result):
                 await event_broker.publish(
@@ -2588,6 +2590,27 @@ def complete_gate_response(uow: Any, action_request_id: str, result: Any) -> Non
                 details["human_payload"] = new_payload
                 run.stop_details = details
                 uow.orchestration_runs.save(run)
+
+
+def complete_recovery_action(uow: Any, action_request_id: str, result: Any) -> None:
+    """Consume one accepted RETRY intent after its worker result is durable."""
+    action_repo = getattr(uow, "operator_actions", None)
+    action = action_repo.get_by_request_id(action_request_id) if action_repo else None
+    if action is None or getattr(action.action_type, "value", action.action_type) != OperatorActionType.RETRY.value:
+        return
+    if getattr(action.status, "value", action.status) != OperatorActionStatus.ACCEPTED.value:
+        return
+    if getattr(result, "status", None) == "PAUSED":
+        return
+    action.status = OperatorActionStatus.COMPLETED
+    action.summary = "Accepted recovery processed by the independent worker."
+    action.result_payload_json = {
+        "status": result.status,
+        "run_id": result.run_id,
+        "current_stage": result.current_stage.value if result.current_stage else None,
+        "message": result.message,
+    }
+    action_repo.save(action)
 
 
 def _take_request_dispatch(

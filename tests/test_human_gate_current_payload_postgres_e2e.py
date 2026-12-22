@@ -16,12 +16,13 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
 from minime.api.app import app, get_current_operator, get_uow
 from minime.cli import main as cli_main
 from minime.db.repository import PostgresPersistenceUnitOfWork, PostgresProjectRepository
+from minime.db.models import OrchestrationStageEventModel
 from minime.domain.enums import (
     ExternalOutcome,
     HumanGate,
@@ -430,6 +431,165 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
             setup_uow.session.execute(text("delete from projects where id = :project_id"), {"project_id": project_id})
             setup_uow.commit()
             setup_uow.session.close()
+        engine.dispose()
+
+
+def test_api_wait_then_reconcile_consumes_manual_response_once(monkeypatch, tmp_path):
+    """Exercise the real POST/WAIT path and durable recovery with a controlled executor."""
+    from minime.api import app as app_module
+
+    monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    project_id = str(uuid4())
+    gate_run_id = str(uuid4())
+    blocker_run_id = str(uuid4())
+    blocker_lease = None
+    action_id = None
+    calls = []
+
+    async def controlled_executor(project_id, body, **kwargs):
+        calls.append((project_id, body, kwargs))
+        result = SimpleNamespace(
+            status="RESOLVED",
+            run_id=gate_run_id,
+            current_stage=OrchestrationStage.EXPLORING,
+            message="controlled executor result",
+            human_payload=None,
+        )
+        with session_factory() as session:
+            worker_uow = PostgresPersistenceUnitOfWork(session)
+            app_module.complete_gate_response(worker_uow, kwargs["intent_key"], result)
+            dispatcher = DurableSequentialDispatcher(session)
+            dispatcher.complete(kwargs["dispatch_lease"], status="COMPLETED", evidence={"controlled": True})
+            dispatcher.release(kwargs["dispatch_lease"])
+            session.commit()
+
+    try:
+        with session_factory() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id,
+                display_name="Issue 753 API WAIT recovery",
+                repository="org/issue753-api-wait",
+                provider_connections=_project_connections("org/issue753-api-wait"),
+            ))
+            uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
+                project_id=project_id,
+                canonical_repository_identity="github.com/org/issue753-api-wait",
+                managed_repository_root=str(tmp_path / "managed-repo"),
+                worktree_parent_dir=str(tmp_path / "worktrees"),
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=blocker_run_id,
+                project_id=project_id,
+                change_name="blocker",
+                base_sha="0" * 40,
+                current_stage=OrchestrationStage.EXPLORING,
+                resumable_stage=OrchestrationStage.EXPLORING,
+                current_generation=1,
+                current_candidate_sha="b" * 40,
+                is_active=True,
+            ))
+            uow.commit()
+            blocker_lease = DurableSequentialDispatcher(session).take(
+                project_id=project_id,
+                run_id=blocker_run_id,
+                stage=OrchestrationStage.EXPLORING.value,
+                generation=1,
+                candidate_sha="b" * 40,
+                owner_instance_id="issue753-api-blocker",
+            ).lease
+            assert blocker_lease is not None
+            blocker = uow.orchestration_runs.get_by_id(blocker_run_id)
+            blocker.is_active = False
+            uow.orchestration_runs.save(blocker)
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=gate_run_id,
+                project_id=project_id,
+                change_name="gate-run",
+                base_sha="0" * 40,
+                current_stage=OrchestrationStage.EXPLORING,
+                resumable_stage=OrchestrationStage.EXPLORING,
+                current_generation=1,
+                current_candidate_sha="c" * 40,
+                human_gate=HumanGate.NEEDS_HUMAN,
+                stop_outcome=OrchestrationStopOutcome.NEEDS_HUMAN,
+                is_active=True,
+                stop_details={"human_payload": {
+                    "gate_id": "issue753-gate",
+                    "gate": "manual_review",
+                    "stage": OrchestrationStage.EXPLORING.value,
+                    "run_id": gate_run_id,
+                    "question": "Continue?",
+                    "options": ["Yes", "No"],
+                }},
+            ))
+            uow.commit()
+
+        operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
+
+        def request_uow():
+            with session_factory() as request_session:
+                yield PostgresPersistenceUnitOfWork(request_session)
+
+        app.dependency_overrides[get_uow] = request_uow
+        app.dependency_overrides[get_current_operator] = lambda: operator
+        monkeypatch.setattr(app_module.db_manager, "_sessionmaker", session_factory)
+        monkeypatch.setattr(app_module, "_execute_request_in_fresh_session", controlled_executor)
+        try:
+            with TestClient(app) as client:
+                response = client.post(
+                    f"/api/v1/projects/{project_id}/requests/run",
+                    json={
+                        "target_run_id": gate_run_id,
+                        "operator_clarification": "Yes",
+                        "idempotency_key": "issue753-api-wait-response",
+                    },
+                )
+        finally:
+            app.dependency_overrides.clear()
+
+        assert response.status_code == 202
+        assert response.json()["status"] == "ACCEPTED"
+        assert response.json()["operation_id"].startswith("dispatch-wait:")
+        with session_factory() as session:
+            action_id = PostgresPersistenceUnitOfWork(session).operator_actions.list_by_run(gate_run_id)[0].action_request_id
+
+        with session_factory() as session:
+            DurableSequentialDispatcher(session).release(blocker_lease)
+            session.commit()
+
+        async def reconcile_and_drain():
+            await app_module._reconcile_durable_dispatches()
+            await asyncio.sleep(0.05)
+
+        asyncio.run(reconcile_and_drain())
+        asyncio.run(reconcile_and_drain())
+        assert len(calls) == 1
+        assert calls[0][1].operator_clarification == "Yes"
+        with session_factory() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            action = uow.operator_actions.get_by_request_id(action_id)
+            assert action is not None
+            assert action.status == "COMPLETED"
+            assert action.result_payload_json["run_id"] == gate_run_id
+            events = session.scalars(select(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == gate_run_id
+            )).all()
+            assert [event.event_type for event in events].count("DISPATCH_COMMITTED") == 1
+            assert [event.event_type for event in events].count("DISPATCH_COMPLETED") == 1
+    finally:
+        app.dependency_overrides.clear()
+        with session_factory() as session:
+            DurableSequentialDispatcher(session).release_run(gate_run_id)
+            DurableSequentialDispatcher(session).release_run(blocker_run_id)
+            session.execute(text("delete from operator_action_records where project_id = :project_id"), {"project_id": project_id})
+            session.execute(text("delete from orchestration_stage_events where run_id in (:gate, :blocker)"), {"gate": gate_run_id, "blocker": blocker_run_id})
+            session.execute(text("delete from orchestration_runs where project_id = :project_id"), {"project_id": project_id})
+            session.execute(text("delete from project_managed_repository_bindings where project_id = :project_id"), {"project_id": project_id})
+            session.execute(text("delete from projects where id = :project_id"), {"project_id": project_id})
+            session.commit()
         engine.dispose()
 
 

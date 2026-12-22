@@ -1415,6 +1415,19 @@ def scheduler_run_cmd(
                         # the only path that may re-submit it.
                         continue
 
+                    if (
+                        active_run is not None
+                        and watchdog_observation is not None
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and active_run.current_stage != OrchestrationStage.DOC_CLOSING
+                    ):
+                        # Watchdog observation/diagnosis is scheduler work; do
+                        # not re-enter the native executor unless it produced
+                        # an explicit accepted recovery action. The next sweep
+                        # will observe the durable result.
+                        continue
+
                     # The admission transaction is complete. Provider/native
                     # execution belongs to an independent worker so one slow
                     # project cannot hold the scheduler sweep or block other

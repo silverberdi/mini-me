@@ -78,7 +78,7 @@ Primero se mapearán los campos que ya representan intento y fencing. Si falta u
 
 ### 9. Frontera con Issue #754
 
-Este Change es responsable de la autoridad durable de admisión y recuperación: un FIFO y un límite de Run efectivo por proyecto, más la separación entre proyectos. #754 será responsable del ciclo completo en paralelo, la configuración operativa de recursos globales y la proyección multiproyecto del dashboard. #753 no crea un segundo scheduler para #754 ni inventa una capacidad global: si un recurso compartido aún no está configurado, su estado es `NOT_CONFIGURED`/`WAIT`, no una serialización global silenciosa.
+Este Change es responsable de la autoridad durable de admisión y recuperación de una etapa: un FIFO y un límite de Run efectivo por proyecto, más la separación entre proyectos. #754 será responsable de los ciclos completos en paralelo y la proyección multiproyecto del dashboard; #798 será responsable de cuotas por recurso y respaldo secuencial configurable. #753 no crea un segundo scheduler, no inventa una capacidad global y no declara un estado `NOT_CONFIGURED`/`WAIT` como sustituto de esas capacidades.
 
 ### 10. Respuesta manual pendiente de capacidad
 

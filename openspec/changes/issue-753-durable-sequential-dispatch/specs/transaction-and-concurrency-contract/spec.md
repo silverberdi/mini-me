@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Process-Independent Fresh Scheduler Admission Serialization
-The scheduler service SHALL provide process-independent, database-authoritative fresh admission. Ordinary locks and FIFO SHALL be scoped by `project_id`, with at most one effective Run per project. Independent projects MAY progress concurrently. A global limit SHALL apply only to an explicitly configured, identified and observable shared resource, never as a cross-project FIFO by default, using bounded local lock timeouts (`SET LOCAL lock_timeout = '2s'`).
+The scheduler service SHALL provide process-independent, database-authoritative fresh admission. Ordinary locks and FIFO SHALL be scoped by `project_id`, with at most one effective Run per project. Independent projects MAY progress concurrently. This Change SHALL NOT implement shared-resource quotas or a configurable sequential fallback; those capabilities remain outside #753. The project-scoped admission uses bounded local lock timeouts (`SET LOCAL lock_timeout = '2s'`).
 
 #### Scenario: Same-change concurrent admission contention with Savepoint recovery
 - **Given** two independent database transactions simultaneously attempt to admit the exact same `(project_id, change_name)` pair
@@ -24,33 +24,17 @@ The scheduler service SHALL provide process-independent, database-authoritative 
 
 #### Scenario: Independent projects admit concurrently
 - **Given** project A has one effective Run and projects B and C each have an eligible work item
-- **And** no explicitly configured shared resource is exhausted
+- **And** no out-of-scope shared-resource quota is evaluated by this Change
 - **When** independent transactions admit work for B and C
 - **Then** both B and C MAY be admitted without waiting for A
 - **And** the advisory locks and FIFO ordering for B and C SHALL be independent of A
 - **And** activity in A SHALL NOT change the relative FIFO order inside B or C.
 
 #### Scenario: Global scheduler concurrency limit enforcement under race
-- **Given** a configured shared resource has capacity one and two READY work items across separate projects require that same resource
-- **When** two independent transactions simultaneously attempt admission
-- **Then** the shared-resource advisory lock SHALL serialize evaluation
-- **And** exactly one work item SHALL be admitted for that resource
-- **And** the second work item SHALL receive `AdmissionDecisionKind.WAIT` with refusal code `GLOBAL_SHARED_RESOURCE_WAIT`
-- **And** the wait SHALL NOT alter either project's FIFO order.
-
-#### Scenario: Configured global shared resource limits admission without becoming FIFO
-- **Given** a configured shared resource has a global capacity of one and its observable capacity is occupied
-- **When** projects B and C request that same shared resource
-- **Then** the requests MAY receive `AdmissionDecisionKind.WAIT` with refusal code `GLOBAL_SHARED_RESOURCE_WAIT`
-- **And** the wait SHALL identify the shared resource and its durable release/reconfiguration condition
-- **And** the shared-resource wait SHALL NOT rewrite or reorder either project's FIFO queue.
-
-#### Scenario: Explicit sequential fallback is non-destructive
-- **Given** an explicit migration fallback temporarily enables cross-project sequential admission
-- **And** Runs already active in separate projects exist
-- **When** the fallback is evaluated
-- **Then** it SHALL NOT cancel, roll back or reorder active Runs
-- **And** it SHALL expose its durable activation reason and exit condition
-- **And** ordinary project-scoped admission SHALL resume only after the fallback is released or reconfigured.
+- **Given** a shared-resource quota or sequential fallback would be required to limit two projects globally
+- **When** two independent transactions attempt admission
+- **Then** #753 SHALL NOT evaluate or implement that global limit
+- **And** no global queue, quota wait reason or fallback transition is created by this Change
+- **And** the capability remains deferred to #798 without changing project FIFO.
 
 The remaining scenarios and invariants of `transaction-and-concurrency-contract` remain unchanged.
