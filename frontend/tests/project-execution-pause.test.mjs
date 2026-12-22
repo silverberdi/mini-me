@@ -10,9 +10,9 @@ test('project policy exposes optional execution pause flags', () => {
   assert.match(models, /export interface ProjectExecutionPolicy \{[\s\S]*?effective_pause\?: boolean;[\s\S]*?global_pause\?: boolean;/);
 });
 
-test('project pause badge follows effective_pause independently of administrative status', () => {
-  assert.match(component, /\*ngIf="proj\.execution_policy\?\.effective_pause === true"[\s\S]*?Pausado/);
-  assert.match(component, /\{\{ proj\.status \|\| 'ACTIVE' \}\}[\s\S]*?proj\.execution_policy\?\.effective_pause === true/);
+test('project pause state follows effective_pause and administrative status in AG Grid', () => {
+  assert.match(component, /d\.execution_policy\?\.effective_pause === true \|\| d\.status === 'PAUSED'.*'Pausado'/);
+  assert.match(component, /d\.status \|\| 'ACTIVE'/);
 });
 
 test('global pause indicator reads current refreshed projects and disappears when the flag clears', () => {
@@ -24,12 +24,12 @@ test('existing project pause control remains based on administrative status', ()
   assert.match(component, /\(click\)="toggleProjectPause\(\)"[\s\S]*?refresh\.activeProject\(\)\.status === 'PAUSED' \? '▶ Reanudar' : '⏸ Pausar'/);
 });
 
-test('projects expose rotation authorization and the single global switch', () => {
+test('projects expose unified Activo checkbox and the single global switch', () => {
   assert.match(component, /Rotación automática/);
   assert.match(component, /toggleRotation\(\$event\)/);
-  assert.match(component, /Participa en rotación/);
-  assert.match(component, /Solo manual/);
-  assert.match(component, /toggleParticipation\(proj, \$event\)/);
+  assert.match(component, /ProjectActiveCellComponent/);
+  assert.match(component, /toggleProjectActive\(/);
+  assert.match(component, /isProjectActive\(/);
 });
 
 test('project detail is a keyboard-dismissible modal with internal scrolling', () => {
