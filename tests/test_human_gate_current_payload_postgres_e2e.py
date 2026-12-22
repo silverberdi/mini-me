@@ -299,7 +299,13 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
         setup_uow.commit()
 
         operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
-        app.dependency_overrides[get_uow] = lambda: setup_uow
+        def request_uow():
+            # Match the API's request-scoped transaction lifecycle. In particular,
+            # an idempotent replay can return while still holding a row lock.
+            with session_factory() as request_session:
+                yield PostgresPersistenceUnitOfWork(request_session)
+
+        app.dependency_overrides[get_uow] = request_uow
         app.dependency_overrides[get_current_operator] = lambda: operator
         schedule = MagicMock(side_effect=AssertionError("DOC_CLOSING must not be dispatched by API"))
         monkeypatch.setattr("minime.api.app._schedule_request_worker", schedule)
@@ -403,6 +409,8 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
         if inspection_uow is not None:
             inspection_uow.session.close()
         if setup_uow is not None:
+            setup_uow.session.rollback()
+            DurableSequentialDispatcher(setup_uow.session).release_run(run_id)
             setup_uow.session.execute(
                 text("delete from operator_action_records where run_id = :run_id"), {"run_id": run_id}
             )
@@ -646,6 +654,8 @@ def test_cli_gate_response_uses_durable_postgres_action_and_replays_idempotently
         if inspection_uow is not None:
             inspection_uow.session.close()
         if setup_uow is not None:
+            setup_uow.session.rollback()
+            DurableSequentialDispatcher(setup_uow.session).release_run(run_id)
             setup_uow.session.execute(
                 text("delete from operator_action_records where run_id = :run_id"),
                 {"run_id": run_id},
@@ -845,6 +855,8 @@ async def test_validating_reassesses_changed_context_without_proposal_feasibilit
     finally:
         app.dependency_overrides.clear()
         if run_uow is not None:
+            run_uow.session.rollback()
+            DurableSequentialDispatcher(run_uow.session).release_run(run_id)
             run_uow.session.execute(
                 text("delete from orchestration_runs where id = :run_id"), {"run_id": run_id}
             )
@@ -984,11 +996,14 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
     operator = AuthorizedOperator(email="operator@example.com", name="Operator", roles=["admin"])
     app.dependency_overrides[get_uow] = lambda: uow
     app.dependency_overrides[get_current_operator] = lambda: operator
-    scheduled: list[tuple[str, object, str]] = []
-    monkeypatch.setattr(
-        "minime.api.app._schedule_request_worker",
-        lambda project, body, key: scheduled.append((project, body, key)) or "apply-cycle-operation",
-    )
+    scheduled: list[DispatchLease] = []
+
+    def schedule_apply(project, body, key, dispatch_lease):
+        assert dispatch_lease.run_id == run_id
+        scheduled.append(dispatch_lease)
+        return "apply-cycle-operation"
+
+    monkeypatch.setattr("minime.api.app._schedule_request_worker", schedule_apply)
     try:
         with TestClient(app) as client:
             response = client.post(
@@ -1017,6 +1032,7 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
             github_adapter=MagicMock(),
             worktree_manager=MagicMock(),
             agent_runner=MagicMock(),
+            dispatch_lease=scheduled[0],
         )
         coordinator.worktree_manager.create_request_worktree = AsyncMock(
             return_value=WorktreeInfo(
@@ -1076,6 +1092,8 @@ def test_postgres_apply_gate_continuation_reuses_validated_disposition(monkeypat
         assert all(event.evidence_references["candidate"]["candidate_sha"] == candidate_sha for event in finishes)
     finally:
         app.dependency_overrides.clear()
+        session.rollback()
+        DurableSequentialDispatcher(session).release_run(run_id)
         session.execute(
             text("DELETE FROM recovery_claims WHERE claim_key LIKE :prefix"),
             {"prefix": f"stage-invocation:{run_id}:%"},
