@@ -3,9 +3,9 @@
 ## Identity
 
 - Change: `issue-753-durable-sequential-dispatch`
-- Implementation candidate SHA tested: `45b103d1a6761426716e6df144afc164f245e1ce`
+- Implementation candidate SHA tested: `9b96d455`
 - Evidence attachment: this document is committed immediately after that implementation candidate; the immutable code/test target is the SHA above.
-- Base: `origin/main` / `b1251a80`
+- Base: `origin/main` / `6ab2bedb`
 - Branch: `request-issue-753-durable-sequential-dispatch`
 - Repository state at implementation test time: clean; candidate was rebased on `origin/main` before Apply.
 - Database: disposable local PostgreSQL 16 sandbox in Docker; the connection value is intentionally not recorded here.
@@ -23,13 +23,13 @@ MINIME_DATABASE_URL=<redacted> .venv/bin/alembic upgrade head
 success on PostgreSQL 16 sandbox
 
 MINIME_TEST_DATABASE_URL=<redacted> .venv/bin/pytest -q tests/test_issue_753_durable_sequential_dispatch.py tests/test_human_gate_current_payload_postgres_e2e.py::test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler
-12 passed, 1 warning in 3.43s
+14 passed, 1 warning in 3.40s
 
 git diff --check origin/main...HEAD
 success
 ```
 
-The focused PostgreSQL run exercised same-project exclusion, independent project parallel admission, stable FIFO re-observation, fencing, pre-executor intent visibility, recovery after proven process absence, ambiguous external reconciliation, notification reconciliation, persisted current-work projection, and accepted manual-gate recovery exactly once with stale-candidate rejection.
+The focused PostgreSQL run exercised same-project exclusion, independent project parallel admission, stable FIFO re-observation, scheduler selection of idle projects beside active projects, recovery across a live project, fencing, pre-executor intent visibility, recovery after proven process absence, ambiguous external reconciliation, notification reconciliation, persisted current-work projection, and accepted manual-gate recovery exactly once with stale-candidate rejection.
 
 ## Source-to-evidence mapping
 
