@@ -96,18 +96,23 @@ fi
 verify_api() {
   python3 - "$ORIGIN_URL" "$COMMIT_SHA" "$HEALTH_RETRIES" "$HEALTH_SLEEP" <<'PY'
 import json
+import subprocess
 import sys
 import time
-import urllib.request
 
 origin, expected_sha, retries, sleep_s = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+
+def fetch_json(url: str) -> dict:
+    raw = subprocess.check_output(
+        ["curl", "--fail", "--silent", "--show-error", "--max-time", "5", url],
+        text=True,
+    )
+    return json.loads(raw)
+
 last_err = None
 for _ in range(retries):
     try:
-        with urllib.request.urlopen(f"{origin.rstrip('/')}/health", timeout=5) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"unexpected /health status {resp.status}")
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload = fetch_json(f"{origin.rstrip('/')}/health")
         if payload.get("status") != "healthy":
             raise RuntimeError(f"unhealthy payload: {payload}")
         if payload.get("commit_sha") != expected_sha:
@@ -124,30 +129,35 @@ PY
 verify_pwa() {
   python3 - "$ORIGIN_URL" "$COMMIT_SHA" "$HEALTH_RETRIES" "$HEALTH_SLEEP" <<'PY'
 import json
+import subprocess
 import sys
 import time
-import urllib.request
 
 origin, expected_sha, retries, sleep_s = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
 base = origin.rstrip("/")
+
+def fetch_json(url: str) -> dict:
+    raw = subprocess.check_output(
+        ["curl", "--fail", "--silent", "--show-error", "--max-time", "5", url],
+        text=True,
+    )
+    return json.loads(raw)
+
+def check_url(url: str) -> None:
+    subprocess.check_call(
+        ["curl", "--fail", "--silent", "--show-error", "--max-time", "5", "-o", "/dev/null", url]
+    )
+
 last_err = None
 for _ in range(retries):
     try:
-        with urllib.request.urlopen(f"{base}/version.json", timeout=5) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"/version.json status {resp.status}")
-            ver = json.loads(resp.read().decode("utf-8"))
+        ver = fetch_json(f"{base}/version.json")
         if ver.get("commit_sha") != expected_sha:
             raise RuntimeError(f"PWA commit_sha mismatch: {ver.get('commit_sha')} != {expected_sha}")
-        with urllib.request.urlopen(f"{base}/ngsw.json", timeout=5) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"/ngsw.json status {resp.status}")
-            ngsw = json.loads(resp.read().decode("utf-8"))
+        ngsw = fetch_json(f"{base}/ngsw.json")
         for asset_path in (ngsw.get("hashTable") or {}).keys():
             url = f"{base}{asset_path if asset_path.startswith('/') else '/' + asset_path}"
-            with urllib.request.urlopen(url, timeout=5) as asset_resp:
-                if asset_resp.status != 200:
-                    raise RuntimeError(f"Manifest asset {asset_path} returned {asset_resp.status}")
+            check_url(url)
         sys.exit(0)
     except Exception as exc:
         last_err = exc
