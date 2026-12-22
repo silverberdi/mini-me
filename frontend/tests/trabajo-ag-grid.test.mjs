@@ -35,3 +35,13 @@ test('shared AG Grid theme defines mini me palette and Spanish localization', ()
   assert.match(themeSource, /colorSchemeDarkBlue/);
   assert.match(themeSource, /MINIME_AG_GRID_LOCALE_ES/);
 });
+
+test('Trabajo summary cards omit internal run_id and backend eligibility filler, and grid cells use uniform typography', () => {
+  const cardsSection = trabajoSource.match(/data-testid="trabajo-summary-cards"([\s\S]*?)<!-- Execution History Grid/)?.[1] ?? '';
+  assert.ok(cardsSection.length > 0, 'summary cards section exists');
+  assert.doesNotMatch(cardsSection, /activeRun\(\)\?\.run_id/);
+  assert.doesNotMatch(cardsSection, /lastCompletedRun\(\)\?\.run_id/);
+  assert.doesNotMatch(cardsSection, /La elegibilidad se determina estrictamente en el backend\./);
+  const colDefsBlock = trabajoSource.match(/readonly columnDefs:[\s\S]*?\];/)?.[0] ?? '';
+  assert.doesNotMatch(colDefsBlock, /text-xs|font-mono/);
+});
