@@ -19,13 +19,16 @@ from minime.db.models import (
     ProjectModel,
     ProjectManagedRepositoryBindingModel,
     RecoveryClaimModel,
+    OperatorActionRecordModel,
 )
 from minime.db.session import DatabaseSessionManager
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.exceptions import StaleClaimError
-from minime.domain.enums import ExternalActionType, ExternalActionStatus, ExternalOutcome
+from minime.domain.enums import (
+    ExternalActionType, ExternalActionStatus, ExternalOutcome, OperatorActionType,
+)
 from minime.domain.models import (
-    ExternalActionResult, OrchestrationRun, Project, ProjectManagedRepositoryBinding,
+    ExternalActionResult, OperatorActionRecord, OrchestrationRun, Project, ProjectManagedRepositoryBinding,
 )
 from minime.db.repository import PostgresOrchestrationExternalActionRepository
 from minime.services import orchestration_coordinator as coordinator_module
@@ -88,7 +91,7 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             first, second = sorted(pool.map(contend, [owner_a, owner_b]), key=lambda d: d.status)
         assert first.status == "DISPATCH"
         assert second.status == "WAIT"
-        assert second.reason == "global_sequential_capacity"
+        assert second.reason == "project_concurrency_capacity"
 
         with manager.session() as session:
             events = session.scalars(
@@ -105,7 +108,9 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             session.commit()
 
         with manager.session() as session:
-            assert session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY).released_at is not None
+            assert session.get(
+                RecoveryClaimModel, DurableSequentialDispatcher.project_claim_key(project_id)
+            ).released_at is not None
             dispatcher = DurableSequentialDispatcher(session)
             waiting = dispatcher.reconcile_pending(owner_instance_id=owner_b)
             assert len(waiting) == 1 and waiting[0].status == "DISPATCH"
@@ -124,6 +129,64 @@ def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == second_run_id))
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+
+
+def test_independent_projects_dispatch_without_sharing_fifo_capacity():
+    suffix = uuid4().hex
+    project_ids = [f"issue753-project-{suffix}-{name}" for name in ("a", "b", "c")]
+    run_ids = [f"issue753-run-{suffix}-{name}" for name in ("a", "b", "c")]
+    owners = [f"issue753-owner-{suffix}-{name}" for name in ("a", "b", "c")]
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    try:
+        with manager.session() as session:
+            for project_id, run_id in zip(project_ids, run_ids):
+                session.add(ProjectModel(
+                    id=project_id, display_name=f"Issue 753 {project_id}", repository="issue753-test",
+                ))
+                session.add(OrchestrationRunModel(
+                    id=run_id, project_id=project_id, change_name=run_id,
+                    base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                    current_generation=1, is_active=True,
+                ))
+            session.commit()
+
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        ready = Barrier(3)
+
+        def dispatch(index):
+            with manager.session() as session:
+                ready.wait(timeout=5)
+                return DurableSequentialDispatcher(session).take(
+                    project_id=project_ids[index], run_id=run_ids[index], stage="ADMITTED", generation=1,
+                    candidate_sha=None, owner_instance_id=owners[index],
+                )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            decisions = list(pool.map(dispatch, range(3)))
+        assert [decision.status for decision in decisions] == ["DISPATCH"] * 3
+        assert len({decision.lease.project_id for decision in decisions}) == 3
+
+        with manager.session() as session:
+            for decision in decisions:
+                DurableSequentialDispatcher(session).release(decision.lease)
+            assert session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY) is None
+            session.commit()
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id.in_(run_ids)
+            ))
+            for project_id in project_ids:
+                session.execute(delete(RecoveryClaimModel).where(
+                    RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:%")
+                    | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id))
+                ))
+            session.execute(delete(OrchestrationRunModel).where(
+                OrchestrationRunModel.id.in_(run_ids)
+            ))
+            session.execute(delete(ProjectModel).where(ProjectModel.id.in_(project_ids)))
 
 
 def test_cancelled_run_releases_only_its_durable_dispatch_capacity():
@@ -155,8 +218,10 @@ def test_cancelled_run_releases_only_its_durable_dispatch_capacity():
             session.commit()
 
         with manager.session() as session:
-            global_claim = session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY)
-            assert global_claim is not None and global_claim.released_at is not None
+            project_claim = session.get(
+                RecoveryClaimModel, DurableSequentialDispatcher.project_claim_key(project_id)
+            )
+            assert project_claim is not None and project_claim.released_at is not None
             next_lease = DurableSequentialDispatcher(session).take(
                 run_id=next_run_id, stage="ADMITTED", generation=1, candidate_sha=None,
                 owner_instance_id=f"issue753-next-owner-{suffix}",
@@ -204,7 +269,9 @@ def test_late_owner_is_rejected_after_fencing_successor():
             session.commit()
         with manager.session() as session:
             session.execute(update(RecoveryClaimModel).where(
-                RecoveryClaimModel.claim_key.in_([GLOBAL_CLAIM_KEY, old.lease.claim_key])
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), old.lease.claim_key
+                ])
             ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
             session.commit()
         with manager.session() as session:
@@ -386,7 +453,9 @@ def test_recovery_requires_proven_process_absence_and_is_idempotent():
             session.commit()
         with manager.session() as session:
             session.execute(update(RecoveryClaimModel).where(
-                RecoveryClaimModel.claim_key.in_([GLOBAL_CLAIM_KEY, first.lease.claim_key])
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), first.lease.claim_key
+                ])
             ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
             blocked = DurableSequentialDispatcher(session).reconcile_pending(
                 owner_instance_id=f"issue753-recovery-{suffix}",
@@ -565,5 +634,80 @@ def test_current_work_projection_uses_persisted_dispatch_evidence_only():
         with manager.session() as session:
             session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id == run_id))
             session.execute(delete(RecoveryClaimModel).where(RecoveryClaimModel.claim_key.like(f"dispatch:{run_id}:%")))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+
+
+def test_accepted_gate_wait_recovers_once_after_restart(monkeypatch):
+    from minime.api import app as app_module
+    from minime.services.apply_checkpoint_recovery import human_gate_fingerprint
+
+    suffix = uuid4().hex
+    project_id = f"issue753-project-{suffix}"
+    run_id = f"issue753-run-{suffix}"
+    action_id = f"issue753-gate-action-{suffix}"
+    candidate_sha = "c" * 40
+    gate_payload = {
+        "gate_id": f"gate-{suffix}", "gate": "manual_review", "question": "¿Continuar?",
+        "options": ["Sí", "No"],
+    }
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    calls = []
+
+    async def fake_execute(project_id, body, **kwargs):
+        calls.append((project_id, body, kwargs))
+
+    monkeypatch.setenv("MINIME_DATABASE_URL", os.environ["MINIME_TEST_DATABASE_URL"])
+    monkeypatch.setattr(app_module.db_manager, "_sessionmaker", manager.sessionmaker)
+    monkeypatch.setattr(app_module, "_execute_request_in_fresh_session", fake_execute)
+    try:
+        with manager.session() as session:
+            session.add(ProjectModel(
+                id=project_id, display_name="Issue 753 gate recovery", repository="issue753-test",
+            ))
+            session.add(OrchestrationRunModel(
+                id=run_id, project_id=project_id, change_name=f"issue753-{suffix}",
+                base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                current_generation=1, current_candidate_sha=candidate_sha, is_active=True,
+                human_gate="NEEDS_HUMAN", stop_details={"human_payload": gate_payload},
+            ))
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.operator_actions.save(OperatorActionRecord(
+                action_request_id=action_id, project_id=project_id,
+                change_name=f"issue753-{suffix}", run_id=run_id,
+                action_type=OperatorActionType.RESOLVE_GATE,
+                precondition_stage="ADMITTED", precondition_gate="manual_review",
+                parameters_json={
+                    "gate_fingerprint": human_gate_fingerprint(run_id, "ADMITTED", gate_payload),
+                    "candidate_sha": candidate_sha,
+                    "accepted_response": "Sí",
+                },
+            ))
+            session.commit()
+
+        asyncio.run(app_module._reconcile_durable_dispatches())
+        asyncio.run(app_module._reconcile_durable_dispatches())
+        assert len(calls) == 1
+        assert calls[0][1].operator_clarification == "Sí"
+        assert calls[0][2]["target_run_id"] == run_id
+        with manager.session() as session:
+            session.execute(update(OrchestrationRunModel).where(
+                OrchestrationRunModel.id == run_id
+            ).values(current_candidate_sha="d" * 40))
+            session.commit()
+        asyncio.run(app_module._reconcile_durable_dispatches())
+        assert len(calls) == 1
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id
+            ))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:%")
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id))
+            ))
+            session.execute(delete(OperatorActionRecordModel).where(
+                OperatorActionRecordModel.action_request_id == action_id
+            ))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
             session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))

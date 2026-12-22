@@ -85,6 +85,7 @@ from minime.services.apply_checkpoint_recovery import (
 )
 from minime.services.apply_checkpoint_recovery import (
     diagnose_lost_apply_checkpoint,
+    human_gate_fingerprint,
     recovery_gate_payload,
 )
 from minime.services.auth_service import (
@@ -201,10 +202,16 @@ async def _reconcile_durable_dispatches() -> None:
     """Periodic durable resync; NOTIFY only accelerates this observation."""
     session = db_manager.sessionmaker()
     try:
-        observations = DurableSequentialDispatcher(session).reconcile_pending(
+        dispatcher = DurableSequentialDispatcher(session)
+        observations = dispatcher.reconcile_pending(
             owner_instance_id=f"api-recovery:{uuid4()}"
         )
         session.commit()
+        dispatched_run_ids = {
+            observation.run_id
+            for observation in observations
+            if observation.status == "DISPATCH"
+        }
         for observation in observations:
             if observation.status == "DISPATCH":
                 task = asyncio.create_task(
@@ -226,6 +233,79 @@ async def _reconcile_durable_dispatches() -> None:
                     "run.recovery_blocked",
                     {"run_id": observation.run_id, "reason": observation.reason},
                 )
+
+        # Accepted manual gate responses are durable intents, not HTTP-local
+        # work.  Re-evaluate them after restart/capacity release and bind the
+        # response to the exact current Run, gate, candidate and fingerprint.
+        recovery_uow = PostgresPersistenceUnitOfWork(session)
+        for run in recovery_uow.orchestration_runs.list_runs(is_active=True):
+            if run.run_id in dispatched_run_ids:
+                continue
+            payload = (run.stop_details or {}).get("human_payload")
+            if not isinstance(payload, dict):
+                continue
+            current_fingerprint = human_gate_fingerprint(run.run_id, run.current_stage, payload)
+            accepted_action = next(
+                (
+                    action
+                    for action in recovery_uow.operator_actions.list_by_run(run.run_id, limit=100)
+                    if action.action_type == OperatorActionType.RESOLVE_GATE
+                    and getattr(action.status, "value", action.status) == "ACCEPTED"
+                    and action.precondition_stage == getattr(run.current_stage, "value", run.current_stage)
+                    and action.parameters_json.get("gate_fingerprint") == current_fingerprint
+                    and action.parameters_json.get("candidate_sha") == run.current_candidate_sha
+                    and isinstance(action.parameters_json.get("accepted_response"), str)
+                ),
+                None,
+            )
+            if accepted_action is None:
+                continue
+            claim_key = dispatcher.claim_key(
+                run.project_id,
+                run.run_id,
+                getattr(run.current_stage, "value", run.current_stage),
+                run.current_generation or 1,
+                run.current_candidate_sha,
+            )
+            existing_claim = session.get(RecoveryClaimModel, claim_key)
+            if (
+                existing_claim is not None
+                and existing_claim.released_at is None
+                and existing_claim.lease_expires_at > datetime.now(UTC)
+            ):
+                continue
+            decision = dispatcher.take(
+                project_id=run.project_id,
+                run_id=run.run_id,
+                stage=getattr(run.current_stage, "value", run.current_stage),
+                generation=run.current_generation or 1,
+                candidate_sha=run.current_candidate_sha,
+                owner_instance_id=f"api-gate-recovery:{accepted_action.action_request_id}",
+                process_identity=local_process_identity(),
+            )
+            if decision.status != "DISPATCH" or decision.lease is None:
+                session.commit()
+                continue
+            session.commit()
+            task = asyncio.create_task(
+                _execute_request_in_fresh_session(
+                    run.project_id,
+                    ProjectRequestRunPayload(
+                        target_run_id=run.run_id,
+                        idempotency_key=accepted_action.action_request_id,
+                        operator_clarification=accepted_action.parameters_json["accepted_response"],
+                    ),
+                    intent_key=accepted_action.action_request_id,
+                    target_run_id=run.run_id,
+                    dispatch_lease=decision.lease,
+                )
+            )
+            _run_tasks.add(task)
+            task.add_done_callback(_run_tasks.discard)
+            await event_broker.publish(
+                "run.gate_recovered",
+                {"project_id": run.project_id, "run_id": run.run_id},
+            )
     except Exception as exc:
         session.rollback()
         logger.warning("Durable dispatch reconciliation unavailable: %s", type(exc).__name__)
@@ -2330,7 +2410,10 @@ def prepare_gate_response(
                     "question": current_payload.get("question"),
                     "options": current_payload.get("options"),
                 }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            if current_gate_fingerprint != accepted_action.parameters_json.get("gate_fingerprint"):
+            if (
+                current_gate_fingerprint != accepted_action.parameters_json.get("gate_fingerprint")
+                or accepted_action.parameters_json.get("candidate_sha") != current_run.current_candidate_sha
+            ):
                 # The prior worker may have resolved the gate before a restart.
                 # Re-enter the same run without replaying that response into a later stage.
                 body.operator_clarification = None
@@ -2410,6 +2493,7 @@ def prepare_gate_response(
                 parameters_json={
                     "gate_fingerprint": gate_fingerprint,
                     "response_fingerprint": response_fingerprint,
+                    "candidate_sha": active_run.current_candidate_sha,
                     "accepted_response": redact_secrets(response_text.strip()),
                 },
             )
@@ -2473,7 +2557,7 @@ def _take_request_dispatch(
             detail="Durable dispatch persistence is unavailable.",
         )
     decision = DurableSequentialDispatcher(session).take(
-        run_id=run.run_id,
+        project_id=run.project_id, run_id=run.run_id,
         stage=run.current_stage.value,
         generation=run.current_generation or 1,
         candidate_sha=run.current_candidate_sha,

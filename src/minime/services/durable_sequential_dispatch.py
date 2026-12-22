@@ -1,4 +1,4 @@
-"""Durable, globally sequential admission for one orchestration stage.
+"""Durable, project-scoped admission for one orchestration stage.
 
 The dispatcher owns only the short admission transaction.  Native OpenSpec
 execution remains outside this service and receives the returned identity.
@@ -25,11 +25,15 @@ from minime.domain.exceptions import StaleClaimError
 from minime.services.agent_confinement import process_identity_state, process_identity as local_identity
 
 
-GLOBAL_CLAIM_KEY = "dispatch:global:sequential"
+LEGACY_GLOBAL_CLAIM_KEY = "dispatch:global:sequential"
+# Kept as an import-compatible name for older callers; new claims never use it.
+GLOBAL_CLAIM_KEY = LEGACY_GLOBAL_CLAIM_KEY
+PROJECT_CLAIM_PREFIX = "dispatch:project:"
 
 
 @dataclass(frozen=True)
 class DispatchLease:
+    project_id: str
     run_id: str
     stage: str
     generation: int
@@ -70,6 +74,7 @@ class DurableSequentialDispatcher:
         self,
         *,
         run_id: str,
+        project_id: str | None = None,
         stage: str,
         generation: int,
         candidate_sha: str | None,
@@ -78,11 +83,17 @@ class DurableSequentialDispatcher:
     ) -> DispatchDecision:
         """Atomically admit one stage, or persist a durable wait observation."""
         owner = owner_instance_id or f"dispatcher:{uuid4()}"
-        # Transaction-scoped advisory locking serializes independent sessions
-        # without introducing another queue/table or holding a lock during I/O.
+        if project_id is None:
+            project_id = self.session.scalar(
+                select(OrchestrationRunModel.project_id).where(OrchestrationRunModel.id == run_id)
+            )
+        if not project_id:
+            return DispatchDecision("WAIT", "run_inactive")
+        project_claim_key = self.project_claim_key(project_id)
+        # The transaction-scoped lock serializes admission only within a project.
         self.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": GLOBAL_CLAIM_KEY},
+            {"key": project_claim_key},
         )
         run = self.session.scalars(
             select(OrchestrationRunModel)
@@ -101,30 +112,30 @@ class DurableSequentialDispatcher:
         active = self.session.scalars(
             select(RecoveryClaimModel)
             .where(
-                RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY,
+                RecoveryClaimModel.claim_key == project_claim_key,
                 RecoveryClaimModel.released_at.is_(None),
             )
         ).first()
         if active and active.owner_instance_id == owner:
-            key = self.claim_key(run_id, stage, generation, candidate_sha)
+            key = self.claim_key(project_id, run_id, stage, generation, candidate_sha)
             owned = self.session.get(RecoveryClaimModel, key)
             if (not owned or owned.owner_instance_id != owner or owned.released_at
                     or min(owned.lease_expires_at, active.lease_expires_at) <= now):
-                return DispatchDecision("WAIT", "global_sequential_capacity")
-        head = self._waiting() if active is None else []
+                return DispatchDecision("WAIT", "project_concurrency_capacity")
+        head = self._waiting(project_id) if active is None else []
         if (active and active.owner_instance_id != owner) or (head and head[0].id != run_id):
             self._event(run_id, stage, "DISPATCH_WAITING", {
                 "dispatch_status": "WAITING",
-                "reason": "global_sequential_capacity",
+                "reason": "project_concurrency_capacity",
                 "stage": stage,
                 "generation": generation,
                 "candidate_sha": candidate_sha,
             })
-            return DispatchDecision("WAIT", "global_sequential_capacity")
+            return DispatchDecision("WAIT", "project_concurrency_capacity")
 
         if not self._effects_resolved(run_id, stage, run_id):
             return DispatchDecision("WAIT", "ambiguous_external_effect")
-        claim_key = self.claim_key(run_id, stage, generation, candidate_sha)
+        claim_key = self.claim_key(project_id, run_id, stage, generation, candidate_sha)
         claim = self.session.scalars(
             select(RecoveryClaimModel)
             .where(RecoveryClaimModel.claim_key == claim_key)
@@ -140,7 +151,7 @@ class DurableSequentialDispatcher:
                     "candidate_sha": candidate_sha,
                 })
                 return DispatchDecision("WAIT", "stage_owned")
-            return self._existing_lease(run_id, stage, generation, candidate_sha, claim)
+            return self._existing_lease(project_id, run_id, stage, generation, candidate_sha, claim)
 
         fence = (claim.fence_token + 1) if claim is not None else 1
         expires = now + timedelta(seconds=self.lease_seconds)
@@ -158,23 +169,23 @@ class DurableSequentialDispatcher:
             claim.lease_expires_at = expires
             claim.released_at = None
 
-        global_claim = self.session.scalars(
+        project_claim = self.session.scalars(
             select(RecoveryClaimModel)
-            .where(RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY)
+            .where(RecoveryClaimModel.claim_key == project_claim_key)
             .with_for_update()
         ).first()
-        if global_claim is None:
-            global_claim = RecoveryClaimModel(
-                claim_key=GLOBAL_CLAIM_KEY, fence_token=1, owner_instance_id=owner,
+        if project_claim is None:
+            project_claim = RecoveryClaimModel(
+                claim_key=project_claim_key, fence_token=1, owner_instance_id=owner,
                 claimed_at=now, heartbeat_at=now, lease_expires_at=expires,
             )
-            self.session.add(global_claim)
+            self.session.add(project_claim)
         else:
-            global_claim.fence_token += 1
-            global_claim.owner_instance_id = owner
-            global_claim.heartbeat_at = now
-            global_claim.lease_expires_at = expires
-            global_claim.released_at = None
+            project_claim.fence_token += 1
+            project_claim.owner_instance_id = owner
+            project_claim.heartbeat_at = now
+            project_claim.lease_expires_at = expires
+            project_claim.released_at = None
 
         self.session.flush()
         attempt_id = str(uuid4())
@@ -187,13 +198,17 @@ class DurableSequentialDispatcher:
             "process_identity": process_identity,
         })
         return DispatchDecision("DISPATCH", lease=DispatchLease(
-            run_id, stage, generation, candidate_sha, claim_key, owner,
-            claim.fence_token, global_claim.fence_token, attempt_id, attempt_number,
+            project_id, run_id, stage, generation, candidate_sha, claim_key, owner,
+            claim.fence_token, project_claim.fence_token, attempt_id, attempt_number,
         ))
 
     @staticmethod
-    def claim_key(run_id: str, stage: str, generation: int, candidate_sha: str | None) -> str:
-        return f"dispatch:{run_id}:{stage}:{generation}:{candidate_sha or 'unavailable'}"
+    def project_claim_key(project_id: str) -> str:
+        return f"{PROJECT_CLAIM_PREFIX}{project_id}"
+
+    @staticmethod
+    def claim_key(project_id: str, run_id: str, stage: str, generation: int, candidate_sha: str | None) -> str:
+        return f"dispatch:{project_id}:{run_id}:{stage}:{generation}:{candidate_sha or 'unavailable'}"
 
     def heartbeat(self, lease: DispatchLease) -> bool:
         if not self._valid(lease):
@@ -207,15 +222,15 @@ class DurableSequentialDispatcher:
             )
             .values(heartbeat_at=now, lease_expires_at=now + timedelta(seconds=self.lease_seconds))
         )
-        global_result = self.session.execute(update(RecoveryClaimModel).where(
-                RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY,
+        project_result = self.session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key == self.project_claim_key(lease.project_id),
                 RecoveryClaimModel.owner_instance_id == lease.owner_instance_id,
                 RecoveryClaimModel.fence_token == lease.global_fence_token,
                 RecoveryClaimModel.released_at.is_(None), RecoveryClaimModel.lease_expires_at > now,
             )
             .values(heartbeat_at=now, lease_expires_at=now + timedelta(seconds=self.lease_seconds))
         )
-        return result.rowcount == 1 and global_result.rowcount == 1
+        return result.rowcount == 1 and project_result.rowcount == 1
 
     def complete(self, lease: DispatchLease, *, status: str, evidence: dict[str, Any]) -> None:
         if not self._valid(lease):
@@ -243,19 +258,18 @@ class DurableSequentialDispatcher:
         treats an expired database lease as proof that an external call ended.
         """
         now = datetime.now(UTC)
-        self.session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                             {"key": GLOBAL_CLAIM_KEY})
         observations: list[RecoveryObservation] = []
         claims = self.session.scalars(
             select(RecoveryClaimModel)
             .where(
                 RecoveryClaimModel.claim_key.like("dispatch:%"),
+                ~RecoveryClaimModel.claim_key.like(f"{PROJECT_CLAIM_PREFIX}%"),
                 RecoveryClaimModel.released_at.is_(None),
             )
             .order_by(RecoveryClaimModel.claimed_at.asc()).with_for_update().execution_options(populate_existing=True)
         ).all()
         for claim in claims:
-            run_id, stage, generation, candidate_sha = self._identity_from_claim_key(claim.claim_key)
+            project_id, run_id, stage, generation, candidate_sha = self._identity_from_claim_key(claim.claim_key)
             if run_id is None:
                 continue
             run = self.session.get(OrchestrationRunModel, run_id)
@@ -283,19 +297,22 @@ class DurableSequentialDispatcher:
                 }, transition_key=self._recovery_transition_key(claim.claim_key, claim.fence_token, state))
                 observations.append(RecoveryObservation(run.project_id, run_id, claim.claim_key, "WAIT", reason))
                 continue
-            global_claim = self.session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY, with_for_update=True)
-            if not global_claim or global_claim.owner_instance_id != claim.owner_instance_id or global_claim.lease_expires_at > now:
+            project_claim = self.session.get(
+                RecoveryClaimModel, self.project_claim_key(project_id), with_for_update=True
+            )
+            if (not project_claim or project_claim.owner_instance_id != claim.owner_instance_id
+                    or project_claim.lease_expires_at > now):
                 continue
             if not self._effects_resolved(run_id, stage, claim.claim_key):
                 return [RecoveryObservation(run.project_id, run_id, claim.claim_key, "WAIT", "ambiguous_external_effect")]
-            claim.released_at = global_claim.released_at = now
+            claim.released_at = project_claim.released_at = now
             self.session.flush()
             self._event(run_id, stage, "DISPATCH_RECOVERY_STARTED", {
                 "claim_key": claim.claim_key, "recovered_from_fence": claim.fence_token,
                 "recovery_proof": "process_absence",
             }, transition_key=self._recovery_transition_key(claim.claim_key, claim.fence_token, "GONE"))
             decision = self.take(
-                run_id=run_id, stage=run.current_stage, generation=run.current_generation,
+                project_id=project_id, run_id=run_id, stage=run.current_stage, generation=run.current_generation,
                 candidate_sha=run.current_candidate_sha, owner_instance_id=owner_instance_id,
                 process_identity=local_identity(),
             )
@@ -305,8 +322,9 @@ class DurableSequentialDispatcher:
             return observations
         if observations:
             return observations
-        for run in self._waiting():
-            decision = self.take(run_id=run.id, stage=run.current_stage,
+        for project_id, runs in self._waiting_by_project().items():
+            run = runs[0]
+            decision = self.take(project_id=project_id, run_id=run.id, stage=run.current_stage,
                                  generation=run.current_generation or 1,
                                  candidate_sha=run.current_candidate_sha,
                                  owner_instance_id=owner_instance_id, process_identity=local_identity())
@@ -316,7 +334,7 @@ class DurableSequentialDispatcher:
             break
         return []
 
-    def _waiting(self):
+    def _waiting(self, project_id: str | None = None):
         event = OrchestrationStageEventModel
         run = OrchestrationRunModel
         rows = self.session.execute(
@@ -329,7 +347,9 @@ class DurableSequentialDispatcher:
         for current, item in rows:
             data = item.evidence_references or {}
             if item.event_type == "DISPATCH_WAITING":
-                state[current.id] = (current, item.created_at, item.id, data)
+                # A duplicate observation is only a wake-up hint.  Keep the
+                # first durable position for this Run identity.
+                state.setdefault(current.id, (current, item.created_at, item.id, data))
             elif item.event_type == "DISPATCH_COMMITTED":
                 waiting = state.get(current.id)
                 if waiting and (item.created_at, item.id) > (waiting[1], waiting[2]):
@@ -345,15 +365,25 @@ class DurableSequentialDispatcher:
                     state.pop(current.id, None)
         pending = []
         for current, created_at, event_id, data in state.values():
-            if (current.current_stage == data.get("stage", current.current_stage)
+            if ((project_id is None or current.project_id == project_id)
+                    and current.current_stage == data.get("stage", current.current_stage)
                     and data.get("generation") == (current.current_generation or 1)
                     and data.get("candidate_sha") == current.current_candidate_sha):
                 pending.append((created_at, event_id, current))
         pending.sort(key=lambda row: (row[0], row[1]))
         return [current for _, _, current in pending]
 
+    def _waiting_by_project(self) -> dict[str, list[OrchestrationRunModel]]:
+        grouped: dict[str, list[OrchestrationRunModel]] = {}
+        for run in self._waiting():
+            grouped.setdefault(run.project_id, []).append(run)
+        return grouped
+
     def _completed_identity(self, run_id, stage, generation, candidate_sha) -> bool:
-        claim_key = self.claim_key(run_id, stage, generation, candidate_sha)
+        project_id = self.session.scalar(
+            select(OrchestrationRunModel.project_id).where(OrchestrationRunModel.id == run_id)
+        )
+        claim_key = self.claim_key(project_id, run_id, stage, generation, candidate_sha)
         return self.session.scalar(
             select(OrchestrationStageEventModel.id)
             .where(
@@ -439,7 +469,7 @@ class DurableSequentialDispatcher:
             .values(released_at=now)
         )
         self.session.execute(update(RecoveryClaimModel).where(
-            RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY,
+            RecoveryClaimModel.claim_key == self.project_claim_key(lease.project_id),
             RecoveryClaimModel.owner_instance_id == lease.owner_instance_id,
             RecoveryClaimModel.fence_token == lease.global_fence_token,
             RecoveryClaimModel.released_at.is_(None),
@@ -448,29 +478,35 @@ class DurableSequentialDispatcher:
     def release_run(self, run_id: str) -> int:
         """Release only dispatch claims owned by a terminally cancelled Run."""
         now = datetime.now(UTC)
+        project_id = self.session.scalar(
+            select(OrchestrationRunModel.project_id).where(OrchestrationRunModel.id == run_id)
+        )
+        if not project_id:
+            return 0
+        project_claim_key = self.project_claim_key(project_id)
         self.session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": GLOBAL_CLAIM_KEY},
+            {"key": project_claim_key},
         )
         claims = self.session.scalars(
             select(RecoveryClaimModel)
             .where(
-                RecoveryClaimModel.claim_key.like(f"dispatch:{run_id}:%"),
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:{run_id}:%"),
                 RecoveryClaimModel.released_at.is_(None),
             )
             .with_for_update()
         ).all()
-        global_claim = self.session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY, with_for_update=True)
+        project_claim = self.session.get(RecoveryClaimModel, project_claim_key, with_for_update=True)
         released = 0
         for claim in claims:
             claim.released_at = now
             released += 1
             if (
-                global_claim is not None
-                and global_claim.released_at is None
-                and global_claim.owner_instance_id == claim.owner_instance_id
+                project_claim is not None
+                and project_claim.released_at is None
+                and project_claim.owner_instance_id == claim.owner_instance_id
             ):
-                global_claim.released_at = now
+                project_claim.released_at = now
         self.session.flush()
         return released
 
@@ -487,16 +523,16 @@ class DurableSequentialDispatcher:
         ).all()
         if len(rows) != 1:
             return False
-        global_claim = self.session.scalars(select(RecoveryClaimModel).with_for_update().where(
-            RecoveryClaimModel.claim_key == GLOBAL_CLAIM_KEY,
+        project_claim = self.session.scalars(select(RecoveryClaimModel).with_for_update().where(
+            RecoveryClaimModel.claim_key == self.project_claim_key(lease.project_id),
             RecoveryClaimModel.owner_instance_id == lease.owner_instance_id,
             RecoveryClaimModel.fence_token == lease.global_fence_token,
             RecoveryClaimModel.released_at.is_(None),
             RecoveryClaimModel.lease_expires_at > now,
         )).first()
-        return global_claim is not None
+        return project_claim is not None
 
-    def _existing_lease(self, run_id: str, stage: str, generation: int, candidate_sha: str | None, claim: RecoveryClaimModel) -> DispatchDecision:
+    def _existing_lease(self, project_id: str, run_id: str, stage: str, generation: int, candidate_sha: str | None, claim: RecoveryClaimModel) -> DispatchDecision:
         event = self.session.scalars(
             select(OrchestrationStageEventModel)
             .where(OrchestrationStageEventModel.run_id == run_id)
@@ -507,21 +543,24 @@ class DurableSequentialDispatcher:
         if event is None:
             return DispatchDecision("WAIT", "dispatch_intent_missing")
         evidence = event.evidence_references or {}
+        project_claim = self.session.get(
+            RecoveryClaimModel, self.project_claim_key(project_id)
+        )
         return DispatchDecision("DISPATCH", lease=DispatchLease(
-            run_id, stage, generation, candidate_sha, claim.claim_key,
+            project_id, run_id, stage, generation, candidate_sha, claim.claim_key,
             claim.owner_instance_id, claim.fence_token,
-            int((self.session.get(RecoveryClaimModel, GLOBAL_CLAIM_KEY) or claim).fence_token),
+            int((project_claim or claim).fence_token),
             str(evidence.get("attempt_id") or event.id),
             int(evidence.get("attempt_number") or 1),
         ))
 
     @staticmethod
-    def _identity_from_claim_key(claim_key: str) -> tuple[str | None, str | None, int, str | None]:
-        parts = claim_key.split(":", 4)
-        if len(parts) != 5 or parts[0] != "dispatch":
-            return None, None, 0, None
-        candidate = parts[4]
-        return parts[1], parts[2], int(parts[3]), None if candidate == "unavailable" else candidate
+    def _identity_from_claim_key(claim_key: str) -> tuple[str | None, str | None, str | None, int, str | None]:
+        parts = claim_key.split(":", 5)
+        if len(parts) != 6 or parts[0] != "dispatch":
+            return None, None, None, 0, None
+        candidate = parts[5]
+        return parts[1], parts[2], parts[3], int(parts[4]), None if candidate == "unavailable" else candidate
 
     def _event(
         self, run_id: str, stage: str, event_type: str, evidence: dict[str, Any],
@@ -573,7 +612,7 @@ class StageDelivery:
         generation = run.current_generation or 1
         if lease is None:
             lease = self.dispatcher.take(
-                run_id=run.run_id, stage=stage, generation=generation,
+                project_id=run.project_id, run_id=run.run_id, stage=stage, generation=generation,
                 candidate_sha=run.current_candidate_sha, process_identity=local_identity(),
             ).lease
         self.session.commit()
@@ -581,7 +620,7 @@ class StageDelivery:
             return False
         self.lease = lease
         if lease.claim_key != self.dispatcher.claim_key(
-                run.run_id, stage, generation, run.current_candidate_sha):
+                run.project_id, run.run_id, stage, generation, run.current_candidate_sha):
             raise StaleClaimError("Run identity changed before delivery")
         self._guard(self.session)
         self.session.commit()

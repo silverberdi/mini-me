@@ -33,12 +33,12 @@
 
 ## 6. Per-project parallel dispatch correction
 
-- [ ] 6.1 Replace the global sequential claim/FIFO authority with project-scoped admission identity and preserve the configured single-active-run rule within each project; add a negative test proving a second Run of one project waits.
-- [ ] 6.2 Permit independent projects to dispatch concurrently without sharing a FIFO lock; prove with PostgreSQL sessions that project A running does not block eligible work in projects B and C.
-- [ ] 6.3 Preserve the first durable FIFO position for a project/run/stage/generation/candidate when `DISPATCH_WAITING` is reobserved after duplicate notifications or restart; prove `A1, A2` remains ordered `A1, A2`.
-- [ ] 6.4 Separate optional global shared-resource capacity from project FIFO and document the observable refusal reason; it SHALL NOT be the default scheduler authority.
-- [ ] 6.5 Update scheduler, API, recovery and projection callers to use project-scoped admission without reimplementing OpenSpec workflows; verify targeted PostgreSQL tests for cross-project parallelism, same-project exclusion and recovery.
+- [x] 6.1 Replace the global sequential claim/FIFO authority with project-scoped admission identity and preserve the configured single-active-run rule within each project; add a negative test proving a second Run of one project waits.
+- [x] 6.2 Permit independent projects to dispatch concurrently without sharing a FIFO lock; prove with PostgreSQL sessions that project A running does not block eligible work in projects B and C.
+- [x] 6.3 Preserve the first durable FIFO position for a project/run/stage/generation/candidate when `DISPATCH_WAITING` is reobserved after duplicate notifications or restart; prove `A1, A2` remains ordered `A1, A2`.
+- [x] 6.4 Separate optional global shared-resource capacity from project FIFO and document the observable refusal reason; it SHALL NOT be the default scheduler authority.
+- [x] 6.5 Update scheduler, API, recovery and projection callers to use project-scoped admission without reimplementing OpenSpec workflows; verify targeted PostgreSQL tests for cross-project parallelism, same-project exclusion and recovery.
 - [ ] 6.6 Re-run native OpenSpec Verify against the revised candidate and record the exact SHA; do not start Apply, scheduler, deployment or billable provider calls as part of this planning update.
-- [ ] 6.7 Add the explicit delta for `transaction-and-concurrency-contract`: project-scoped FIFO and single active Run per project, with global capacity isolated to configured shared resources and an explicit non-destructive fallback mode.
-- [ ] 6.8 Add the negative and positive manual-gate recovery cases: persist an accepted response during project-capacity `WAIT`, resume it exactly once after restart/capacity release without another POST, and reject it when Run/gate/candidate/fingerprint changed.
-- [ ] 6.9 Record the #753/#754 boundary in proposal and design, including the pre-#754 behavior for an unconfigured shared global resource; do not add a second admission authority or dashboard implementation.
+- [x] 6.7 Add the explicit delta for `transaction-and-concurrency-contract`: project-scoped FIFO and single active Run per project, with global capacity isolated to configured shared resources and an explicit non-destructive fallback mode.
+- [x] 6.8 Add the negative and positive manual-gate recovery cases: persist an accepted response during project-capacity `WAIT`, resume it exactly once after restart/capacity release without another POST, and reject it when Run/gate/candidate/fingerprint changed.
+- [x] 6.9 Record the #753/#754 boundary in proposal and design, including the pre-#754 behavior for an unconfigured shared global resource; do not add a second admission authority or dashboard implementation.

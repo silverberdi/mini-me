@@ -35,7 +35,7 @@ from minime.domain.models import (
     Project,
 )
 from minime.services.auth_service import SessionManager
-from minime.services.durable_sequential_dispatch import GLOBAL_CLAIM_KEY, DurableSequentialDispatcher
+from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
 
 
 def _engine():
@@ -127,7 +127,9 @@ def main() -> None:
             if first.lease is None:
                 raise RuntimeError(f"Fixture could not durably admit dispatch: {first.reason}")
             session.execute(update(RecoveryClaimModel).where(
-                RecoveryClaimModel.claim_key.in_([GLOBAL_CLAIM_KEY, first.lease.claim_key])
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), first.lease.claim_key
+                ])
             ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
             recovered = dispatcher.reconcile_pending(
                 owner_instance_id=f"reconnect-recovery:{run_id}",

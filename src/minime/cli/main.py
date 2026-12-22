@@ -518,7 +518,7 @@ def request_run_cmd(
             if active_runs:
                 active_run = active_runs[0]
                 decision = DurableSequentialDispatcher(session).take(
-                    run_id=active_run.run_id,
+                    project_id=project_id, run_id=active_run.run_id,
                     stage=active_run.current_stage.value,
                     generation=getattr(active_run, "current_generation", None) or 1,
                     candidate_sha=getattr(active_run, "current_candidate_sha", None),
@@ -1312,7 +1312,7 @@ def scheduler_run_cmd(
 
                     if active_runs and dispatch_lease is None:
                         decision = DurableSequentialDispatcher(session).take(
-                            run_id=active_run.run_id,
+                            project_id=project_id, run_id=active_run.run_id,
                             stage=active_run.current_stage.value,
                             generation=active_run.current_generation or 1,
                             candidate_sha=active_run.current_candidate_sha,
