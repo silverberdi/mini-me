@@ -1537,6 +1537,7 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
             logger.debug(f"OpenRouter availability probe failed: {exc}")
             return False
 
+
     @staticmethod
     def _catalog_model_id(selected_model: str) -> str:
         """Normalize a canonical OpenCode model id to OpenRouter's native catalog id."""
@@ -1974,6 +1975,70 @@ class FakeProviderAdapter(ProviderAdapterInterface):
         return True, None
 
 
+class OpenAICompatibleProviderAdapter(ProviderAdapterInterface):
+    """Expose a configured OpenAI-compatible route without coupling the harness."""
+
+    def __init__(self, provider_name: str, base_url: str, api_key_env: str | None = None):
+        self._provider_name = provider_name
+        self._base_url = base_url
+        self._api_key_env = api_key_env
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider_name
+
+    @property
+    def supported_roles(self) -> set[str]:
+        return {"thinking", "execution", "independent_review"}
+
+    @property
+    def api_base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def api_key_env(self) -> str | None:
+        return self._api_key_env
+
+    @property
+    def supports_read_only_capacity_observation(self) -> bool:
+        return True
+
+    @property
+    def capacity_source_signal(self) -> CapacitySignalSource:
+        return CapacitySignalSource.UNKNOWN
+
+    async def check_auth_ready(self, timeout_seconds: float = 10.0) -> bool:
+        del timeout_seconds
+        return not self._api_key_env or bool(os.environ.get(self._api_key_env, "").strip())
+
+    async def check_cli_present(self) -> bool:
+        return True
+
+    async def probe_availability(self, timeout_seconds: float = 30.0) -> bool:
+        return await self.check_auth_ready(timeout_seconds)
+
+    async def read_capacity_observation(
+        self, timeout_seconds: float = 15.0, selected_model: str | None = None
+    ) -> CapacityObservation:
+        del timeout_seconds
+        observed_at = datetime.now(UTC)
+        account_fingerprint = (
+            hashlib.sha256(os.environ[self._api_key_env].encode()).hexdigest()
+            if self._api_key_env and os.environ.get(self._api_key_env)
+            else None
+        )
+        return CapacityObservation(
+            provider=self._provider_name,
+            ordinary_usage_allowed=True,
+            observed_at=observed_at,
+            expires_at=observed_at + timedelta(seconds=60),
+            source_signal=CapacitySignalSource.UNKNOWN,
+            account_id=account_fingerprint,
+            model=selected_model or self._provider_name,
+            quota_scope="local-endpoint",
+        )
+
+
 class OpenCodeProviderAdapter(ProviderAdapterInterface):
     """Provider adapter for the OpenCode CLI harness (F9).
 
@@ -2207,6 +2272,12 @@ def get_provider_adapter(
     elif provider == "opencode":
         cmd = p_config.command if p_config and p_config.command else "opencode"
         adapter = OpenCodeProviderAdapter(executable=cmd)
+    elif p_config and p_config.type == "openai-compatible" and p_config.base_url:
+        adapter = OpenAICompatibleProviderAdapter(
+            provider_name=provider,
+            base_url=p_config.base_url,
+            api_key_env=p_config.api_key_env,
+        )
     else:
         raise ValueError(
             f"No operational provider adapter registered for unknown provider '{provider}'."

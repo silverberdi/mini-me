@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -963,6 +964,23 @@ class CliAgentRunner:
                 project_id=proj_id,
                 managed_worktree_path=worktree_path,
             )
+            local_provider_config = getattr(app_cfg, "providers", {}).get(
+                opencode_cfg.provider or ""
+            )
+            local_provider_url = getattr(local_provider_config, "base_url", None)
+            local_provider_type = getattr(local_provider_config, "type", None)
+            local_provider_paid = bool(getattr(local_provider_config, "paid", False))
+            parsed_local_provider = urlsplit(local_provider_url or "")
+            sandbox_local_endpoint = (
+                local_provider_type == "openai-compatible"
+                and not local_provider_paid
+                and parsed_local_provider.scheme == "http"
+                and parsed_local_provider.hostname
+                in {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
+            )
+            allow_insecure_local_provider = (
+                allow_insecure_local_provider or sandbox_local_endpoint
+            )
             if provider_base_url is None:
                 from minime.adapters.provider_adapter import get_provider_adapter
 
@@ -1147,6 +1165,10 @@ class CliAgentRunner:
         normalized_provider = provider.lower()
         if normalized_provider == "agy":
             normalized_provider = "antigravity"
+        if normalized_provider == "opencode":
+            project_opencode_config = Path(worktree_path) / "opencode.json"
+            if project_opencode_config.is_file():
+                env["OPENCODE_CONFIG"] = str(project_opencode_config)
 
         try:
             if response_path and schema_path and normalized_provider == "codex":

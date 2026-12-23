@@ -2719,13 +2719,26 @@ class NativeOrchestrationCoordinator:
                     and int(previous_start.get("recovery_count", 0)) == 0
                     and previous_attempt_id is not None
                 )
-                if not (safe_preflight_retry or safe_propose_retry):
+                safe_normalization_retry = (
+                    stage == "PREPARING_EXECUTION"
+                    and last_status == "FAILED"
+                    and previous_result.get("message") == "Request normalization dispatch failed; retry is not automatic."
+                    and previous_start.get("candidate") == candidate
+                    and int(previous_start.get("recovery_count", 0)) == 0
+                    and not process_was_observed
+                    and previous_attempt_id is not None
+                )
+                if not (safe_preflight_retry or safe_propose_retry or safe_normalization_retry):
                     release_recovery_claim()
                     return None
                 recovery_count = 1
                 recovered_from_attempt_id = previous_attempt_id
                 recovery_reason = (
-                    "incomplete_propose_retry" if safe_propose_retry else "known_preflight_failure"
+                    "incomplete_propose_retry"
+                    if safe_propose_retry
+                    else "known_normalization_preflight_failure"
+                    if safe_normalization_retry
+                    else "known_preflight_failure"
                 )
         incomplete = [item for key, item in starts.items() if key not in terminal]
         abandoned_attempt: dict[str, Any] | None = None
