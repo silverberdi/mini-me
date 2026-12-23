@@ -1874,6 +1874,10 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
         # capability failure. If tiers are explicitly advertised, enforce them.
         if supported_efforts is None:
             return True, None
+        if effort is None:
+            # OpenCode's orchestration preflight validates the routed model but
+            # does not pass the profile's reasoning hint to this adapter.
+            return True, None
         if not isinstance(effort, str) or not effort.strip() or not supported_efforts:
             return (
                 False,

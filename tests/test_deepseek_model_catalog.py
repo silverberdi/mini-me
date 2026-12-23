@@ -87,6 +87,26 @@ async def test_deepseek_adapter_accepts_observed_model_when_catalog_omits_effort
 
 
 @pytest.mark.asyncio
+async def test_deepseek_adapter_accepts_observed_model_when_opencode_omits_effort(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-account-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"id": "deepseek-flash", "effort": {"supported_levels": ["low", "high", "max"]}}],
+            },
+            request=request,
+        )
+
+    _install_models_response(monkeypatch, handler)
+    assert await DeepSeekProviderAdapter().check_model_supported(
+        "deepseek/deepseek-flash", effort=None
+    ) == (True, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status,payload",
     [
