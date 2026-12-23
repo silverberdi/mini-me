@@ -13058,24 +13058,21 @@ class NativeOrchestrationCoordinator:
         if uow is not None and run is not None:
             events_repo = getattr(uow, "orchestration_stage_events", None)
             prior_events = events_repo.list_by_run(run.run_id) if events_repo else []
-            if operator_action_id:
-                sync_starts = {
-                    str((event.evidence_references or {}).get("attempt_id"))
-                    for event in prior_events
-                    if event.event_type == "STAGE_INVOCATION_STARTED"
-                    and (event.evidence_references or {}).get("operator_action_id")
-                    == operator_action_id
-                    and str((event.evidence_references or {}).get("claim_key") or "").startswith(
-                        f"stage-invocation:{run.run_id}:SYNC:"
-                    )
-                }
-                sync_already_completed = any(
-                    event.event_type == "STAGE_INVOCATION_COMPLETED"
-                    and str((event.evidence_references or {}).get("attempt_id")) in sync_starts
-                    and (event.evidence_references or {}).get("result", {}).get("effect_verified")
-                    is True
-                    for event in prior_events
+            sync_starts = {
+                str((event.evidence_references or {}).get("attempt_id"))
+                for event in prior_events
+                if event.event_type == "STAGE_INVOCATION_STARTED"
+                and str((event.evidence_references or {}).get("claim_key") or "").startswith(
+                    f"stage-invocation:{run.run_id}:SYNC:"
                 )
+            }
+            sync_already_completed = any(
+                event.event_type == "STAGE_INVOCATION_COMPLETED"
+                and str((event.evidence_references or {}).get("attempt_id")) in sync_starts
+                and (event.evidence_references or {}).get("result", {}).get("effect_verified")
+                is True
+                for event in prior_events
+            )
             sync_replay_required = self._doc_archive_reset_requires_sync_replay(
                 prior_events, run.run_id, doc_path
             )
