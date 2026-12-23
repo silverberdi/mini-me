@@ -56,6 +56,8 @@ def test_preflight_recovery_requires_typed_executor_absence_evidence():
         "preflight_failure_proven": True,
         "executor_process_observed": False,
         "executor_process_absence_proven": True,
+        "attempt_id": "attempt-1",
+        "claim_key": "stage-invocation:run:APPLY:candidate",
     })
 
 

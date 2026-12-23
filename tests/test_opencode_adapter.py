@@ -287,17 +287,47 @@ async def test_execution_is_confined_and_attributed(tmp_path, monkeypatch):
     sha = _git_worktree(tmp_path)
     FakeConfinement.calls.clear()
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
-    async def preflight(executable, args):
-        return PreflightResult(ok=True)
-    adapter = OpenCodeAdapter(
-        OpenCodeCapabilityConfig(enabled=True, roles=["execution"], args=["--stdio"]),
-        project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement, preflight=preflight,
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(True, None)),
     )
-    outcome = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, sha, prompt="go"))
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["execution"], args=["--stdio"], executable=TRUE_BIN
+        ),
+        project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement,
+    )
+    outcome = await adapter.dispatch(
+        _budget_request(
+            "p", "execution", "apply", tmp_path, sha,
+            prompt="go", attempt_id="attempt-capability",
+        )
+    )
     assert outcome.accepted
     assert outcome.evidence.candidate_sha == sha
     assert FakeConfinement.calls[0][1]["cwd"] == str(tmp_path)
     assert FakeConfinement.calls[0][1]["read_only_worktree"] is False
+
+
+@pytest.mark.asyncio
+async def test_execution_fails_closed_when_same_harness_cannot_observe_model(tmp_path, monkeypatch):
+    sha = _git_worktree(tmp_path)
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(False, "MODEL_ABSENT_FROM_HARNESS_CATALOG")),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["execution"], args=["--stdio"], executable=TRUE_BIN
+        ),
+        project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement,
+    )
+    outcome = await adapter.dispatch(
+        _budget_request("p", "execution", "apply", tmp_path, sha, attempt_id="attempt-capability")
+    )
+    assert not outcome.accepted
+    assert outcome.evidence.failure_reason == "MODEL_ABSENT_FROM_HARNESS_CATALOG"
 
 
 @pytest.mark.asyncio
@@ -492,6 +522,44 @@ async def test_default_cli_preflight_uses_read_only_process_confinement(tmp_path
         read_only_worktree=True,
     )
     assert result.ok
+
+
+@pytest.mark.asyncio
+async def test_default_cli_preflight_requires_observed_harness_model_capability(tmp_path, monkeypatch):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class PreflightConfinement:
+        async def run_confined_async_subprocess(self, _command, **_kwargs):
+            return AgentProcessResult(returncode=0, stdout=b"opencode 2.0.0\n", stderr=b"")
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(True, None)),
+    )
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=False,
+        model="deepseek/deepseek-flash",
+    )
+    assert result.ok
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(False, "MODEL_ABSENT_FROM_HARNESS_CATALOG")),
+    )
+    denied = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=False,
+        model="deepseek/deepseek-flash",
+    )
+    assert denied.ok is False
+    assert denied.reason == "MODEL_ABSENT_FROM_HARNESS_CATALOG"
 
 
 @pytest.mark.asyncio

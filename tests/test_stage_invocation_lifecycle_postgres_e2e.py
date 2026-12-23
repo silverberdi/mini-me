@@ -809,6 +809,13 @@ async def test_postgres_apply_preflight_failure_is_terminal_and_recoverable_once
         )
         assert closed is True
         assert launched_processes == []
+        persisted_actions = uow.orchestration_external_actions.list_by_run(run_id)
+        stage_action = next(
+            action for action in persisted_actions
+            if action.action_key == f"stage:{run_id}:{first.attempt_id}"
+        )
+        assert stage_action.result_payload["attempt_id"] == first.attempt_id
+        assert stage_action.result_payload["executor_process_absence_proven"] is True
         claim = uow.claims.get_by_key(first.claim_key)
         assert claim is None or not claim.is_active
 

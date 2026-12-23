@@ -582,15 +582,6 @@ class NativeOrchestrationCoordinator:
                 )
                 if not model_supported:
                     return run, None, "OPENCODE_MODEL_CAPABILITY_UNVERIFIED"
-                harness_adapter = get_provider_adapter("opencode")
-                if not await harness_adapter.check_cli_present():
-                    return run, None, "OPENCODE_HARNESS_CAPABILITY_UNVERIFIED"
-                harness_model_supported, _ = await harness_adapter.check_model_supported(
-                    capability.model,
-                    effort=getattr(capability, "effort", None),
-                )
-                if not harness_model_supported:
-                    return run, None, "OPENCODE_HARNESS_MODEL_CAPABILITY_UNVERIFIED"
                 await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
                     billing_provider,
                     model=capability.model,
@@ -3108,21 +3099,56 @@ class NativeOrchestrationCoordinator:
     ) -> bool:
         """Persist a known pre-dispatch capacity failure and release its claim."""
         try:
+            typed_evidence = {
+                "failure_kind": "capacity_preflight",
+                "preflight_failure_proven": True,
+                "executor_process_observed": False,
+                "executor_process_absence_proven": True,
+                "attempt_id": invocation.attempt_id,
+                "claim_key": invocation.claim_key,
+                "candidate": invocation.candidate,
+                "provider_id": error.provider_id,
+                "error": str(error),
+                "recovery_count": invocation.recovery_count,
+            }
             await self._finish_stage_invocation(
                 uow,
                 run,
                 invocation,
                 "FAILED",
-                {
-                    "failure_kind": "capacity_preflight",
-                    "preflight_failure_proven": True,
-                    "executor_process_observed": False,
-                    "executor_process_absence_proven": True,
-                    "provider_id": error.provider_id,
-                    "error": str(error),
-                    "recovery_count": invocation.recovery_count,
-                },
+                typed_evidence,
             )
+            actions = getattr(uow, "orchestration_external_actions", None)
+            if actions is not None:
+                action_key = f"stage:{run.run_id}:{invocation.attempt_id}"
+                action = actions.get_by_action_key(action_key)
+                if action is None:
+                    actions.reserve(
+                        OrchestrationExternalAction(
+                            run_id=run.run_id,
+                            action_key=action_key,
+                            action_type=ExternalActionType.OPENSPEC_STAGE_DISPATCH,
+                            target_identity=f"{run.run_id}:{invocation.claim_key}",
+                            request_fingerprint=hashlib.sha256(
+                                f"{run.run_id}:{invocation.attempt_id}:{invocation.claim_key}".encode()
+                            ).hexdigest(),
+                            candidate_sha=invocation.candidate.get("candidate_sha"),
+                            generation=run.current_generation or 1,
+                            status=ExternalActionStatus.FAILED,
+                            result_payload=typed_evidence,
+                            error_message=str(error),
+                            last_claim_key=invocation.claim_key,
+                            last_fence_token=invocation.claim.fence_token,
+                        )
+                    )
+                else:
+                    actions.update_status(
+                        action_key,
+                        ExternalActionStatus.FAILED,
+                        result_payload=typed_evidence,
+                        error_message=str(error),
+                    )
+                uow.commit()
             return True
         except Exception:
             logger.warning(

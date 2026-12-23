@@ -80,6 +80,8 @@ class DurableSequentialDispatcher:
             and evidence.get("preflight_failure_proven") is True
             and evidence.get("executor_process_observed") is False
             and evidence.get("executor_process_absence_proven") is True
+            and bool(evidence.get("attempt_id"))
+            and bool(evidence.get("claim_key"))
         )
 
     def take(
