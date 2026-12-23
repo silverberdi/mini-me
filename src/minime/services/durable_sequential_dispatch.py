@@ -71,6 +71,17 @@ class DurableSequentialDispatcher:
         self.session = session
         self.lease_seconds = lease_seconds
 
+    @staticmethod
+    def _safe_preflight_recovery_evidence(payload: dict[str, Any] | None) -> bool:
+        """Accept automatic recovery only from typed, executor-absence evidence."""
+        evidence = payload or {}
+        return (
+            evidence.get("failure_kind") == "capacity_preflight"
+            and evidence.get("preflight_failure_proven") is True
+            and evidence.get("executor_process_observed") is False
+            and evidence.get("executor_process_absence_proven") is True
+        )
+
     def take(
         self,
         *,
@@ -443,15 +454,15 @@ class DurableSequentialDispatcher:
         external_actions = PostgresOrchestrationExternalActionRepository(self.session)
         for action in self.session.scalars(select(OrchestrationExternalActionModel).where(
                 OrchestrationExternalActionModel.run_id == run_id).with_for_update()):
-            preflight_failure = str(action.error_message or "").startswith(
-                "Native OpenSpec Change preflight failed"
+            safe_preflight_recovery = self._safe_preflight_recovery_evidence(
+                action.result_payload
             )
-            if preflight_failure and action.status == ExternalActionStatus.FAILED.value:
+            if safe_preflight_recovery and action.status == ExternalActionStatus.FAILED.value:
                 # The native CLI preflight runs before AgentRunner starts any
                 # executor process, so an explicit operator retry is safe. Do
                 # not apply this exception to unknown/ambiguous external work.
                 continue
-            if preflight_failure and action.status == ExternalActionStatus.AMBIGUOUS.value:
+            if safe_preflight_recovery and action.status == ExternalActionStatus.AMBIGUOUS.value:
                 external_actions.update_status(
                     action.action_key,
                     ExternalActionStatus.FAILED,

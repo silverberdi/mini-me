@@ -570,10 +570,27 @@ class NativeOrchestrationCoordinator:
             return run, None, None
         try:
             from minime.services.provider_health_service import ProviderHealthService
+            from minime.adapters.provider_adapter import get_provider_adapter
 
             capability = self._resolve_opencode_capability(uow, run.project_id, role=role)
             billing_provider = (getattr(capability, "provider", None) or "").strip()
             if capability is not None and billing_provider:
+                billing_adapter = get_provider_adapter(billing_provider)
+                model_supported, _ = await billing_adapter.check_model_supported(
+                    capability.model,
+                    effort=getattr(capability, "effort", None),
+                )
+                if not model_supported:
+                    return run, None, "OPENCODE_MODEL_CAPABILITY_UNVERIFIED"
+                harness_adapter = get_provider_adapter("opencode")
+                if not await harness_adapter.check_cli_present():
+                    return run, None, "OPENCODE_HARNESS_CAPABILITY_UNVERIFIED"
+                harness_model_supported, _ = await harness_adapter.check_model_supported(
+                    capability.model,
+                    effort=getattr(capability, "effort", None),
+                )
+                if not harness_model_supported:
+                    return run, None, "OPENCODE_HARNESS_MODEL_CAPABILITY_UNVERIFIED"
                 await ProviderHealthService(uow).refresh_capacity_from_read_only_source(
                     billing_provider,
                     model=capability.model,
@@ -3099,6 +3116,8 @@ class NativeOrchestrationCoordinator:
                 {
                     "failure_kind": "capacity_preflight",
                     "preflight_failure_proven": True,
+                    "executor_process_observed": False,
+                    "executor_process_absence_proven": True,
                     "provider_id": error.provider_id,
                     "error": str(error),
                     "recovery_count": invocation.recovery_count,

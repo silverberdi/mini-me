@@ -65,7 +65,7 @@ providers:
     type: openai-compatible-direct
     base_url: https://api.deepseek.com
     api_key_env: DEEPSEEK_API_KEY
-    roles: [thinking, implementer, reviewer, execution]
+    roles: [reviewer]
     paid: true
     code_review_max_output_tokens: 16384
   opencode:

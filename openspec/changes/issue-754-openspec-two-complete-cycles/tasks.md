@@ -4,8 +4,8 @@
 
 - [ ] 1.1 Define the focused private-fixture setup for two independent repositories, managed worktrees, PostgreSQL rows, native OpenSpec workflow paths and controlled executor identities; verify it rejects missing, mismatched or public fixture identities without writing to `silverberdi/mini-me`.
 - [ ] 1.2 Add deterministic cleanup for only the Change-owned fixture runs, claims, attempts and worktrees; verify an interrupted rerun preserves unrelated project state and leaves no owned residue.
-- [ ] 1.3 Allow one native retry after a normalization capacity preflight failure only when no executor process was observed; verify an observed or ambiguous external invocation remains fail-closed.
-- [ ] 1.4 Resolve configured OpenAI-compatible model routes through the provider adapter registry while preserving separate harness, provider, model and workflow identities; verify an unknown route fails closed and a configured local route reaches the controlled executor.
+- [x] 1.3 Allow one native retry after a typed normalization capacity preflight failure only when persisted evidence proves no executor process was observed; verify an observed, message-only, or otherwise ambiguous external invocation remains fail-closed.
+- [x] 1.4 Resolve configured model routes through the provider adapter registry while preserving separate harness, provider, model and workflow identities; require read-only observed capability for both selected model provider and OpenCode harness before dispatch, and verify unknown or unobserved routes fail closed.
 - [ ] 1.5 Make global provider-health initialization idempotent when independent project workers discover the same provider concurrently; verify the losing initializer reloads the durable row without poisoning its transaction.
 - [ ] 1.6 Permit the budget gateway to use HTTP only for an explicitly configured, non-paid OpenAI-compatible sandbox endpoint on loopback or `host.docker.internal`; verify remote HTTP remains rejected.
 

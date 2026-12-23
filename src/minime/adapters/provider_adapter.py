@@ -1537,6 +1537,33 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
             logger.debug(f"OpenRouter availability probe failed: {exc}")
             return False
 
+    async def check_model_supported(
+        self, model: str, effort: str | None = None, timeout_seconds: float = 10.0
+    ) -> tuple[bool, str | None]:
+        """Verify a model against OpenRouter's read-only catalog."""
+        del effort
+        key = os.environ.get(self._api_key_env, "").strip()
+        if not key:
+            return False, "PROVIDER_AUTH_UNAVAILABLE: provider credentials are not configured"
+        try:
+            async with httpx.AsyncClient(base_url=self._base_url, timeout=timeout_seconds) as client:
+                response = await client.get(
+                    "/models", headers={"Authorization": f"Bearer {key}"}
+                )
+            payload = response.json() if response.status_code == 200 else {}
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            observed = {
+                str(row.get("id", "")).strip().lower()
+                for row in rows or []
+                if isinstance(row, dict) and row.get("id")
+            }
+            selected = self._catalog_model_id(model)
+            if selected not in observed:
+                return False, f"MODEL_ABSENT_FROM_ACCOUNT: model '{model}' was not observed"
+            return True, None
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            return False, "CAPABILITY_DISCOVERY_UNAVAILABLE: OpenRouter model catalog could not be read"
+
 
     @staticmethod
     def _catalog_model_id(selected_model: str) -> str:
@@ -1831,7 +1858,7 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
         catalog = await self.discover_account_capabilities(timeout_seconds)
         if not catalog or not catalog.get("account_fingerprint"):
             return False, "DeepSeek authenticated model catalog is unavailable."
-        canonical_model = model.strip().lower()
+        canonical_model = self._catalog_model_id(model)
         if canonical_model not in catalog["models"]:
             return (
                 False,
@@ -2019,6 +2046,33 @@ class OpenAICompatibleProviderAdapter(ProviderAdapterInterface):
 
     async def check_cli_present(self) -> bool:
         return True
+
+    async def check_model_supported(
+        self, model: str, effort: str | None = None, timeout_seconds: float = 10.0
+    ) -> tuple[bool, str | None]:
+        """Verify the selected model through a read-only provider catalog request."""
+        del effort
+        if not await self.check_auth_ready(timeout_seconds):
+            return False, "PROVIDER_AUTH_UNAVAILABLE: provider credentials are not configured"
+        try:
+            headers = {}
+            if self._api_key_env:
+                headers["Authorization"] = f"Bearer {os.environ[self._api_key_env]}"
+            async with httpx.AsyncClient(base_url=self._base_url, timeout=timeout_seconds) as client:
+                response = await client.get("/models", headers=headers)
+            payload = response.json() if response.status_code == 200 else {}
+            models = payload.get("data") if isinstance(payload, dict) else None
+            ids = {
+                str(item.get("id", "")).strip().lower()
+                for item in models or []
+                if isinstance(item, dict) and item.get("id")
+            }
+            selected = model.strip().lower()
+            if selected not in ids and selected.rsplit("/", 1)[-1] not in ids:
+                return False, f"MODEL_ABSENT_FROM_ACCOUNT: model '{model}' was not observed"
+            return True, None
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            return False, "CAPABILITY_DISCOVERY_UNAVAILABLE: provider model catalog could not be read"
 
     async def probe_availability(self, timeout_seconds: float = 30.0) -> bool:
         return await self.check_auth_ready(timeout_seconds)

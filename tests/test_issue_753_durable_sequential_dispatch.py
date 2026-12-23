@@ -46,6 +46,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_preflight_recovery_requires_typed_executor_absence_evidence():
+    assert not DurableSequentialDispatcher._safe_preflight_recovery_evidence({
+        "error": "Native OpenSpec Change preflight failed before executor start",
+        "preflight_failure_proven": True,
+    })
+    assert DurableSequentialDispatcher._safe_preflight_recovery_evidence({
+        "failure_kind": "capacity_preflight",
+        "preflight_failure_proven": True,
+        "executor_process_observed": False,
+        "executor_process_absence_proven": True,
+    })
+
+
 def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"

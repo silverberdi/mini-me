@@ -105,6 +105,16 @@ presented as real E2E evidence.
 
 ## Risks / Trade-offs
 
+- A preflight error is not a recovery proof. The durable result must carry
+  `failure_kind=capacity_preflight`, `preflight_failure_proven=true`,
+  `executor_process_observed=false`, and
+  `executor_process_absence_proven=true` before an ambiguous action can be
+  reconciled as safe. Legacy message text is ignored.
+- Before an OpenCode stage is admitted, mini me performs read-only capability
+  discovery for the configured provider/model and for the OpenCode harness.
+  Missing or mismatched model evidence refuses the stage; YAML role
+  declarations and ordinary-usage capacity do not substitute for this proof.
+
 - A normalization capacity preflight may fail before an executor process starts.
   The same candidate may retry once from durable evidence; an observed or
   ambiguous process remains fail-closed.

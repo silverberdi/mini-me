@@ -48,3 +48,12 @@ its retirement is explicitly deferred to #798.
   deployment or remote issue closure is part of this Change.
 - Because no spec-level behavior changes, this Change uses
   `skip_specs: true` and must not create a parallel delta specification.
+
+## Review corrections
+
+Durable recovery is fail-closed: an ambiguous external action can be retried
+automatically only when typed capacity-preflight evidence also proves that no
+executor process was observed. Error-message prefixes are not evidence. Native
+OpenCode dispatch likewise requires read-only observed capability for both the
+selected model provider and the OpenCode harness; configuration role lists and
+ordinary-usage capacity do not grant dispatch permission.
