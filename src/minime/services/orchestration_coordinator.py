@@ -2755,7 +2755,20 @@ class NativeOrchestrationCoordinator:
                     and not process_was_observed
                     and previous_attempt_id is not None
                 )
-                if not (safe_preflight_retry or safe_propose_retry or safe_normalization_retry):
+                safe_archive_retry = (
+                    stage == "ARCHIVE"
+                    and last_status == "FAILED"
+                    and previous_start.get("candidate") == candidate
+                    and int(previous_start.get("recovery_count", 0)) == 0
+                    and not process_was_observed
+                    and previous_attempt_id is not None
+                )
+                if not (
+                    safe_preflight_retry
+                    or safe_propose_retry
+                    or safe_normalization_retry
+                    or safe_archive_retry
+                ):
                     release_recovery_claim()
                     return None
                 recovery_count = 1
@@ -2765,6 +2778,8 @@ class NativeOrchestrationCoordinator:
                     if safe_propose_retry
                     else "known_normalization_preflight_failure"
                     if safe_normalization_retry
+                    else "known_archive_preflight_failure"
+                    if safe_archive_retry
                     else "known_preflight_failure"
                 )
         incomplete = [item for key, item in starts.items() if key not in terminal]
