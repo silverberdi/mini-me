@@ -1834,6 +1834,8 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
                     continue
                 models.add(model)
                 effort_payload = item.get("effort")
+                if "effort" in item:
+                    efforts[model] = set()
                 levels = (
                     effort_payload.get("supported_levels")
                     if isinstance(effort_payload, dict)
@@ -1865,6 +1867,13 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
                 f"Model '{model}' is absent from the authenticated DeepSeek account catalog.",
             )
         supported_efforts = catalog.get("supported_efforts", {}).get(canonical_model)
+        # DeepSeek's authenticated /models response currently publishes model
+        # identities but not effort tiers. OpenCode routes the selected model
+        # and does not send this orchestration hint to the provider, so an
+        # absent effort catalog must not turn an observed model into a false
+        # capability failure. If tiers are explicitly advertised, enforce them.
+        if supported_efforts is None:
+            return True, None
         if not isinstance(effort, str) or not effort.strip() or not supported_efforts:
             return (
                 False,
