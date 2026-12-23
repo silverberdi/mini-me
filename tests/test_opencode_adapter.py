@@ -1980,6 +1980,30 @@ async def test_gateway_empty_200_alongside_cost_prevents_partial_settlement(tmp_
     assert usage["usage_identity"] is None
 
 
+def test_gateway_allows_explicit_docker_local_endpoint():
+    """Sandbox containers may use host.docker.internal under the local-provider gate."""
+    from minime.services.opencode_budget import OpenCodeBudgetGate
+    from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+
+    budget = OpenCodeStageBudget(
+        reservation_id="res-docker-local",
+        canonical_model="qwen-local/qwen2.5-coder:3b",
+        max_requests=1,
+        max_input_tokens=None,
+        max_output_tokens=16,
+        max_cost_usd=Decimal("0"),
+        prompt_price_per_token=Decimal("0"),
+        output_price_per_token=Decimal("0"),
+        wire_model="qwen-local/qwen2.5-coder:3b",
+    )
+    OpenCodeBudgetGateway(
+        OpenCodeBudgetGate(budget),
+        upstream_base_url="http://host.docker.internal:11434/v1",
+        api_key="local-sandbox",
+        allow_insecure_local_upstream=True,
+    )
+
+
 def test_distinct_provider_generations_produce_distinct_usage_identities_without_session_or_attempt():
     """Two billed invocations on same operation/candidate/run without session/attempt must not collide."""
     from minime.services.opencode_adapter import extract_execution_usage

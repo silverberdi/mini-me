@@ -30,6 +30,20 @@ from minime.services.status_service import StatusService
 
 discover_and_load_env_file()
 
+# A watchdog retry is a durable stage recovery, not only a pre-Apply recovery.
+# Keep every resumable native stage eligible here; DOC_CLOSING remains owned by
+# its dedicated scheduler path below.
+RECOVERABLE_SCHEDULER_STAGES = frozenset({
+    "explore",
+    "propose",
+    "validating",
+    "proposal_review",
+    "code_review",
+    "implementing",
+    "running_tests",
+    "verifying",
+})
+
 app = typer.Typer(
     name="minime",
     help="mini me — configuration and read-only diagnostics.",
@@ -1345,7 +1359,7 @@ def scheduler_run_cmd(
                         accepted_recovery_action = next((action for action in run_actions
                             if action.action_type == OperatorActionType.RETRY
                             and getattr(action.status, "value", action.status) == OperatorActionStatus.ACCEPTED.value
-                            and str(action.parameters_json.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore") in {"explore", "propose", "proposal_review", "code_review"}
+                            and str(action.parameters_json.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore") in RECOVERABLE_SCHEDULER_STAGES
                         ), None)
                         run_details = dict(active_run.stop_details or {})
                         is_auto_recoverable_gate = isinstance(gate_payload, dict) and (

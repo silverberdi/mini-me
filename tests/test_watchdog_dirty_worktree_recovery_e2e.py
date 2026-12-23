@@ -247,7 +247,9 @@ async def test_watchdog_dirty_worktree_autonomous_recovery_in_memory(tmp_path: P
     assert diagnoses_saved[-1]["status"] == "RESOLVED"
 
 
-@pytest.mark.parametrize("scenario", ["success", "changed_worktree", "exhausted_recovery"])
+@pytest.mark.parametrize(
+    "scenario", ["success", "changed_worktree", "exhausted_recovery", "container_restart"]
+)
 @pytest.mark.asyncio
 async def test_authorized_partial_implementing_resume_preserves_worktree(
     tmp_path: Path, monkeypatch, scenario: str
@@ -323,7 +325,9 @@ async def test_authorized_partial_implementing_resume_preserves_worktree(
         coordinator_module,
         "process_identity",
         lambda: {
-            "status": "AVAILABLE", "host": socket.gethostname(), "boot_id": "current-boot",
+            "status": "AVAILABLE",
+            "host": "new-container-host" if scenario == "container_restart" else socket.gethostname(),
+            "boot_id": "old-boot" if scenario == "container_restart" else "current-boot",
             "pid": os.getpid(), "pgid": os.getpgrp(), "start_marker": "current",
         },
     )
@@ -395,7 +399,7 @@ async def test_authorized_partial_implementing_resume_preserves_worktree(
     )
 
     assert handled is True
-    if scenario != "success":
+    if scenario not in {"success", "container_restart"}:
         assert invocation is None
         assert (worktree / "partial-untracked.py").read_text() == untracked_before
         events = uow.orchestration_stage_events.list_by_run(run_id)

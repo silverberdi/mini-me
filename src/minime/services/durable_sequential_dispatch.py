@@ -22,6 +22,7 @@ from minime.db.models import (
     RecoveryClaimModel,
 )
 from minime.domain.exceptions import StaleClaimError
+from minime.domain.enums import ExternalActionStatus
 from minime.services.agent_confinement import process_identity_state, process_identity as local_identity
 
 
@@ -442,6 +443,33 @@ class DurableSequentialDispatcher:
         external_actions = PostgresOrchestrationExternalActionRepository(self.session)
         for action in self.session.scalars(select(OrchestrationExternalActionModel).where(
                 OrchestrationExternalActionModel.run_id == run_id).with_for_update()):
+            preflight_failure = str(action.error_message or "").startswith(
+                "Native OpenSpec Change preflight failed"
+            )
+            if preflight_failure and action.status == ExternalActionStatus.FAILED.value:
+                # The native CLI preflight runs before AgentRunner starts any
+                # executor process, so an explicit operator retry is safe. Do
+                # not apply this exception to unknown/ambiguous external work.
+                continue
+            if preflight_failure and action.status == ExternalActionStatus.AMBIGUOUS.value:
+                external_actions.update_status(
+                    action.action_key,
+                    ExternalActionStatus.FAILED,
+                    result_payload={
+                        **(action.result_payload or {}),
+                        "retry_safety": "SAFE",
+                        "reason": "native_preflight_failed_before_executor",
+                    },
+                )
+                self._event(run_id, stage, "DISPATCH_EXTERNAL_RECONCILED", {
+                    "action_key": action.action_key,
+                    "status": ExternalActionStatus.FAILED.value,
+                    "retry_safety": "SAFE",
+                    "reason": "native_preflight_failed_before_executor",
+                }, transition_key=hashlib.sha256(
+                    f"{key}:{action.action_key}:preflight-safe-retry".encode()
+                ).hexdigest())
+                continue
             observed = ExternalActionResult(
                 outcome=(ExternalOutcome.SUCCESS if action.status == "COMPLETED"
                          else ExternalOutcome.UNKNOWN),

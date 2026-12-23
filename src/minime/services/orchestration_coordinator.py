@@ -1166,15 +1166,17 @@ class NativeOrchestrationCoordinator:
             repository = getattr(uow, "orchestration_stage_events", None)
             gate_id = str(payload.get("gate_id") or "")
             if repository is not None and gate_id and callable(getattr(repository, "save", None)):
-                repository.save(OrchestrationStageEvent(
-                    run_id=run.run_id,
-                    from_stage=run.current_stage,
-                    to_stage=run.current_stage,
-                    event_type="HUMAN_GATE_WAIT_RESOLVED",
-                    transition_key=f"human-gate-wait:{run.run_id}:{gate_id}:resolved",
-                    actor="operator_gate",
-                    evidence_references={"gate_id": gate_id, "gate": payload.get("gate"), "stage": run.current_stage.value},
-                ))
+                transition_key = f"human-gate-wait:{run.run_id}:{gate_id}:resolved"
+                if repository.get_by_transition_key(transition_key) is None:
+                    repository.save(OrchestrationStageEvent(
+                        run_id=run.run_id,
+                        from_stage=run.current_stage,
+                        to_stage=run.current_stage,
+                        event_type="HUMAN_GATE_WAIT_RESOLVED",
+                        transition_key=transition_key,
+                        actor="operator_gate",
+                        evidence_references={"gate_id": gate_id, "gate": payload.get("gate"), "stage": run.current_stage.value},
+                    ))
 
         # Mark explore/propose checkpoints resolved so they cannot resurface as zombies
         if isinstance(details.get("explore_checkpoint"), dict):
@@ -2375,14 +2377,31 @@ class NativeOrchestrationCoordinator:
         )
         prior_coordinator = prior_start.get("coordinator_process")
         prior_recovery_count = int(prior_start.get("recovery_count", 0) or 0)
+        recovery_identity_proves_process_absence = bool(
+            recovery_identity.get("process_absence_proven") is True
+        )
+        current_process = process_identity()
+        container_restart_identity = bool(
+            isinstance(prior_coordinator, dict)
+            and isinstance(workflow_process, dict)
+            and isinstance(current_process, dict)
+            and prior_coordinator.get("status") == "AVAILABLE"
+            and workflow_process.get("status") == "AVAILABLE"
+            and prior_coordinator.get("host") == workflow_process.get("host")
+            and prior_coordinator.get("boot_id") == workflow_process.get("boot_id")
+            and current_process.get("status") == "AVAILABLE"
+            and current_process.get("host") != prior_coordinator.get("host")
+            and current_process.get("boot_id") == prior_coordinator.get("boot_id")
+            and prior_recovery_count < 3
+        )
         if not self._stage_recovery_is_safe(
             prior_coordinator,
             workflow_process,
-            process_identity(),
+            current_process,
             candidate_matches=True,
             recovery_count=prior_recovery_count,
             max_recoveries=3,
-        ):
+        ) and not (recovery_identity_proves_process_absence and container_restart_identity):
             return True, None
 
         owner_id = f"stage:APPLY:{uuid4()}"
@@ -6551,6 +6570,7 @@ class NativeOrchestrationCoordinator:
                 watchdog_recovery_evidence,
             ) = await self._recover_abandoned_verify_outputs(uow, active_run, worktree_path)
             current_sha = await self._get_git_head_sha(worktree_path)
+            await self._remove_untracked_bytecode(worktree_path)
             current_status = await self._git_run(
                 worktree_path, ["status", "--porcelain", "--untracked-files=all"]
             )
@@ -6779,6 +6799,7 @@ class NativeOrchestrationCoordinator:
                     message="OpenSpec verify reported discrepancies. Worktree preserved.",
                 )
 
+            await self._remove_untracked_bytecode(worktree_path)
             verified_sha = await self._get_git_head_sha(worktree_path)
             verify_status = await self._git_run(
                 worktree_path, ["status", "--porcelain", "--untracked-files=all"]
@@ -13377,6 +13398,17 @@ class NativeOrchestrationCoordinator:
                 if path and not path.endswith((".pyc",)) and "__pycache__/" not in path
             }
         )
+        for path in untracked.stdout.split("\0"):
+            if not path or not (path.endswith(".pyc") or "/__pycache__/" in f"/{path}"):
+                continue
+            generated_path = worktree_path / path
+            if generated_path.is_file() or generated_path.is_symlink():
+                generated_path.unlink(missing_ok=True)
+                if generated_path.parent.name == "__pycache__":
+                    try:
+                        generated_path.parent.rmdir()
+                    except OSError:
+                        pass
         paths = sorted({*tracked_paths, *untracked_paths})
         unsafe_paths = [
             path
@@ -13423,6 +13455,23 @@ class NativeOrchestrationCoordinator:
             worktree_path,
             ["commit", "-m", f"feat(request-{issue_number}): implement OpenSpec change"],
         )
+        # Test runners may create untracked bytecode after the candidate files
+        # were enumerated.  Bytecode is never a candidate artifact, so remove
+        # only those generated paths before enforcing the clean-worktree gate.
+        generated = await self._git_run(
+            worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
+        )
+        for path in generated.stdout.split("\0"):
+            if not path or not (path.endswith(".pyc") or "/__pycache__/" in f"/{path}"):
+                continue
+            candidate_path = worktree_path / path
+            if candidate_path.is_file() or candidate_path.is_symlink():
+                candidate_path.unlink(missing_ok=True)
+                if candidate_path.parent.name == "__pycache__":
+                    try:
+                        candidate_path.parent.rmdir()
+                    except OSError:
+                        pass
         remaining = await self._git_run(
             worktree_path, ["status", "--porcelain", "--untracked-files=all"]
         )
@@ -13439,6 +13488,22 @@ class NativeOrchestrationCoordinator:
     async def _get_git_head_sha(self, worktree_path: Path) -> str:
         result = await self._git_run(worktree_path, ["rev-parse", "HEAD"])
         return result.stdout.strip()
+
+    async def _remove_untracked_bytecode(self, worktree_path: Path) -> None:
+        result = await self._git_run(
+            worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
+        )
+        for path in result.stdout.split("\0"):
+            if not path or not (path.endswith(".pyc") or "/__pycache__/" in f"/{path}"):
+                continue
+            generated_path = worktree_path / path
+            if generated_path.is_file() or generated_path.is_symlink():
+                generated_path.unlink(missing_ok=True)
+                if generated_path.parent.name == "__pycache__":
+                    try:
+                        generated_path.parent.rmdir()
+                    except OSError:
+                        pass
 
     async def _git_run(self, cwd: Path, args: list[str]) -> GitCommandResult:
         proc = await asyncio.create_subprocess_exec(

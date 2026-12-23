@@ -1731,6 +1731,12 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
     def provider_name(self) -> str:
         return "deepseek"
 
+    @staticmethod
+    def _catalog_model_id(selected_model: str) -> str:
+        """Translate Mini me's canonical namespaced id to DeepSeek's API id."""
+        normalized = selected_model.strip().lower()
+        return normalized.removeprefix("deepseek/")
+
     @property
     def supported_roles(self) -> set[str]:
         return {"reviewer"}

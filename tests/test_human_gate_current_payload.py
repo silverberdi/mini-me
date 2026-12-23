@@ -742,6 +742,7 @@ def test_confirmed_resolution_clears_only_active_payload(in_memory_uow):
     in_memory_uow.orchestration_runs.save(run)
 
     _coordinator(in_memory_uow)._clear_current_human_gate(in_memory_uow, run)
+    _coordinator(in_memory_uow)._clear_current_human_gate(in_memory_uow, run)
 
     stored = in_memory_uow.orchestration_runs.get_by_id(run.run_id)
     assert "human_payload" not in stored.stop_details
