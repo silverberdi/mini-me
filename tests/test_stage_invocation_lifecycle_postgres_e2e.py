@@ -20,11 +20,14 @@ from minime.db import repository as repository_module
 from minime.db.models import ProviderHealthModel, RecoveryClaimModel
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import (
+    ExternalActionStatus,
+    ExternalActionType,
     OrchestrationStage,
     ProviderHealthStatus,
     ProviderResultClass,
 )
 from minime.domain.models import (
+    OrchestrationExternalAction,
     OrchestrationRun,
     OrchestrationStageEvent,
     Project,
@@ -804,6 +807,19 @@ async def test_postgres_apply_preflight_failure_is_terminal_and_recoverable_once
                     process_start_observer=coordinator._observe_stage_process(uow, run, first),
                 ),
             )
+        # Exercise the restart window with an action row that already exists
+        # before terminal stage settlement.
+        uow.orchestration_external_actions.reserve(OrchestrationExternalAction(
+            run_id=run_id,
+            action_key=f"stage:{run_id}:{first.attempt_id}",
+            action_type=ExternalActionType.OPENSPEC_STAGE_DISPATCH,
+            target_identity=f"{run_id}:{first.claim_key}",
+            request_fingerprint="preexisting-action-fingerprint",
+            status=ExternalActionStatus.EXECUTING,
+            last_claim_key=first.claim_key,
+            last_fence_token=first.claim.fence_token,
+        ))
+        uow.commit()
         closed = await coordinator._close_preflight_failed_invocation(
             uow, run, first, first_failure.value,
         )
@@ -816,6 +832,18 @@ async def test_postgres_apply_preflight_failure_is_terminal_and_recoverable_once
         )
         assert stage_action.result_payload["attempt_id"] == first.attempt_id
         assert stage_action.result_payload["executor_process_absence_proven"] is True
+        fresh_session = sessions()
+        try:
+            fresh_uow = PostgresPersistenceUnitOfWork(fresh_session)
+            fresh_action = fresh_uow.orchestration_external_actions.get_by_action_key(
+                f"stage:{run_id}:{first.attempt_id}"
+            )
+            assert fresh_action is not None
+            assert fresh_action.result_payload["claim_key"] == first.claim_key
+            assert fresh_action.result_payload["attempt_id"] == first.attempt_id
+            assert fresh_action.status == ExternalActionStatus.FAILED
+        finally:
+            fresh_session.close()
         claim = uow.claims.get_by_key(first.claim_key)
         assert claim is None or not claim.is_active
 

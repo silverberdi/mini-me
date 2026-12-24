@@ -3128,25 +3128,36 @@ class NativeOrchestrationCoordinator:
             }
             actions = getattr(uow, "orchestration_external_actions", None)
             action_key = f"stage:{run.run_id}:{invocation.attempt_id}"
-            if actions is not None and actions.get_by_action_key(action_key) is None:
-                actions.reserve(
-                    OrchestrationExternalAction(
-                        run_id=run.run_id,
-                        action_key=action_key,
-                        action_type=ExternalActionType.OPENSPEC_STAGE_DISPATCH,
-                        target_identity=f"{run.run_id}:{invocation.claim_key}",
-                        request_fingerprint=hashlib.sha256(
-                            f"{run.run_id}:{invocation.attempt_id}:{invocation.claim_key}".encode()
-                        ).hexdigest(),
-                        candidate_sha=invocation.candidate.get("candidate_sha"),
-                        generation=run.current_generation or 1,
-                        status=ExternalActionStatus.FAILED,
+            if actions is not None:
+                if actions.get_by_action_key(action_key) is None:
+                    actions.reserve(
+                        OrchestrationExternalAction(
+                            run_id=run.run_id,
+                            action_key=action_key,
+                            action_type=ExternalActionType.OPENSPEC_STAGE_DISPATCH,
+                            target_identity=f"{run.run_id}:{invocation.claim_key}",
+                            request_fingerprint=hashlib.sha256(
+                                f"{run.run_id}:{invocation.attempt_id}:{invocation.claim_key}".encode()
+                            ).hexdigest(),
+                            candidate_sha=invocation.candidate.get("candidate_sha"),
+                            generation=run.current_generation or 1,
+                            status=ExternalActionStatus.FAILED,
+                            result_payload=typed_evidence,
+                            error_message=str(error),
+                            last_claim_key=invocation.claim_key,
+                            last_fence_token=invocation.claim.fence_token,
+                        )
+                    )
+                else:
+                    # Update an existing row before terminal event/claim settlement.
+                    # A restart can observe the committed stage only together with
+                    # the evidence that belongs to this exact attempt.
+                    actions.update_status(
+                        action_key,
+                        ExternalActionStatus.FAILED,
                         result_payload=typed_evidence,
                         error_message=str(error),
-                        last_claim_key=invocation.claim_key,
-                        last_fence_token=invocation.claim.fence_token,
                     )
-                )
             await self._finish_stage_invocation(
                 uow,
                 run,
@@ -3154,16 +3165,6 @@ class NativeOrchestrationCoordinator:
                 "FAILED",
                 typed_evidence,
             )
-            if actions is not None:
-                action = actions.get_by_action_key(action_key)
-                if action is not None:
-                    actions.update_status(
-                        action_key,
-                        ExternalActionStatus.FAILED,
-                        result_payload=typed_evidence,
-                        error_message=str(error),
-                    )
-                uow.commit()
             return True
         except Exception:
             logger.warning(

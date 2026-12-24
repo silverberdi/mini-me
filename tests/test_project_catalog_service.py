@@ -465,7 +465,11 @@ def test_opencode_adapter_filters_models_to_configured_providers_only(monkeypatc
     adapter = OpenCodeProviderAdapter()
 
     # Mock _get_configured_providers to return only 'openrouter'
-    monkeypatch.setattr(adapter, "_get_configured_providers", lambda: {"openrouter"})
+    monkeypatch.setattr(
+        adapter,
+        "_get_configured_providers",
+        lambda _environment=None: {"openrouter"},
+    )
     monkeypatch.setattr(adapter, "check_cli_present", lambda: True)
 
     raw_output = b"\n".join([
