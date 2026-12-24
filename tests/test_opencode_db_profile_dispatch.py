@@ -128,6 +128,67 @@ def _start_simulated_provider():
 
 
 @pytest.mark.asyncio
+async def test_prepare_opencode_stage_budget_fails_closed_without_observed_model_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_key = "capability-gate-test-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
+    app_config = AppConfig(
+        projects={},
+        providers={
+            "opencode": ProviderConfig(type="cli", command="opencode", enabled=True),
+            "openrouter": ProviderConfig(
+                type="openai-compatible",
+                enabled=False,
+                base_url="https://example.invalid/v1",
+                api_key_env="OPENROUTER_API_KEY",
+                paid=True,
+            ),
+        },
+    )
+    monkeypatch.setattr("minime.config.load_config", lambda: app_config)
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenRouterProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(False, "catalog unavailable")),
+    )
+    monkeypatch.setattr(
+        "minime.services.provider_health_service.ProviderHealthService.refresh_capacity_from_read_only_source",
+        AsyncMock(return_value=True),
+    )
+    uow = _make_uow(
+        project_id="capability-gate-project",
+        agent_profiles={
+            "thinking": {
+                "agent_id": "opencode",
+                "provider_id": "openrouter",
+                "model_id": "openrouter/model-not-observed",
+            }
+        },
+        provider="openrouter",
+        model="openrouter/model-not-observed",
+        api_key=api_key,
+    )
+    run = OrchestrationRun(
+        run_id="capability-gate-run",
+        project_id="capability-gate-project",
+        change_name="capability-gate",
+        base_sha="base-sha",
+        current_stage=OrchestrationStage.EXPLORING,
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=None,
+        worktree_manager=SimpleNamespace(),
+        agent_runner=SimpleNamespace(),
+    )
+    _, context, error = await coordinator._prepare_opencode_stage_budget_context(
+        uow, run, provider="opencode", role="thinking", stage="EXPLORE"
+    )
+    assert context is None
+    assert error == "OPENCODE_MODEL_CAPABILITY_UNVERIFIED"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "chosen_model",
     ["openrouter/minimax/minimax-m4", "openrouter/deepseek/deepseek-v4-pro"],
@@ -1139,6 +1200,23 @@ async def test_all_opencode_thinker_stages_and_deepseek_reviewer_budget_context(
         github_adapter=None,
         worktree_manager=SimpleNamespace(),
         agent_runner=_RecordingRunner(),
+    )
+    from minime.adapters import provider_adapter as provider_adapter_module
+    provider_adapter_module._ADAPTER_REGISTRY.clear()
+    # The dispatch path now requires both model-provider and harness capability
+    # observations. Keep this unit test deterministic and quota-free by supplying
+    # those read-only observations explicitly.
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenRouterProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(True, None)),
+    )
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_cli_present",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(True, None)),
     )
 
     for stage in ("PROPOSE", "VALIDATE", "UPDATE", "PR_PREPARE", "ARCHIVE"):

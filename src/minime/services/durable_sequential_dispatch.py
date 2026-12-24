@@ -22,6 +22,7 @@ from minime.db.models import (
     RecoveryClaimModel,
 )
 from minime.domain.exceptions import StaleClaimError
+from minime.domain.enums import ExternalActionStatus
 from minime.services.agent_confinement import process_identity_state, process_identity as local_identity
 
 
@@ -69,6 +70,34 @@ class DurableSequentialDispatcher:
     def __init__(self, session: Session, *, lease_seconds: int = 120) -> None:
         self.session = session
         self.lease_seconds = lease_seconds
+
+    @staticmethod
+    def _safe_preflight_recovery_evidence(payload: dict[str, Any] | None) -> bool:
+        """Accept automatic recovery only from typed, executor-absence evidence."""
+        evidence = payload or {}
+        return (
+            evidence.get("failure_kind") == "capacity_preflight"
+            and evidence.get("preflight_failure_proven") is True
+            and evidence.get("executor_process_observed") is False
+            and evidence.get("executor_process_absence_proven") is True
+            and bool(evidence.get("attempt_id"))
+            and bool(evidence.get("claim_key"))
+        )
+
+    @staticmethod
+    def _action_identity_matches_evidence(action: Any) -> bool:
+        """Require recovery evidence to identify the action being reconciled."""
+        parts = str(action.action_key or "").split(":", 2)
+        payload = action.result_payload or {}
+        if len(parts) != 3 or parts[0] != "stage":
+            return False
+        expected_attempt_id = parts[2]
+        expected_claim_key = str(action.last_claim_key or "")
+        return (
+            bool(expected_claim_key)
+            and str(payload.get("attempt_id") or "") == expected_attempt_id
+            and str(payload.get("claim_key") or "") == expected_claim_key
+        )
 
     def take(
         self,
@@ -442,6 +471,36 @@ class DurableSequentialDispatcher:
         external_actions = PostgresOrchestrationExternalActionRepository(self.session)
         for action in self.session.scalars(select(OrchestrationExternalActionModel).where(
                 OrchestrationExternalActionModel.run_id == run_id).with_for_update()):
+            safe_preflight_recovery = self._safe_preflight_recovery_evidence(
+                action.result_payload
+            )
+            if safe_preflight_recovery and not self._action_identity_matches_evidence(action):
+                resolved = False
+                continue
+            if safe_preflight_recovery and action.status == ExternalActionStatus.FAILED.value:
+                # The native CLI preflight runs before AgentRunner starts any
+                # executor process, so an explicit operator retry is safe. Do
+                # not apply this exception to unknown/ambiguous external work.
+                continue
+            if safe_preflight_recovery and action.status == ExternalActionStatus.AMBIGUOUS.value:
+                external_actions.update_status(
+                    action.action_key,
+                    ExternalActionStatus.FAILED,
+                    result_payload={
+                        **(action.result_payload or {}),
+                        "retry_safety": "SAFE",
+                        "reason": "native_preflight_failed_before_executor",
+                    },
+                )
+                self._event(run_id, stage, "DISPATCH_EXTERNAL_RECONCILED", {
+                    "action_key": action.action_key,
+                    "status": ExternalActionStatus.FAILED.value,
+                    "retry_safety": "SAFE",
+                    "reason": "native_preflight_failed_before_executor",
+                }, transition_key=hashlib.sha256(
+                    f"{key}:{action.action_key}:preflight-safe-retry".encode()
+                ).hexdigest())
+                continue
             observed = ExternalActionResult(
                 outcome=(ExternalOutcome.SUCCESS if action.status == "COMPLETED"
                          else ExternalOutcome.UNKNOWN),

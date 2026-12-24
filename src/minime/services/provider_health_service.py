@@ -12,6 +12,8 @@ from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy.exc import IntegrityError
+
 from minime.adapters.provider_adapter import CapacityObservation, get_provider_adapter
 from minime.config import ProbeConfig, load_config, probe_configs_from_app_config
 from minime.domain.enums import (
@@ -96,7 +98,20 @@ class ProviderHealthService:
                 updated_at=utc_now(),
             )
             self.uow.provider_health.save(health)
-            self.uow.commit()
+            try:
+                self.uow.commit()
+            except IntegrityError:
+                # Two independent project workers may discover the same
+                # provider concurrently.  The provider row is global, so the
+                # losing initializer must reuse the durable winner instead of
+                # poisoning its session and failing the project stage.
+                session = getattr(self.uow, "session", None)
+                if session is None or not hasattr(session, "rollback"):
+                    raise
+                session.rollback()
+                health = self.uow.provider_health.get_by_provider(provider)
+                if health is None:
+                    raise
         return health
 
     def get_existing_health(self, provider: str) -> ProviderHealth | None:

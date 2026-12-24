@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlparse
 
 import httpx
@@ -1537,6 +1537,34 @@ class OpenRouterProviderAdapter(ProviderAdapterInterface):
             logger.debug(f"OpenRouter availability probe failed: {exc}")
             return False
 
+    async def check_model_supported(
+        self, model: str, effort: str | None = None, timeout_seconds: float = 10.0
+    ) -> tuple[bool, str | None]:
+        """Verify a model against OpenRouter's read-only catalog."""
+        del effort
+        key = os.environ.get(self._api_key_env, "").strip()
+        if not key:
+            return False, "PROVIDER_AUTH_UNAVAILABLE: provider credentials are not configured"
+        try:
+            async with httpx.AsyncClient(base_url=self._base_url, timeout=timeout_seconds) as client:
+                response = await client.get(
+                    "/models", headers={"Authorization": f"Bearer {key}"}
+                )
+            payload = response.json() if response.status_code == 200 else {}
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            observed = {
+                str(row.get("id", "")).strip().lower()
+                for row in rows or []
+                if isinstance(row, dict) and row.get("id")
+            }
+            selected = self._catalog_model_id(model)
+            if selected not in observed:
+                return False, f"MODEL_ABSENT_FROM_ACCOUNT: model '{model}' was not observed"
+            return True, None
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            return False, "CAPABILITY_DISCOVERY_UNAVAILABLE: OpenRouter model catalog could not be read"
+
+
     @staticmethod
     def _catalog_model_id(selected_model: str) -> str:
         """Normalize a canonical OpenCode model id to OpenRouter's native catalog id."""
@@ -1730,6 +1758,12 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
     def provider_name(self) -> str:
         return "deepseek"
 
+    @staticmethod
+    def _catalog_model_id(selected_model: str) -> str:
+        """Translate Mini me's canonical namespaced id to DeepSeek's API id."""
+        normalized = selected_model.strip().lower()
+        return normalized.removeprefix("deepseek/")
+
     @property
     def supported_roles(self) -> set[str]:
         return {"reviewer"}
@@ -1800,6 +1834,8 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
                     continue
                 models.add(model)
                 effort_payload = item.get("effort")
+                if "effort" in item:
+                    efforts[model] = set()
                 levels = (
                     effort_payload.get("supported_levels")
                     if isinstance(effort_payload, dict)
@@ -1824,13 +1860,24 @@ class DeepSeekProviderAdapter(ProviderAdapterInterface):
         catalog = await self.discover_account_capabilities(timeout_seconds)
         if not catalog or not catalog.get("account_fingerprint"):
             return False, "DeepSeek authenticated model catalog is unavailable."
-        canonical_model = model.strip().lower()
+        canonical_model = self._catalog_model_id(model)
         if canonical_model not in catalog["models"]:
             return (
                 False,
                 f"Model '{model}' is absent from the authenticated DeepSeek account catalog.",
             )
         supported_efforts = catalog.get("supported_efforts", {}).get(canonical_model)
+        # DeepSeek's authenticated /models response currently publishes model
+        # identities but not effort tiers. OpenCode routes the selected model
+        # and does not send this orchestration hint to the provider, so an
+        # absent effort catalog must not turn an observed model into a false
+        # capability failure. If tiers are explicitly advertised, enforce them.
+        if supported_efforts is None:
+            return True, None
+        if effort is None:
+            # OpenCode's orchestration preflight validates the routed model but
+            # does not pass the profile's reasoning hint to this adapter.
+            return True, None
         if not isinstance(effort, str) or not effort.strip() or not supported_efforts:
             return (
                 False,
@@ -1974,6 +2021,97 @@ class FakeProviderAdapter(ProviderAdapterInterface):
         return True, None
 
 
+class OpenAICompatibleProviderAdapter(ProviderAdapterInterface):
+    """Expose a configured OpenAI-compatible route without coupling the harness."""
+
+    def __init__(self, provider_name: str, base_url: str, api_key_env: str | None = None):
+        self._provider_name = provider_name
+        self._base_url = base_url
+        self._api_key_env = api_key_env
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider_name
+
+    @property
+    def supported_roles(self) -> set[str]:
+        return {"thinking", "execution", "independent_review"}
+
+    @property
+    def api_base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def api_key_env(self) -> str | None:
+        return self._api_key_env
+
+    @property
+    def supports_read_only_capacity_observation(self) -> bool:
+        return True
+
+    @property
+    def capacity_source_signal(self) -> CapacitySignalSource:
+        return CapacitySignalSource.UNKNOWN
+
+    async def check_auth_ready(self, timeout_seconds: float = 10.0) -> bool:
+        del timeout_seconds
+        return not self._api_key_env or bool(os.environ.get(self._api_key_env, "").strip())
+
+    async def check_cli_present(self) -> bool:
+        return True
+
+    async def check_model_supported(
+        self, model: str, effort: str | None = None, timeout_seconds: float = 10.0
+    ) -> tuple[bool, str | None]:
+        """Verify the selected model through a read-only provider catalog request."""
+        del effort
+        if not await self.check_auth_ready(timeout_seconds):
+            return False, "PROVIDER_AUTH_UNAVAILABLE: provider credentials are not configured"
+        try:
+            headers = {}
+            if self._api_key_env:
+                headers["Authorization"] = f"Bearer {os.environ[self._api_key_env]}"
+            async with httpx.AsyncClient(base_url=self._base_url, timeout=timeout_seconds) as client:
+                response = await client.get("/models", headers=headers)
+            payload = response.json() if response.status_code == 200 else {}
+            models = payload.get("data") if isinstance(payload, dict) else None
+            ids = {
+                str(item.get("id", "")).strip().lower()
+                for item in models or []
+                if isinstance(item, dict) and item.get("id")
+            }
+            selected = model.strip().lower()
+            if selected not in ids and selected.rsplit("/", 1)[-1] not in ids:
+                return False, f"MODEL_ABSENT_FROM_ACCOUNT: model '{model}' was not observed"
+            return True, None
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            return False, "CAPABILITY_DISCOVERY_UNAVAILABLE: provider model catalog could not be read"
+
+    async def probe_availability(self, timeout_seconds: float = 30.0) -> bool:
+        return await self.check_auth_ready(timeout_seconds)
+
+    async def read_capacity_observation(
+        self, timeout_seconds: float = 15.0, selected_model: str | None = None
+    ) -> CapacityObservation:
+        del timeout_seconds
+        observed_at = datetime.now(UTC)
+        account_fingerprint = (
+            hashlib.sha256(os.environ[self._api_key_env].encode()).hexdigest()
+            if self._api_key_env and os.environ.get(self._api_key_env)
+            else None
+        )
+        return CapacityObservation(
+            provider=self._provider_name,
+            ordinary_usage_allowed=True,
+            observed_at=observed_at,
+            expires_at=observed_at + timedelta(seconds=60),
+            source_signal=CapacitySignalSource.UNKNOWN,
+            account_id=account_fingerprint,
+            model=selected_model or self._provider_name,
+            quota_scope="local-endpoint",
+        )
+
+
 class OpenCodeProviderAdapter(ProviderAdapterInterface):
     """Provider adapter for the OpenCode CLI harness (F9).
 
@@ -2031,7 +2169,7 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
         return "unknown"
 
     @staticmethod
-    def _get_configured_providers() -> set[str]:
+    def _get_configured_providers(environment: Mapping[str, str] | None = None) -> set[str]:
         """Discover which upstream providers have configured credentials/access."""
         configured: set[str] = set()
 
@@ -2070,6 +2208,7 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
                 except Exception:
                     pass
 
+        effective_env = environment if environment is not None else os.environ
         env_map = {
             "openrouter": ["OPENROUTER_API_KEY", "OPENROUTER_KEY"],
             "deepseek": ["DEEPSEEK_API_KEY"],
@@ -2079,12 +2218,18 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             "opencode": ["OPENCODE_API_KEY"],
         }
         for prov, vars_list in env_map.items():
-            if any(os.environ.get(v, "").strip() for v in vars_list):
+            if any(effective_env.get(v, "").strip() for v in vars_list):
                 configured.add(prov)
 
         return configured
 
-    async def discover_account_capabilities(self, timeout_seconds: float = 10.0) -> dict[str, Any]:
+    async def discover_account_capabilities(
+        self,
+        timeout_seconds: float = 10.0,
+        *,
+        worktree: str | Path | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """List real OpenCode models via ``opencode models`` (0 inference tokens).
 
         Filters models to only expose providers with configured credentials,
@@ -2101,6 +2246,8 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             proc = await asyncio.create_subprocess_exec(
                 resolved,
                 "models",
+                cwd=str(worktree) if worktree is not None else None,
+                env=dict(environment) if environment is not None else None,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -2112,7 +2259,7 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             out_str = stdout.decode("utf-8", errors="replace")
             models: dict[str, list[str] | None] = {}
             model_routes: dict[str, str] = {}
-            configured_providers = self._get_configured_providers()
+            configured_providers = self._get_configured_providers(environment)
 
             for line in out_str.splitlines():
                 slug = line.strip().lower()
@@ -2132,9 +2279,19 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             return {}
 
     async def check_model_supported(
-        self, model: str, effort: str | None = None, timeout_seconds: float = 10.0
+        self,
+        model: str,
+        effort: str | None = None,
+        timeout_seconds: float = 10.0,
+        *,
+        worktree: str | Path | None = None,
+        environment: Mapping[str, str] | None = None,
     ) -> tuple[bool, str | None]:
-        caps = await self.discover_account_capabilities(timeout_seconds=timeout_seconds)
+        caps = await self.discover_account_capabilities(
+            timeout_seconds=timeout_seconds,
+            worktree=worktree,
+            environment=environment,
+        )
         models = caps.get("models", {})
         if not models:
             if not await self.check_cli_present():
@@ -2207,6 +2364,12 @@ def get_provider_adapter(
     elif provider == "opencode":
         cmd = p_config.command if p_config and p_config.command else "opencode"
         adapter = OpenCodeProviderAdapter(executable=cmd)
+    elif p_config and p_config.type == "openai-compatible" and p_config.base_url:
+        adapter = OpenAICompatibleProviderAdapter(
+            provider_name=provider,
+            base_url=p_config.base_url,
+            api_key_env=p_config.api_key_env,
+        )
     else:
         raise ValueError(
             f"No operational provider adapter registered for unknown provider '{provider}'."

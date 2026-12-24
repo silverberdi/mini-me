@@ -809,7 +809,19 @@ class OpenRouterPricingSnapshot(BaseModel):
     def is_verified(self) -> bool:
         if self.provider == "deepseek":
             return self.source in {"operator_verified", "deepseek_official_pricing"}
-        return self.provider == "openrouter" and self.source in AUTHORITATIVE_PRICING_SOURCES
+        if self.provider == "openrouter":
+            return self.source in AUTHORITATIVE_PRICING_SOURCES
+        # A sandboxed OpenAI-compatible endpoint is a locally controlled,
+        # non-billed route.  Its zero-cost snapshot is verified by the
+        # operator-owned endpoint identity, not by a third-party catalog.
+        return (
+            self.source == "local_endpoint"
+            and self.billing_origin == self.provider
+            and self.currency == "USD"
+            and self.prompt_price_per_token >= 0
+            and self.output_price_per_token >= 0
+            and self.additional_cost_per_request >= 0
+        )
 
 
 class BudgetReservation(BaseModel):

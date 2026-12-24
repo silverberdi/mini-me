@@ -699,10 +699,6 @@ def resolve_stage_profile(
         "REVIEW": "reviewer",
     }
     role = role_map.get(stage_str, "implementer")
-    if provider == "deepseek" and role != "reviewer":
-        raise StageProfileError(
-            f"PROVIDER_ROLE_FORBIDDEN: DeepSeek Direct is reviewer-only, not {role}."
-        )
     if provider == "openrouter":
         raise StageProfileError(
             "PROVIDER_ROLE_FORBIDDEN: OpenRouter can only be selected by the guarded "

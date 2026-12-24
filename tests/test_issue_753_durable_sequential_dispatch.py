@@ -46,6 +46,40 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_preflight_recovery_requires_typed_executor_absence_evidence():
+    assert not DurableSequentialDispatcher._safe_preflight_recovery_evidence({
+        "error": "Native OpenSpec Change preflight failed before executor start",
+        "preflight_failure_proven": True,
+    })
+    assert DurableSequentialDispatcher._safe_preflight_recovery_evidence({
+        "failure_kind": "capacity_preflight",
+        "preflight_failure_proven": True,
+        "executor_process_observed": False,
+        "executor_process_absence_proven": True,
+        "attempt_id": "attempt-1",
+        "claim_key": "stage-invocation:run:APPLY:candidate",
+    })
+
+
+def test_preflight_recovery_evidence_must_match_its_external_action():
+    matching = SimpleNamespace(
+        action_key="stage:run-1:attempt-1",
+        last_claim_key="dispatch:project-1:run-1:APPLY:1:none",
+        result_payload={
+            "attempt_id": "attempt-1",
+            "claim_key": "dispatch:project-1:run-1:APPLY:1:none",
+        },
+    )
+    mismatched = SimpleNamespace(
+        action_key="stage:run-1:attempt-2",
+        last_claim_key=matching.last_claim_key,
+        result_payload=matching.result_payload,
+    )
+
+    assert DurableSequentialDispatcher._action_identity_matches_evidence(matching)
+    assert not DurableSequentialDispatcher._action_identity_matches_evidence(mismatched)
+
+
 def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"

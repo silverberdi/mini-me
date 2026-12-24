@@ -287,17 +287,47 @@ async def test_execution_is_confined_and_attributed(tmp_path, monkeypatch):
     sha = _git_worktree(tmp_path)
     FakeConfinement.calls.clear()
     monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
-    async def preflight(executable, args):
-        return PreflightResult(ok=True)
-    adapter = OpenCodeAdapter(
-        OpenCodeCapabilityConfig(enabled=True, roles=["execution"], args=["--stdio"]),
-        project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement, preflight=preflight,
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(True, None)),
     )
-    outcome = await adapter.dispatch(_budget_request("p", "execution", "apply", tmp_path, sha, prompt="go"))
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["execution"], args=["--stdio"], executable=TRUE_BIN
+        ),
+        project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement,
+    )
+    outcome = await adapter.dispatch(
+        _budget_request(
+            "p", "execution", "apply", tmp_path, sha,
+            prompt="go", attempt_id="attempt-capability",
+        )
+    )
     assert outcome.accepted
     assert outcome.evidence.candidate_sha == sha
     assert FakeConfinement.calls[0][1]["cwd"] == str(tmp_path)
     assert FakeConfinement.calls[0][1]["read_only_worktree"] is False
+
+
+@pytest.mark.asyncio
+async def test_execution_fails_closed_when_same_harness_cannot_observe_model(tmp_path, monkeypatch):
+    sha = _git_worktree(tmp_path)
+    monkeypatch.setattr("minime.services.opencode_adapter.shutil.which", lambda _: TRUE_BIN)
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(False, "MODEL_ABSENT_FROM_HARNESS_CATALOG")),
+    )
+    adapter = OpenCodeAdapter(
+        OpenCodeCapabilityConfig(
+            enabled=True, roles=["execution"], args=["--stdio"], executable=TRUE_BIN
+        ),
+        project_id="p", managed_worktree_path=tmp_path, confinement_factory=FakeConfinement,
+    )
+    outcome = await adapter.dispatch(
+        _budget_request("p", "execution", "apply", tmp_path, sha, attempt_id="attempt-capability")
+    )
+    assert not outcome.accepted
+    assert outcome.evidence.failure_reason == "MODEL_ABSENT_FROM_HARNESS_CATALOG"
 
 
 @pytest.mark.asyncio
@@ -492,6 +522,77 @@ async def test_default_cli_preflight_uses_read_only_process_confinement(tmp_path
         read_only_worktree=True,
     )
     assert result.ok
+
+
+@pytest.mark.asyncio
+async def test_default_cli_preflight_requires_observed_harness_model_capability(tmp_path, monkeypatch):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class PreflightConfinement:
+        async def run_confined_async_subprocess(self, _command, **_kwargs):
+            return AgentProcessResult(returncode=0, stdout=b"opencode 2.0.0\n", stderr=b"")
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(True, None)),
+    )
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=False,
+        model="deepseek/deepseek-flash",
+    )
+    assert result.ok
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        AsyncMock(return_value=(False, "MODEL_ABSENT_FROM_HARNESS_CATALOG")),
+    )
+    denied = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/deepseek-flash"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=False,
+        model="deepseek/deepseek-flash",
+    )
+    assert denied.ok is False
+    assert denied.reason == "MODEL_ABSENT_FROM_HARNESS_CATALOG"
+
+
+@pytest.mark.asyncio
+async def test_default_cli_preflight_passes_effective_context_to_harness_catalog(tmp_path, monkeypatch):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class PreflightConfinement:
+        async def run_confined_async_subprocess(self, _command, **_kwargs):
+            return AgentProcessResult(returncode=0, stdout=b"opencode 2.0.0\n", stderr=b"")
+
+    observed = {}
+
+    async def check_model_supported(_self, _model, **kwargs):
+        observed.update(kwargs)
+        return True, None
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        check_model_supported,
+    )
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/project-model"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=False,
+        extra_env={"OPENCODE_CONFIG_CONTENT": "project-config"},
+        model="deepseek/project-model",
+    )
+
+    assert result.ok
+    assert observed["worktree"] == tmp_path
+    assert observed["environment"]["OPENCODE_CONFIG_CONTENT"] == "project-config"
 
 
 @pytest.mark.asyncio
@@ -1978,6 +2079,30 @@ async def test_gateway_empty_200_alongside_cost_prevents_partial_settlement(tmp_
     assert usage["output_tokens"] == 20
     assert usage["observed_cost_usd"] is None
     assert usage["usage_identity"] is None
+
+
+def test_gateway_allows_explicit_docker_local_endpoint():
+    """Sandbox containers may use host.docker.internal under the local-provider gate."""
+    from minime.services.opencode_budget import OpenCodeBudgetGate
+    from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+
+    budget = OpenCodeStageBudget(
+        reservation_id="res-docker-local",
+        canonical_model="qwen-local/qwen2.5-coder:3b",
+        max_requests=1,
+        max_input_tokens=None,
+        max_output_tokens=16,
+        max_cost_usd=Decimal("0"),
+        prompt_price_per_token=Decimal("0"),
+        output_price_per_token=Decimal("0"),
+        wire_model="qwen-local/qwen2.5-coder:3b",
+    )
+    OpenCodeBudgetGateway(
+        OpenCodeBudgetGate(budget),
+        upstream_base_url="http://host.docker.internal:11434/v1",
+        api_key="local-sandbox",
+        allow_insecure_local_upstream=True,
+    )
 
 
 def test_distinct_provider_generations_produce_distinct_usage_identities_without_session_or_attempt():

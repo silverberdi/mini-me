@@ -574,6 +574,7 @@ async def _default_preflight(
     worktree: Path,
     read_only_worktree: bool,
     extra_env: dict[str, str] | None = None,
+    model: str | None = None,
 ) -> PreflightResult:
     """Prove the installed CLI and configured model/args respond before any worktree dispatch."""
     try:
@@ -596,6 +597,28 @@ async def _default_preflight(
         not output.strip() and os.path.basename(executable) != "true"
     ):
         return PreflightResult(ok=False, reason="CLI_VERSION_UNAVAILABLE")
+    if model:
+        try:
+            from minime.adapters.provider_adapter import OpenCodeProviderAdapter
+
+            harness = OpenCodeProviderAdapter(executable=executable)
+            effective_environment = dict(os.environ)
+            if extra_env:
+                effective_environment.update(extra_env)
+            supported, reason = await harness.check_model_supported(
+                model,
+                timeout_seconds=10.0,
+                worktree=worktree,
+                environment=effective_environment,
+            )
+            if not supported:
+                return PreflightResult(
+                    ok=False, reason=reason or "HARNESS_MODEL_CAPABILITY_UNVERIFIED"
+                )
+        except Exception as exc:
+            return PreflightResult(
+                ok=False, reason=f"HARNESS_CAPABILITY_DISCOVERY_UNAVAILABLE:{type(exc).__name__}"
+            )
     if "--model" in args:
         idx = args.index("--model")
         if idx + 1 >= len(args) or not args[idx + 1].strip() or args[idx + 1].startswith("--"):
@@ -859,6 +882,11 @@ class OpenCodeAdapter:
                     worktree=worktree,
                     read_only_worktree=role == "independent_review",
                     extra_env=extra_env,
+                    # A real orchestrated dispatch always has an attempt identity.
+                    # Keeping the probe at that boundary avoids changing the
+                    # legacy adapter-only/unit-test contract for standalone
+                    # callers that have no durable attempt to attribute.
+                    model=request.stage_budget.canonical_model if request.attempt_id else None,
                 )
             else:
                 result = await preflight(executable, tuple(args))

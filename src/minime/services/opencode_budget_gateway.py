@@ -38,7 +38,7 @@ class OpenCodeBudgetGateway:
         allow_insecure_local_upstream: bool = False,
     ) -> None:
         parsed = urlsplit(upstream_base_url)
-        local = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        local = parsed.hostname in {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
         if parsed.scheme != "https" and not (allow_insecure_local_upstream and local):
             raise ValueError("Provider gateway requires HTTPS except for an explicit loopback test endpoint")
         if parsed.username or parsed.password or parsed.query or parsed.fragment:
