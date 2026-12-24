@@ -563,6 +563,39 @@ async def test_default_cli_preflight_requires_observed_harness_model_capability(
 
 
 @pytest.mark.asyncio
+async def test_default_cli_preflight_passes_effective_context_to_harness_catalog(tmp_path, monkeypatch):
+    from minime.services.opencode_adapter import _default_preflight
+
+    class PreflightConfinement:
+        async def run_confined_async_subprocess(self, _command, **_kwargs):
+            return AgentProcessResult(returncode=0, stdout=b"opencode 2.0.0\n", stderr=b"")
+
+    observed = {}
+
+    async def check_model_supported(_self, _model, **kwargs):
+        observed.update(kwargs)
+        return True, None
+
+    monkeypatch.setattr(
+        "minime.adapters.provider_adapter.OpenCodeProviderAdapter.check_model_supported",
+        check_model_supported,
+    )
+    result = await _default_preflight(
+        "/usr/bin/opencode",
+        ("run", "--model", "deepseek/project-model"),
+        confinement=PreflightConfinement(),
+        worktree=tmp_path,
+        read_only_worktree=False,
+        extra_env={"OPENCODE_CONFIG_CONTENT": "project-config"},
+        model="deepseek/project-model",
+    )
+
+    assert result.ok
+    assert observed["worktree"] == tmp_path
+    assert observed["environment"]["OPENCODE_CONFIG_CONTENT"] == "project-config"
+
+
+@pytest.mark.asyncio
 async def test_default_cli_preflight_distinguishes_confinement_failure(tmp_path):
     from minime.services.opencode_adapter import _default_preflight
 

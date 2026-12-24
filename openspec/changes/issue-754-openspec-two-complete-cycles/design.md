@@ -84,6 +84,16 @@ by #754.
    assert A1/A2 and B1/B2 FIFO order. Missing timestamps, model identity or
    remote PR/merge evidence are `NOT_VERIFIED`, not inferred.
 
+   OpenCode catalog discovery receives the dispatch worktree and effective
+   environment, so project-local model configuration cannot be confused with
+   the coordinator process configuration. Preflight recovery is eligible only
+   when its attempt and claim identifiers equal the identifiers encoded by the
+   external stage action; a non-empty but foreign pair remains ambiguous.
+
+   The preflight external-action reservation is inserted before the terminal
+   stage event and claim release are committed. This removes the restart window
+   in which a closed stage could be observed without its action evidence.
+
 5. **Keep the negative case in the same candidate.** Hold A at a human gate or
    requested deferred pause, admit B, and assert that A receives no new stage
    invocation or cancellation while B advances. Re-observe A from PostgreSQL to

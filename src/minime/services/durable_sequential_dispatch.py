@@ -84,6 +84,21 @@ class DurableSequentialDispatcher:
             and bool(evidence.get("claim_key"))
         )
 
+    @staticmethod
+    def _action_identity_matches_evidence(action: Any) -> bool:
+        """Require recovery evidence to identify the action being reconciled."""
+        parts = str(action.action_key or "").split(":", 2)
+        payload = action.result_payload or {}
+        if len(parts) != 3 or parts[0] != "stage":
+            return False
+        expected_attempt_id = parts[2]
+        expected_claim_key = str(action.last_claim_key or "")
+        return (
+            bool(expected_claim_key)
+            and str(payload.get("attempt_id") or "") == expected_attempt_id
+            and str(payload.get("claim_key") or "") == expected_claim_key
+        )
+
     def take(
         self,
         *,
@@ -459,6 +474,9 @@ class DurableSequentialDispatcher:
             safe_preflight_recovery = self._safe_preflight_recovery_evidence(
                 action.result_payload
             )
+            if safe_preflight_recovery and not self._action_identity_matches_evidence(action):
+                resolved = False
+                continue
             if safe_preflight_recovery and action.status == ExternalActionStatus.FAILED.value:
                 # The native CLI preflight runs before AgentRunner starts any
                 # executor process, so an explicit operator retry is safe. Do

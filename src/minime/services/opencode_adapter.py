@@ -602,7 +602,15 @@ async def _default_preflight(
             from minime.adapters.provider_adapter import OpenCodeProviderAdapter
 
             harness = OpenCodeProviderAdapter(executable=executable)
-            supported, reason = await harness.check_model_supported(model, timeout_seconds=10.0)
+            effective_environment = dict(os.environ)
+            if extra_env:
+                effective_environment.update(extra_env)
+            supported, reason = await harness.check_model_supported(
+                model,
+                timeout_seconds=10.0,
+                worktree=worktree,
+                environment=effective_environment,
+            )
             if not supported:
                 return PreflightResult(
                     ok=False, reason=reason or "HARNESS_MODEL_CAPABILITY_UNVERIFIED"

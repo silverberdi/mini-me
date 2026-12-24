@@ -3126,6 +3126,27 @@ class NativeOrchestrationCoordinator:
                 "error": str(error),
                 "recovery_count": invocation.recovery_count,
             }
+            actions = getattr(uow, "orchestration_external_actions", None)
+            action_key = f"stage:{run.run_id}:{invocation.attempt_id}"
+            if actions is not None and actions.get_by_action_key(action_key) is None:
+                actions.reserve(
+                    OrchestrationExternalAction(
+                        run_id=run.run_id,
+                        action_key=action_key,
+                        action_type=ExternalActionType.OPENSPEC_STAGE_DISPATCH,
+                        target_identity=f"{run.run_id}:{invocation.claim_key}",
+                        request_fingerprint=hashlib.sha256(
+                            f"{run.run_id}:{invocation.attempt_id}:{invocation.claim_key}".encode()
+                        ).hexdigest(),
+                        candidate_sha=invocation.candidate.get("candidate_sha"),
+                        generation=run.current_generation or 1,
+                        status=ExternalActionStatus.FAILED,
+                        result_payload=typed_evidence,
+                        error_message=str(error),
+                        last_claim_key=invocation.claim_key,
+                        last_fence_token=invocation.claim.fence_token,
+                    )
+                )
             await self._finish_stage_invocation(
                 uow,
                 run,
@@ -3133,30 +3154,9 @@ class NativeOrchestrationCoordinator:
                 "FAILED",
                 typed_evidence,
             )
-            actions = getattr(uow, "orchestration_external_actions", None)
             if actions is not None:
-                action_key = f"stage:{run.run_id}:{invocation.attempt_id}"
                 action = actions.get_by_action_key(action_key)
-                if action is None:
-                    actions.reserve(
-                        OrchestrationExternalAction(
-                            run_id=run.run_id,
-                            action_key=action_key,
-                            action_type=ExternalActionType.OPENSPEC_STAGE_DISPATCH,
-                            target_identity=f"{run.run_id}:{invocation.claim_key}",
-                            request_fingerprint=hashlib.sha256(
-                                f"{run.run_id}:{invocation.attempt_id}:{invocation.claim_key}".encode()
-                            ).hexdigest(),
-                            candidate_sha=invocation.candidate.get("candidate_sha"),
-                            generation=run.current_generation or 1,
-                            status=ExternalActionStatus.FAILED,
-                            result_payload=typed_evidence,
-                            error_message=str(error),
-                            last_claim_key=invocation.claim_key,
-                            last_fence_token=invocation.claim.fence_token,
-                        )
-                    )
-                else:
+                if action is not None:
                     actions.update_status(
                         action_key,
                         ExternalActionStatus.FAILED,

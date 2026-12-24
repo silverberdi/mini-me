@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlparse
 
 import httpx
@@ -2169,7 +2169,7 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
         return "unknown"
 
     @staticmethod
-    def _get_configured_providers() -> set[str]:
+    def _get_configured_providers(environment: Mapping[str, str] | None = None) -> set[str]:
         """Discover which upstream providers have configured credentials/access."""
         configured: set[str] = set()
 
@@ -2208,6 +2208,7 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
                 except Exception:
                     pass
 
+        effective_env = environment if environment is not None else os.environ
         env_map = {
             "openrouter": ["OPENROUTER_API_KEY", "OPENROUTER_KEY"],
             "deepseek": ["DEEPSEEK_API_KEY"],
@@ -2217,12 +2218,18 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             "opencode": ["OPENCODE_API_KEY"],
         }
         for prov, vars_list in env_map.items():
-            if any(os.environ.get(v, "").strip() for v in vars_list):
+            if any(effective_env.get(v, "").strip() for v in vars_list):
                 configured.add(prov)
 
         return configured
 
-    async def discover_account_capabilities(self, timeout_seconds: float = 10.0) -> dict[str, Any]:
+    async def discover_account_capabilities(
+        self,
+        timeout_seconds: float = 10.0,
+        *,
+        worktree: str | Path | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """List real OpenCode models via ``opencode models`` (0 inference tokens).
 
         Filters models to only expose providers with configured credentials,
@@ -2239,6 +2246,8 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             proc = await asyncio.create_subprocess_exec(
                 resolved,
                 "models",
+                cwd=str(worktree) if worktree is not None else None,
+                env=dict(environment) if environment is not None else None,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -2250,7 +2259,7 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             out_str = stdout.decode("utf-8", errors="replace")
             models: dict[str, list[str] | None] = {}
             model_routes: dict[str, str] = {}
-            configured_providers = self._get_configured_providers()
+            configured_providers = self._get_configured_providers(environment)
 
             for line in out_str.splitlines():
                 slug = line.strip().lower()
@@ -2270,9 +2279,19 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
             return {}
 
     async def check_model_supported(
-        self, model: str, effort: str | None = None, timeout_seconds: float = 10.0
+        self,
+        model: str,
+        effort: str | None = None,
+        timeout_seconds: float = 10.0,
+        *,
+        worktree: str | Path | None = None,
+        environment: Mapping[str, str] | None = None,
     ) -> tuple[bool, str | None]:
-        caps = await self.discover_account_capabilities(timeout_seconds=timeout_seconds)
+        caps = await self.discover_account_capabilities(
+            timeout_seconds=timeout_seconds,
+            worktree=worktree,
+            environment=environment,
+        )
         models = caps.get("models", {})
         if not models:
             if not await self.check_cli_present():

@@ -61,6 +61,25 @@ def test_preflight_recovery_requires_typed_executor_absence_evidence():
     })
 
 
+def test_preflight_recovery_evidence_must_match_its_external_action():
+    matching = SimpleNamespace(
+        action_key="stage:run-1:attempt-1",
+        last_claim_key="dispatch:project-1:run-1:APPLY:1:none",
+        result_payload={
+            "attempt_id": "attempt-1",
+            "claim_key": "dispatch:project-1:run-1:APPLY:1:none",
+        },
+    )
+    mismatched = SimpleNamespace(
+        action_key="stage:run-1:attempt-2",
+        last_claim_key=matching.last_claim_key,
+        result_payload=matching.result_payload,
+    )
+
+    assert DurableSequentialDispatcher._action_identity_matches_evidence(matching)
+    assert not DurableSequentialDispatcher._action_identity_matches_evidence(mismatched)
+
+
 def test_concurrent_take_is_one_dispatch_and_one_durable_wait():
     suffix = uuid4().hex
     project_id = f"issue753-project-{suffix}"

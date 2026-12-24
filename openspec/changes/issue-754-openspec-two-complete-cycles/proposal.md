@@ -23,18 +23,26 @@ run.
 - Keep the existing project-scoped dispatcher and rotation selector intact; do
   not add a queue, scheduler, UI, shared-resource quota, fallback policy or
   production activation.
+- Close the existing evidence gap: OpenCode capability discovery must use the
+  dispatch worktree and effective environment, and durable preflight recovery
+  must match evidence to the exact stage action before one retry is allowed.
+  Persist the external-action reservation in the same terminal transaction as
+  the stage outcome.
 
 ## Capabilities
 
 ### New Capabilities
 
-None. This Change validates and records evidence for behavior already specified
-by `durable-sequential-dispatch`; it does not introduce a new product contract.
+No new product capability. The implementation corrects the existing
+`durable-sequential-dispatch` and OpenCode preflight paths so the behavior
+already specified can be observed without accepting cross-attempt evidence.
 
 ### Modified Capabilities
 
-None. The existing specification already states project-scoped FIFO, independent
-parallel progress, durable recovery and negative exclusion cases. The historical
+No new capability spec is introduced. The existing specification already states
+project-scoped FIFO, independent parallel progress, durable recovery and
+negative exclusion cases; this Change makes their existing evidence boundary
+effective for the real path. The historical
 `sequential-project-rotation` requirement remains out of scope for this Issue;
 its retirement is explicitly deferred to #798.
 

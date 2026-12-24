@@ -272,7 +272,7 @@ async def test_opencode_adapter_discovery_parses_models(monkeypatch, tmp_path):
     monkeypatch.setattr(
         adapter,
         "_get_configured_providers",
-        lambda: {"deepseek", "openrouter", "opencode"},
+        lambda _environment=None: {"deepseek", "openrouter", "opencode"},
     )
 
     async def fake_exec(*args, **kwargs):
@@ -299,6 +299,38 @@ async def test_opencode_adapter_discovery_parses_models(monkeypatch, tmp_path):
     assert caps["model_routes"]["deepseek/deepseek-v4-pro"] == "deepseek_direct"
     assert caps["model_routes"]["openrouter/deepseek/deepseek-v4-pro"] == "openrouter"
     assert caps["model_routes"]["opencode/beam-free"] == "opencode_native"
+
+
+@pytest.mark.asyncio
+async def test_opencode_discovery_uses_effective_worktree_and_environment(monkeypatch, tmp_path):
+    from minime.adapters.provider_adapter import OpenCodeProviderAdapter
+
+    adapter = OpenCodeProviderAdapter(executable="/bin/opencode")
+    monkeypatch.setattr("minime.adapters.provider_adapter.shutil.which", lambda _: "/bin/opencode")
+    monkeypatch.setattr(adapter, "_get_configured_providers", lambda _environment=None: {"deepseek"})
+    observed = {}
+
+    async def fake_exec(*args, **kwargs):
+        observed.update(kwargs)
+
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return b"deepseek/project-model\n", b""
+
+        return _Proc()
+
+    monkeypatch.setattr("minime.adapters.provider_adapter.asyncio.create_subprocess_exec", fake_exec)
+    environment = {"PATH": "/isolated/bin", "DEEPSEEK_API_KEY": "redacted-test-value"}
+    caps = await adapter.discover_account_capabilities(
+        worktree=tmp_path,
+        environment=environment,
+    )
+
+    assert "deepseek/project-model" in caps["models"]
+    assert observed["cwd"] == str(tmp_path)
+    assert observed["env"] == environment
 
 
 @pytest.mark.asyncio
