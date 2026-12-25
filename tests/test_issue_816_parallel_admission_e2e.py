@@ -9,9 +9,10 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, make_url, select, text
 
 from minime.api import app as app_module
 from minime.cli import main as cli_main
@@ -34,6 +35,7 @@ from minime.services.durable_sequential_dispatch import (
 
 _REQUIRED_ENV = (
     "MINIME_TEST_DATABASE_URL",
+    "MINIME_ISSUE_816_DATABASE_NAME",
     "MINIME_ISSUE_816_REPO_A",
     "MINIME_ISSUE_816_REPO_B",
     "MINIME_ISSUE_816_WORKTREE_A",
@@ -62,9 +64,15 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
     monkeypatch: pytest.MonkeyPatch,
 ):
     database_url = os.environ["MINIME_TEST_DATABASE_URL"]
-    project_a = "issue816-e2e-a"
-    project_b = "issue816-e2e-b"
-    project_c = "issue816-e2e-unauthorized"
+    expected_database_name = os.environ["MINIME_ISSUE_816_DATABASE_NAME"]
+    parsed_database_url = make_url(database_url)
+    assert parsed_database_url.host in {"127.0.0.1", "localhost"}
+    assert parsed_database_url.database == expected_database_name == "minime_816_test"
+
+    suffix = uuid4().hex
+    project_a = f"issue816-e2e-a-{suffix}"
+    project_b = f"issue816-e2e-b-{suffix}"
+    project_c = f"issue816-e2e-unauthorized-{suffix}"
     project_ids = (project_a, project_b, project_c)
     manager = DatabaseSessionManager(database_url)
     roots = {
@@ -77,6 +85,8 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
         project_c: os.environ["MINIME_ISSUE_816_REPO_A"],
     }
     arrivals: list[str] = []
+    a_retained = threading.Event()
+    b_admitted = threading.Event()
     admitted = threading.Event()
     release = threading.Event()
     monitor_failure: list[BaseException] = []
@@ -92,8 +102,17 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
 
     def hold_after_admission(self, lease):
         result = original_start(self, lease)
+        if self.run.project_id == project_a:
+            # Release B's remote backlog read only after A's delivery boundary
+            # has completed; the independent PostgreSQL inspection below still
+            # requires A1 to be ADMITTED before accepting the evidence.
+            a_retained.set()
         if result:
+            if self.run.project_id == project_b:
+                assert a_retained.wait(30), "B1 boundary was observed before A1 was retained"
             arrivals.append(self.run.project_id)
+            if self.run.project_id == project_b:
+                b_admitted.set()
             if len(arrivals) == 2:
                 admitted.set()
             release.wait(30)
@@ -117,16 +136,15 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
                         execution_policy={"is_executor": project_id != project_c},
                     )
                 )
-                if project_id != project_c:
-                    root = roots[project_id]
-                    uow.project_managed_repository_bindings.save(
-                        ProjectManagedRepositoryBinding(
-                            project_id=project_id,
-                            canonical_repository_identity=f"github.com/{repository}",
-                            managed_repository_root=str(root),
-                            worktree_parent_dir=str(root / ".minime-worktrees"),
-                        )
+                root = roots.get(project_id, roots[project_a].parent / f"{project_c}-repo")
+                uow.project_managed_repository_bindings.save(
+                    ProjectManagedRepositoryBinding(
+                        project_id=project_id,
+                        canonical_repository_identity=f"github.com/{repository}",
+                        managed_repository_root=str(root),
+                        worktree_parent_dir=str(root / ".minime-worktrees"),
                     )
+                )
             session.commit()
             assert session.execute(text("select current_database()")).scalar_one().lower().endswith(
                 "_test"
@@ -149,6 +167,9 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
                     assert sorted(run.project_id for run in runs) == [project_a, project_b]
                     assert len(runs) == 2
                     assert all(run.current_stage == "ADMITTED" for run in runs)
+                    assert a_retained.is_set()
+                    assert b_admitted.is_set()
+                    assert arrivals.index(project_a) < arrivals.index(project_b)
                     issue_numbers = {
                         run.project_id: (run.stop_details or {}).get("issue_number")
                         for run in runs
