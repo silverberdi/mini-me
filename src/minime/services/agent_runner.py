@@ -740,6 +740,7 @@ class CliAgentRunner:
         reviewer_identity: str | None = None,
         process_start_observer: Any = None,
         execution_identity_observer: Any = None,
+        approved_account_fingerprint: str | None = None,
         run_id: str | None = None,
         stage_budget: Any = None,
         stage_eligibility: Any = None,
@@ -984,6 +985,13 @@ class CliAgentRunner:
                 project_id=proj_id,
                 managed_worktree_path=worktree_path,
             )
+            runtime_identity_observer = None
+            if execution_identity_observer is not None:
+                def runtime_identity_observer(identity: dict[str, Any]) -> None:
+                    execution_identity_observer(
+                        {**identity, "profile_used": selected_profile_name}
+                    )
+
             if provider_base_url is None:
                 from minime.adapters.provider_adapter import get_provider_adapter
 
@@ -1009,9 +1017,19 @@ class CliAgentRunner:
                 provider_base_url=provider_base_url,
                 allow_insecure_local_provider=allow_insecure_local_provider,
                 durable_budget_reserver=durable_budget_reserver,
+                execution_identity_observer=runtime_identity_observer,
                 approved_account_fingerprint=(
-                    invocation_profile.account_fingerprint
-                    if opencode_role == "execution" and invocation_profile is not None
+                    (
+                        approved_account_fingerprint
+                        if approved_account_fingerprint is not None
+                        else (invocation_profile.account_fingerprint if invocation_profile else "")
+                    )
+                    if opencode_role == "execution"
+                    and (
+                        execution_identity_observer is not None
+                        or approved_account_fingerprint is not None
+                        or bool(getattr(invocation_profile, "account_fingerprint", None))
+                    )
                     else None
                 ),
             )

@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from minime.config import OpenCodeCapabilityConfig
+from minime.domain.enums import OrchestrationStage
+from minime.domain.models import OrchestrationRun, OrchestrationStageEvent, Project
 from minime.services.agent_confinement import (
     AgentConfinementError,
     AgentProcessConfinement,
@@ -31,6 +33,7 @@ from minime.services.opencode_adapter import (
 )
 from minime.services.opencode_budget import OpenCodeStageBudget
 from minime.services.stage_eligibility import StageEligibilityResult, StageExecutionIdentity
+from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 
 TRUE_BIN = shutil.which("true") or "true"
 _budget_state_lock = Lock()
@@ -288,19 +291,24 @@ async def test_apply_and_recreated_verify_worker_keep_approved_effective_account
         roles=["execution"],
     )
     budget_context = _runner_budget_context("execution")
+    durable_identity: dict[str, str] = {}
     apply_request = OpenCodeRequest(
         project_id="p", role="execution", operation="apply", worktree_path=tmp_path,
-        candidate_sha=sha, approved_account_fingerprint=approved, **budget_context,
+        candidate_sha=sha, approved_account_fingerprint=approved,
+        execution_identity_observer=durable_identity.update, **budget_context,
     )
     first_worker = OpenCodeAdapter(
         config, project_id="p", managed_worktree_path=tmp_path,
         confinement_factory=FakeConfinement,
     )
     apply = await first_worker.dispatch(apply_request)
+    assert durable_identity["account_fingerprint"] == approved
 
     verify_request = OpenCodeRequest(
         project_id="p", role="execution", operation="verify", worktree_path=tmp_path,
-        candidate_sha=sha, approved_account_fingerprint=approved, **budget_context,
+        candidate_sha=sha,
+        approved_account_fingerprint=durable_identity.get("account_fingerprint", ""),
+        execution_identity_observer=durable_identity.update, **budget_context,
     )
     recreated_worker = OpenCodeAdapter(
         config, project_id="p", managed_worktree_path=tmp_path,
@@ -310,6 +318,63 @@ async def test_apply_and_recreated_verify_worker_keep_approved_effective_account
 
     assert apply.accepted and verify.accepted
     assert len(FakeConfinement.calls) == 2
+
+    missing_identity_worker = OpenCodeAdapter(
+        config, project_id="p", managed_worktree_path=tmp_path,
+        confinement_factory=FakeConfinement,
+    )
+    missing_identity = await missing_identity_worker.dispatch(
+        OpenCodeRequest(
+            project_id="p", role="execution", operation="verify", worktree_path=tmp_path,
+            candidate_sha=sha, approved_account_fingerprint="", **budget_context,
+        )
+    )
+    assert not missing_identity.accepted
+    assert missing_identity.evidence.failure_reason == "ACCOUNT_IDENTITY_MISMATCH"
+    assert len(FakeConfinement.calls) == 2
+
+
+def test_verify_identity_is_recovered_from_durable_apply_stage_event():
+    approved = hashlib.sha256(b"approved-account").hexdigest()
+    run = OrchestrationRun(
+        run_id="run-durable-account",
+        project_id="p",
+        change_name="change",
+        base_sha="a" * 40,
+        current_stage=OrchestrationStage.VERIFYING,
+    )
+    apply_event = OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "execution_role": "execution",
+            "account_fingerprint": approved,
+        },
+    )
+
+    class Events:
+        def list_by_run(self, run_id):
+            assert run_id == run.run_id
+            return [apply_event]
+
+    class Uow:
+        orchestration_stage_events = Events()
+        projects = type(
+            "Projects", (), {"get_by_id": lambda _self, _project_id: Project(
+                project_id="p",
+                display_name="p",
+                repository="org/p",
+                agent_profiles={"execution": {"provider_id": "openrouter", "model_id": "vendor/test-model"}},
+            )}
+        )()
+
+    identity = NativeOrchestrationCoordinator._stage_execution_identity(
+        Uow(), run, "execution"
+    )
+
+    assert identity["account_fingerprint"] == approved
 
 
 @pytest.mark.asyncio
