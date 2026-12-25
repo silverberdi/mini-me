@@ -66,21 +66,21 @@ def persistent_api_client(monkeypatch, tmp_path):
             ProviderModelRegistryModel(
                 id="think-model", provider_id="provider-a", harness_id="opencode",
                 canonical_model_id="think-v1", origin="discovered",
-                capabilities={"thinking": True, "workflow": True, "file_edit": True, "read_only_review": True},
+                capabilities={"thinking": True, "workflow": True, "file_edit": True, "read_only_review": True, "model_route": "provider_a_route", "account_fingerprint": "acct-provider-a", "native_operations": ["apply", "verify"]},
                 discovery_status="available", diagnostic_code="ok", diagnostic_summary="observed",
                 version=1, created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
             ),
             ProviderModelRegistryModel(
                 id="review-model", provider_id="provider-b", harness_id="codex",
                 canonical_model_id="review-v1", origin="discovered",
-                capabilities={"thinking": True, "workflow": True, "file_edit": True, "read_only_review": True},
+                capabilities={"thinking": True, "workflow": True, "file_edit": True, "read_only_review": True, "model_route": "provider_b_route", "account_fingerprint": "acct-provider-b", "native_operations": ["apply", "verify"]},
                 discovery_status="available", diagnostic_code="ok", diagnostic_summary="observed",
                 version=1, created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
             ),
             ProviderModelRegistryModel(
                 id="think-model-v2", provider_id="provider-a", harness_id="opencode",
                 canonical_model_id="think-v2", origin="discovered",
-                capabilities={"thinking": True, "workflow": True, "file_edit": True, "read_only_review": True},
+                capabilities={"thinking": True, "workflow": True, "file_edit": True, "read_only_review": True, "model_route": "provider_a_route", "account_fingerprint": "acct-provider-a", "native_operations": ["apply", "verify"]},
                 discovery_status="available", diagnostic_code="ok", diagnostic_summary="observed",
                 version=1, created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
             ),
@@ -92,6 +92,8 @@ def persistent_api_client(monkeypatch, tmp_path):
                 "harness_id": "codex" if role == "independent_review" else "opencode",
                 "model_id": "review-v1" if role == "independent_review" else "think-v1",
                 "effort": "medium",
+                "route": "provider_a_route" if role != "independent_review" else "provider_b_route",
+                "account_fingerprint": "acct-provider-a" if role != "independent_review" else "acct-provider-b",
             }
             for role in ("thinking", "execution", "independent_review", "fallback")
         }
