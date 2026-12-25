@@ -2629,6 +2629,7 @@ async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
             dispatch_command=f"/openspec-{kw.get('operation', 'apply')}"
         )
         stages_seen: list[str] = []
+        controlled_launches: list[str] = []
 
         async def _fake_stage_run(**kwargs):
             assert kwargs["stage_budget"] is not None
@@ -2638,6 +2639,14 @@ async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
             op = kwargs["workflow"].dispatch_command
             stages_seen.append(op)
             if op == "/openspec-apply":
+                kwargs["execution_identity_observer"](
+                    {
+                        "provider_id": "openrouter",
+                        "model_id": "openrouter/minimax/minimax-m4",
+                        "account_fingerprint": account_fingerprint,
+                    }
+                )
+                controlled_launches.append("apply")
                 (worktree / "logo.svg").write_text("<svg/>\n", encoding="utf-8")
                 subprocess.run(["git", "add", "logo.svg"], cwd=worktree, check=True)
                 subprocess.run(["git", "commit", "-q", "-m", "feat: logo"], cwd=worktree, check=True)
@@ -2663,6 +2672,11 @@ async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
                     total_tokens=240,
                 )
             if op == "/openspec-verify":
+                effective = hashlib.sha256(
+                    os.environ["TEST_OPENROUTER_API_KEY"].encode()
+                ).hexdigest()
+                assert kwargs.get("approved_account_fingerprint") == effective
+                controlled_launches.append("verify")
                 out = kwargs["output_last_message_path"]
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_text('{"verdict":"READY_TO_MERGE","summary":"ok","findings":[]}', encoding="utf-8")
@@ -2748,20 +2762,20 @@ async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
         )
         wt_mgr.ensure_worktree = AsyncMock(return_value=wt_info)
         wt_mgr.create_request_worktree = AsyncMock(return_value=wt_info)
-        with Session() as coord_session:
-            coord_uow = PostgresPersistenceUnitOfWork(coord_session)
-            coordinator = NativeOrchestrationCoordinator(
-                uow_factory=lambda: coord_uow,
-                github_adapter=github,
-                worktree_manager=wt_mgr,
-                agent_runner=runner,
-                semantic_pr_agent=True,
-            )
-            coordinator._run_automated_tests = AsyncMock(return_value=(True, "1 passed"))
-
-            final_res = None
-            # Drive the public delivery boundary; each call owns at most one stage.
-            for _ in range(10):
+        final_res = None
+        # Reopen PostgreSQL between every scheduler boundary to prove Verify
+        # reads Apply identity from durable state, not from this test process.
+        for _ in range(10):
+            with Session() as coord_session:
+                coord_uow = PostgresPersistenceUnitOfWork(coord_session)
+                coordinator = NativeOrchestrationCoordinator(
+                    uow_factory=lambda: coord_uow,
+                    github_adapter=github,
+                    worktree_manager=wt_mgr,
+                    agent_runner=runner,
+                    semantic_pr_agent=True,
+                )
+                coordinator._run_automated_tests = AsyncMock(return_value=(True, "1 passed"))
                 final_res = await coordinator.execute_project_request(
                     project_id,
                     target_run_id=run_id,
@@ -2779,6 +2793,7 @@ async def test_postgres_execute_project_request_once_apply_to_verify_and_pr(
             f"final_res={final_res!r}, stages_seen={stages_seen!r}"
         )
         assert stages_seen == ["/openspec-apply", "/openspec-verify", "/openspec-pr_prepare"]
+        assert controlled_launches == ["apply", "verify"]
 
         with Session() as read_session:
             read_uow = PostgresPersistenceUnitOfWork(read_session)
