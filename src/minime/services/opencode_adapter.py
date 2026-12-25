@@ -8,6 +8,7 @@ outcomes. It does not implement a shell, OpenSpec, provider fallback, or lifecyc
 from __future__ import annotations
 
 import asyncio
+import hmac
 import hashlib
 import json
 import os
@@ -46,6 +47,16 @@ SUPPORTED_OPERATIONS = frozenset(
         "archive",
     }
 )
+
+
+def effective_account_fingerprint(api_key_env: str | None) -> str | None:
+    """Fingerprint only the credential selected by the process environment."""
+    if not api_key_env:
+        return None
+    credential = os.environ.get(api_key_env, "").strip()
+    return hashlib.sha256(credential.encode()).hexdigest() if credential else None
+
+
 _NATIVE_SKILL_MAP: dict[str, str] = {
     "normalize": "minime-request-normalizer",
     "explore": "openspec-explore",
@@ -91,6 +102,8 @@ class OpenCodeRequest:
     provider_base_url: str | None = None
     allow_insecure_local_provider: bool = False
     durable_budget_reserver: Callable[..., Any] | None = None
+    approved_account_fingerprint: str | None = None
+    execution_identity_observer: Callable[[dict[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -693,6 +706,16 @@ class OpenCodeAdapter:
             return self._refuse(request, "MODEL_PROVIDER_CONFIGURATION_INCOMPLETE")
         if self.config.api_key_env and not os.environ.get(self.config.api_key_env):
             return self._refuse(request, "PROVIDER_CREDENTIAL_MISSING")
+        if request.approved_account_fingerprint is not None:
+            effective_account = effective_account_fingerprint(self.config.api_key_env)
+            if (
+                effective_account is None
+                or not hmac.compare_digest(
+                    effective_account,
+                    request.approved_account_fingerprint,
+                )
+            ):
+                return self._refuse(request, "ACCOUNT_IDENTITY_MISMATCH")
         if role == "independent_review" and (
             not request.reviewer_identity or request.reviewer_identity == request.candidate_author
         ):
@@ -871,6 +894,19 @@ class OpenCodeAdapter:
                 prompt_attachment.unlink(missing_ok=True)
             return self._refuse(request, result.reason or "PREFLIGHT_FAILED")
         try:
+            if request.role == "execution" and request.execution_identity_observer is not None:
+                try:
+                    request.execution_identity_observer(
+                        {
+                            "provider_id": self.config.provider,
+                            "model_id": self.config.model,
+                            "account_fingerprint": effective_account_fingerprint(
+                                self.config.api_key_env
+                            ),
+                        }
+                    )
+                except Exception:
+                    return self._refuse(request, "EXECUTION_IDENTITY_PERSISTENCE_FAILED")
             async def _start_gateway(runtime_state):
                 socket_path = runtime_state.host_root / "budget-gateway.sock"
                 await gateway.start(str(socket_path))

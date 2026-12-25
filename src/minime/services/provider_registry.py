@@ -433,13 +433,6 @@ class CanonicalProfileResolver:
         if not row.diagnostic_code or row.diagnostic_code not in {"ok", "custom_metadata"}:
             raise ValueError(f"{role}: credential or harness diagnostic is not verified")
         row_capabilities = dict(row.capabilities or {})
-        row_origin = getattr(row, "origin", "discovered")
-        row_harness = getattr(row, "harness_id", "")
-        if row_origin == "discovered" and row_harness in {"opencode", "ollama"}:
-            row_capabilities.setdefault("thinking", True)
-            row_capabilities.setdefault("workflow", True)
-            row_capabilities.setdefault("file_edit", True)
-            row_capabilities.setdefault("read_only_review", True)
         for capability in ROLE_CAPABILITIES.get(role, ()):
             if not bool(row_capabilities.get(capability)):
                 raise ValueError(f"{role}: missing capability {capability}")
@@ -447,6 +440,29 @@ class CanonicalProfileResolver:
         selected_route = selection.get("route")
         if selected_route and observed_route and selected_route != observed_route:
             raise ValueError(f"{role}: route does not match canonical catalog entry")
+        required_operations = {
+            str(operation).strip().lower()
+            for operation in selection.get("required_operations", [])
+            if isinstance(operation, str)
+        }
+        if required_operations:
+            if not selected_route or not observed_route or selected_route != observed_route:
+                raise ValueError(f"{role}: exact route evidence is required for native operations")
+            selected_account = str(selection.get("account_fingerprint", "")).strip()
+            observed_account = str(row_capabilities.get("account_fingerprint", "")).strip()
+            if not selected_account or not observed_account or selected_account != observed_account:
+                raise ValueError(f"{role}: account evidence does not match canonical identity")
+            native_operations = {
+                str(operation).strip().lower()
+                for operation in row_capabilities.get("native_operations", [])
+                if isinstance(operation, str)
+            }
+            missing_operations = required_operations - native_operations
+            if missing_operations:
+                raise ValueError(
+                    f"{role}: missing native operation evidence "
+                    + ", ".join(sorted(missing_operations))
+                )
         return {
             "provider_id": row.provider_id,
             "harness_id": row.harness_id,
@@ -454,6 +470,7 @@ class CanonicalProfileResolver:
             "canonical_model_id": row.canonical_model_id,
             "effort": selection.get("effort"),
             "route": selected_route or observed_route,
+            "account_fingerprint": row_capabilities.get("account_fingerprint"),
         }
 
     def resolve_roles(self, profiles: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:

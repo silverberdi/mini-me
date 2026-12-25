@@ -2915,6 +2915,21 @@ class NativeOrchestrationCoordinator:
                 identity["provider_id"] = str(provider).strip().lower()
             if model:
                 identity["model_id"] = str(model).strip()
+        events_repo = getattr(uow, "orchestration_stage_events", None)
+        if role == "execution" and callable(getattr(events_repo, "list_by_run", None)):
+            for event in reversed(events_repo.list_by_run(run.run_id)):
+                refs = event.evidence_references or {}
+                stage = getattr(event.from_stage, "value", event.from_stage)
+                if (
+                    event.event_type == "STAGE_INVOCATION_STARTED"
+                    and refs.get("execution_role") == "execution"
+                    and str(stage).upper() == "IMPLEMENTING"
+                    and str(refs.get("account_fingerprint") or "").strip()
+                ):
+                    identity["account_fingerprint"] = str(
+                        refs["account_fingerprint"]
+                    ).strip()
+                    break
         return identity
 
     def _observe_stage_process(
@@ -2960,6 +2975,8 @@ class NativeOrchestrationCoordinator:
                 evidence["provider_id"] = identity["provider_id"]
             if identity.get("model_id"):
                 evidence["model_id"] = identity["model_id"]
+            if identity.get("account_fingerprint"):
+                evidence["account_fingerprint"] = identity["account_fingerprint"]
             evidence["profile_used"] = identity.get("profile_used")
             repository.update_evidence(starts[0].event_id, evidence)
             uow.commit()
@@ -6704,6 +6721,9 @@ class NativeOrchestrationCoordinator:
                         )
                 uow.commit()
             try:
+                persisted_execution_identity = self._stage_execution_identity(
+                    uow, active_run, "execution"
+                )
                 verify_outcome = await self._run_claimed(
                     uow,
                     invocation.claim,
@@ -6728,6 +6748,9 @@ class NativeOrchestrationCoordinator:
                         ),
                         durable_budget_reserver=(
                             verify_budget_ctx.durable_reserver if verify_budget_ctx else None
+                        ),
+                        approved_account_fingerprint=(
+                            persisted_execution_identity.get("account_fingerprint", "")
                         ),
                     ),
                 )
@@ -12279,6 +12302,7 @@ class NativeOrchestrationCoordinator:
         provider_base_url: str | None = None,
         durable_budget_reserver: Any = None,
         allow_insecure_local_provider: bool = False,
+        approved_account_fingerprint: str | None = None,
     ) -> VerifyOutcome:
         """Dispatch the SAME implementer agent to execute native OpenSpec Verify workflow."""
         wf = self.agent_runner.resolve_workflow(
@@ -12328,6 +12352,7 @@ class NativeOrchestrationCoordinator:
             provider_base_url=provider_base_url,
             durable_budget_reserver=durable_budget_reserver,
             allow_insecure_local_provider=allow_insecure_local_provider,
+            approved_account_fingerprint=approved_account_fingerprint,
             output_schema={
                 "type": "object",
                 "properties": {
