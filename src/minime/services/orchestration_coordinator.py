@@ -4674,6 +4674,14 @@ class NativeOrchestrationCoordinator:
         if (
             entry_stage == OrchestrationStage.EXPLORING
             and not isinstance((active_run.stop_details or {}).get("explore_checkpoint"), dict)
+            and not (
+                isinstance((active_run.stop_details or {}).get("request_normalization"), dict)
+                and bool(
+                    (active_run.stop_details or {})["request_normalization"].get(
+                        "normalized_body"
+                    )
+                )
+            )
             and not explore_recovery_authorization_id
             and not operator_action_id
         ):
@@ -4825,6 +4833,7 @@ class NativeOrchestrationCoordinator:
 
         # Step 4: Request normalization must complete before Explore while
         # retaining the same durable Run and authorized Worktree.
+        normalization_completed_in_execution = False
         if active_run.current_stage in (
             OrchestrationStage.ADMITTED,
             OrchestrationStage.PREPARING_EXECUTION,
@@ -4883,6 +4892,7 @@ class NativeOrchestrationCoordinator:
                         message=normalization_error or "Request normalization was not verified.",
                     )
                 issue_body = str(normalization.get("normalized_body") or issue_body)
+                normalization_completed_in_execution = True
 
         # Step 5: Explore Stage
         if active_run.current_stage in (
@@ -4957,7 +4967,14 @@ class NativeOrchestrationCoordinator:
             # paid inference. Recovery is explicit, Run-bound and one-use.
             recovery_needed = (
                 stored_explore is not None and not (same_context or authorized_clarification)
-            ) or (stored_explore is None and stage_before_explore == OrchestrationStage.EXPLORING)
+            ) or (
+                stored_explore is None
+                and stage_before_explore == OrchestrationStage.EXPLORING
+                and not (
+                    normalization_completed_in_execution
+                    or normalization_already_completed
+                )
+            )
             effective_explore_recovery_id = explore_recovery_authorization_id or operator_action_id
             if recovery_needed:
                 if not effective_explore_recovery_id:
