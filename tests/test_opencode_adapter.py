@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -291,24 +292,84 @@ async def test_apply_and_recreated_verify_worker_keep_approved_effective_account
         roles=["execution"],
     )
     budget_context = _runner_budget_context("execution")
-    durable_identity: dict[str, str] = {}
+    run = OrchestrationRun(
+        run_id="run-real-observer",
+        project_id="p",
+        change_name="change",
+        base_sha=sha,
+        current_stage=OrchestrationStage.IMPLEMENTING,
+    )
+    apply_event = OrchestrationStageEvent(
+        run_id=run.run_id,
+        from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": "apply-attempt",
+            "execution_role": "execution",
+        },
+    )
+
+    class ApplySession:
+        def list_by_run(self, run_id):
+            assert run_id == run.run_id
+            return [apply_event]
+
+        def update_evidence(self, event_id, evidence):
+            assert event_id == apply_event.event_id
+            apply_event.evidence_references = evidence
+
+    apply_uow = SimpleNamespace(
+        orchestration_stage_events=ApplySession(),
+        commit=lambda: None,
+    )
+    coordinator = NativeOrchestrationCoordinator.__new__(NativeOrchestrationCoordinator)
+    apply_identity_observer = coordinator._observe_stage_execution_identity(
+        apply_uow, run, SimpleNamespace(attempt_id="apply-attempt")
+    )
     apply_request = OpenCodeRequest(
         project_id="p", role="execution", operation="apply", worktree_path=tmp_path,
         candidate_sha=sha, approved_account_fingerprint=approved,
-        execution_identity_observer=durable_identity.update, **budget_context,
+        execution_identity_observer=apply_identity_observer, **budget_context,
     )
     first_worker = OpenCodeAdapter(
         config, project_id="p", managed_worktree_path=tmp_path,
         confinement_factory=FakeConfinement,
     )
     apply = await first_worker.dispatch(apply_request)
-    assert durable_identity["account_fingerprint"] == approved
+    assert apply_event.evidence_references["account_fingerprint"] == approved
+
+    class VerifySession:
+        def list_by_run(self, run_id):
+            assert run_id == run.run_id
+            return [apply_event]
+
+    reloaded_uow = SimpleNamespace(
+        orchestration_stage_events=VerifySession(),
+        projects=SimpleNamespace(
+            get_by_id=lambda _project_id: Project(
+                project_id="p",
+                display_name="p",
+                repository="org/p",
+                agent_profiles={
+                    "execution": {
+                        "provider_id": "openrouter",
+                        "model_id": "vendor/test-model",
+                    }
+                },
+            )
+        ),
+    )
+    run.current_stage = OrchestrationStage.VERIFYING
+    persisted_identity = coordinator._stage_execution_identity(
+        reloaded_uow, run, "execution"
+    )
 
     verify_request = OpenCodeRequest(
         project_id="p", role="execution", operation="verify", worktree_path=tmp_path,
         candidate_sha=sha,
-        approved_account_fingerprint=durable_identity.get("account_fingerprint", ""),
-        execution_identity_observer=durable_identity.update, **budget_context,
+        approved_account_fingerprint=persisted_identity.get("account_fingerprint", ""),
+        **budget_context,
     )
     recreated_worker = OpenCodeAdapter(
         config, project_id="p", managed_worktree_path=tmp_path,
@@ -332,49 +393,6 @@ async def test_apply_and_recreated_verify_worker_keep_approved_effective_account
     assert not missing_identity.accepted
     assert missing_identity.evidence.failure_reason == "ACCOUNT_IDENTITY_MISMATCH"
     assert len(FakeConfinement.calls) == 2
-
-
-def test_verify_identity_is_recovered_from_durable_apply_stage_event():
-    approved = hashlib.sha256(b"approved-account").hexdigest()
-    run = OrchestrationRun(
-        run_id="run-durable-account",
-        project_id="p",
-        change_name="change",
-        base_sha="a" * 40,
-        current_stage=OrchestrationStage.VERIFYING,
-    )
-    apply_event = OrchestrationStageEvent(
-        run_id=run.run_id,
-        from_stage=OrchestrationStage.IMPLEMENTING,
-        to_stage=OrchestrationStage.IMPLEMENTING,
-        event_type="STAGE_INVOCATION_STARTED",
-        evidence_references={
-            "execution_role": "execution",
-            "account_fingerprint": approved,
-        },
-    )
-
-    class Events:
-        def list_by_run(self, run_id):
-            assert run_id == run.run_id
-            return [apply_event]
-
-    class Uow:
-        orchestration_stage_events = Events()
-        projects = type(
-            "Projects", (), {"get_by_id": lambda _self, _project_id: Project(
-                project_id="p",
-                display_name="p",
-                repository="org/p",
-                agent_profiles={"execution": {"provider_id": "openrouter", "model_id": "vendor/test-model"}},
-            )}
-        )()
-
-    identity = NativeOrchestrationCoordinator._stage_execution_identity(
-        Uow(), run, "execution"
-    )
-
-    assert identity["account_fingerprint"] == approved
 
 
 @pytest.mark.asyncio

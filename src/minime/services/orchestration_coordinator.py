@@ -2975,6 +2975,8 @@ class NativeOrchestrationCoordinator:
                 evidence["provider_id"] = identity["provider_id"]
             if identity.get("model_id"):
                 evidence["model_id"] = identity["model_id"]
+            if identity.get("account_fingerprint"):
+                evidence["account_fingerprint"] = identity["account_fingerprint"]
             evidence["profile_used"] = identity.get("profile_used")
             repository.update_evidence(starts[0].event_id, evidence)
             uow.commit()
