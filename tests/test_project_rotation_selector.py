@@ -47,6 +47,40 @@ def test_rotation_mode_is_off_when_legacy_policy_has_no_value():
     assert ProjectRotationSelector.rotation_enabled(projects) is False
 
 
+def test_parallel_scheduler_selects_all_authorized_projects_without_rotation():
+    from minime.cli.main import _select_active_scheduler_projects
+
+    projects = [
+        project("b", rotation=False),
+        project("a", rotation=False),
+        project("unauthorized", executor=False, rotation=False),
+    ]
+    runs = SimpleNamespace(list_runs=lambda *, project_id, is_active=True: [])
+
+    selected = _select_active_scheduler_projects(projects, runs)
+
+    assert [item.project_id for item in selected] == ["a", "b"]
+
+
+def test_parallel_scheduler_keeps_authorized_idle_and_active_projects_only():
+    from minime.cli.main import _select_active_scheduler_projects
+
+    projects = [
+        project("active", rotation=False),
+        project("idle", rotation=False),
+        project("unauthorized", executor=False, rotation=False),
+    ]
+    runs = SimpleNamespace(
+        list_runs=lambda *, project_id, is_active=True: [object()]
+        if project_id == "active"
+        else []
+    )
+
+    selected = _select_active_scheduler_projects(projects, runs)
+
+    assert [item.project_id for item in selected] == ["idle", "active"]
+
+
 class _Projects:
     def __init__(self, values): self.values = {p.project_id: p for p in values}
     def list_all(self): return list(self.values.values())
