@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, make_url, select, text
+from sqlalchemy import delete, make_url, or_, select, text
 
 from minime.adapters.openspec import OpenSpecAdapter
 from minime.cli import main as cli_main
@@ -111,9 +113,14 @@ _EXECUTOR = r'''case "$0" in
   *"Assess this Request's implementation complexity"*)
     printf '%s\n' '{"complexity":"high","evidence":"The proposal remains at independent review"}'
     ;;
-  *"You are the independent read-only proposal reviewer"*)
+  *"You are the independent reviewer agent"*)
+    case "$PWD" in
+      *"request-__ISSUE_814_B_NUMBER__-"*)
+        while [ ! -e "$MINIME_ISSUE_814_CONTROL/allow-b-propose" ]; do sleep 0.05; done
+        ;;
+    esac
     printf '%s\n' "review-$PWD" >> "$MINIME_ISSUE_814_CONTROL/invocations"
-    printf '%s\n' 'COMPLETE'
+    printf '%s\n' '{"verdict":"CHANGES_REQUIRED","summary":"La propuesta queda pendiente de decisión del operador.","findings":[{"severity":"MAJOR","location":"proposal.md","violated_requirement":"La propuesta requiere una decisión independiente antes de continuar.","expected_correction":"El operador debe decidir si autoriza la corrección propuesta antes de continuar."}]}'
     ;;
   *) printf '%s\n' 'COMPLETE' ;;
 esac'''
@@ -158,7 +165,7 @@ def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
 
 
-def _prepare_repo(root: Path) -> None:
+def _prepare_repo(root: Path, project_id: str) -> None:
     root.mkdir(parents=True)
     (root / "openspec").mkdir()
     (root / "openspec/config.yaml").write_text("schema: spec-driven\n", encoding="utf-8")
@@ -173,15 +180,15 @@ def _prepare_repo(root: Path) -> None:
     (root / ".minime-managed-project.json").write_text(
         json.dumps(
             {
-                "project_id": f"issue-814-{root.name[-1]}",
-                "canonical_repository_identity": f"private/issue-814-{root.name[-1]}",
+                "project_id": project_id,
+                "canonical_repository_identity": f"private/{project_id}",
             }
         ),
         encoding="utf-8",
     )
     _git(root, "add", ".")
     _git(root, "commit", "-m", "private issue 814 fixture")
-    _git(root, "remote", "add", "origin", f"https://github.com/private/issue-814-{root.name[-1]}.git")
+    _git(root, "remote", "add", "origin", f"https://github.com/private/{project_id}.git")
 
 
 def _issue(number: int, title: str) -> dict[str, object]:
@@ -201,7 +208,7 @@ def _prepare_projects(manager: DatabaseSessionManager, roots: dict[str, Path]) -
     with manager.session() as session:
         uow = PostgresPersistenceUnitOfWork(session)
         for project_id, root in roots.items():
-            repo = f"private/issue-814-{project_id[-1]}"
+            repo = f"private/{project_id}"
             uow.projects.save(
                 Project(
                     project_id=project_id,
@@ -212,7 +219,7 @@ def _prepare_projects(manager: DatabaseSessionManager, roots: dict[str, Path]) -
                         "git_pr": {"provider_id": "github", "auth_mode": "environment_app", "repository_url": repo},
                     },
                     agent_profiles=_profiles(),
-                    execution_policy={"is_executor": True},
+                execution_policy={"is_executor": True, "max_review_rounds": 1},
                 )
             )
             uow.project_managed_repository_bindings.save(
@@ -232,12 +239,17 @@ def _cleanup(manager: DatabaseSessionManager, project_ids: tuple[str, str]) -> N
             select(OrchestrationRunModel.id).where(OrchestrationRunModel.project_id.in_(project_ids))
         ).all()
         session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id.in_(run_ids)))
-        session.execute(
-            delete(RecoveryClaimModel).where(
-                RecoveryClaimModel.claim_key.like("dispatch:issue-814-%")
-                | RecoveryClaimModel.claim_key.like("dispatch:project:issue-814-%")
+        claim_filters = [
+            claim_key
+            for project_id in project_ids
+            for claim_key in (
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:%"),
+                RecoveryClaimModel.claim_key.like(f"dispatch:project:{project_id}:%"),
             )
-        )
+        ]
+        claim_filters.extend(RecoveryClaimModel.claim_key.like(f"%{run_id}%") for run_id in run_ids)
+        if claim_filters:
+            session.execute(delete(RecoveryClaimModel).where(or_(*claim_filters)))
         session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids)))
         session.execute(delete(ProjectManagedRepositoryBindingModel).where(ProjectManagedRepositoryBindingModel.project_id.in_(project_ids)))
         session.execute(delete(ProjectModel).where(ProjectModel.id.in_(project_ids)))
@@ -246,19 +258,34 @@ def _cleanup(manager: DatabaseSessionManager, project_ids: tuple[str, str]) -> N
 
 def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     database_url = os.environ["MINIME_ISSUE_814_DATABASE_URL"]
+    effective_database_url = os.environ.get("MINIME_DATABASE_URL")
+    assert effective_database_url, "the scheduler database URL must be explicit"
     manager = DatabaseSessionManager(database_url)
     parsed = make_url(database_url)
-    assert parsed.database != "minime_test"
+    assert make_url(effective_database_url) == parsed
+    assert parsed.host == "127.0.0.1"
+    assert parsed.port == 15433
+    assert re.fullmatch(r"minime_814_[0-9]+", parsed.database or "")
     with manager.session() as session:
-        assert session.execute(text("select current_database()")) .scalar_one() == parsed.database
+        destination = session.execute(
+            text("select current_database(), inet_server_addr()::text, inet_server_port()")
+        ).one()
+        assert destination[0] == parsed.database
+        assert destination[1]
+        assert destination[2] == 5432
 
-    roots = {"issue-814-a": tmp_path / "repo-a", "issue-814-b": tmp_path / "repo-b"}
-    for root in roots.values():
-        _prepare_repo(root)
+    run_token = uuid4().hex[:12]
+    project_a = f"issue-814-a-{run_token}"
+    project_b = f"issue-814-b-{run_token}"
+    roots = {project_a: tmp_path / "repo-a", project_b: tmp_path / "repo-b"}
+    for project_id, root in roots.items():
+        _prepare_repo(root, project_id)
     project_ids = tuple(roots)
+    issue_a_number = 1401000 + int(run_token[:4], 16) % 1000
+    issue_b_number = issue_a_number + 1
     issues = {
-        "issue-814-a": [_issue(1401, "A proposal")],
-        "issue-814-b": [_issue(1402, "B proposal")],
+        project_a: [_issue(issue_a_number, "A proposal")],
+        project_b: [_issue(issue_b_number, "B proposal")],
     }
     control = tmp_path / "control"
     control.mkdir()
@@ -268,8 +295,10 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
     monkeypatch.setenv("MINIME_ISSUE_814_CONTROL", str(control))
     source_change = str(Path(__file__).parents[1] / "openspec/changes/issue-816-admision-sin-rotacion")
     (control / "invocations").touch()
-    executor = _EXECUTOR.replace("$MINIME_ISSUE_814_SOURCE_CHANGE", source_change).replace(
-        "$MINIME_ISSUE_814_CONTROL", str(control)
+    executor = (
+        _EXECUTOR.replace("$MINIME_ISSUE_814_SOURCE_CHANGE", source_change)
+        .replace("$MINIME_ISSUE_814_CONTROL", str(control))
+        .replace("__ISSUE_814_B_NUMBER__", str(issue_b_number))
     )
     config = _config(executor)
     strict_results: list[tuple[str, str | None]] = []
@@ -301,10 +330,13 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
         return _AdapterLease(adapters[project.project_id])
 
     monkeypatch.setattr("minime.services.github_adapter_registry.GitHubAdapterRegistry.acquire", acquire)
-    _cleanup(manager, project_ids)
     _prepare_projects(manager, roots)
     observed: dict[str, OrchestrationRunModel] = {}
     reached = threading.Event()
+    a_review_observed = threading.Event()
+    b_review_while_a_pending = threading.Event()
+    observation_sequence: list[str] = []
+    allow_b_propose = control / "allow-b-propose"
 
     def observe() -> None:
         deadline = time.time() + 120
@@ -315,13 +347,37 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
                 ).all()
                 observed.clear()
                 observed.update({run.project_id: run for run in runs})
+                a_review_event = False
+                if project_a in observed:
+                    review_events = session.scalars(
+                        select(OrchestrationStageEventModel).where(
+                            OrchestrationStageEventModel.run_id == observed[project_a].id,
+                            OrchestrationStageEventModel.event_type == "STAGE_INVOCATION_COMPLETED",
+                            OrchestrationStageEventModel.from_stage == "PROPOSAL_REVIEW",
+                        )
+                    ).all()
+                    a_review_event = any(
+                        (event.evidence_references or {}).get("result", {}).get("status")
+                        == "changes_required"
+                        for event in review_events
+                    )
+                a_ready = (
+                    len(observed) == 2
+                    and a_review_event
+                )
+                if a_ready and not a_review_observed.is_set():
+                    observation_sequence.append("A_REVIEW_OBSERVED")
+                    a_review_observed.set()
+                    allow_b_propose.touch()
+                    observation_sequence.append("B_ENABLED")
                 if (
                     len(observed) == 2
-                    and observed["issue-814-a"].current_stage == "PROPOSAL_REVIEW"
-                    and observed["issue-814-b"].current_stage == "PROPOSAL_REVIEW"
-                    and observed["issue-814-a"].stop_details.get("proposal_review", {}).get("status") == "invalid_response"
-                    and observed["issue-814-b"].stop_details.get("proposal_review", {}).get("status") == "invalid_response"
+                    and a_ready
+                    and observed[project_b].stop_details.get("proposal_review", {}).get("status")
+                    == "changes_required"
                 ):
+                    observation_sequence.append("B_REVIEW_WHILE_A_PENDING")
+                    b_review_while_a_pending.set()
                     reached.set()
                     return
             time.sleep(0.1)
@@ -348,16 +404,25 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
             + repr([(event.event_type, event.from_stage, event.to_stage, event.evidence_references) for event in debug_events])
         )
         assert set(observed) == set(project_ids)
-        a_run = observed["issue-814-a"]
-        b_run = observed["issue-814-b"]
+        a_run = observed[project_a]
+        b_run = observed[project_b]
         assert a_run.id != b_run.id
-        assert a_run.stop_details["proposal_review"]["status"] == "invalid_response"
-        assert b_run.stop_details["proposal_review"]["status"] == "invalid_response"
-        assert a_run.current_stage == "PROPOSAL_REVIEW"
-        assert b_run.current_stage == "PROPOSAL_REVIEW"
+        assert a_review_observed.is_set()
+        assert b_review_while_a_pending.is_set()
+        assert observation_sequence == [
+            "A_REVIEW_OBSERVED",
+            "B_ENABLED",
+            "B_REVIEW_WHILE_A_PENDING",
+        ]
+        assert a_run.stop_details["proposal_review"]["status"] == "changes_required"
+        assert b_run.stop_details["proposal_review"]["status"] == "changes_required"
+        assert a_run.stop_details["proposal_review"]["verdict"] == "CHANGES_REQUIRED"
+        assert b_run.stop_details["proposal_review"]["verdict"] == "CHANGES_REQUIRED"
+        assert a_run.stop_details["proposal_review"]["verdict"] != "READY_TO_MERGE"
+        assert b_run.stop_details["proposal_review"]["verdict"] != "READY_TO_MERGE"
         assert a_run.is_active and b_run.is_active
-        assert (roots["issue-814-a"] / ".minime/worktrees").exists()
-        assert (roots["issue-814-b"] / ".minime/worktrees").exists()
+        assert (roots[project_a] / ".minime/worktrees").exists()
+        assert (roots[project_b] / ".minime/worktrees").exists()
         with manager.session() as session:
             events = session.scalars(
                 select(OrchestrationStageEventModel).where(
@@ -369,8 +434,8 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
                 select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))
             ).all().__len__() == 2
         assert {name for name, _status in strict_results} == {
-            "req-1401-a-proposal",
-            "req-1402-b-proposal",
+            f"req-{issue_a_number}-a-proposal",
+            f"req-{issue_b_number}-b-proposal",
         }
         assert all(status == "PASS" for _name, status in strict_results)
         proposal_markers = [
@@ -383,8 +448,8 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
         assert all(not marker.with_name(".issue-814-verify-invoked").exists() for marker in proposal_markers)
         print(
             "ISSUE_814_EVIDENCE "
-            f"A_RUN={a_run.id} A=PROPOSAL_REVIEW/NEEDS_HUMAN "
-            f"B_RUN={b_run.id} B=PROPOSAL_REVIEW/NEEDS_HUMAN strict=A:B PASS/PASS "
+            f"A_RUN={a_run.id} A=REVIEW_PENDING/CHANGES_REQUIRED "
+            f"B_RUN={b_run.id} B=REVIEW_AFTER_A strict=A:B PASS/PASS "
             f"propose_invocations={len(proposal_markers)}"
         )
     finally:
