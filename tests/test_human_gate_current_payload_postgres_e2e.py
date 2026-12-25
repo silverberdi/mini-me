@@ -270,6 +270,7 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
             display_name="DOC_CLOSING API Scheduler handoff",
             repository="org/doc-closing-handoff-test",
             provider_connections=_project_connections("org/doc-closing-handoff-test"),
+            execution_policy={"is_executor": True},
         ))
         setup_uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
             project_id=project_id,

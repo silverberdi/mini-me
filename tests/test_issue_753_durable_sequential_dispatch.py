@@ -1047,6 +1047,7 @@ def test_scheduler_dispatches_recovered_retry_to_independent_worker(monkeypatch,
             uow = PostgresPersistenceUnitOfWork(session)
             uow.projects.save(Project(
                 project_id=project_id, display_name=project_id, repository="issue753-test",
+                execution_policy={"is_executor": True},
             ))
             uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
                 project_id=project_id, canonical_repository_identity="github.com/issue753-test",
