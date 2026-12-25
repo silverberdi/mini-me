@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -201,6 +202,114 @@ class VersionedFakeConfinement(FakeConfinement):
         if command[-1] == "--version":
             return AgentProcessResult(returncode=0, stdout=b"opencode 1.19.5\n", stderr=b"")
         return AgentProcessResult(returncode=0, stdout=b'{"status":"COMPLETE"}\n', stderr=b"")
+
+
+@pytest.mark.asyncio
+async def test_effective_account_mismatch_blocks_real_dispatch_before_controlled_cli(
+    tmp_path, monkeypatch
+):
+    """The dispatch boundary must reject a changed process credential before launch."""
+    sha = _git_worktree(tmp_path)
+    (tmp_path / ".agents/skills/openspec-verify-change").mkdir(parents=True)
+    (tmp_path / ".agents/skills/openspec-verify-change/SKILL.md").write_text("# Verify\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "verify workflow"], cwd=tmp_path, check=True)
+    sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True
+    ).strip()
+    FakeConfinement.calls.clear()
+    monkeypatch.setenv("TEST_EFFECTIVE_ACCOUNT_KEY", "changed-process-account")
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter.shutil.which", lambda _: "/bin/true"
+    )
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._default_preflight",
+        AsyncMock(return_value=PreflightResult(ok=True)),
+    )
+    config = OpenCodeCapabilityConfig(
+        enabled=True,
+        executable="opencode",
+        provider="openrouter",
+        model="vendor/test-model",
+        api_key_env="TEST_EFFECTIVE_ACCOUNT_KEY",
+        roles=["execution"],
+    )
+    adapter = OpenCodeAdapter(
+        config,
+        project_id="p",
+        managed_worktree_path=tmp_path,
+        confinement_factory=FakeConfinement,
+    )
+    request = _budget_request(
+        project_id="p",
+        role="execution",
+        operation="apply",
+        worktree_path=tmp_path,
+        candidate_sha=sha,
+        approved_account_fingerprint=hashlib.sha256(b"approved-account").hexdigest(),
+    )
+
+    outcome = await adapter.dispatch(request)
+
+    assert not outcome.accepted
+    assert outcome.evidence.failure_reason == "ACCOUNT_IDENTITY_MISMATCH"
+    assert FakeConfinement.calls == []
+
+
+@pytest.mark.asyncio
+async def test_apply_and_recreated_verify_worker_keep_approved_effective_account(
+    tmp_path, monkeypatch
+):
+    """Apply and a recreated Verify worker use the same approved effective credential."""
+    sha = _git_worktree(tmp_path)
+    (tmp_path / ".agents/skills/openspec-verify-change").mkdir(parents=True)
+    (tmp_path / ".agents/skills/openspec-verify-change/SKILL.md").write_text("# Verify\n")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "verify workflow"], cwd=tmp_path, check=True)
+    sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True
+    ).strip()
+    FakeConfinement.calls.clear()
+    monkeypatch.setenv("TEST_EFFECTIVE_ACCOUNT_KEY", "approved-account")
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter.shutil.which", lambda _: "/bin/true"
+    )
+    monkeypatch.setattr(
+        "minime.services.opencode_adapter._default_preflight",
+        AsyncMock(return_value=PreflightResult(ok=True)),
+    )
+    approved = hashlib.sha256(b"approved-account").hexdigest()
+    config = OpenCodeCapabilityConfig(
+        enabled=True,
+        executable="opencode",
+        provider="openrouter",
+        model="vendor/test-model",
+        api_key_env="TEST_EFFECTIVE_ACCOUNT_KEY",
+        roles=["execution"],
+    )
+    budget_context = _runner_budget_context("execution")
+    apply_request = OpenCodeRequest(
+        project_id="p", role="execution", operation="apply", worktree_path=tmp_path,
+        candidate_sha=sha, approved_account_fingerprint=approved, **budget_context,
+    )
+    first_worker = OpenCodeAdapter(
+        config, project_id="p", managed_worktree_path=tmp_path,
+        confinement_factory=FakeConfinement,
+    )
+    apply = await first_worker.dispatch(apply_request)
+
+    verify_request = OpenCodeRequest(
+        project_id="p", role="execution", operation="verify", worktree_path=tmp_path,
+        candidate_sha=sha, approved_account_fingerprint=approved, **budget_context,
+    )
+    recreated_worker = OpenCodeAdapter(
+        config, project_id="p", managed_worktree_path=tmp_path,
+        confinement_factory=FakeConfinement,
+    )
+    verify = await recreated_worker.dispatch(verify_request)
+
+    assert apply.accepted and verify.accepted
+    assert len(FakeConfinement.calls) == 2
 
 
 @pytest.mark.asyncio

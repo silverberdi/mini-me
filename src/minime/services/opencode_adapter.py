@@ -8,6 +8,7 @@ outcomes. It does not implement a shell, OpenSpec, provider fallback, or lifecyc
 from __future__ import annotations
 
 import asyncio
+import hmac
 import hashlib
 import json
 import os
@@ -91,6 +92,7 @@ class OpenCodeRequest:
     provider_base_url: str | None = None
     allow_insecure_local_provider: bool = False
     durable_budget_reserver: Callable[..., Any] | None = None
+    approved_account_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -693,6 +695,25 @@ class OpenCodeAdapter:
             return self._refuse(request, "MODEL_PROVIDER_CONFIGURATION_INCOMPLETE")
         if self.config.api_key_env and not os.environ.get(self.config.api_key_env):
             return self._refuse(request, "PROVIDER_CREDENTIAL_MISSING")
+        if request.approved_account_fingerprint is not None:
+            effective_credential = (
+                os.environ.get(self.config.api_key_env, "")
+                if self.config.api_key_env
+                else ""
+            ).strip()
+            effective_account_fingerprint = (
+                hashlib.sha256(effective_credential.encode()).hexdigest()
+                if effective_credential
+                else None
+            )
+            if (
+                effective_account_fingerprint is None
+                or not hmac.compare_digest(
+                    effective_account_fingerprint,
+                    request.approved_account_fingerprint,
+                )
+            ):
+                return self._refuse(request, "ACCOUNT_IDENTITY_MISMATCH")
         if role == "independent_review" and (
             not request.reviewer_identity or request.reviewer_identity == request.candidate_author
         ):

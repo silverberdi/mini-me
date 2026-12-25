@@ -371,10 +371,11 @@ class CliAgentRunner:
                     f"Project profile '{profile_name}' has no verified agent identity."
                 )
             provider = "antigravity" if harness == "agy" else harness
+            canonical_resolution = None
             if provider_model_repository is not None and harness == "opencode" and role == "implementer" and profile_name in {"execution", "fallback"}:
                 from minime.services.provider_registry import CanonicalProfileResolver
 
-                CanonicalProfileResolver(provider_model_repository).resolve(
+                canonical_resolution = CanonicalProfileResolver(provider_model_repository).resolve(
                     role,
                     {
                         "provider_id": canonical_provider,
@@ -397,7 +398,11 @@ class CliAgentRunner:
                 canonical_provider_id=canonical_provider,
                 harness_id=harness,
                 route=str(raw.get("route") or "").strip() or None,
-                account_fingerprint=str(raw.get("account_fingerprint") or "").strip() or None,
+                account_fingerprint=(
+                    canonical_resolution.get("account_fingerprint")
+                    if canonical_resolution is not None
+                    else str(raw.get("account_fingerprint") or "").strip() or None
+                ),
             )
             resolved[(profile_name, provider)] = profile
         return cls(
@@ -1004,6 +1009,11 @@ class CliAgentRunner:
                 provider_base_url=provider_base_url,
                 allow_insecure_local_provider=allow_insecure_local_provider,
                 durable_budget_reserver=durable_budget_reserver,
+                approved_account_fingerprint=(
+                    invocation_profile.account_fingerprint
+                    if opencode_role == "execution" and invocation_profile is not None
+                    else None
+                ),
             )
             outcome = await adapter.dispatch(request)
 
