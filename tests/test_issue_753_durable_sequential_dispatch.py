@@ -363,8 +363,12 @@ def test_ambiguous_recovery_in_one_project_does_not_block_waiting_work_in_anothe
 def test_scheduler_selection_includes_idle_projects_alongside_active_projects():
     from minime.cli.main import _select_active_scheduler_projects
 
-    active = SimpleNamespace(project_id="active", is_active=True, status="ACTIVE", execution_policy={})
-    idle = SimpleNamespace(project_id="idle", is_active=True, status="ACTIVE", execution_policy={})
+    active = SimpleNamespace(
+        project_id="active", is_active=True, status="ACTIVE", execution_policy={"is_executor": True}
+    )
+    idle = SimpleNamespace(
+        project_id="idle", is_active=True, status="ACTIVE", execution_policy={"is_executor": True}
+    )
     runs = {"active": [object()], "idle": []}
     repository = SimpleNamespace(list_runs=lambda *, project_id, is_active=True: runs[project_id])
 
@@ -1043,6 +1047,7 @@ def test_scheduler_dispatches_recovered_retry_to_independent_worker(monkeypatch,
             uow = PostgresPersistenceUnitOfWork(session)
             uow.projects.save(Project(
                 project_id=project_id, display_name=project_id, repository="issue753-test",
+                execution_policy={"is_executor": True},
             ))
             uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
                 project_id=project_id, canonical_repository_identity="github.com/issue753-test",
@@ -1146,6 +1151,7 @@ def test_real_scheduler_admits_project_b_while_project_a_worker_is_held(monkeypa
                 uow = PostgresPersistenceUnitOfWork(session)
                 uow.projects.save(Project(
                     project_id=project_b, display_name=project_b, repository="issue753-test",
+                    execution_policy={"is_executor": True},
                 ))
                 uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
                     project_id=project_b, canonical_repository_identity=f"github.com/{project_b}",
@@ -1190,6 +1196,7 @@ def test_real_scheduler_admits_project_b_while_project_a_worker_is_held(monkeypa
             uow = PostgresPersistenceUnitOfWork(session)
             uow.projects.save(Project(
                 project_id=project_a, display_name=project_a, repository="issue753-test",
+                execution_policy={"is_executor": True},
             ))
             uow.project_managed_repository_bindings.save(ProjectManagedRepositoryBinding(
                 project_id=project_a, canonical_repository_identity=f"github.com/{project_a}",

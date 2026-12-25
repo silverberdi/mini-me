@@ -926,7 +926,9 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
     """Select active work and idle projects that may be admitted concurrently."""
     from minime.services.project_rotation_selector import ProjectRotationSelector
 
-    eligible_projects = [p for p in projects if not _is_project_paused(p)]
+    eligible_projects = ProjectRotationSelector.parallel_authorized_projects(
+        [p for p in projects if not _is_project_paused(p)]
+    )
     active_run_projects = [
         p
         for p in eligible_projects
@@ -938,8 +940,7 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
         # Start idle projects before entering a potentially long active Run.
         # Their admission is then independent of the active project's executor.
         return idle_projects + active_run_projects
-    selected_project = ProjectRotationSelector().choose(eligible_projects, runs_repo)
-    return [selected_project] if selected_project else []
+    return eligible_projects
 
 
 @scheduler_app.command("run")

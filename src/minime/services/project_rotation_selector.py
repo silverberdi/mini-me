@@ -43,6 +43,11 @@ class ProjectRotationSelector:
         return candidates[:1]
 
     @staticmethod
+    def parallel_authorized_projects(projects: Iterable[Any]) -> list[Any]:
+        """Return every authorized project for the normal parallel scheduler path."""
+        return ProjectRotationSelector.authorized_projects(projects, rotation_enabled=True)
+
+    @staticmethod
     def latest_project_id(run_repository: Any) -> str | None:
         runs = run_repository.list_runs() if run_repository is not None else []
         return getattr(runs[0], "project_id", None) if runs else None
