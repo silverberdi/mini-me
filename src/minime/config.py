@@ -699,15 +699,29 @@ def resolve_stage_profile(
         "REVIEW": "reviewer",
     }
     role = role_map.get(stage_str, "implementer")
-    if provider == "deepseek" and role != "reviewer":
-        raise StageProfileError(
-            f"PROVIDER_ROLE_FORBIDDEN: DeepSeek Direct is reviewer-only, not {role}."
-        )
-    if provider == "openrouter":
-        raise StageProfileError(
-            "PROVIDER_ROLE_FORBIDDEN: OpenRouter can only be selected by the guarded "
-            "in-flight executor rescue path."
-        )
+    configured_provider = None
+    if app_config is not None:
+        configured_provider = (app_config.providers or {}).get(provider)
+        if configured_provider is not None:
+            if not configured_provider.enabled:
+                raise StageProfileError(
+                    f"PROVIDER_DISABLED: Provider '{provider}' is disabled."
+                )
+            if role not in configured_provider.roles:
+                raise StageProfileError(
+                    f"PROVIDER_ROLE_UNAVAILABLE: Provider '{provider}' has no demonstrated "
+                    f"capability for role '{role}'."
+                )
+            if role == "implementer" and role not in configured_provider.file_edit_roles:
+                raise StageProfileError(
+                    f"PROVIDER_CAPABILITY_MISSING: Provider '{provider}' has no file-edit "
+                    "capability for the implementer role."
+                )
+            if role == "reviewer" and role not in configured_provider.read_only_roles:
+                raise StageProfileError(
+                    f"PROVIDER_CAPABILITY_MISSING: Provider '{provider}' has no read-only "
+                    "capability for the reviewer role."
+                )
     if stage_str == "CONTRACT_REVIEW" and provider != "deepseek":
         raise StageProfileError(
             "CONTRACT_REVIEW_REQUIRES_DEEPSEEK_DIRECT: no silent reviewer substitution is allowed."
@@ -762,9 +776,9 @@ def resolve_stage_profile(
             )
 
     supported_models = SUPPORTED_PROVIDER_MODELS.get(provider)
-    if supported_models is None:
+    if supported_models is None and configured_provider is None:
         raise StageProfileError(
-            f"UNKNOWN_PROVIDER: Provider '{provider}' has no model capability catalog."
+            f"UNKNOWN_PROVIDER: Provider '{provider}' has no configured capability evidence."
         )
 
     model = raw_profile.model
@@ -776,13 +790,13 @@ def resolve_stage_profile(
             )
 
     model_norm = model.strip().lower()
-    if model_norm not in supported_models:
+    if supported_models is not None and model_norm not in supported_models:
         raise StageProfileError(
             f"UNSUPPORTED_MODEL: Model '{model}' is not supported by provider '{provider}'. "
             f"Supported models: {sorted(supported_models.keys())}."
         )
 
-    is_premium = supported_models[model_norm]
+    is_premium = supported_models[model_norm] if supported_models is not None else False
     is_escalated = False
 
     if is_premium:

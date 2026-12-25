@@ -162,7 +162,7 @@ def test_canonical_resolver_rejects_route_drift():
         )
 
 
-def test_canonical_resolver_accepts_opencode_thinker_with_discovered_capabilities():
+def test_canonical_resolver_accepts_opencode_thinker_with_explicit_capabilities():
     class Row:
         provider_id = "openrouter"
         harness_id = "opencode"
@@ -173,7 +173,11 @@ def test_canonical_resolver_accepts_opencode_thinker_with_discovered_capabilitie
         diagnostic_code = "ok"
         diagnostic_summary = "verified"
         last_observed_at = None
-        capabilities = {"model_route": "openrouter"}
+        capabilities = {
+            "model_route": "openrouter",
+            "thinking": True,
+            "workflow": True,
+        }
 
     class Repo:
         def get(self, provider, harness, model):
@@ -205,7 +209,10 @@ def test_canonical_resolver_does_not_expire_enabled_models_without_explicit_fres
         diagnostic_code = "ok"
         diagnostic_summary = "verified"
         last_observed_at = datetime.now(timezone.utc) - timedelta(days=5)
-        capabilities = {"model_route": "deepseek_direct"}
+        capabilities = {
+            "model_route": "deepseek_direct",
+            "read_only_review": True,
+        }
 
     class Repo:
         def get(self, provider, harness, model):
