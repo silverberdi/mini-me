@@ -271,6 +271,7 @@ class ProviderConfig(BaseModel):
     code_review_max_output_tokens: int = Field(default=16384, gt=0, le=65536)
     drain: dict[str, Any] = Field(default_factory=dict)
     probe: ProbeConfig = Field(default_factory=ProbeConfig)
+    capability_evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class OpenRouterConfig(BaseModel):
@@ -412,6 +413,9 @@ class ResolvedStageProfile:
     is_premium: bool
     is_escalated: bool
     cli_invocation: CliInvocationProfile | None = None
+    harness_id: str | None = None
+    route: str | None = None
+    account_fingerprint: str | None = None
 
 
 _PROVIDER_ALIAS_MAP = {
@@ -695,7 +699,7 @@ def resolve_stage_profile(
         "APPLY": "implementer",
         "TEST": "implementer",
         "CONTRACT_REVIEW": "reviewer",
-        "VERIFY": "reviewer",
+        "VERIFY": "implementer",
         "REVIEW": "reviewer",
     }
     role = role_map.get(stage_str, "implementer")
@@ -722,6 +726,35 @@ def resolve_stage_profile(
                     f"PROVIDER_CAPABILITY_MISSING: Provider '{provider}' has no read-only "
                     "capability for the reviewer role."
                 )
+            if role == "implementer":
+                evidence = configured_provider.capability_evidence
+                required = {
+                    "provider_id": provider,
+                    "harness_id": evidence.get("harness_id"),
+                    "canonical_model_id": evidence.get("canonical_model_id"),
+                    "route": evidence.get("route"),
+                    "account_fingerprint": evidence.get("account_fingerprint"),
+                }
+                if any(not isinstance(value, str) or not value.strip() for value in required.values()):
+                    raise StageProfileError(
+                        f"PROVIDER_EVIDENCE_MISSING: Provider '{provider}' lacks exact "
+                        "model, harness, route, or account evidence."
+                    )
+                if required["canonical_model_id"].strip().lower() != (raw_profile.model or "").strip().lower():
+                    raise StageProfileError(
+                        f"PROVIDER_EVIDENCE_MISMATCH: Provider '{provider}' evidence model "
+                        "does not match the selected model."
+                    )
+                native_operations = {
+                    str(operation).strip().lower()
+                    for operation in evidence.get("native_operations", [])
+                    if isinstance(operation, str)
+                }
+                if not {"apply", "verify"}.issubset(native_operations):
+                    raise StageProfileError(
+                        f"PROVIDER_CAPABILITY_MISSING: Provider '{provider}' lacks native "
+                        "Apply and Verify evidence for the same executor identity."
+                    )
     if stage_str == "CONTRACT_REVIEW" and provider != "deepseek":
         raise StageProfileError(
             "CONTRACT_REVIEW_REQUIRES_DEEPSEEK_DIRECT: no silent reviewer substitution is allowed."
@@ -864,6 +897,8 @@ def resolve_stage_profile(
         except ValueError as exc:
             raise StageProfileError(f"CLI_RESOLUTION_FAILED: {exc}") from exc
 
+    evidence = configured_provider.capability_evidence if configured_provider else {}
+
     return ResolvedStageProfile(
         stage=stage_str,
         provider=provider,
@@ -874,6 +909,9 @@ def resolve_stage_profile(
         is_premium=is_premium,
         is_escalated=is_escalated,
         cli_invocation=cli_invocation,
+        harness_id=evidence.get("harness_id"),
+        route=evidence.get("route"),
+        account_fingerprint=evidence.get("account_fingerprint"),
     )
 
 

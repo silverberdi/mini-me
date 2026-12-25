@@ -1008,7 +1008,10 @@ def _validate_live_canonical_profiles(profiles: dict[str, Any], uow: Any) -> Non
             "canonical_model_id": data.get("model_id"),
             "effort": data.get("effort"),
             "route": data.get("route"),
+            "account_fingerprint": data.get("account_fingerprint"),
         }
+        if name == "execution":
+            selections[role_names[name]]["required_operations"] = ["apply", "verify"]
     resolver = CanonicalProfileResolver(uow.provider_model_registry, freshness=None)
     for role_name, sel in selections.items():
         prov = str(sel.get("provider_id", "")).strip().lower()

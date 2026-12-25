@@ -34,3 +34,8 @@ The system SHALL accept a thinking or execution profile when its configured inte
 - **GIVEN** a provider is not authorized by the project or lacks explicit capability evidence
 - **WHEN** it is selected for an execution stage
 - **THEN** validation rejects it with the authorization or missing-capability reason before dispatch
+
+#### Scenario: Apply and Verify retain one exact executor identity
+- **GIVEN** a configured execution profile has explicit evidence for provider, harness, model, route, account, and native Apply and Verify operations
+- **WHEN** Apply and then Verify are resolved
+- **THEN** both stages retain the same effective executor identity, while REVIEW remains a separate read-only role

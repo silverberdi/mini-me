@@ -25,6 +25,13 @@ def _execution_app() -> AppConfig:
                 invocation={
                     "implementer": CliInvocationConfig(args=["run", "{prompt}"])
                 },
+                capability_evidence={
+                    "harness_id": "opencode",
+                    "canonical_model_id": "deepseek-flash",
+                    "route": "deepseek_direct",
+                    "account_fingerprint": "acct-deepseek-test",
+                    "native_operations": ["apply", "verify"],
+                },
             )
         }
     )
@@ -38,7 +45,10 @@ def test_authorized_capable_deepseek_route_can_execute_apply(monkeypatch):
         stage_profiles={
             "APPLY": StageProfileConfig(
                 provider="deepseek", model="deepseek-flash", effort="medium"
-            )
+            ),
+            "VERIFY": StageProfileConfig(
+                provider="deepseek", model="deepseek-flash", effort="medium"
+            ),
         },
     )
 
@@ -46,7 +56,20 @@ def test_authorized_capable_deepseek_route_can_execute_apply(monkeypatch):
 
     assert resolved.provider == "deepseek"
     assert resolved.model == "deepseek-flash"
+    assert resolved.harness_id == "opencode"
+    assert resolved.route == "deepseek_direct"
+    assert resolved.account_fingerprint == "acct-deepseek-test"
     assert resolved.cli_invocation is not None
+
+    verify = resolve_stage_profile(project, "VERIFY", app_config=_execution_app())
+    assert verify.provider == resolved.provider
+    assert verify.model == resolved.model
+    assert (verify.harness_id, verify.route, verify.account_fingerprint) == (
+        resolved.harness_id,
+        resolved.route,
+        resolved.account_fingerprint,
+    )
+    assert verify.cli_invocation is not None
 
 
 def test_discovered_route_without_explicit_capability_is_rejected():
@@ -90,6 +113,23 @@ def test_unauthorized_provider_is_rejected_even_with_role_capability():
         resolve_stage_profile(project, "APPLY", app_config=_execution_app())
 
 
+def test_execution_provider_without_apply_verify_evidence_is_rejected():
+    app = _execution_app()
+    app.providers["deepseek"].capability_evidence["native_operations"] = ["apply"]
+    project = ProjectConfig(
+        repository="test-org/test-repo",
+        external_providers_allowed=["deepseek"],
+        stage_profiles={
+            "APPLY": StageProfileConfig(
+                provider="deepseek", model="deepseek-flash"
+            )
+        },
+    )
+
+    with pytest.raises(StageProfileError, match="native Apply and Verify"):
+        resolve_stage_profile(project, "APPLY", app_config=app)
+
+
 def test_authorized_openrouter_route_uses_common_capability_validation():
     app = AppConfig(
         providers={
@@ -100,6 +140,13 @@ def test_authorized_openrouter_route_uses_common_capability_validation():
                 file_edit_roles=["implementer"],
                 invocation={
                     "implementer": CliInvocationConfig(args=["run", "{prompt}"])
+                },
+                capability_evidence={
+                    "harness_id": "opencode",
+                    "canonical_model_id": "deepseek/deepseek-r1-0528",
+                    "route": "openrouter",
+                    "account_fingerprint": "acct-openrouter-test",
+                    "native_operations": ["apply", "verify"],
                 },
             )
         }

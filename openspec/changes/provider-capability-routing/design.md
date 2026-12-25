@@ -40,9 +40,11 @@ capabilities for discovered OpenCode/Ollama rows.
    prevents catalog presence from becoming capability proof. The alternative—
    retaining defaults—would accept a model whose tools were never observed.
 
-3. **Keep route identity exact.** Existing `model_route` matching remains the
-   boundary between DeepSeek Direct/OpenCode and OpenRouter. No credentials,
-   authorization, or observations are shared between routes.
+3. **Keep executor identity exact.** Existing `model_route` matching remains the
+   boundary between DeepSeek Direct/OpenCode and OpenRouter. Execution evidence
+   must also bind provider, harness, canonical model, account fingerprint, and
+   native Apply/Verify operations. No credentials, authorization, or observations
+   are shared between routes, and Verify cannot silently select another identity.
 
 4. **Leave native workflow and audit guards in place.** The change removes only
    execution brand vetoes. OpenCode's existing native workflow resolution still

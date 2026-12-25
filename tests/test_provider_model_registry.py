@@ -162,6 +162,46 @@ def test_canonical_resolver_rejects_route_drift():
         )
 
 
+def test_canonical_resolver_requires_same_exact_identity_for_apply_and_verify():
+    class Row:
+        provider_id = "deepseek"
+        harness_id = "opencode"
+        canonical_model_id = "deepseek/deepseek-flash"
+        origin = "discovered"
+        discovery_status = "available"
+        is_enabled = True
+        diagnostic_code = "ok"
+        last_observed_at = None
+        capabilities = {
+            "workflow": True,
+            "file_edit": True,
+            "model_route": "deepseek_direct",
+            "account_fingerprint": "acct-a",
+            "native_operations": ["apply", "verify"],
+        }
+
+    class Repo:
+        def get(self, *_args, **_kwargs):
+            return Row()
+
+    resolver = CanonicalProfileResolver(Repo())
+    base = {
+        "provider_id": "deepseek",
+        "harness_id": "opencode",
+        "canonical_model_id": Row.canonical_model_id,
+        "route": "deepseek_direct",
+        "account_fingerprint": "acct-a",
+        "required_operations": ["apply", "verify"],
+    }
+    apply = resolver.resolve("implementer", base)
+    verify = resolver.resolve("implementer", {**base, "required_operations": ["verify"]})
+    assert (apply["provider_id"], apply["harness_id"], apply["canonical_model_id"], apply["route"], apply["account_fingerprint"]) == (
+        verify["provider_id"], verify["harness_id"], verify["canonical_model_id"], verify["route"], verify["account_fingerprint"]
+    )
+    with pytest.raises(ValueError, match="account evidence"):
+        resolver.resolve("implementer", {**base, "account_fingerprint": "acct-b"})
+
+
 def test_canonical_resolver_accepts_opencode_thinker_with_explicit_capabilities():
     class Row:
         provider_id = "openrouter"
