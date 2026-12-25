@@ -508,6 +508,7 @@ def request_run_cmd(
                 agent_runner = CliAgentRunner.for_project_profiles(
                     proj.agent_profiles,
                     capacity_service=CapacityLifecycleService(uow),
+                    provider_model_repository=uow.provider_model_registry,
                 )
             except (ValueError, OSError) as exc:
                 typer.echo(f"Verified F2 agent profiles unavailable: {exc}", err=True)
@@ -1492,6 +1493,7 @@ def scheduler_run_cmd(
                         agent_runner = CliAgentRunner.for_project_profiles(
                             proj.agent_profiles,
                             capacity_service=CapacityLifecycleService(uow),
+                            provider_model_repository=uow.provider_model_registry,
                         )
                     except Exception as err:
                         typer.echo(f"[{project_id}] Agent profiles error: {err}")

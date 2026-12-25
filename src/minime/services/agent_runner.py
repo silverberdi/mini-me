@@ -346,6 +346,7 @@ class CliAgentRunner:
         *,
         config: AppConfig | None = None,
         capacity_service: Any | None = None,
+        provider_model_repository: Any | None = None,
     ) -> "CliAgentRunner":
         """Build verified CLI invocations from the persisted F2 profile selection."""
         if not isinstance(project_profiles, dict):
@@ -370,6 +371,20 @@ class CliAgentRunner:
                     f"Project profile '{profile_name}' has no verified agent identity."
                 )
             provider = "antigravity" if harness == "agy" else harness
+            if provider_model_repository is not None and harness == "opencode" and role == "implementer" and profile_name in {"execution", "fallback"}:
+                from minime.services.provider_registry import CanonicalProfileResolver
+
+                CanonicalProfileResolver(provider_model_repository).resolve(
+                    role,
+                    {
+                        "provider_id": canonical_provider,
+                        "harness_id": harness,
+                        "canonical_model_id": str(raw.get("model_id") or "").strip(),
+                        "route": str(raw.get("route") or "").strip() or None,
+                        "account_fingerprint": str(raw.get("account_fingerprint") or "").strip(),
+                        "required_operations": ["apply", "verify"],
+                    },
+                )
             profile = resolve_cli_invocation(
                 provider,
                 role,
@@ -382,6 +397,7 @@ class CliAgentRunner:
                 canonical_provider_id=canonical_provider,
                 harness_id=harness,
                 route=str(raw.get("route") or "").strip() or None,
+                account_fingerprint=str(raw.get("account_fingerprint") or "").strip() or None,
             )
             resolved[(profile_name, provider)] = profile
         return cls(

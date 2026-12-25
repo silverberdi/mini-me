@@ -10,6 +10,7 @@
 - [x] 2.1 Remove execution-only provider-brand vetoes and validate configured provider role/file-edit/read-only capability using the existing configuration contract; verify the focused stage-profile tests pass with `uv run --with pytest --with pytest-asyncio pytest -q tests/test_stage_profiles.py tests/test_provider_capability_routing.py`.
 - [x] 2.2 Stop inferring canonical capabilities from harness or discovery origin and update the existing registry fixture to declare explicit capabilities; verify the registry tests pass with `uv run --with pytest --with pytest-asyncio pytest -q tests/test_provider_model_registry.py`.
 - [x] 2.3 Require exact provider/harness/model/route/account evidence and native Apply+Verify evidence for configured execution profiles; verify Apply and Verify preserve the same identity and route/account mismatches fail in `tests/test_provider_capability_routing.py` and `tests/test_provider_model_registry.py`.
+- [x] 2.4 Revalidate the canonical execution identity in `CliAgentRunner.for_project_profiles` before constructing external invocations; verify missing native evidence fails before dispatch and matching execution/fallback profiles retain provider, model, route, and account identity in `tests/test_provider_model_registry.py`.
 
 ## 3. Instruction alignment and closure evidence
 

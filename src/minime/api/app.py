@@ -2196,6 +2196,7 @@ async def _execute_request_in_fresh_session(
             runner = CliAgentRunner.for_project_profiles(
                 project.agent_profiles,
                 capacity_service=CapacityLifecycleService(worker_uow),
+                provider_model_repository=worker_uow.provider_model_registry,
             )
             git_pr_adapter = adapter_leases.enter_context(
                 github_adapter_registry.acquire(project, "git_pr")

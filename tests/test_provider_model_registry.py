@@ -446,3 +446,108 @@ def test_run_invocation_preserves_canonical_route():
     assert invocation.harness_id == "opencode"
     assert invocation.model == "deepseek/deepseek-flash"
     assert invocation.route == "deepseek_direct"
+
+
+def test_runner_rejects_missing_native_identity_before_cli_resolution(monkeypatch):
+    from minime.config import AppConfig, CliInvocationConfig, ProviderConfig
+    from minime.services.agent_runner import CliAgentRunner
+
+    config = AppConfig(providers={
+        "opencode": ProviderConfig(
+            command="opencode",
+            roles=["implementer"],
+            invocation={"implementer": CliInvocationConfig(args=["run"])},
+        ),
+        "codex": ProviderConfig(
+            command="codex",
+            roles=["implementer", "reviewer"],
+            invocation={
+                "implementer": CliInvocationConfig(args=["run"]),
+                "reviewer": CliInvocationConfig(args=["run"]),
+            },
+        ),
+    })
+    profiles = {
+        "thinking": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+        "execution": {"agent_id": "opencode", "provider_id": "deepseek", "harness_id": "opencode", "model_id": "deepseek/deepseek-flash", "route": "deepseek_direct", "account_fingerprint": "acct-a", "effort": "medium"},
+        "independent_review": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+        "fallback": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+    }
+
+    class Repo:
+        def get(self, *_args, **_kwargs):
+            class Row:
+                provider_id = "deepseek"
+                harness_id = "opencode"
+                canonical_model_id = "deepseek/deepseek-flash"
+                discovery_status = "available"
+                is_enabled = True
+                diagnostic_code = "ok"
+                last_observed_at = None
+                capabilities = {
+                    "model_route": "deepseek_direct",
+                    "account_fingerprint": "acct-a",
+                    "workflow": True,
+                    "file_edit": True,
+                }
+            return Row()
+
+    with pytest.raises(ValueError, match="missing native operation evidence"):
+        CliAgentRunner.for_project_profiles(
+            profiles, config=config, provider_model_repository=Repo()
+        )
+
+
+def test_runner_reuses_one_verified_identity_for_execution_profiles():
+    from minime.config import AppConfig, CliInvocationConfig, ProviderConfig
+    from minime.services.agent_runner import CliAgentRunner
+
+    config = AppConfig(providers={
+        "opencode": ProviderConfig(
+            command="opencode",
+            roles=["implementer"],
+            invocation={"implementer": CliInvocationConfig(args=["run"])},
+        ),
+        "codex": ProviderConfig(
+            command="codex",
+            roles=["implementer", "reviewer"],
+            invocation={
+                "implementer": CliInvocationConfig(args=["run"]),
+                "reviewer": CliInvocationConfig(args=["run"]),
+            },
+        ),
+    })
+    profiles = {
+        "thinking": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+        "execution": {"agent_id": "opencode", "provider_id": "deepseek", "harness_id": "opencode", "model_id": "deepseek/deepseek-flash", "route": "deepseek_direct", "account_fingerprint": "acct-a", "effort": "medium"},
+        "independent_review": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+        "fallback": {"agent_id": "opencode", "provider_id": "deepseek", "harness_id": "opencode", "model_id": "deepseek/deepseek-flash", "route": "deepseek_direct", "account_fingerprint": "acct-a", "effort": "medium"},
+    }
+
+    class Repo:
+        def get(self, *_args, **_kwargs):
+            class Row:
+                provider_id = "deepseek"
+                harness_id = "opencode"
+                canonical_model_id = "deepseek/deepseek-flash"
+                discovery_status = "available"
+                is_enabled = True
+                diagnostic_code = "ok"
+                last_observed_at = None
+                capabilities = {
+                    "model_route": "deepseek_direct",
+                    "account_fingerprint": "acct-a",
+                    "workflow": True,
+                    "file_edit": True,
+                    "native_operations": ["apply", "verify"],
+                }
+            return Row()
+
+    runner = CliAgentRunner.for_project_profiles(
+        profiles, config=config, provider_model_repository=Repo()
+    )
+    execution = runner.profiles[("execution", "opencode")]
+    fallback = runner.profiles[("fallback", "opencode")]
+    assert (execution.provider, execution.model, execution.route, execution.account_fingerprint) == (
+        fallback.provider, fallback.model, fallback.route, fallback.account_fingerprint
+    )
