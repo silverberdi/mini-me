@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, make_url, select, text
+from sqlalchemy import delete, make_url, or_, select, text
 
 from minime.api import app as app_module
 from minime.cli import main as cli_main
@@ -75,6 +75,9 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
     project_c = f"issue816-e2e-unauthorized-{suffix}"
     project_ids = (project_a, project_b, project_c)
     manager = DatabaseSessionManager(database_url)
+    with manager.session() as session:
+        assert session.execute(text("select current_database()")).scalar_one() == expected_database_name
+
     roots = {
         project_a: Path(os.environ["MINIME_ISSUE_816_WORKTREE_A"]),
         project_b: Path(os.environ["MINIME_ISSUE_816_WORKTREE_B"]),
@@ -146,9 +149,6 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
                     )
                 )
             session.commit()
-            assert session.execute(text("select current_database()")).scalar_one().lower().endswith(
-                "_test"
-            )
 
         def inspect_first_admission() -> None:
             if not admitted.wait(45):
@@ -220,9 +220,14 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
             )
             session.execute(
                 delete(RecoveryClaimModel).where(
-                    RecoveryClaimModel.claim_key.like("dispatch:issue816-e2e-%:%")
-                    | RecoveryClaimModel.claim_key.in_(
-                        [DurableSequentialDispatcher.project_claim_key(pid) for pid in project_ids]
+                    or_(
+                        RecoveryClaimModel.claim_key.in_(
+                            [DurableSequentialDispatcher.project_claim_key(pid) for pid in project_ids]
+                        ),
+                        *[
+                            RecoveryClaimModel.claim_key.like(f"dispatch:{pid}:%")
+                            for pid in project_ids
+                        ],
                     )
                 )
             )
