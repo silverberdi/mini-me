@@ -4681,6 +4681,14 @@ class NativeOrchestrationCoordinator:
                         "normalized_body"
                     )
                 )
+                and not isinstance(
+                    (active_run.stop_details or {}).get("explore_attempt"), dict
+                )
+            )
+            and (
+                isinstance((active_run.stop_details or {}).get("explore_attempt"), dict)
+                or bool(active_run.active_job_id)
+                or isinstance((active_run.stop_details or {}).get("recovery_hold"), dict)
             )
             and not explore_recovery_authorization_id
             and not operator_action_id
@@ -4962,6 +4970,11 @@ class NativeOrchestrationCoordinator:
                 and isinstance(operator_clarification, str)
                 and bool(operator_clarification.strip())
             )
+            prior_explore_started = (
+                isinstance((active_run.stop_details or {}).get("explore_attempt"), dict)
+                or bool(active_run.active_job_id)
+                or isinstance((active_run.stop_details or {}).get("recovery_hold"), dict)
+            )
             # A previously dispatched Explore without a checkpoint is also
             # ambiguous. Never turn an ordinary resumed API call into another
             # paid inference. Recovery is explicit, Run-bound and one-use.
@@ -4972,7 +4985,7 @@ class NativeOrchestrationCoordinator:
                 and stage_before_explore == OrchestrationStage.EXPLORING
                 and not (
                     normalization_completed_in_execution
-                    or normalization_already_completed
+                    or (normalization_already_completed and not prior_explore_started)
                 )
             )
             effective_explore_recovery_id = explore_recovery_authorization_id or operator_action_id

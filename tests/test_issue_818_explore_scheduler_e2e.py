@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -47,14 +48,29 @@ _EXECUTOR = """\
 root="$PWD"
 marker="$root/.minime-issue-818-explore-progress"
 printf '%s\\n' 'Explore CLI produced a persisted project-local progress marker' > "$marker"
-if printf '%s' "$root" | grep -F "$MINIME_ISSUE_818_A_WORKTREE_TOKEN" >/dev/null \
-    && [ "${MINIME_ISSUE_818_BLOCK_A:-0}" = "1" ]; then
+case "$root" in
+  *request-10-*)
+    if [ "${MINIME_ISSUE_818_BLOCK_A:-0}" = "1" ]; then
+    printf '%s\n' 'A Explore executor is retained until the scheduler observes B progress' > "$MINIME_ISSUE_818_A_WAITING_FILE"
     deadline=$(( $(date +%s) + 45 ))
     while [ ! -f "$MINIME_ISSUE_818_RELEASE_FILE" ] && [ "$(date +%s)" -lt "$deadline" ]; do
         sleep 0.05
     done
     [ -f "$MINIME_ISSUE_818_RELEASE_FILE" ] || exit 1
-fi
+    fi
+    ;;
+esac
+case "$root" in
+  *request-6-*)
+    if [ "${MINIME_ISSUE_818_BLOCK_B:-0}" = "1" ]; then
+    deadline=$(( $(date +%s) + 45 ))
+    while [ ! -f "$MINIME_ISSUE_818_B_RELEASE_FILE" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+        sleep 0.05
+    done
+    [ -f "$MINIME_ISSUE_818_B_RELEASE_FILE" ] || exit 1
+    fi
+    ;;
+esac
 printf '%s\\n' 'HUMAN_REQUIRED'
 printf '%s\\n' '```json'
 printf '%s\\n' '{"question":"Confirm the Explore context before Propose.","options":[],"requires_human_authorization":true,"requires_free_text":true}'
@@ -182,8 +198,13 @@ def _install_executor(
     release: Path,
     *,
     block_a: bool,
+    block_b: bool,
 ) -> AppConfig:
     release.unlink(missing_ok=True)
+    a_waiting = release.parent / "a-explore-waiting"
+    b_release = release.parent / "release-b-explore"
+    a_waiting.unlink(missing_ok=True)
+    b_release.unlink(missing_ok=True)
     runtime_root = release.parent / "issue-818-runtime"
     runtime_root.mkdir(mode=0o700, exist_ok=True)
     os.chmod(runtime_root, 0o700)
@@ -194,8 +215,25 @@ def _install_executor(
         f"request-{os.environ['MINIME_ISSUE_818_EXPECTED_ISSUE_A']}-",
     )
     monkeypatch.setenv("MINIME_ISSUE_818_RELEASE_FILE", str(release))
+    monkeypatch.setenv("MINIME_ISSUE_818_A_WAITING_FILE", str(a_waiting))
+    monkeypatch.setenv("MINIME_ISSUE_818_B_RELEASE_FILE", str(b_release))
     monkeypatch.setenv("MINIME_ISSUE_818_BLOCK_A", "1" if block_a else "0")
-    config = _executor_config(_EXECUTOR)
+    monkeypatch.setenv("MINIME_ISSUE_818_BLOCK_B", "1" if block_b else "0")
+    monkeypatch.setenv(
+        "MINIME_ISSUE_818_B_WORKTREE_TOKEN",
+        f"request-{os.environ['MINIME_ISSUE_818_EXPECTED_ISSUE_B']}-",
+    )
+    executor_code = _EXECUTOR
+    replacements = {
+        "${MINIME_ISSUE_818_BLOCK_A:-0}": "1" if block_a else "0",
+        "${MINIME_ISSUE_818_BLOCK_B:-0}": "1" if block_b else "0",
+        "$MINIME_ISSUE_818_A_WAITING_FILE": shlex.quote(str(a_waiting)),
+        "$MINIME_ISSUE_818_RELEASE_FILE": shlex.quote(str(release)),
+        "$MINIME_ISSUE_818_B_RELEASE_FILE": shlex.quote(str(b_release)),
+    }
+    for source, replacement in replacements.items():
+        executor_code = executor_code.replace(source, replacement)
+    config = _executor_config(executor_code)
     import minime.services.agent_runner as agent_runner_module
 
     monkeypatch.setattr(agent_runner_module, "load_config", lambda: config)
@@ -232,7 +270,7 @@ def test_real_scheduler_explore_b_progresses_before_a_is_released(monkeypatch: p
         project_ids[1]: Path(os.environ["MINIME_ISSUE_818_WORKTREE_B"]),
     }
     release = tmp_path / "release-a-explore"
-    _install_executor(monkeypatch, roots, release, block_a=True)
+    _install_executor(monkeypatch, roots, release, block_a=True, block_b=False)
     _prepare_projects(manager, project_ids, roots)
     observed = threading.Event()
     failure: list[BaseException] = []
@@ -267,18 +305,35 @@ def test_real_scheduler_explore_b_progresses_before_a_is_released(monkeypatch: p
                             )
                         ).all()
                         b_starts = [
-                            event for event in b_events if event.event_type == "STAGE_INVOCATION_STARTED"
+                            event
+                            for event in b_events
+                            if event.event_type == "STAGE_INVOCATION_STARTED"
+                            and event.from_stage == "EXPLORING"
                         ]
                         if not b_starts:
                             time.sleep(0.1)
                             continue
-                        b_start = b_starts[0]
+                        a_run = by_project[project_ids[0]]
+                        a_starts = session.scalars(
+                            select(OrchestrationStageEventModel).where(
+                                OrchestrationStageEventModel.run_id == a_run.id,
+                                OrchestrationStageEventModel.event_type == "STAGE_INVOCATION_STARTED",
+                                OrchestrationStageEventModel.from_stage == "EXPLORING",
+                            )
+                        ).all()
+                        a_marker = (
+                            Path(a_starts[0].evidence_references["candidate"]["worktree"])
+                            / ".minime-issue-818-explore-progress"
+                            if a_starts
+                            else None
+                        )
                         if (
-                            by_project[project_ids[0]].current_stage == "EXPLORING"
+                            a_marker is not None
+                            and a_marker.is_file()
+                            and a_run.current_stage == "EXPLORING"
                             and b_run.current_stage == "EXPLORING"
                             and b_run.human_gate == "NEEDS_HUMAN"
                             and b_run.id in events
-                            and events[b_run.id].evidence_references.get("process_identity", {}).get("status") == "AVAILABLE"
                         ):
                             observed.set()
                             release.touch()
@@ -304,15 +359,26 @@ def test_real_scheduler_explore_b_progresses_before_a_is_released(monkeypatch: p
             assert all(run.current_stage == "EXPLORING" and run.human_gate == "NEEDS_HUMAN" for run in runs)
             events = _stage_process_events(session, [run.id for run in runs])
             assert set(events) == {run.id for run in runs}
+            explore_starts = 0
             for run in runs:
-                start = next(event for event in session.scalars(select(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id == run.id)).all() if event.event_type == "STAGE_INVOCATION_STARTED")
+                start = next(
+                    event
+                    for event in session.scalars(
+                        select(OrchestrationStageEventModel).where(
+                            OrchestrationStageEventModel.run_id == run.id
+                        )
+                    ).all()
+                    if event.event_type == "STAGE_INVOCATION_STARTED"
+                    and event.from_stage == "EXPLORING"
+                )
+                explore_starts += 1
                 worktree = Path(start.evidence_references["candidate"]["worktree"])
                 assert worktree.is_relative_to(roots[run.project_id].resolve())
                 assert worktree.exists()
             print(
                 "ISSUE_818_EVIDENCE "
                 "A=issue754-fixture-a B=issue754-fixture-b "
-                f"runs={len(runs)} process_events={len(events)} explore_starts={len(runs)} "
+                f"runs={len(runs)} process_events={len(events)} explore_starts={explore_starts} "
                 "stage=EXPLORING gate=NEEDS_HUMAN"
             )
     finally:
@@ -330,21 +396,49 @@ def test_real_scheduler_keeps_human_gate_project_isolated_from_b(monkeypatch: py
         project_ids[1]: Path(os.environ["MINIME_ISSUE_818_WORKTREE_B"]),
     }
     release = tmp_path / "unused-release-a-explore"
-    _install_executor(monkeypatch, roots, release, block_a=False)
+    _install_executor(monkeypatch, roots, release, block_a=False, block_b=False)
     _prepare_projects(manager, project_ids, roots)
     try:
         for _ in range(3):
             cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
+        a_gate_observed = False
         deadline = time.time() + 120
         while time.time() < deadline:
             with manager.session() as session:
                 runs = session.scalars(select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))).all()
-                if len(runs) == 2 and all(run.current_stage == "EXPLORING" and run.human_gate == "NEEDS_HUMAN" for run in runs):
-                    assert {run.project_id for run in runs} == set(project_ids)
-                    assert all(run.is_active for run in runs)
-                    break
+                by_project = {run.project_id: run for run in runs}
+                if len(by_project) == 2:
+                    a_run = by_project[project_ids[0]]
+                    b_run = by_project[project_ids[1]]
+                    process_events = _stage_process_events(session, [run.id for run in runs])
+                    if (
+                        not a_gate_observed
+                        and a_run.current_stage == "EXPLORING"
+                        and a_run.human_gate == "NEEDS_HUMAN"
+                        and a_run.id in process_events
+                    ):
+                        a_gate_observed = True
+                        Path(os.environ["MINIME_ISSUE_818_B_RELEASE_FILE"]).touch()
+                    if (
+                        a_gate_observed
+                        and b_run.current_stage == "EXPLORING"
+                        and b_run.human_gate == "NEEDS_HUMAN"
+                        and b_run.id in process_events
+                    ):
+                        assert {run.project_id for run in runs} == set(project_ids)
+                        assert all(run.is_active for run in runs)
+                        starts = session.scalars(
+                            select(OrchestrationStageEventModel).where(
+                                OrchestrationStageEventModel.run_id.in_([run.id for run in runs]),
+                                OrchestrationStageEventModel.event_type == "STAGE_INVOCATION_STARTED",
+                                OrchestrationStageEventModel.from_stage == "EXPLORING",
+                            )
+                        ).all()
+                        assert len(starts) == 2
+                        break
             time.sleep(0.1)
         else:
             raise AssertionError("Both projects did not reach independent Explore human gates")
     finally:
+        Path(os.environ["MINIME_ISSUE_818_B_RELEASE_FILE"]).touch()
         _cleanup_projects(manager, project_ids, roots)
