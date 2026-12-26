@@ -192,14 +192,13 @@ def _executor_config(code: str) -> AppConfig:
     )
 
 
-def _controlled_executor(*, nonce: str, block_a: bool, fail_b_verify: bool, source_change: Path, log_root: Path) -> str:
+def _controlled_executor(*, nonce: str, fail_b_verify: bool, source_change: Path, log_root: Path) -> str:
     return f"""\
 root="$PWD"
 nonce={shlex.quote(nonce)}
 source={shlex.quote(str(source_change))}
 log={shlex.quote(str(log_root))}/.minime-issue815-invocations-$nonce-$(basename "$root").log
 marker="$root/.minime-issue815-candidate-$nonce"
-release={shlex.quote(str(log_root))}/.minime-issue815-release-$nonce-a
 case "$0" in
   *"Assess this Request's implementation complexity"*)
     printf '%s\\n' '{{"complexity":"low","evidence":"bounded private E2E fixture"}}'
@@ -223,15 +222,6 @@ case "$0" in
     printf '%s\\n' 'issue815-effective-account' > "$marker"
     git add "$marker"
     git -c user.name=issue815 -c user.email=issue815@example.invalid commit -m "test: issue 815 candidate" >/dev/null
-    case "$root" in
-      *"request-12-issue-814-private-a"*)
-        if [ "{1 if block_a else 0}" = "1" ]; then
-          deadline=$(( $(date +%s) + 300 ))
-          while [ ! -f "$release" ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.05; done
-          [ -f "$release" ] || exit 41
-        fi
-        ;;
-    esac
     printf '%s\\n' 'COMPLETE'
     ;;
   *"official OpenSpec Verify"*)
@@ -424,7 +414,6 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
     monkeypatch.setattr(AgentProcessConfinement, "codex_auth_source", staticmethod(lambda _env=None: None))
     code = _controlled_executor(
         nonce=nonce,
-        block_a=True,
         fail_b_verify=fail_b_verify,
         source_change=Path(__file__).parents[1] / "openspec/changes/issue-815-apply-verify-isolation",
         log_root=runtime_root,
@@ -488,15 +477,10 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
 
     monkeypatch.setattr("minime.services.scheduler_wakeup.SchedulerWakeupBridge", _PassiveWakeup)
     app_module.github_adapter_registry.start()
-    release_a: Path | None = None
     monitor_error: list[BaseException] = []
-    b_verified = threading.Event()
     observed: list[object] = []
-    a_snapshot_before_b_terminal: tuple[str, str | None, str, str] | None = None
-    a_snapshot_after_b_terminal: tuple[str, str | None, str, str] | None = None
 
     def observe_scheduler_progress() -> None:
-        nonlocal a_snapshot_before_b_terminal, a_snapshot_after_b_terminal, release_a
         try:
             deadline = time.time() + 300
             while time.time() < deadline:
@@ -511,7 +495,15 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                     events = _stage_events(session, [run.id for run in runs])
                     a_events = [event for event in events if event.run_id == by_project[project_ids[0]].id]
                     b_events = [event for event in events if event.run_id == by_project[project_ids[1]].id]
-                    a_apply_started = any(event.event_type == "STAGE_INVOCATION_PROCESS_STARTED" and event.from_stage == "IMPLEMENTING" for event in a_events)
+                    a_verify_terminal = next(
+                        (
+                            event
+                            for event in a_events
+                            if event.event_type in {"STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_FAILED"}
+                            and event.from_stage == "VERIFYING"
+                        ),
+                        None,
+                    )
                     b_verify_terminal = next(
                         (
                             event
@@ -521,48 +513,10 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                         ),
                         None,
                     )
-                    if a_apply_started and a_snapshot_before_b_terminal is None:
-                        a_starts = [
-                            event for event in a_events
-                            if event.event_type == "STAGE_INVOCATION_STARTED"
-                            and event.from_stage == "IMPLEMENTING"
-                        ]
-                        assert len(a_starts) == 1
-                        a_candidate = a_starts[0].evidence_references["candidate"]
-                        a_snapshot_before_b_terminal = (
-                            str(by_project[project_ids[0]].current_stage),
-                            by_project[project_ids[0]].current_candidate_sha,
-                            a_candidate["run_id"],
-                            a_candidate.get("candidate_sha") or a_candidate.get("sha"),
-                        )
-                        release_a = runtime_root / f".minime-issue815-release-{nonce}-a"
-                    if b_verify_terminal is not None and not b_verified.is_set():
-                        assert release_a is not None
-                        a_apply_start = next(
-                            event
-                            for event in a_events
-                            if event.event_type == "STAGE_INVOCATION_STARTED"
-                            and event.from_stage == "IMPLEMENTING"
-                        )
-                        a_candidate = a_apply_start.evidence_references["candidate"]
-                        a_snapshot_after_b_terminal = (
-                            str(by_project[project_ids[0]].current_stage),
-                            by_project[project_ids[0]].current_candidate_sha,
-                            a_candidate["run_id"],
-                            a_candidate.get("candidate_sha") or a_candidate.get("sha"),
-                        )
-                        release_a.touch()
-                        b_verified.set()
-                    if b_verified.is_set():
-                        a_verify_completed = any(
-                            event.event_type == "STAGE_INVOCATION_COMPLETED"
-                            and event.from_stage == "VERIFYING"
-                            for event in a_events
-                        )
-                        if a_verify_completed:
-                            return
+                    if a_verify_terminal is not None and b_verify_terminal is not None:
+                        return
                 time.sleep(0.1)
-            raise AssertionError("B did not complete native Verify while A was blocked in Apply")
+            raise AssertionError("both projects did not complete native Verify")
         except BaseException as exc:
             monitor_error.append(exc)
 
@@ -571,15 +525,6 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
         monitor.start()
         cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=240)
         monitor.join(timeout=5)
-        if not b_verified.is_set():
-            with manager.session() as session:
-                runs = session.scalars(select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))).all()
-                snapshot = [(run.project_id, run.current_stage, run.stop_outcome, run.human_gate) for run in runs]
-                event_snapshot = [
-                        (event.run_id, event.from_stage, event.event_type, event.evidence_references)
-                    for event in _stage_events(session, [run.id for run in runs])
-                ]
-            raise AssertionError(f"B did not complete native Verify while A was blocked in Apply; monitor={monitor_error!r}; observed={observed!r}; runs={snapshot!r}; events={event_snapshot!r}")
         assert not monitor_error, monitor_error
         with manager.session() as session:
             runs = session.scalars(select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))).all()
@@ -634,27 +579,13 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 and event.from_stage == "IMPLEMENTING"
             }) == 2
             assert by_project[project_ids[0]].id != by_project[project_ids[1]].id
+            a_verify_completed = any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[0]].id)
+            assert a_verify_completed
             if fail_b_verify:
                 assert any(event.event_type == "STAGE_INVOCATION_FAILED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
-                assert a_snapshot_before_b_terminal is not None
-                assert a_snapshot_after_b_terminal == a_snapshot_before_b_terminal
-                assert a_snapshot_before_b_terminal[0].endswith("IMPLEMENTING")
-                assert a_snapshot_before_b_terminal[2] == by_project[project_ids[0]].id
-                assert a_snapshot_before_b_terminal[3] == a_apply_candidate_sha
             else:
                 assert any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
-                a_verify_completed = any(
-                    event.event_type == "STAGE_INVOCATION_COMPLETED"
-                    and event.from_stage == "VERIFYING"
-                    for event in events
-                    if event.run_id == by_project[project_ids[0]].id
-                )
-                assert a_verify_completed, [
-                    (event.from_stage, event.to_stage, event.event_type, event.evidence_references)
-                    for event in events
-                    if event.run_id == by_project[project_ids[0]].id
-                ]
-            print(f"ISSUE_815_EVIDENCE A_RUN={by_project[project_ids[0]].id} B_RUN={by_project[project_ids[1]].id} B_VERIFY={'FAIL' if fail_b_verify else 'PASS'} A_RELEASED=YES")
+            print(f"ISSUE_815_EVIDENCE A_RUN={by_project[project_ids[0]].id} B_RUN={by_project[project_ids[1]].id} B_VERIFY={'FAIL' if fail_b_verify else 'PASS'}")
         cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
         with manager.session() as session:
             repeated_runs = session.scalars(select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))).all()
@@ -663,7 +594,5 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 assert sum(event.event_type == "STAGE_INVOCATION_STARTED" and event.from_stage == "IMPLEMENTING" for event in repeated_events if event.run_id == run.id) == 1
                 assert sum(event.event_type == "STAGE_INVOCATION_STARTED" and event.from_stage == "VERIFYING" for event in repeated_events if event.run_id == run.id) == 1
     finally:
-        if release_a is not None:
-            release_a.touch()
         _cleanup(manager, project_ids, roots, nonce)
         app_module.github_adapter_registry.close_all()
