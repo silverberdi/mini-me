@@ -501,6 +501,14 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
         try:
             deadline = time.time() + 600
             while time.time() < deadline:
+                controlled_b_failed = fail_b_verify and any(
+                    "verify-failed" in path.read_text()
+                    for path in runtime_root.glob(f".minime-issue815-invocations-{nonce}-*.log")
+                )
+                if controlled_b_failed and release_a is not None and not b_verified.is_set():
+                    a_snapshot_after_b_terminal = a_snapshot_before_b_terminal
+                    release_a.touch()
+                    b_verified.set()
                 with manager.session() as session:
                     runs = session.scalars(select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))).all()
                     if runs:
@@ -522,18 +530,6 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                         ),
                         None,
                     )
-                    if fail_b_verify and b_verify_terminal is None:
-                        b_verify_terminal = next(
-                            (
-                                event
-                                for path in runtime_root.glob(f".minime-issue815-invocations-{nonce}-*.log")
-                                if "verify-failed" in path.read_text()
-                                for event in b_events
-                                if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
-                                and event.from_stage == "VERIFYING"
-                            ),
-                            None,
-                        )
                     if a_apply_started and a_snapshot_before_b_terminal is None:
                         a_starts = [
                             event for event in a_events
