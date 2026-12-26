@@ -181,7 +181,7 @@ nonce={shlex.quote(nonce)}
 source={shlex.quote(str(source_change))}
 log={shlex.quote(str(log_root))}/.minime-issue815-invocations-$nonce-$(basename "$root").log
 marker="$root/.minime-issue815-candidate-$nonce"
-release="$root/.minime-issue815-release-$nonce"
+release={shlex.quote(str(log_root))}/.minime-issue815-release-$nonce-a
 case "$0" in
   *"Assess this Request's implementation complexity"*)
     printf '%s\\n' '{{"complexity":"low","evidence":"bounded private E2E fixture"}}'
@@ -467,7 +467,7 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
     monitor_error: list[BaseException] = []
     b_verified = threading.Event()
     observed: list[object] = []
-    a_snapshot_before_b_terminal: tuple[str, str | None] | None = None
+    a_snapshot_before_b_terminal: tuple[str, str | None, str, str] | None = None
 
     def observe_scheduler_progress() -> None:
         nonlocal a_snapshot_before_b_terminal, release_a
@@ -496,21 +496,29 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                         None,
                     )
                     if a_apply_started and b_verify_terminal is not None and not b_verified.is_set():
+                        a_starts = [
+                            event for event in a_events
+                            if event.event_type == "STAGE_INVOCATION_STARTED"
+                            and event.from_stage == "IMPLEMENTING"
+                        ]
+                        assert len(a_starts) == 1
+                        a_candidate = a_starts[0].evidence_references["candidate"]
                         a_snapshot_before_b_terminal = (
                             str(by_project[project_ids[0]].current_stage),
                             by_project[project_ids[0]].current_candidate_sha,
+                            a_candidate["run_id"],
+                            a_candidate.get("candidate_sha") or a_candidate.get("sha"),
                         )
-                        a_starts = [event for event in a_events if event.event_type == "STAGE_INVOCATION_STARTED" and event.from_stage == "IMPLEMENTING"]
-                        assert a_starts
-                        release_a = Path(a_starts[0].evidence_references["candidate"]["worktree"]) / f".minime-issue815-release-{nonce}"
+                        release_a = runtime_root / f".minime-issue815-release-{nonce}-a"
                         release_a.touch()
                         b_verified.set()
+                    if b_verified.is_set():
                         a_verify_completed = any(
                             event.event_type == "STAGE_INVOCATION_COMPLETED"
                             and event.from_stage == "VERIFYING"
                             for event in a_events
                         )
-                        if b_verified.is_set() and a_verify_completed:
+                        if a_verify_completed:
                             return
                 time.sleep(0.1)
             raise AssertionError("B did not complete native Verify while A was blocked in Apply")
@@ -550,6 +558,15 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 assert apply_candidate["worktree"].startswith(str(roots[project_id]))
                 assert apply[0].evidence_references["candidate"]["run_id"] == run.id
                 assert verify[0].evidence_references["candidate"]["run_id"] == run.id
+                for stage, starts in (("IMPLEMENTING", apply), ("VERIFYING", verify)):
+                    attempt_ids = [event.evidence_references["attempt_id"] for event in starts]
+                    assert len(attempt_ids) == len(set(attempt_ids))
+                    terminals = [
+                        event for event in stage_events
+                        if event.event_type in {"STAGE_INVOCATION_COMPLETED", "STAGE_INVOCATION_FAILED"}
+                        and event.from_stage == stage
+                    ]
+                    assert {event.evidence_references["attempt_id"] for event in terminals} == set(attempt_ids)
                 for event in (apply[0], verify[0]):
                     assert event.evidence_references["execution_role"] == "execution"
                     assert event.evidence_references["provider_id"] == "codex"
@@ -570,6 +587,8 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 assert a_snapshot_before_b_terminal is not None
                 assert a_snapshot_before_b_terminal[0].endswith("IMPLEMENTING")
                 assert a_snapshot_before_b_terminal[1] == apply_candidate_sha
+                assert a_snapshot_before_b_terminal[2] == by_project[project_ids[0]].id
+                assert a_snapshot_before_b_terminal[3] == apply_candidate_sha
             else:
                 assert any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
             assert any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[0]].id)
