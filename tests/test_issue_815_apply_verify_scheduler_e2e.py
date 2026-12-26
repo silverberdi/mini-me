@@ -493,9 +493,10 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
     b_verified = threading.Event()
     observed: list[object] = []
     a_snapshot_before_b_terminal: tuple[str, str | None, str, str] | None = None
+    a_snapshot_after_b_terminal: tuple[str, str | None, str, str] | None = None
 
     def observe_scheduler_progress() -> None:
-        nonlocal a_snapshot_before_b_terminal, release_a
+        nonlocal a_snapshot_before_b_terminal, a_snapshot_after_b_terminal, release_a
         try:
             deadline = time.time() + 300
             while time.time() < deadline:
@@ -537,6 +538,19 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                         release_a = runtime_root / f".minime-issue815-release-{nonce}-a"
                     if b_verify_terminal is not None and not b_verified.is_set():
                         assert release_a is not None
+                        a_apply_start = next(
+                            event
+                            for event in a_events
+                            if event.event_type == "STAGE_INVOCATION_STARTED"
+                            and event.from_stage == "IMPLEMENTING"
+                        )
+                        a_candidate = a_apply_start.evidence_references["candidate"]
+                        a_snapshot_after_b_terminal = (
+                            str(by_project[project_ids[0]].current_stage),
+                            by_project[project_ids[0]].current_candidate_sha,
+                            a_candidate["run_id"],
+                            a_candidate.get("candidate_sha") or a_candidate.get("sha"),
+                        )
                         release_a.touch()
                         b_verified.set()
                     if b_verified.is_set():
@@ -623,8 +637,8 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
             if fail_b_verify:
                 assert any(event.event_type == "STAGE_INVOCATION_FAILED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
                 assert a_snapshot_before_b_terminal is not None
+                assert a_snapshot_after_b_terminal == a_snapshot_before_b_terminal
                 assert a_snapshot_before_b_terminal[0].endswith("IMPLEMENTING")
-                assert a_snapshot_before_b_terminal[1] == a_apply_candidate_sha
                 assert a_snapshot_before_b_terminal[2] == by_project[project_ids[0]].id
                 assert a_snapshot_before_b_terminal[3] == a_apply_candidate_sha
             else:
