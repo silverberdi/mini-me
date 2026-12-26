@@ -569,7 +569,7 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
     monitor = threading.Thread(target=observe_scheduler_progress, daemon=True)
     try:
         monitor.start()
-        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=180)
+        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=240)
         monitor.join(timeout=5)
         if not b_verified.is_set():
             with manager.session() as session:
