@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
-from minime.domain.enums import OrchestrationStage
+from minime.domain.enums import FindingSeverity, OrchestrationStage
 from minime.domain.models import OrchestrationRun
+from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 
 
 def test_format_proposal_review_history_empty_when_no_prior_decisions() -> None:
@@ -249,7 +249,7 @@ async def test_major_proposal_finding_keeps_bounded_correction_and_rereview(
         result={
             "status": "changes_required",
             "artifact_hashes": {"proposal.md": "old"},
-            "findings": [{"severity": "MAJOR", "expected_correction": "Fix the gap"}],
+            "findings": [{"severity": FindingSeverity.MAJOR, "expected_correction": "Fix the gap"}],
         },
         worktree_path=tmp_path,
         thinker_provider="codex",

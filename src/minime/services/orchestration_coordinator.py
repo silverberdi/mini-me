@@ -5966,42 +5966,15 @@ class NativeOrchestrationCoordinator:
                     or res_dict.get("verdict") != "READY_TO_MERGE"
                 ):
                     if res_dict.get("status") == "changes_required":
-                        findings = res_dict.get("findings") or []
-                        details = dict(active_run.stop_details or {})
-                        details["proposal_review_escalated"] = True
-                        active_run.stop_details = details
-                        payload = self._record_current_human_gate(
-                            uow,
-                            active_run,
-                            gate="proposal_review_escalation",
-                            question=(
-                                "Independent proposal review requested changes. "
-                                "Operator decision is required before any correction or later stage."
-                            ),
-                            options=(),
-                            question_es=(
-                                "La revisión independiente de la propuesta solicitó cambios. "
-                                "Se requiere la decisión del operador antes de corregir o avanzar."
-                            ),
-                            options_es=(),
-                            payload={
-                                "review_findings": findings,
-                                "reviewer_summary": res_dict.get("summary") or "",
-                                "options_source": "free_text",
-                            },
-                        )
-                        active_run.current_stage = OrchestrationStage.PROPOSAL_REVIEW
-                        active_run.resumable_stage = OrchestrationStage.PROPOSAL_REVIEW
-                        active_run.human_gate = HumanGate.NEEDS_HUMAN
-                        active_run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
-                        uow.orchestration_runs.save(active_run)
-                        uow.commit()
-                        return OrchestrationCoordinationResult(
-                            status="HUMAN_REQUIRED",
-                            run_id=active_run.run_id,
-                            current_stage=OrchestrationStage.PROPOSAL_REVIEW,
-                            message="Independent proposal review requested changes; operator decision required.",
-                            human_payload=payload,
+                        return await self._route_proposal_changes_required(
+                            uow=uow,
+                            project_id=project_id,
+                            run=active_run,
+                            result=res_dict,
+                            worktree_path=worktree_path,
+                            thinker_provider=thinker_provider,
+                            change_name=change_name,
+                            operator_clarification=operator_clarification,
                         )
                     return OrchestrationCoordinationResult(
                         status="PAUSED",
@@ -11074,7 +11047,10 @@ class NativeOrchestrationCoordinator:
             finding
             for finding in findings
             if isinstance(finding, dict)
-            and str(finding.get("severity") or "").strip().upper() in {"BLOCKER", "MAJOR"}
+            and str(
+                getattr(finding.get("severity"), "value", finding.get("severity")) or ""
+            ).strip().upper()
+            in {"BLOCKER", "MAJOR"}
         ]
         if not substantive_findings:
             details = dict(run.stop_details or {})
@@ -11132,6 +11108,15 @@ class NativeOrchestrationCoordinator:
                     "options_source": options_source,
                 },
             )
+            # The proposal-review helper is a durable boundary. Persist the
+            # gate before returning so the scheduler's next fresh session
+            # cannot observe an in-memory review result and continue.
+            run.current_stage = OrchestrationStage.PROPOSAL_REVIEW
+            run.resumable_stage = OrchestrationStage.PROPOSAL_REVIEW
+            run.human_gate = HumanGate.NEEDS_HUMAN
+            run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
+            uow.orchestration_runs.save(run)
+            uow.commit()
             return OrchestrationCoordinationResult(
                 status="HUMAN_REQUIRED",
                 run_id=run.run_id,
