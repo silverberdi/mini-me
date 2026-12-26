@@ -498,7 +498,7 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
     def observe_scheduler_progress() -> None:
         nonlocal a_snapshot_before_b_terminal, a_snapshot_after_b_terminal, release_a
         try:
-                deadline = time.time() + 600
+            deadline = time.time() + 600
             while time.time() < deadline:
                 with manager.session() as session:
                     runs = session.scalars(select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))).all()
