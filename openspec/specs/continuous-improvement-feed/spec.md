@@ -7,16 +7,16 @@ Give operators a cross-project view of persisted, evidence-backed recurrence-pre
 ## Requirements
 
 ### Requirement: Cross-project improvement feed
-The system SHALL provide an authenticated `Mejora Continua` view at `/mejora-continua` over persisted Watchdog suggestions, with project and status filters, root cause, affected component, source run, and evidence-bound summary. The authenticated administration endpoint `/api/v1/admin/watchdog/diagnoses` SHALL return persisted diagnoses that have an improvement suggestion, including the suggestion, its source diagnosis and evidence, and its current status. A newly cataloged Watchdog suggestion SHALL be returned with status `pending` and SHALL be visible to the `Mejora Continua` view. The feed SHALL expose only sanitized data authorized for the operator and SHALL distinguish pending, converted-to-draft, and discarded suggestions.
+The system SHALL provide an authenticated `Mejora Continua` view at `/mejora-continua` separating `Pendientes` and `Gestionadas` in tabs, consolidating repeated entries by project, root cause, component, and status in a themed AG Grid paginated at 10 rows, and opening full details in an accessible modal. `/api/v1/admin/watchdog/diagnoses` SHALL return persisted evidence-backed suggestions with status `pending`, `converted`, or `discarded`.
 
 #### Scenario: Browse and filter suggestions
-- **WHEN** the operator opens the feed and filters by a project or status
-- **THEN** the view returns only matching persisted suggestions with their project and source-run identity
+- **WHEN** the operator opens `/mejora-continua` and switches between `Pendientes` and `Gestionadas` or filters by project
+- **THEN** the AG Grid shows only matching persisted groups with occurrence count, status badge, and latest observation
 - **AND** an empty result is shown as empty rather than populated with inferred patterns
 
 #### Scenario: Show recurrent patterns
-- **WHEN** multiple persisted suggestions have the same supported root-cause classification and affected component
-- **THEN** the feed may summarize that observed recurrence with its actual count and linked source records
+- **WHEN** multiple persisted suggestions have the same project, root-cause classification, affected component, and status
+- **THEN** the feed consolidates them into one row showing the actual occurrence count and lists all linked source runs in the detail modal
 - **AND** it does not claim a pattern from missing or ambiguous evidence
 
 #### Scenario: Persisted pending diagnosis appears in administration
