@@ -237,6 +237,7 @@ case "$0" in
   *"official OpenSpec Verify"*)
     printf 'verify %s %s\\n' "$root" 'issue815-effective-account' >> "$log"
     if [ "{1 if fail_b_verify else 0}" = "1" ] && printf '%s' "$root" | grep -q "$MINIME_ISSUE_815_B_WORKTREE_TOKEN"; then
+      printf 'verify-failed %s %s\\n' "$root" 'issue815-effective-account' >> "$log"
       printf '%s\\n' 'controlled B Verify failure' >&2
       exit 42
     fi
@@ -521,6 +522,18 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                         ),
                         None,
                     )
+                    if fail_b_verify and b_verify_terminal is None:
+                        b_verify_terminal = next(
+                            (
+                                event
+                                for path in runtime_root.glob(f".minime-issue815-invocations-{nonce}-*.log")
+                                if "verify-failed" in path.read_text()
+                                for event in b_events
+                                if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                                and event.from_stage == "VERIFYING"
+                            ),
+                            None,
+                        )
                     if a_apply_started and a_snapshot_before_b_terminal is None:
                         a_starts = [
                             event for event in a_events
