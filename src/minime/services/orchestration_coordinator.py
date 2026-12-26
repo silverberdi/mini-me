@@ -11047,7 +11047,10 @@ class NativeOrchestrationCoordinator:
             finding
             for finding in findings
             if isinstance(finding, dict)
-            and str(finding.get("severity") or "").strip().upper() in {"BLOCKER", "MAJOR"}
+            and str(
+                getattr(finding.get("severity"), "value", finding.get("severity")) or ""
+            ).strip().upper()
+            in {"BLOCKER", "MAJOR"}
         ]
         if not substantive_findings:
             details = dict(run.stop_details or {})
@@ -11105,6 +11108,15 @@ class NativeOrchestrationCoordinator:
                     "options_source": options_source,
                 },
             )
+            # The proposal-review helper is a durable boundary. Persist the
+            # gate before returning so the scheduler's next fresh session
+            # cannot observe an in-memory review result and continue.
+            run.current_stage = OrchestrationStage.PROPOSAL_REVIEW
+            run.resumable_stage = OrchestrationStage.PROPOSAL_REVIEW
+            run.human_gate = HumanGate.NEEDS_HUMAN
+            run.stop_outcome = OrchestrationStopOutcome.NEEDS_HUMAN
+            uow.orchestration_runs.save(run)
+            uow.commit()
             return OrchestrationCoordinationResult(
                 status="HUMAN_REQUIRED",
                 run_id=run.run_id,
