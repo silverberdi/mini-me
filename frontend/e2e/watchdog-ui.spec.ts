@@ -54,7 +54,7 @@ test.describe('Watchdog operator surfaces', () => {
       await expect(page.getByRole('heading', { name: 'Mejora Continua' })).toBeVisible();
       await page.getByLabel('Proyecto').selectOption(projectOne);
       const mejoraGrid = page.getByTestId('mejora-continua-grid');
-      await expect(mejoraGrid.getByText('Otra sugerencia del mismo proyecto')).toBeVisible();
+      await expect(mejoraGrid).toContainText('2 casos');
       await expect(mejoraGrid.getByText('Sugerencia de otro proyecto')).toHaveCount(0);
 
       await page.getByTestId('mejora-tab-handled').click();
@@ -62,12 +62,13 @@ test.describe('Watchdog operator surfaces', () => {
       await expect(page.getByText(/No hay sugerencias para estos filtros/)).toBeVisible();
 
       await page.getByTestId('mejora-tab-pending').click();
-      await expect(mejoraGrid.getByText('Una sugerencia pendiente para prueba')).toBeVisible();
+      await expect(mejoraGrid.locator('.ag-center-cols-container .ag-row')).toHaveCount(1);
       await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-      await mejoraGrid.getByText('Una sugerencia pendiente para prueba').click();
+      await mejoraGrid.locator('.ag-center-cols-container .ag-row').first().click();
 
       const detailDialog = page.getByRole('dialog');
       await expect(detailDialog).toBeVisible();
+      await expect(detailDialog).toContainText('Ocurrencias registradas (2)');
       await page.evaluate(() => {
         Object.defineProperty(window, '__watchdogClipboard', {
           value: navigator.clipboard,
@@ -88,7 +89,10 @@ test.describe('Watchdog operator surfaces', () => {
       await detailDialog.getByRole('button', { name: 'Copiar borrador' }).click();
       await expect(page.getByRole('status')).toContainText('Borrador copiado');
 
-      await mejoraGrid.getByText('Otra sugerencia del mismo proyecto').click();
+      // Clear project filter to discard the second project's pending suggestion
+      await page.getByLabel('Proyecto').selectOption('');
+      await expect(mejoraGrid.getByText('Sugerencia de otro proyecto')).toBeVisible();
+      await mejoraGrid.getByText('Sugerencia de otro proyecto').click();
       await expect(detailDialog).toBeVisible();
       await detailDialog.getByRole('button', { name: 'Descartar' }).click();
       await expect(detailDialog).toBeHidden();
