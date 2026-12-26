@@ -495,7 +495,7 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                         ),
                         None,
                     )
-                    if a_apply_started and b_verify_terminal is not None and not b_verified.is_set():
+                    if a_apply_started and a_snapshot_before_b_terminal is None:
                         a_starts = [
                             event for event in a_events
                             if event.event_type == "STAGE_INVOCATION_STARTED"
@@ -510,6 +510,8 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                             a_candidate.get("candidate_sha") or a_candidate.get("sha"),
                         )
                         release_a = runtime_root / f".minime-issue815-release-{nonce}-a"
+                    if b_verify_terminal is not None and not b_verified.is_set():
+                        assert release_a is not None
                         release_a.touch()
                         b_verified.set()
                     if b_verified.is_set():
@@ -545,6 +547,18 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
             assert len(runs) == 2
             by_project = {run.project_id: run for run in runs}
             events = _stage_events(session, [run.id for run in runs])
+            a_run = by_project[project_ids[0]]
+            a_apply_events = [
+                event for event in events
+                if event.run_id == a_run.id
+                and event.event_type == "STAGE_INVOCATION_STARTED"
+                and event.from_stage == "IMPLEMENTING"
+            ]
+            assert len(a_apply_events) == 1
+            a_apply_candidate_sha = (
+                a_apply_events[0].evidence_references["candidate"].get("candidate_sha")
+                or a_apply_events[0].evidence_references["candidate"].get("sha")
+            )
             for project_id in project_ids:
                 run = by_project[project_id]
                 stage_events = [event for event in events if event.run_id == run.id]
@@ -553,7 +567,6 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 assert len(apply) == 1 and len(verify) == 1
                 apply_candidate = apply[0].evidence_references["candidate"]
                 verify_candidate = verify[0].evidence_references["candidate"]
-                apply_candidate_sha = apply_candidate.get("sha") or apply_candidate.get("candidate_sha")
                 assert apply_candidate["worktree"] == verify_candidate["worktree"]
                 assert apply_candidate["worktree"].startswith(str(roots[project_id]))
                 assert apply[0].evidence_references["candidate"]["run_id"] == run.id
@@ -586,9 +599,9 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 assert any(event.event_type == "STAGE_INVOCATION_FAILED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
                 assert a_snapshot_before_b_terminal is not None
                 assert a_snapshot_before_b_terminal[0].endswith("IMPLEMENTING")
-                assert a_snapshot_before_b_terminal[1] == apply_candidate_sha
+                assert a_snapshot_before_b_terminal[1] == a_apply_candidate_sha
                 assert a_snapshot_before_b_terminal[2] == by_project[project_ids[0]].id
-                assert a_snapshot_before_b_terminal[3] == apply_candidate_sha
+                assert a_snapshot_before_b_terminal[3] == a_apply_candidate_sha
             else:
                 assert any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
             assert any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[0]].id)
