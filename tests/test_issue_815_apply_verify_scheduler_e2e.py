@@ -580,20 +580,11 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
             }) == 2
             assert by_project[project_ids[0]].id != by_project[project_ids[1]].id
             a_verify_completed = any(event.event_type == "STAGE_INVOCATION_COMPLETED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[0]].id)
-            assert a_verify_completed, {
-                "a_run": by_project[project_ids[0]].id,
-                "a_events": [
-                    (
-                        event.from_stage,
-                        event.to_stage,
-                        event.event_type,
-                        event.evidence_references.get("attempt_id"),
-                        (event.evidence_references.get("candidate") or {}).get("candidate_sha"),
-                    )
-                    for event in events
-                    if event.run_id == by_project[project_ids[0]].id
-                ],
-            }
+            assert a_verify_completed, [
+                (event.from_stage, event.to_stage, event.event_type)
+                for event in events
+                if event.run_id == by_project[project_ids[0]].id
+            ]
             if fail_b_verify:
                 assert any(event.event_type == "STAGE_INVOCATION_FAILED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
             else:
