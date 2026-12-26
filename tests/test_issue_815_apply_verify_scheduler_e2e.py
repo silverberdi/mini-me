@@ -104,6 +104,24 @@ class _LocalIssueAdapter:
             data=comment,
         )
 
+    def update_issue_body(self, repository: str, issue_number: int, body: str, expected_body: str | None = None):
+        if expected_body is not None and self.issue.get("body") != expected_body:
+            return ExternalActionResult(
+                outcome=ExternalOutcome.CONFLICT,
+                source_adapter="private-issue-815-fixture",
+                reason_code=ExternalReasonCode.CONFLICT,
+                retry_safety=RetrySafety.REQUIRES_REVIEW,
+                data=None,
+            )
+        self.issue["body"] = body
+        return ExternalActionResult(
+            outcome=ExternalOutcome.SUCCESS,
+            source_adapter="private-issue-815-fixture",
+            reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+            retry_safety=RetrySafety.SAFE,
+            data=self.issue,
+        )
+
     def _git_auth_bundle(self, remote_url: str):
         return SimpleNamespace(args=(), secrets=(), env={})
 
@@ -186,6 +204,9 @@ case "$0" in
   *"Assess this Request's implementation complexity"*)
     printf '%s\\n' '{{"complexity":"low","evidence":"bounded private E2E fixture"}}'
     ;;
+  *"minime-request-normalizer"*)
+    printf '%s\\n' '{{"normalized_body":"Feature: isolated Apply and Verify\\n\\nScenario: native workflow\\nGiven two authorized private projects\\nWhen the scheduler dispatches Apply and Verify\\nThen each project keeps its own candidate","criteria":["Each project owns its candidate and verification"],"semantic_message":"Private fixture normalization"}}'
+    ;;
   *"official OpenSpec Explore"*)
     printf 'explore %s %s\\n' "$root" 'issue815-effective-account' >> "$log"
     printf '%s\\n' 'READY_TO_PROPOSE'
@@ -222,7 +243,8 @@ case "$0" in
     printf '%s\\n' '{{"verdict":"READY_TO_MERGE","summary":"native Verify completed","findings":[]}}'
     ;;
   *)
-    printf '%s\\n' 'COMPLETE'
+    printf '%s\\n' 'unrecognized controlled Mini me prompt' >&2
+    exit 64
     ;;
 esac
 """.replace("MINIME_ISS815_EFFECTIVE_ACCOUNT", "MINIME_ISSUE_815_EFFECTIVE_ACCOUNT")
@@ -247,11 +269,10 @@ def _assert_database_target(manager: DatabaseSessionManager) -> None:
         assert session.execute(text("select current_database()")).scalar_one() == expected
 
 
-def _prepare_projects(manager: DatabaseSessionManager, project_ids: tuple[str, str], roots: dict[str, Path]) -> None:
-    repositories = {
-        project_ids[0]: os.environ["MINIME_ISSUE_815_REPO_A"],
-        project_ids[1]: os.environ["MINIME_ISSUE_815_REPO_B"],
-    }
+def _prepare_projects(manager: DatabaseSessionManager, project_ids: tuple[str, ...], roots: dict[str, Path]) -> None:
+    repositories = {project_ids[0]: os.environ["MINIME_ISSUE_815_REPO_A"]}
+    if len(project_ids) == 2:
+        repositories[project_ids[1]] = os.environ["MINIME_ISSUE_815_REPO_B"]
     with manager.session() as session:
         uow = PostgresPersistenceUnitOfWork(session)
         uow.provider_health.save(
@@ -316,7 +337,7 @@ def _configure_private_fetch_refs(
     monkeypatch.setenv("PATH", f"{support_dir}:{os.environ['PATH']}")
 
 
-def _cleanup(manager: DatabaseSessionManager, project_ids: tuple[str, str], roots: dict[str, Path], nonce: str) -> None:
+def _cleanup(manager: DatabaseSessionManager, project_ids: tuple[str, ...], roots: dict[str, Path], nonce: str) -> None:
     for root in roots.values():
         for worktree in (root / ".minime-worktrees").glob("*"):
             if worktree.name not in {
