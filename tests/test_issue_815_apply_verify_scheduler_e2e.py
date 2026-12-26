@@ -333,6 +333,10 @@ def _configure_private_fetch_refs(
             ["git", "-C", str(root), "update-ref", "refs/remotes/origin/main", "HEAD"],
             check=True,
         )
+        subprocess.run(
+            ["git", "-C", str(root), "update-ref", "refs/heads/main", "HEAD"],
+            check=True,
+        )
     support_dir = Path(__file__).parent / "support"
     monkeypatch.setenv("PATH", f"{support_dir}:{os.environ['PATH']}")
 
