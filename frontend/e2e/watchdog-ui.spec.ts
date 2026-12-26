@@ -52,15 +52,22 @@ test.describe('Watchdog operator surfaces', () => {
       await page.goto('/mejora-continua');
       await waitForAppMounted(page);
       await expect(page.getByRole('heading', { name: 'Mejora Continua' })).toBeVisible();
-      await page.getByLabel('Proyecto Todos').selectOption(projectOne);
-      await expect(page.getByText('Otra sugerencia del mismo proyecto')).toBeVisible();
-      await expect(page.getByText('Sugerencia de otro proyecto')).toHaveCount(0);
-      await page.getByLabel('Estado Todos').selectOption('discarded');
+      await page.getByLabel('Proyecto').selectOption(projectOne);
+      const mejoraGrid = page.getByTestId('mejora-continua-grid');
+      await expect(mejoraGrid.getByText('Otra sugerencia del mismo proyecto')).toBeVisible();
+      await expect(mejoraGrid.getByText('Sugerencia de otro proyecto')).toHaveCount(0);
+
+      await page.getByTestId('mejora-tab-handled').click();
+      await page.getByLabel('Estado').selectOption('discarded');
       await expect(page.getByText(/No hay sugerencias para estos filtros/)).toBeVisible();
-      await page.getByLabel('Estado Todos').selectOption('pending');
-      await expect(page.getByText('Una sugerencia pendiente para prueba')).toBeVisible();
+
+      await page.getByTestId('mejora-tab-pending').click();
+      await expect(mejoraGrid.getByText('Una sugerencia pendiente para prueba')).toBeVisible();
       await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-      const firstSuggestion = page.locator('article').filter({ hasText: 'Una sugerencia pendiente para prueba' });
+      await mejoraGrid.getByText('Una sugerencia pendiente para prueba').click();
+
+      const detailDialog = page.getByRole('dialog');
+      await expect(detailDialog).toBeVisible();
       await page.evaluate(() => {
         Object.defineProperty(window, '__watchdogClipboard', {
           value: navigator.clipboard,
@@ -71,19 +78,24 @@ test.describe('Watchdog operator surfaces', () => {
           configurable: true,
         });
       });
-      await firstSuggestion.getByRole('button', { name: 'Copiar borrador' }).click();
+      await detailDialog.getByRole('button', { name: 'Copiar borrador' }).click();
       await expect(page.getByRole('alert')).toContainText('La sugerencia sigue pendiente');
-      await expect(firstSuggestion).toContainText('Pendiente');
+      await expect(detailDialog).toContainText('Pendiente');
       await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
         value: (window as Window & { __watchdogClipboard?: Clipboard }).__watchdogClipboard,
         configurable: true,
       }));
-      await firstSuggestion.getByRole('button', { name: 'Copiar borrador' }).click();
+      await detailDialog.getByRole('button', { name: 'Copiar borrador' }).click();
       await expect(page.getByRole('status')).toContainText('Borrador copiado');
-      await expect(firstSuggestion).toContainText('Copiada como borrador');
-      const secondSuggestion = page.locator('article').filter({ hasText: 'Otra sugerencia del mismo proyecto' });
-      await secondSuggestion.getByRole('button', { name: 'Descartar' }).click();
-      await expect(secondSuggestion).toContainText('Descartada');
+
+      await mejoraGrid.getByText('Otra sugerencia del mismo proyecto').click();
+      await expect(detailDialog).toBeVisible();
+      await detailDialog.getByRole('button', { name: 'Descartar' }).click();
+      await expect(detailDialog).toBeHidden();
+
+      await page.getByTestId('mejora-tab-handled').click();
+      await expect(mejoraGrid).toContainText('Copiada como borrador');
+      await expect(mejoraGrid).toContainText('Descartada');
 
       const autonomyResponse = await request.get('/api/v1/dashboard/overview', { headers });
       expect(autonomyResponse.ok()).toBe(true);
