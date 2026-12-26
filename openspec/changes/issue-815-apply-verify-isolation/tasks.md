@@ -1,0 +1,4 @@
+- [x] 1.1 Add `tests/test_issue_815_apply_verify_scheduler_e2e.py` using the real scheduler, durable dispatcher, managed worktrees, and a controlled external CLI.
+- [x] 1.2 Assert from fresh PostgreSQL sessions that B reaches completed native Apply and Verify while A is blocked in Apply, with distinct run IDs, worktrees, candidates, invocation evidence, and effective executor identity preserved across Apply and Verify.
+- [x] 1.3 Add the B-Verify failure scenario and assert A is unaffected; scope all cleanup to unique test project/run/claim/worktree resources.
+- [x] 1.4 Run the focused test against a disposable PostgreSQL database and run strict OpenSpec validation for this Change.
