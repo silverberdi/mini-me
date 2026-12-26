@@ -104,21 +104,29 @@ _EXECUTOR = r'''case "$0" in
     ;;
   *"Execute official OpenSpec Propose"*)
     change=$(printf '%s' "$0" | sed -n "s/.*change '\([^']*\)'.*/\1/p")
+    case "$PWD" in
+      *"request-__ISSUE_814_B_NUMBER__-"*)
+        while [ ! -e "$MINIME_ISSUE_814_CONTROL/allow-b-propose" ]; do sleep 0.05; done
+        ;;
+    esac
     mkdir -p "openspec/changes/$change"
     cp -R "$MINIME_ISSUE_814_SOURCE_CHANGE/." "openspec/changes/$change/"
     touch .issue-814-propose-invoked
     printf '%s\n' "propose-$PWD-$change" >> "$MINIME_ISSUE_814_CONTROL/invocations"
     printf '%s\n' 'COMPLETE'
     ;;
+  *"Execute official OpenSpec Apply"*)
+    printf '%s\n' "apply-$PWD" >> "$MINIME_ISSUE_814_CONTROL/invocations"
+    printf '%s\n' 'COMPLETE'
+    ;;
+  *"Execute official OpenSpec Verify"*)
+    printf '%s\n' "verify-$PWD" >> "$MINIME_ISSUE_814_CONTROL/invocations"
+    printf '%s\n' 'COMPLETE'
+    ;;
   *"Assess this Request's implementation complexity"*)
     printf '%s\n' '{"complexity":"high","evidence":"The proposal remains at independent review"}'
     ;;
   *"You are the independent reviewer agent"*)
-    case "$PWD" in
-      *"request-__ISSUE_814_B_NUMBER__-"*)
-        while [ ! -e "$MINIME_ISSUE_814_CONTROL/allow-b-propose" ]; do sleep 0.05; done
-        ;;
-    esac
     printf '%s\n' "review-$PWD" >> "$MINIME_ISSUE_814_CONTROL/invocations"
     printf '%s\n' '{"verdict":"CHANGES_REQUIRED","summary":"La propuesta queda pendiente de decisión del operador.","findings":[{"severity":"MAJOR","location":"proposal.md","violated_requirement":"La propuesta requiere una decisión independiente antes de continuar.","expected_correction":"El operador debe decidir si autoriza la corrección propuesta antes de continuar."}]}'
     ;;
@@ -330,7 +338,12 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
         return _AdapterLease(adapters[project.project_id])
 
     monkeypatch.setattr("minime.services.github_adapter_registry.GitHubAdapterRegistry.acquire", acquire)
-    _prepare_projects(manager, roots)
+    # Keep A's durable proposal-review decision gate observable before B is
+    # admitted.  B's Propose invocation also waits on the same barrier.
+    _prepare_projects(manager, {project_a: roots[project_a]})
+    with manager.session() as session:
+        stored_policy = session.get(ProjectModel, project_a).execution_policy
+        assert stored_policy.get("max_review_rounds") == 1
     observed: dict[str, OrchestrationRunModel] = {}
     reached = threading.Event()
     a_review_observed = threading.Event()
@@ -361,10 +374,15 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
                         == "changes_required"
                         for event in review_events
                     )
-                a_ready = (
-                    len(observed) == 2
-                    and a_review_event
+                a_run = observed.get(project_a)
+                a_waiting_for_decision = bool(
+                    a_run
+                    and a_run.current_stage == "PROPOSAL_REVIEW"
+                    and a_run.human_gate == "NEEDS_HUMAN"
+                    and a_run.stop_details.get("proposal_review", {}).get("status")
+                    == "changes_required"
                 )
+                a_ready = a_review_event and a_waiting_for_decision
                 if a_ready and not a_review_observed.is_set():
                     observation_sequence.append("A_REVIEW_OBSERVED")
                     a_review_observed.set()
@@ -387,10 +405,17 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
         monitor.start()
         # The first sweep admits; the following sweeps deliver the durable
         # stage dispatches through the existing independent worker path.
-        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
-        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
-        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
-        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
+        for _ in range(10):
+            cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
+            if a_review_observed.wait(timeout=0.5):
+                break
+        assert a_review_observed.is_set(), (
+            "A did not reach its persisted proposal-review gate: "
+            + repr({key: (value.current_stage, value.human_gate, value.stop_details) for key, value in observed.items()})
+        )
+        _prepare_projects(manager, {project_b: roots[project_b]})
+        for _ in range(4):
+            cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=1)
         monitor.join(timeout=5)
         with manager.session() as debug_session:
             debug_events = debug_session.scalars(
@@ -420,6 +445,9 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
         assert b_run.stop_details["proposal_review"]["verdict"] == "CHANGES_REQUIRED"
         assert a_run.stop_details["proposal_review"]["verdict"] != "READY_TO_MERGE"
         assert b_run.stop_details["proposal_review"]["verdict"] != "READY_TO_MERGE"
+        assert a_run.current_stage == "PROPOSAL_REVIEW"
+        assert a_run.human_gate == "NEEDS_HUMAN"
+        assert a_run.stop_details["proposal_review"]["status"] == "changes_required"
         assert a_run.is_active and b_run.is_active
         assert (roots[project_a] / ".minime/worktrees").exists()
         assert (roots[project_b] / ".minime/worktrees").exists()
@@ -438,6 +466,8 @@ def test_real_scheduler_propose_isolated_across_projects(monkeypatch: pytest.Mon
             f"req-{issue_b_number}-b-proposal",
         }
         assert all(status == "PASS" for _name, status in strict_results)
+        invocations = (control / "invocations").read_text(encoding="utf-8").splitlines()
+        assert not any(line.startswith(("apply-", "verify-")) for line in invocations)
         proposal_markers = [
             marker
             for root in roots.values()
