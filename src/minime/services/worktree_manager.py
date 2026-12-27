@@ -2146,6 +2146,7 @@ class WorktreeManager:
 
             if actual_sha != resolved_expected_sha and actual_sha != eff_expected_base.strip():
                 has_candidate_proof = False
+                r = None
                 if self.uow:
                     if hasattr(self.uow, "jobs") and self.uow.jobs:
                         j = self.uow.jobs.get_by_id(job_id)
@@ -2192,7 +2193,23 @@ class WorktreeManager:
                         candidates = self.uow.orchestration_candidates.list_by_run(eff_run_id)
                         if any(getattr(c, "candidate_sha", None) == actual_sha for c in candidates):
                             has_candidate_proof = True
-                if not has_candidate_proof:
+                recoverable_test_freeze = False
+                if not has_candidate_proof and r is not None:
+                    run_details = getattr(r, "stop_details", {}) or {}
+                    recoverable_test_freeze = (
+                        getattr(r, "current_stage", None) == OrchestrationStage.RUNNING_TESTS
+                        and bool(run_details.get("test_evidence"))
+                        and not isinstance(run_details.get("verify_candidate"), dict)
+                    )
+                    if recoverable_test_freeze:
+                        try:
+                            await self._git(
+                                ["merge-base", "--is-ancestor", resolved_expected_sha, actual_sha],
+                                cwd=self.project_root,
+                            )
+                        except Exception:
+                            recoverable_test_freeze = False
+                if not has_candidate_proof and not recoverable_test_freeze:
                     raise RuntimeError(
                         f"Refusing to adopt existing {worktree_kind} at '{path}': "
                         f"Actual HEAD SHA '{actual_sha}' does not match expected base SHA '{eff_expected_base}' "
