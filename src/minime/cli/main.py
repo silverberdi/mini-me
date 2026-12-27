@@ -1148,6 +1148,7 @@ def scheduler_run_cmd(
                             session.commit()
                             if decision.status == "DISPATCH":
                                 dispatch_lease = decision.lease
+                                recovered_dispatch_lease = dispatch_lease is not None
                         watchdog_repo = getattr(uow, "watchdog", None)
                         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
                         if watchdog_repo is not None and stage_events_repo is not None:
@@ -1452,12 +1453,12 @@ def scheduler_run_cmd(
                     # execution belongs to an independent worker so one slow
                     # project cannot hold the scheduler sweep or block other
                     # projects from reaching their own FIFO authority. This
-                    # includes recovered retries and accepted gate/recovery
-                    # actions; DOC_CLOSING remains scheduler-owned.
+                    # includes recovered retries, DOC_CLOSING, and accepted
+                    # gate/recovery actions; the scheduler itself never runs
+                    # long provider or documentation work inline.
                     if (
                         active_run is not None
                         and dispatch_lease is not None
-                        and active_run.current_stage != OrchestrationStage.DOC_CLOSING
                         and (
                             recovered_dispatch_lease
                             or accepted_gate_action is not None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -204,10 +205,10 @@ case "$0" in
     marker="$root/.minime-issue817-candidate-$nonce"
     printf 'apply %s\\n' "$root" >> "$log"
     printf '%s\\n' 'issue817-effective-account' > "$marker"
-    mkdir -p openspec/specs/issue-817-closure
-    cp "$source/specs/issue-817-closure/spec.md" openspec/specs/issue-817-closure/spec.md
+    change=$(printf '%s' "$0" | sed -n "s/.*change '\([^']*\)'.*/\1/p")
+    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-{issue_number}-issue-817-private-b ;; *) change=req-{issue_number}-issue-817-private-a ;; esac; fi
     git add "$marker"
-    git add openspec/specs/issue-817-closure/spec.md
+    git add "openspec/changes/$change"
     git -c user.name=issue817 -c user.email=issue817@example.invalid commit -m 'test: issue 817 candidate' >/dev/null
     printf '%s\\n' 'COMPLETE'
     ;;
@@ -220,6 +221,12 @@ case "$0" in
     ;;
   *"official OpenSpec Sync"*)
     printf 'sync %s\\n' "$root" >> "$log"
+    mkdir -p openspec/specs/issue-817-closure
+    sed 's/^## ADDED Requirements$/## Requirements/' "$source/specs/issue-817-closure/spec.md" > openspec/specs/issue-817-closure/spec.md
+    printf '\\n#### Scenario: Sync records the completed change\\n- **WHEN** the native sync workflow runs\\n- **THEN** the accepted closure capability is present in the main spec\\n' >> openspec/specs/issue-817-closure/spec.md
+    openspec validate --specs --no-interactive >/dev/null
+    git add openspec/specs/issue-817-closure/spec.md
+    git -c user.name=issue817 -c user.email=issue817@example.invalid commit -m 'docs: sync issue 817 spec' >/dev/null
     printf '%s\\n' 'COMPLETE'
     ;;
   *"official OpenSpec Archive"*)
@@ -330,13 +337,18 @@ def test_real_scheduler_closes_two_projects_independently(monkeypatch: pytest.Mo
     async def materialize_merged_change(self, *args, **kwargs):
         info = await original_doc_worktree(self, *args, **kwargs)
         change_name = kwargs.get("change_name")
-        suffix = "b" if str(change_name).endswith("-b") else "a"
-        candidate_branch = f"request-12-issue-817-private-{suffix}"
-        subprocess.run(
-            ["git", "-C", str(info.path), "checkout", candidate_branch, "--", f"openspec/changes/{change_name}", "openspec/specs/issue-817-closure/spec.md"],
-            check=True,
-            capture_output=True,
-            text=True,
+        change_target = info.path / "openspec" / "changes" / str(change_name)
+        change_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            Path(__file__).parents[1] / "openspec" / "changes" / "issue-817-cierre-multiproyecto",
+            change_target,
+            dirs_exist_ok=True,
+        )
+        spec_target = info.path / "openspec" / "specs" / "issue-817-closure" / "spec.md"
+        spec_target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            Path(__file__).parents[1] / "openspec" / "changes" / "issue-817-cierre-multiproyecto" / "specs" / "issue-817-closure" / "spec.md",
+            spec_target,
         )
         return info
     monkeypatch.setattr(WorktreeManager, "create_documentation_worktree", materialize_merged_change)

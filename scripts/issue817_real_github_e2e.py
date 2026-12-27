@@ -19,9 +19,12 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from minime.api import app as app_module
+from minime.adapters.github import GitHubAdapter
 from minime.cli import main as cli_main
 from minime.db.models import OrchestrationRunModel
 from minime.db.session import DatabaseSessionManager
+from minime.domain.enums import ExternalOutcome, ExternalReasonCode, RetrySafety
+from minime.domain.models import ExternalActionResult
 from minime.services.agent_confinement import AgentProcessConfinement
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 
@@ -55,61 +58,6 @@ def _gh(repo: str, *args: str) -> str:
     return result.stdout
 
 
-def _protect(repo: str) -> None:
-    payload = {
-        "required_status_checks": None,
-        "enforce_admins": True,
-        "required_pull_request_reviews": {
-            "dismiss_stale_reviews": False,
-            "require_code_owner_reviews": False,
-            "required_approving_review_count": 1,
-        },
-        "restrictions": None,
-    }
-    try:
-        subprocess.run(
-            ["gh", "api", "-X", "PUT", f"repos/{repo}/branches/main/protection", "--input", "-"],
-            input=json.dumps(payload),
-            check=True,
-            text=True,
-            capture_output=True,
-        )
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "unknown GitHub error").strip()
-        raise RuntimeError(
-            "Real Issue 817 proof requires private repositories with branch protection "
-            f"enabled for required PR approval; GitHub rejected protection for {repo}: {detail}"
-        ) from exc
-
-
-def _unprotect(repo: str) -> None:
-    subprocess.run(
-        ["gh", "api", "-X", "DELETE", f"repos/{repo}/branches/main/protection"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-
-def _approve(repo: str, pr_number: int) -> None:
-    subprocess.run(
-        [
-            "gh",
-            "api",
-            "-X",
-            "POST",
-            f"repos/{repo}/pulls/{pr_number}/reviews",
-            "-f",
-            "event=APPROVE",
-            "-f",
-            "body=Private Issue 817 closure proof approval",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
 def main() -> None:
     if os.environ.get("MINIME_ISSUE_817_REAL_GITHUB") != "1":
         raise SystemExit("set MINIME_ISSUE_817_REAL_GITHUB=1 to authorize real GitHub mutations")
@@ -128,7 +76,8 @@ def main() -> None:
     runtime_root = Path(f"/tmp/mini-me-issue817-real-{nonce}")
     runtime_root.mkdir(mode=0o700, exist_ok=True)
     os.environ["MINIME_RUNTIME_ROOT"] = str(runtime_root)
-    protected = False
+    merge_gate = {"hold": True, "a_pr2_attempts": 0}
+    original_merge = GitHubAdapter.merge_pull_request
     try:
         with db.session() as session:
             for project_id, repo in zip(project_ids, repos, strict=True):
@@ -179,13 +128,31 @@ def main() -> None:
             )
         )
         AgentProcessConfinement.codex_auth_source = staticmethod(lambda _env=None: None)
+        def controlled_merge(self, repository, pr_number, *args, **kwargs):
+            if repository == repos[0] and merge_gate["hold"]:
+                details = self.get_pull_request_details(repository, pr_number)
+                data = details.data if (
+                    isinstance(details, ExternalActionResult)
+                    and details.outcome is ExternalOutcome.SUCCESS
+                ) else None
+                if isinstance(data, dict) and str(data.get("head_branch") or "").startswith("doc-close-"):
+                    merge_gate["a_pr2_attempts"] += 1
+                    return ExternalActionResult(
+                        outcome=ExternalOutcome.FAILURE,
+                        source_adapter="issue817-test-merge-gate",
+                        reason_code=ExternalReasonCode.CONFLICT,
+                        retry_safety=RetrySafety.SAFE,
+                        error_message="controlled A PR2 gate",
+                    )
+            return original_merge(self, repository, pr_number, *args, **kwargs)
+
+        GitHubAdapter.merge_pull_request = controlled_merge
         app_module.github_adapter_registry.start()
 
         observer_error: list[BaseException] = []
         observed: dict[str, object] = {"a_pr2": None, "b_closed": False}
 
         def observe_and_release_a() -> None:
-            nonlocal protected
             try:
                 deadline = time.time() + 300
                 while time.time() < deadline:
@@ -195,9 +162,6 @@ def main() -> None:
                                 OrchestrationRunModel.project_id == project_ids[0]
                             )
                         ).first()
-                        if a_run and a_run.stop_details.get("pr1_number") and not protected:
-                            _protect(repos[0])
-                            protected = True
                         if a_run and a_run.stop_details.get("pr2_number"):
                             observed["a_pr2"] = int(a_run.stop_details["pr2_number"])
                     b_issue = json.loads(_gh(repos[1], "issues", str(issue_numbers[1])))
@@ -207,9 +171,8 @@ def main() -> None:
                             _gh(repos[0], "pulls", str(observed["a_pr2"]))
                         )
                         assert a_state.get("state") == "open", "A PR2 did not remain pending"
-                        _approve(repos[0], int(observed["a_pr2"]))
-                        _unprotect(repos[0])
-                        protected = False
+                        assert merge_gate["a_pr2_attempts"] > 0, "A PR2 was not held by the test gate"
+                        merge_gate["hold"] = False
                         return
                     time.sleep(2)
                 raise AssertionError("A PR2 was not pending while B closed")
@@ -222,6 +185,7 @@ def main() -> None:
         observer.join(timeout=10)
         assert not observer_error, observer_error
         assert observed["a_pr2"] and observed["b_closed"]
+        assert merge_gate["a_pr2_attempts"] > 0
         with db.session() as session:
             runs = session.scalars(
                 select(OrchestrationRunModel).where(OrchestrationRunModel.project_id.in_(project_ids))
@@ -231,25 +195,28 @@ def main() -> None:
             for run in runs:
                 assert run.stop_details.get("pr1_number")
                 assert run.stop_details.get("pr2_number")
-            print(
-                "ISSUE_817_REAL_EVIDENCE",
-                json.dumps(
-                    {
-                        run.project_id: {
-                            "run": run.id,
-                            "pr1": run.stop_details["pr1_number"],
-                            "pr2": run.stop_details["pr2_number"],
-                            "issue": issue_numbers[0] if run.project_id == project_ids[0] else issue_numbers[1],
-                        }
-                        for run in runs
-                    },
-                    sort_keys=True,
-                ),
-            )
+                repo = repos[0] if run.project_id == project_ids[0] else repos[1]
+                pr1 = json.loads(_gh(repo, "pulls", str(run.stop_details["pr1_number"])))
+                pr2 = json.loads(_gh(repo, "pulls", str(run.stop_details["pr2_number"])))
+                issue = json.loads(_gh(repo, "issues", str(issue_numbers[0] if repo == repos[0] else issue_numbers[1])))
+                assert pr1.get("merged_at"), f"PR1 was not merged for {repo}"
+                assert pr2.get("merged_at"), f"PR2 was not merged for {repo}"
+                assert issue.get("state") == "closed", f"issue was not closed for {repo}"
+            evidence = {}
+            for run in runs:
+                repo = repos[0] if run.project_id == project_ids[0] else repos[1]
+                evidence[run.project_id] = {
+                    "run": run.id,
+                    "pr1": run.stop_details["pr1_number"],
+                    "pr2": run.stop_details["pr2_number"],
+                    "issue": issue_numbers[0] if run.project_id == project_ids[0] else issue_numbers[1],
+                    "pr1_url": json.loads(_gh(repo, "pulls", str(run.stop_details["pr1_number"])))['html_url'],
+                    "pr2_url": json.loads(_gh(repo, "pulls", str(run.stop_details["pr2_number"])))['html_url'],
+                }
+            print("ISSUE_817_REAL_EVIDENCE", json.dumps(evidence, sort_keys=True))
         cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
     finally:
-        if protected:
-            _unprotect(repos[0])
+        GitHubAdapter.merge_pull_request = original_merge
         app_module.github_adapter_registry.close_all()
         with db.session() as session:
             from sqlalchemy import text
