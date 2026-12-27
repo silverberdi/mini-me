@@ -21,7 +21,7 @@ from sqlalchemy import select
 from minime.api import app as app_module
 from minime.adapters.github import GitHubAdapter
 from minime.cli import main as cli_main
-from minime.db.models import OrchestrationRunModel
+from minime.db.models import OrchestrationRunModel, OrchestrationStageEventModel
 from minime.db.session import DatabaseSessionManager
 from minime.domain.enums import ExternalOutcome, ExternalReasonCode, RetrySafety
 from minime.domain.models import ExternalActionResult
@@ -114,7 +114,7 @@ def main() -> None:
             nonce=nonce,
             source_change=Path(__file__).parents[1] / "openspec/changes/issue-817-cierre-multiproyecto",
             log_root=runtime_root,
-            issue_number=issue_numbers[0],
+            issue_numbers=issue_numbers,
         )
         import minime.services.agent_runner as agent_runner_module
 
@@ -205,6 +205,9 @@ def main() -> None:
             evidence = {}
             for run in runs:
                 repo = repos[0] if run.project_id == project_ids[0] else repos[1]
+                explore_log = runtime_root / f".minime-issue817-invocations-{nonce}-{'repo-private-a' if run.project_id == project_ids[0] else 'repo-private-b'}.log"
+                assert run.stop_details.get("explore_checkpoint"), f"Explore evidence missing for {repo}"
+                assert explore_log.exists(), f"Explore invocation log missing for {repo}"
                 evidence[run.project_id] = {
                     "run": run.id,
                     "pr1": run.stop_details["pr1_number"],
@@ -212,20 +215,48 @@ def main() -> None:
                     "issue": issue_numbers[0] if run.project_id == project_ids[0] else issue_numbers[1],
                     "pr1_url": json.loads(_gh(repo, "pulls", str(run.stop_details["pr1_number"])))['html_url'],
                     "pr2_url": json.loads(_gh(repo, "pulls", str(run.stop_details["pr2_number"])))['html_url'],
+                    "explore_checkpoint": run.stop_details["explore_checkpoint"],
+                    "last_event": session.scalars(
+                        select(OrchestrationStageEventModel)
+                        .where(OrchestrationStageEventModel.run_id == run.id)
+                        .order_by(OrchestrationStageEventModel.created_at.desc())
+                    ).first().event_type,
+                    "invocations": explore_log.read_text(encoding="utf-8").splitlines(),
                 }
             print("ISSUE_817_REAL_EVIDENCE", json.dumps(evidence, sort_keys=True))
+        before_resweep = {
+            repo: json.loads(_gh(repo, "issues", str(issue_number))) | {
+                "pulls": json.loads(subprocess.run(
+                    ["gh", "pr", "list", "-R", repo, "--state", "all", "--json", "number,title,state,mergedAt,headRefName"],
+                    check=True, capture_output=True, text=True,
+                ).stdout)
+            }
+            for repo, issue_number in zip(repos, issue_numbers, strict=True)
+        }
         cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
+        after_resweep = {
+            repo: json.loads(_gh(repo, "issues", str(issue_number))) | {
+                "pulls": json.loads(subprocess.run(
+                    ["gh", "pr", "list", "-R", repo, "--state", "all", "--json", "number,title,state,mergedAt,headRefName"],
+                    check=True, capture_output=True, text=True,
+                ).stdout)
+            }
+            for repo, issue_number in zip(repos, issue_numbers, strict=True)
+        }
+        assert before_resweep == after_resweep, "post-closure sweep created a duplicate external effect"
     finally:
         GitHubAdapter.merge_pull_request = original_merge
         app_module.github_adapter_registry.close_all()
         with db.session() as session:
             from sqlalchemy import text
 
-            session.execute(text("delete from orchestration_stage_events where run_id in (select id from orchestration_runs where project_id like 'issue817-real-%')"))
-            session.execute(text("delete from recovery_claims where claim_key like 'dispatch:issue817-real-%' or claim_key like 'project:issue817-real-%'"))
-            session.execute(text("delete from orchestration_runs where project_id like 'issue817-real-%'"))
-            session.execute(text("delete from project_managed_repository_bindings where project_id like 'issue817-real-%'"))
-            session.execute(text("delete from projects where id like 'issue817-real-%'"))
+            bind = ", ".join(f":p{i}" for i in range(len(project_ids)))
+            params = {f"p{i}": value for i, value in enumerate(project_ids)}
+            session.execute(text(f"delete from orchestration_stage_events where run_id in (select id from orchestration_runs where project_id in ({bind}))"), params)
+            session.execute(text("delete from recovery_claims where claim_key like any(:keys)"), {"keys": [f"dispatch:{project_id}:%" for project_id in project_ids] + [f"project:{project_id}:%" for project_id in project_ids]})
+            session.execute(text(f"delete from orchestration_runs where project_id in ({bind})"), params)
+            session.execute(text(f"delete from project_managed_repository_bindings where project_id in ({bind})"), params)
+            session.execute(text(f"delete from projects where id in ({bind})"), params)
             session.commit()
         shutil.rmtree(fixture_root, ignore_errors=True)
         shutil.rmtree(runtime_root, ignore_errors=True)

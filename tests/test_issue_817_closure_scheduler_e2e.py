@@ -176,11 +176,13 @@ class _ClosureAdapter:
         )
 
 
-def _controlled_executor(*, nonce: str, source_change: Path, log_root: Path, issue_number: int = 12) -> str:
+def _controlled_executor(*, nonce: str, source_change: Path, log_root: Path, issue_numbers: tuple[int, int] = (12, 12)) -> str:
     return f"""\
 root="$PWD"
 nonce={shlex.quote(nonce)}
 source={shlex.quote(str(source_change))}
+issue_a={issue_numbers[0]}
+issue_b={issue_numbers[1]}
 log={shlex.quote(str(log_root))}/.minime-issue817-invocations-$nonce-$(basename "$root").log
 case "$0" in
   *"Assess this Request's implementation complexity"*)
@@ -195,7 +197,7 @@ case "$0" in
     ;;
   *"official OpenSpec Propose"*)
     change=$(printf '%s' "$0" | sed -n "s/.*change '\\([^']*\\)'.*/\\1/p")
-    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-{issue_number}-issue-817-private-b ;; *) change=req-{issue_number}-issue-817-private-a ;; esac; fi
+    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-$issue_b-issue-817-private-b ;; *) change=req-$issue_a-issue-817-private-a ;; esac; fi
     mkdir -p "openspec/changes/$change"
     cp -R "$source/." "openspec/changes/$change/"
     printf 'propose %s %s\\n' "$root" "$change" >> "$log"
@@ -206,7 +208,7 @@ case "$0" in
     printf 'apply %s\\n' "$root" >> "$log"
     printf '%s\\n' 'issue817-effective-account' > "$marker"
     change=$(printf '%s' "$0" | sed -n "s/.*change '\([^']*\)'.*/\1/p")
-    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-{issue_number}-issue-817-private-b ;; *) change=req-{issue_number}-issue-817-private-a ;; esac; fi
+    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-$issue_b-issue-817-private-b ;; *) change=req-$issue_a-issue-817-private-a ;; esac; fi
     git add "$marker"
     git add "openspec/changes/$change"
     git -c user.name=issue817 -c user.email=issue817@example.invalid commit -m 'test: issue 817 candidate' >/dev/null
@@ -217,7 +219,8 @@ case "$0" in
     printf '%s\\n' '{{"verdict":"READY_TO_MERGE","summary":"native Verify completed","findings":[]}}'
     ;;
   *"minime-pr-preparer skill"*)
-    printf '%s\\n' '{{"title":"Issue 817 private closure","body":"Addresses #12. Native closure evidence is recorded per project."}}'
+    case "$root" in *private-b*) issue="$issue_b" ;; *) issue="$issue_a" ;; esac
+    printf '%s\\n' "{{\\\"title\\\":\\\"Issue 817 private closure\\\",\\\"body\\\":\\\"Addresses #$issue. Native closure evidence is recorded per project.\\\"}}"
     ;;
   *"official OpenSpec Sync"*)
     printf 'sync %s\\n' "$root" >> "$log"
@@ -231,7 +234,7 @@ case "$0" in
     ;;
   *"official OpenSpec Archive"*)
     change=$(printf '%s' "$0" | sed -n "s/.*change '\\([^']*\\)'.*/\\1/p")
-    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-{issue_number}-issue-817-private-b ;; *) change=req-{issue_number}-issue-817-private-a ;; esac; fi
+    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-$issue_b-issue-817-private-b ;; *) change=req-$issue_a-issue-817-private-a ;; esac; fi
     printf 'archive %s %s\\n' "$root" "$change" >> "$log"
     if ! archive_output=$(openspec archive --yes --skip-specs "$change" 2>&1); then
       printf '%s\n' "$archive_output" >> "$log"
