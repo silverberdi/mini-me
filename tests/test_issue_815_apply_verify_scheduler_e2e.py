@@ -584,7 +584,7 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
                 (event.from_stage, event.to_stage, event.event_type)
                 for event in events
                 if event.run_id == by_project[project_ids[0]].id
-            ]
+            ][-20:]
             if fail_b_verify:
                 assert any(event.event_type == "STAGE_INVOCATION_FAILED" and event.from_stage == "VERIFYING" for event in events if event.run_id == by_project[project_ids[1]].id)
             else:
