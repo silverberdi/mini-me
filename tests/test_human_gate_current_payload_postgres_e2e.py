@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 
+from minime.api import app as app_module
 from minime.api.app import app, get_current_operator, get_uow
 from minime.cli import main as cli_main
 from minime.db.repository import PostgresPersistenceUnitOfWork, PostgresProjectRepository
@@ -368,7 +369,7 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
             def __init__(self, **_kwargs):
                 pass
 
-            async def execute_project_request(self, **kwargs):
+            async def execute_project_request(self, _project_id, **kwargs):
                 calls.append(kwargs)
                 return SimpleNamespace(
                     status="HUMAN_REQUIRED",
@@ -399,6 +400,7 @@ def test_doc_closing_gate_api_acceptance_is_consumed_once_by_scheduler(monkeypat
         monkeypatch.setattr("minime.adapters.github.GitHubAdapter", FakeGitHubAdapter)
         monkeypatch.setattr("minime.services.worktree_manager.WorktreeManager", lambda **_: object())
         monkeypatch.setattr("minime.services.capacity_lifecycle_service.CapacityLifecycleService", lambda _: object())
+        monkeypatch.setattr(app_module.github_adapter_registry, "acquire", lambda *_args, **_kwargs: nullcontext(None))
         monkeypatch.setattr("minime.services.agent_runner.CliAgentRunner.for_project_profiles", FakeRunner.for_project_profiles)
         monkeypatch.setattr("minime.services.orchestration_coordinator.NativeOrchestrationCoordinator", FakeCoordinator)
 
