@@ -198,7 +198,7 @@ jobs:
           # Stage PWA files cleanly before starting API so current-pwa points to this SHA without masking errors
           PWA_RELEASE_DIR="/opt/minime-staging/app/releases/pwa/$STAGING_TAG"
           mkdir -p "$PWA_RELEASE_DIR"
-          tar --no-same-owner --no-permissions -xzf "staging-artifacts/minime-pwa-${STAGING_TAG}.tar.gz" -C "$PWA_RELEASE_DIR"
+          tar --no-same-owner --no-same-permissions -xzf "staging-artifacts/minime-pwa-${STAGING_TAG}.tar.gz" -C "$PWA_RELEASE_DIR"
           ln -sfn "$PWA_RELEASE_DIR" /opt/minime-staging/app/current-pwa
 
           bash scripts/deploy_release.sh \
