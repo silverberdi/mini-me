@@ -265,7 +265,7 @@ jobs:
           assert "projects_count" in status_payload or "status" in status_payload, status_payload
 
           sched = json.loads(get("/scheduler/status"))
-          assert sched.get("running") is False or sched.get("is_running") is False, sched
+          assert sched.get("active_jobs_count") == 0 and "mode" in sched, sched
 
           auth_me = json.loads(get("/api/v1/auth/me"))
           assert isinstance(auth_me, dict) and "authenticated" in auth_me, auth_me
