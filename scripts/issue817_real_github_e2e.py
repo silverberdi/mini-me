@@ -83,6 +83,8 @@ def _run_evidence(db: DatabaseSessionManager, project_ids: tuple[str, ...], runt
                 "last_event": last_event.event_type if last_event else None,
                 "message": str(details.get("last_error") or details.get("message") or "")[:500],
                 "exit_code": (details.get("explore_attempt") or {}).get("exit_code"),
+                "explore_status": (details.get("explore_checkpoint") or {}).get("status"),
+                "explore_response_sha256": (details.get("explore_checkpoint") or {}).get("response_sha256"),
                 "invocations": log_path.read_text(encoding="utf-8").splitlines()[-40:] if log_path.exists() else [],
             }
     return evidence
