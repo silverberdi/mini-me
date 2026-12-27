@@ -1131,6 +1131,23 @@ def scheduler_run_cmd(
                         active_run = active_runs[0]
                         dispatch_lease = recovered_leases.get(active_run.run_id)
                         recovered_dispatch_lease = dispatch_lease is not None
+                        if (
+                            dispatch_lease is None
+                            and active_run.human_gate is None
+                            and active_run.current_stage.value not in {"COMPLETED", "FAILED", "CANCELLED"}
+                        ):
+                            decision = DurableSequentialDispatcher(session).take(
+                                project_id=project_id,
+                                run_id=active_run.run_id,
+                                stage=active_run.current_stage.value,
+                                generation=active_run.current_generation or 1,
+                                candidate_sha=active_run.current_candidate_sha,
+                                owner_instance_id=scheduler_owner,
+                                process_identity=local_process_identity(),
+                            )
+                            session.commit()
+                            if decision.status == "DISPATCH":
+                                dispatch_lease = decision.lease
                         watchdog_repo = getattr(uow, "watchdog", None)
                         stage_events_repo = getattr(uow, "orchestration_stage_events", None)
                         if watchdog_repo is not None and stage_events_repo is not None:

@@ -175,7 +175,7 @@ class _ClosureAdapter:
         )
 
 
-def _controlled_executor(*, nonce: str, source_change: Path, log_root: Path) -> str:
+def _controlled_executor(*, nonce: str, source_change: Path, log_root: Path, issue_number: int = 12) -> str:
     return f"""\
 root="$PWD"
 nonce={shlex.quote(nonce)}
@@ -193,7 +193,8 @@ case "$0" in
     printf '%s\\n' 'READY_TO_PROPOSE'
     ;;
   *"official OpenSpec Propose"*)
-    case "$root" in *private-b*) change=req-12-issue-817-private-b ;; *) change=req-12-issue-817-private-a ;; esac
+    change=$(printf '%s' "$0" | sed -n "s/.*change '\\([^']*\\)'.*/\\1/p")
+    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-{issue_number}-issue-817-private-b ;; *) change=req-{issue_number}-issue-817-private-a ;; esac; fi
     mkdir -p "openspec/changes/$change"
     cp -R "$source/." "openspec/changes/$change/"
     printf 'propose %s %s\\n' "$root" "$change" >> "$log"
@@ -222,7 +223,8 @@ case "$0" in
     printf '%s\\n' 'COMPLETE'
     ;;
   *"official OpenSpec Archive"*)
-    case "$root" in *private-b*) change=req-12-issue-817-private-b ;; *) change=req-12-issue-817-private-a ;; esac
+    change=$(printf '%s' "$0" | sed -n "s/.*change '\\([^']*\\)'.*/\\1/p")
+    if [ -z "$change" ]; then case "$root" in *private-b*) change=req-{issue_number}-issue-817-private-b ;; *) change=req-{issue_number}-issue-817-private-a ;; esac; fi
     printf 'archive %s %s\\n' "$root" "$change" >> "$log"
     if ! archive_output=$(openspec archive --yes --skip-specs "$change" 2>&1); then
       printf '%s\n' "$archive_output" >> "$log"

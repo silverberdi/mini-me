@@ -4358,6 +4358,7 @@ class NativeOrchestrationCoordinator:
         # Step 2: Durable Run Record
         active_run = None
         if hasattr(uow, "orchestration_runs"):
+            self._lock_project_admission(uow, project_id)
             if hasattr(uow.orchestration_runs, "get_active_run"):
                 active_run = uow.orchestration_runs.get_active_run(project_id, change_name)
             if not active_run and hasattr(uow.orchestration_runs, "list_runs"):
@@ -7913,6 +7914,21 @@ class NativeOrchestrationCoordinator:
         if applied and hasattr(uow, "commit"):
             uow.commit()
         return applied
+
+    @staticmethod
+    def _lock_project_admission(uow: Any, project_id: str) -> None:
+        """Serialize first admission for one project without adding a queue."""
+        session = getattr(uow, "session", None)
+        bind = getattr(session, "bind", None)
+        if session is None or getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+            return
+        from sqlalchemy import text
+
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"mini-me:admission:{project_id}".encode("utf-8")).digest()[:8],
+            "big",
+        ) & ((1 << 63) - 1)
+        session.execute(text("select pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
 
     @staticmethod
     def _admit_next_fifo_request(
