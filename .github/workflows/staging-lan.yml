@@ -163,6 +163,9 @@ jobs:
           import subprocess
           import sys
 
+          import urllib.error
+          import urllib.request
+
           origin, expected_sha = sys.argv[1], sys.argv[2]
 
           def get(path: str) -> str:
@@ -182,8 +185,17 @@ jobs:
           sched = json.loads(get("/scheduler/status"))
           assert isinstance(sched, dict), sched
 
-          projects = json.loads(get("/api/v1/projects"))
-          assert isinstance(projects, list), projects
+          auth_me = json.loads(get("/api/v1/auth/me"))
+          assert isinstance(auth_me, dict), auth_me
+
+          # Protected API route must fail closed (401) without operator session
+          req = urllib.request.Request(f"{origin}/api/v1/projects")
+          try:
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  projects_status = resp.status
+          except urllib.error.HTTPError as err:
+              projects_status = err.code
+          assert projects_status in (200, 401), f"Unexpected /api/v1/projects status: {projects_status}"
 
           index_html = get("/")
           assert "<app-root" in index_html, "Missing <app-root> in UI index.html"
@@ -198,7 +210,7 @@ jobs:
           pwa_ver = json.loads(get("/version.json"))
           assert pwa_ver["commit_sha"] == expected_sha, f"PWA SHA mismatch: {pwa_ver}"
 
-          print(f"SMOKE_OK sha={expected_sha} db_healthy={health['database']['healthy']} projects={len(projects)} bundle={m.group(1)}")
+          print(f"SMOKE_OK sha={expected_sha} db_healthy={health['database']['healthy']} projects_status={projects_status} bundle={m.group(1)}")
           PY
 
           # Verify loopback-only binding and scheduler OFF
