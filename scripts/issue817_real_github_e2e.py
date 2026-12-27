@@ -73,6 +73,20 @@ def _run_evidence(db: DatabaseSessionManager, project_ids: tuple[str, ...], runt
                 .where(OrchestrationStageEventModel.run_id == run.id)
                 .order_by(OrchestrationStageEventModel.created_at.desc())
             ).first()
+            dispatch_events = session.scalars(
+                select(OrchestrationStageEventModel)
+                .where(
+                    OrchestrationStageEventModel.run_id == run.id,
+                    OrchestrationStageEventModel.event_type.in_([
+                        "DISPATCH_COMMITTED", "DISPATCH_WORKER_ATTACHED", "DISPATCH_RECOVERY_BLOCKED",
+                    ]),
+                )
+                .order_by(OrchestrationStageEventModel.created_at.asc())
+            ).all()
+            committed = next((event for event in reversed(dispatch_events) if event.event_type == "DISPATCH_COMMITTED"), None)
+            attached = next((event for event in reversed(dispatch_events) if event.event_type == "DISPATCH_WORKER_ATTACHED"), None)
+            blocked = next((event for event in reversed(dispatch_events) if event.event_type == "DISPATCH_RECOVERY_BLOCKED"), None)
+            blocked_refs = blocked.evidence_references or {} if blocked else {}
             fixture_id = "repo-private-b" if "-b-" in project_id else "repo-private-a"
             log_path = runtime_root / f".minime-issue817-invocations-{runtime_root.name.rsplit('-', 1)[-1]}-{fixture_id}.log"
             details = run.stop_details or {}
@@ -85,6 +99,21 @@ def _run_evidence(db: DatabaseSessionManager, project_ids: tuple[str, ...], runt
                 "exit_code": (details.get("explore_attempt") or {}).get("exit_code"),
                 "explore_status": (details.get("explore_checkpoint") or {}).get("status"),
                 "explore_response_sha256": (details.get("explore_checkpoint") or {}).get("response_sha256"),
+                "dispatch_committed": {
+                    key: (committed.evidence_references or {}).get(key)
+                    for key in ("claim_key", "fence_token", "attempt_id", "process_identity")
+                } if committed else None,
+                "worker_handoff": {
+                    "claim_key": (attached.evidence_references or {}).get("claim_key"),
+                    "fence_token": (attached.evidence_references or {}).get("fence_token"),
+                    "attempt_id": (attached.evidence_references or {}).get("attempt_id"),
+                    "worker_identity": (attached.evidence_references or {}).get("worker_identity"),
+                    "state": "observed" if attached else None,
+                } if attached else None,
+                "recovery_block": {
+                    key: blocked_refs.get(key)
+                    for key in ("reason", "process_state", "claim_key", "fence_token")
+                } if blocked else None,
                 "invocations": log_path.read_text(encoding="utf-8").splitlines()[-40:] if log_path.exists() else [],
             }
     return evidence

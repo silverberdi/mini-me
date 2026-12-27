@@ -8,12 +8,13 @@ import shlex
 import shutil
 import subprocess
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, make_url, or_, select, text
+from sqlalchemy import delete, make_url, or_, select, text, update
 
 from minime.api import app as app_module
 from minime.cli import main as cli_main
@@ -290,6 +291,65 @@ def _enable_closure_workflows(manager: DatabaseSessionManager, project_ids: tupl
         session.commit()
 
 
+def test_doc_closing_recovery_uses_worker_handoff_identity():
+    """An expired scheduler lease must be judged by the attached worker, not the scheduler."""
+    suffix = uuid4().hex
+    project_id = f"issue817-handoff-{suffix}"
+    run_id = f"issue817-handoff-run-{suffix}"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    scheduler_identity = {"status": "AVAILABLE", "host": "test-host", "boot_id": "boot-1", "pid": 1001}
+    worker_identity = {"status": "AVAILABLE", "host": "test-host", "boot_id": "boot-1", "pid": 2002}
+    try:
+        with manager.session() as session:
+            session.add(ProjectModel(id=project_id, display_name="Issue 817 handoff", repository="issue817-test"))
+            session.add(OrchestrationRunModel(
+                id=run_id, project_id=project_id, change_name=f"issue817-{suffix}",
+                base_sha="0" * 40, current_stage="DOC_CLOSING", resumable_stage="DOC_CLOSING",
+                current_generation=1, is_active=True,
+            ))
+        with manager.session() as session:
+            lease = DurableSequentialDispatcher(session).take(
+                run_id=run_id, stage="DOC_CLOSING", generation=1, candidate_sha=None,
+                owner_instance_id=f"issue817-scheduler-{suffix}", process_identity=scheduler_identity,
+            ).lease
+            assert lease is not None
+            DurableSequentialDispatcher(session).attach_worker(lease, worker_identity)
+            session.commit()
+        with manager.session() as session:
+            attached = session.scalars(select(OrchestrationStageEventModel).where(
+                OrchestrationStageEventModel.run_id == run_id,
+                OrchestrationStageEventModel.event_type == "DISPATCH_WORKER_ATTACHED",
+            )).all()
+            assert len(attached) == 1
+            assert attached[0].evidence_references["worker_identity"] == worker_identity
+        with manager.session() as session:
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), lease.claim_key,
+                ])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            blocked = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue817-recovery-{suffix}",
+                process_state=lambda identity: "GONE" if identity == worker_identity else "LIVE",
+            )
+            assert blocked and blocked[0].status == "DISPATCH"
+            assert blocked[0].reason == "owner_absent"
+            DurableSequentialDispatcher(session).release(blocked[0].lease)
+            session.commit()
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id == run_id))
+            session.execute(delete(RecoveryClaimModel).where(
+                or_(
+                    RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id),
+                    RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:{run_id}:%"),
+                )
+            ))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+            session.commit()
+
+
 def test_real_scheduler_closes_two_projects_independently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
     _assert_database_target_817(manager)
@@ -369,6 +429,7 @@ def test_real_scheduler_closes_two_projects_independently(monkeypatch: pytest.Mo
                 assert str(run.current_stage) == "COMPLETED"
                 assert run.is_active is False
                 run_events = [e for e in events if e.run_id == run.id]
+                assert any(e.event_type == "DISPATCH_WORKER_ATTACHED" for e in run_events)
                 assert sum(e.event_type == "STAGE_INVOCATION_STARTED" and e.from_stage == "DOC_CLOSING" for e in run_events) == 2
                 assert any(e.event_type == "STAGE_INVOCATION_COMPLETED" and e.from_stage == "DOC_CLOSING" for e in run_events)
                 assert run.stop_details.get("pr1_number") is not None

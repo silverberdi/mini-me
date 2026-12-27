@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
+import os
+import threading
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -244,6 +246,22 @@ class DurableSequentialDispatcher:
         )
         return result.rowcount == 1 and project_result.rowcount == 1
 
+    def attach_worker(self, lease: DispatchLease, worker_identity: dict[str, Any]) -> None:
+        """Record the worker that owns execution after scheduler admission.
+
+        The scheduler and project worker share a process in the CLI.  Recovery
+        must therefore inspect the worker handoff identity, not the scheduler
+        identity persisted by ``take``.
+        """
+        if not self._valid(lease):
+            raise StaleClaimError("Worker handoff rejected: owner or fencing token is stale.")
+        self._event(lease.run_id, lease.stage, "DISPATCH_WORKER_ATTACHED", {
+            "claim_key": lease.claim_key,
+            "fence_token": lease.fence_token,
+            "attempt_id": lease.attempt_id,
+            "worker_identity": worker_identity,
+        })
+
     def complete(self, lease: DispatchLease, *, status: str, evidence: dict[str, Any]) -> None:
         if not self._valid(lease):
             raise StaleClaimError("Dispatch completion rejected: owner or fencing token is stale.")
@@ -303,17 +321,21 @@ class DurableSequentialDispatcher:
             if claim.lease_expires_at > now:
                 observations.append(RecoveryObservation(run.project_id, run_id, claim.claim_key, "LIVE", "lease_active"))
                 continue
-            event = self.session.scalars(
+            events = self.session.scalars(
                 select(OrchestrationStageEventModel)
                 .where(
                     OrchestrationStageEventModel.run_id == run_id,
-                    OrchestrationStageEventModel.event_type == "DISPATCH_COMMITTED",
                     OrchestrationStageEventModel.evidence_references["claim_key"].as_string() == claim.claim_key,
                 )
                 .order_by(OrchestrationStageEventModel.created_at.desc())
-            ).first()
-            identity = (event.evidence_references or {}).get("process_identity") if event else None
-            state = process_state(identity) if isinstance(identity, dict) else "UNKNOWN"
+            ).all()
+            worker_event = next((item for item in events if item.event_type == "DISPATCH_WORKER_ATTACHED"), None)
+            committed_event = next((item for item in events if item.event_type == "DISPATCH_COMMITTED"), None)
+            evidence = (worker_event.evidence_references or {}) if worker_event else (
+                committed_event.evidence_references or {} if committed_event else {}
+            )
+            identity = evidence.get("worker_identity") or evidence.get("process_identity")
+            state = self._worker_state(identity, process_state)
             if state != "GONE":
                 reason = "owner_live" if state == "LIVE" else "owner_indeterminate"
                 self._event(run_id, stage, "DISPATCH_RECOVERY_BLOCKED", {
@@ -371,6 +393,19 @@ class DurableSequentialDispatcher:
                     "DISPATCH", "capacity_available", decision.lease,
                 ))
         return observations
+
+    @staticmethod
+    def _worker_state(identity: Any, process_state: Callable[[dict[str, Any]], str]) -> str:
+        if not isinstance(identity, dict):
+            return "UNKNOWN"
+        state = process_state(identity)
+        if state != "LIVE":
+            return state
+        thread_id = identity.get("thread_id")
+        if thread_id is not None and identity.get("pid") == os.getpid():
+            active_threads = {thread.ident for thread in threading.enumerate()}
+            return "LIVE" if thread_id in active_threads else "GONE"
+        return state
 
     def _waiting(self, project_id: str | None = None):
         event = OrchestrationStageEventModel
@@ -666,6 +701,9 @@ class StageDelivery:
         if lease.claim_key != self.dispatcher.claim_key(
                 run.project_id, run.run_id, stage, generation, run.current_candidate_sha):
             raise StaleClaimError("Run identity changed before delivery")
+        worker_identity = local_identity()
+        worker_identity["thread_id"] = threading.get_ident()
+        self.dispatcher.attach_worker(lease, worker_identity)
         self._guard(self.session)
         self.session.commit()
         event.listen(self.session, "before_commit", self._guard)
