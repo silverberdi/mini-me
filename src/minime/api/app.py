@@ -8,7 +8,7 @@ import ipaddress
 import json
 import logging
 import os
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1725,63 +1725,24 @@ async def _execute_request_in_fresh_session(
     """Run long provider work after the HTTP transaction has closed."""
     async with _run_worker_semaphore:
         await event_broker.publish("run.accepted", {"project_id": project_id})
-        session = db_manager.sessionmaker()
-        worker_uow = PostgresPersistenceUnitOfWork(session)
-        adapter_leases = ExitStack()
+        notify_session = None
         try:
-            project = worker_uow.projects.get_by_id(project_id)
-            if project is None:
-                return
-            binding = worker_uow.project_managed_repository_bindings.get_by_project_id(project_id)
-            if binding is None or not binding.managed_repository_root:
-                return
-            from minime.services.agent_runner import CliAgentRunner
-            from minime.services.capacity_lifecycle_service import CapacityLifecycleService
-            from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
-            from minime.services.worktree_manager import WorktreeManager
+            from minime.services.orchestration_worker import execute_orchestration_worker
 
-            runner = CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                capacity_service=CapacityLifecycleService(worker_uow),
+            result = await execute_orchestration_worker(
+                project_id=project_id,
+                request=body,
+                session_factory=db_manager.sessionmaker,
+                adapter_registry=github_adapter_registry,
+                target_run_id=target_run_id,
             )
-            git_pr_adapter = adapter_leases.enter_context(
-                github_adapter_registry.acquire(project, "git_pr")
-            )
-            ticket_adapter = adapter_leases.enter_context(
-                github_adapter_registry.acquire(project, "tickets")
-            )
-            result = await NativeOrchestrationCoordinator(
-                uow_factory=lambda: worker_uow,
-                github_adapter=git_pr_adapter,
-                worktree_manager=WorktreeManager(
-                    project_root=Path(binding.managed_repository_root), uow=worker_uow
-                ),
-                agent_runner=runner,
-                semantic_pr_agent=True,
-                ticket_adapter=ticket_adapter,
-            ).execute_project_request(
-                project_id,
-                operator_ack=body.operator_ack,
-                operator_clarification=body.operator_clarification or body.operator_response,
-                explore_recovery_authorization_id=body.explore_recovery_authorization_id,
-                propose_recovery_authorization_id=body.propose_recovery_authorization_id,
-                validating_recovery_authorization_id=body.validating_recovery_authorization_id,
-                proposal_review_recovery_authorization_id=body.proposal_review_recovery_authorization_id,
-                code_review_recovery_authorization_id=body.code_review_recovery_authorization_id,
-                operator_action_id=(
-                    intent_key
-                    if body.operator_clarification or body.operator_response or body.operator_ack
-                    else None
-                ),
-                thinker_provider=runner.provider_for_role("thinker"),
-                implementer_provider=runner.provider_for_role("implementer"),
-                reviewer_provider=runner.provider_for_role("reviewer"),
-                mcp_connection_id=body.mcp_connection_id,
-                target_run_id=target_run_id or getattr(body, "target_run_id", None),
-            )
+            notify_session = db_manager.sessionmaker()
+            worker_uow = PostgresPersistenceUnitOfWork(notify_session)
             complete_gate_response(worker_uow, intent_key, result)
-            session.commit()
-            if _should_publish_run_notification(worker_uow, result):
+            notify_session.commit()
+            should_publish = _should_publish_run_notification(worker_uow, result)
+            notify_session.commit()
+            if should_publish:
                 await event_broker.publish(
                     "run.transition",
                     {"project_id": project_id, "run_id": result.run_id, "status": result.status},
@@ -1830,18 +1791,14 @@ async def _execute_request_in_fresh_session(
                         )
                     except Exception as push_err:
                         logger.debug("Failed sending stage_transitions push: %s", push_err)
-            # Persist subscription mutations (deactivation on 404/410, last_success_at)
-            # applied by the broadcast above; the worker's earlier commit predates them.
-            session.commit()
         except Exception as exc:
-            session.rollback()
             logger.exception("Asynchronous run worker failed: %s", type(exc).__name__)
             await event_broker.publish(
                 "run.failed", {"project_id": project_id, "reason": type(exc).__name__}
             )
             try:
                 web_push_service.broadcast_to_active_operators(
-                    uow=worker_uow,
+                    uow=worker_uow if notify_session is not None else None,
                     title="Ejecución FAILED — mini me",
                     body=f"[{project_id}] Fallo en ejecución asíncrona: {type(exc).__name__}",
                     data={"url": f"/trabajo-actual?project={project_id}"},
@@ -1850,8 +1807,8 @@ async def _execute_request_in_fresh_session(
             except Exception as push_err:
                 logger.debug("Failed sending run.failed push: %s", push_err)
         finally:
-            adapter_leases.close()
-            session.close()
+            if notify_session is not None:
+                notify_session.close()
             if intent_key is not None:
                 _accepted_operations.pop((project_id, intent_key), None)
 
