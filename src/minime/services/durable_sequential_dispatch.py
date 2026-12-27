@@ -329,10 +329,26 @@ class DurableSequentialDispatcher:
                 )
                 .order_by(OrchestrationStageEventModel.created_at.desc())
             ).all()
-            worker_event = next((item for item in events if item.event_type == "DISPATCH_WORKER_ATTACHED"), None)
-            committed_event = next((item for item in events if item.event_type == "DISPATCH_COMMITTED"), None)
+            committed_event = next(
+                (
+                    item for item in events
+                    if item.event_type == "DISPATCH_COMMITTED"
+                    and (item.evidence_references or {}).get("fence_token") == claim.fence_token
+                ),
+                None,
+            )
+            committed_refs = committed_event.evidence_references or {} if committed_event else {}
+            worker_event = next(
+                (
+                    item for item in events
+                    if item.event_type == "DISPATCH_WORKER_ATTACHED"
+                    and (item.evidence_references or {}).get("fence_token") == claim.fence_token
+                    and (item.evidence_references or {}).get("attempt_id") == committed_refs.get("attempt_id")
+                ),
+                None,
+            )
             evidence = (worker_event.evidence_references or {}) if worker_event else (
-                committed_event.evidence_references or {} if committed_event else {}
+                committed_refs if committed_event else {}
             )
             identity = evidence.get("worker_identity") or evidence.get("process_identity")
             state = self._worker_state(identity, process_state)

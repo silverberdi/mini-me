@@ -336,6 +336,7 @@ def test_doc_closing_recovery_uses_worker_handoff_identity():
             assert blocked[0].reason == "owner_absent"
             DurableSequentialDispatcher(session).release(blocked[0].lease)
             session.commit()
+
     finally:
         with manager.session() as session:
             session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id == run_id))
@@ -350,6 +351,69 @@ def test_doc_closing_recovery_uses_worker_handoff_identity():
             session.commit()
 
 
+def test_recovery_does_not_reuse_old_worker_handoff_for_new_fence():
+    """A recovered lease without a new handoff remains blocked by its current owner."""
+    suffix = uuid4().hex
+    project_id = f"issue817-fence-{suffix}"
+    run_id = f"issue817-fence-run-{suffix}"
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    old_worker = {"status": "AVAILABLE", "host": "test-host", "boot_id": "boot-1", "pid": 3003}
+    try:
+        with manager.session() as session:
+            session.add(ProjectModel(id=project_id, display_name="Issue 817 fence", repository="issue817-test"))
+            session.add(OrchestrationRunModel(
+                id=run_id, project_id=project_id, change_name=f"issue817-{suffix}",
+                base_sha="0" * 40, current_stage="DOC_CLOSING", resumable_stage="DOC_CLOSING",
+                current_generation=1, is_active=True,
+            ))
+        with manager.session() as session:
+            old = DurableSequentialDispatcher(session).take(
+                run_id=run_id, stage="DOC_CLOSING", generation=1, candidate_sha=None,
+                owner_instance_id=f"issue817-old-{suffix}",
+                process_identity={"status": "AVAILABLE", "host": "test-host", "boot_id": "boot-1", "pid": 1001},
+            ).lease
+            assert old is not None
+            DurableSequentialDispatcher(session).attach_worker(old, old_worker)
+            session.commit()
+        with manager.session() as session:
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), old.claim_key,
+                ])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            recovered = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue817-new-{suffix}",
+                process_state=lambda identity: "GONE" if identity == old_worker else "LIVE",
+            )
+            assert recovered and recovered[0].status == "DISPATCH"
+            new = recovered[0].lease
+            assert new is not None and new.fence_token > old.fence_token
+            session.commit()
+        with manager.session() as session:
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([
+                    DurableSequentialDispatcher.project_claim_key(project_id), new.claim_key,
+                ])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            blocked = DurableSequentialDispatcher(session).reconcile_pending(
+                owner_instance_id=f"issue817-check-{suffix}",
+                process_state=lambda identity: "GONE" if identity == old_worker else "LIVE",
+            )
+            assert blocked and blocked[0].status == "WAIT"
+            assert blocked[0].reason == "owner_live"
+            session.commit()
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id == run_id))
+            session.execute(delete(RecoveryClaimModel).where(
+                or_(
+                    RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id),
+                    RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:{run_id}:%"),
+                )
+            ))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+            session.commit()
 def test_real_scheduler_closes_two_projects_independently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
     _assert_database_target_817(manager)

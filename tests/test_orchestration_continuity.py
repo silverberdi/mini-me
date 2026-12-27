@@ -60,6 +60,74 @@ def test_doc_archive_reset_requires_verified_sync_replay(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_doc_closing_resumes_archive_after_verified_sync_without_operator_action(tmp_path: Path):
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
+    from minime.services.agent_runner import ResolvedWorkflow
+
+    uow = InMemoryPersistenceUnitOfWork()
+    run_id = "run-817-sync-complete"
+    doc_path = tmp_path / "doc-worktree"
+    candidate = {"run_id": run_id, "worktree": str(doc_path.resolve()), "candidate_sha": "a" * 40}
+    run = OrchestrationRun(
+        run_id=run_id,
+        project_id="project-817-sync-complete",
+        change_name="issue-817-sync-complete",
+        base_sha="main",
+        current_stage=OrchestrationStage.DOC_CLOSING,
+    )
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run_id,
+        from_stage=OrchestrationStage.DOC_CLOSING,
+        to_stage=OrchestrationStage.DOC_CLOSING,
+        event_type="STAGE_INVOCATION_STARTED",
+        evidence_references={
+            "attempt_id": "sync-attempt",
+            "claim_key": f"stage-invocation:{run_id}:SYNC:sync-fingerprint",
+            "candidate": candidate,
+        },
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run_id,
+        from_stage=OrchestrationStage.DOC_CLOSING,
+        to_stage=OrchestrationStage.DOC_CLOSING,
+        event_type="STAGE_INVOCATION_COMPLETED",
+        evidence_references={
+            "attempt_id": "sync-attempt",
+            "claim_key": f"stage-invocation:{run_id}:SYNC:sync-fingerprint",
+            "candidate": candidate,
+            "status": "COMPLETE",
+            "result": {"effect_verified": True},
+        },
+    ))
+
+    def resolve_workflow(**kwargs):
+        operation = kwargs["operation"]
+        return ResolvedWorkflow(
+            provider="codex", operation=operation, workflow_name=operation,
+            workflow_path=f".agents/skills/openspec-{operation}/SKILL.md",
+            workflow_sha256=f"{operation}-sha", change_name=run.change_name,
+            dispatch_command=f"openspec {operation} {run.change_name}",
+        )
+
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow, github_adapter=object(), worktree_manager=object(),
+        agent_runner=SimpleNamespace(resolve_workflow=MagicMock(side_effect=resolve_workflow)),
+    )
+    coordinator._begin_stage_invocation = AsyncMock(side_effect=lambda *_args, **_kwargs: SimpleNamespace(claim=object()))
+    coordinator._run_claimed = AsyncMock(return_value=SimpleNamespace(exit_code=0, timed_out=False, workflow_handoff=None))
+    coordinator._finish_stage_invocation = AsyncMock()
+    coordinator._doc_closing_changed_spec_paths = AsyncMock(return_value=set())
+    coordinator._observe_doc_closing_change = MagicMock(return_value=("archived_complete", ""))
+
+    assert await coordinator._run_sync_and_archive(
+        doc_path, provider="codex", change_name=run.change_name,
+        project_id=run.project_id, uow=uow, run=run,
+    )
+    assert [call.args[3] for call in coordinator._begin_stage_invocation.await_args_list] == ["ARCHIVE"]
+
+
+@pytest.mark.asyncio
 async def test_doc_archive_recovery_dispatches_sync_before_archive(tmp_path: Path):
     from minime.domain.enums import OrchestrationStage
     from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
