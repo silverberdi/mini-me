@@ -233,7 +233,7 @@ jobs:
           source /opt/minime-staging/config/staging.env
           set +a
 
-          /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
+          PYTHONPATH=/opt/minime-staging/app/current-api/src /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
           import json
           import os
           import re
@@ -242,7 +242,7 @@ jobs:
           import urllib.error
           import urllib.request
 
-          from minime.db.session import DatabaseManager
+          from minime.db.session import DatabaseSessionManager
           from minime.db.repository import PostgresPersistenceUnitOfWork
           from minime.domain.models import AuthorizedOperator
           from minime.services.auth_service import SessionManager
@@ -278,7 +278,7 @@ jobs:
               assert err.code == 401, f"Expected 401, got {err.code}"
 
           # Authenticated /api/v1/projects with ephemeral smoke session must return 200 and 0 prod projects
-          db_mgr = DatabaseManager(os.environ["MINIME_DATABASE_URL"])
+          db_mgr = DatabaseSessionManager(os.environ["MINIME_DATABASE_URL"])
           session = db_mgr.sessionmaker()
           smoke_email = "staging-smoke@local.invalid"
           try:
@@ -309,7 +309,7 @@ jobs:
               )
               session.commit()
               session.close()
-              db_mgr.dispose()
+              db_mgr.close()
 
           index_html = get("/")
           assert "<app-root" in index_html, "Missing <app-root> in UI index.html"
