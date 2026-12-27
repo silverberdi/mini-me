@@ -523,7 +523,7 @@ def test_real_scheduler_apply_verify_isolated_between_projects(
     monitor = threading.Thread(target=observe_scheduler_progress, daemon=True)
     try:
         monitor.start()
-        cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=240)
+            cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=240)
         monitor.join(timeout=5)
         assert not monitor_error, monitor_error
         with manager.session() as session:
