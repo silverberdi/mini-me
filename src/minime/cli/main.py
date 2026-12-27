@@ -1447,6 +1447,13 @@ def scheduler_run_cmd(
                         # not re-enter the native executor unless it produced
                         # an explicit accepted recovery action. The next sweep
                         # will observe the durable result.
+                        # A lease may already have been taken above (including
+                        # one returned by reconcile_pending). Since this path
+                        # deliberately does not submit a worker, release that
+                        # exact fence before leaving the sweep.
+                        if dispatch_lease is not None:
+                            DurableSequentialDispatcher(session).release(dispatch_lease)
+                            session.commit()
                         continue
 
                     # The admission transaction is complete. Provider/native
