@@ -195,6 +195,7 @@ def _executor_config(code: str) -> AppConfig:
 def _controlled_executor(*, nonce: str, fail_b_verify: bool, source_change: Path, log_root: Path) -> str:
     return f"""\
 root="$PWD"
+top=$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$root")
 nonce={shlex.quote(nonce)}
 source={shlex.quote(str(source_change))}
 log={shlex.quote(str(log_root))}/.minime-issue815-invocations-$nonce-$(basename "$root").log
@@ -226,7 +227,7 @@ case "$0" in
     ;;
   *"official OpenSpec Verify"*)
     printf 'verify %s %s\\n' "$root" 'issue815-effective-account' >> "$log"
-    if [ "{1 if fail_b_verify else 0}" = "1" ] && printf '%s' "$root" | grep -q "$MINIME_ISSUE_815_B_WORKTREE_TOKEN"; then
+    if [ "{1 if fail_b_verify else 0}" = "1" ] && [ "$(basename "$top")" = 'request-12-issue-814-private-b' ]; then
       printf '%s\\n' 'controlled B Verify failure' >&2
       exit 42
     fi
