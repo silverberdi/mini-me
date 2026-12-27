@@ -176,14 +176,15 @@ class _ClosureAdapter:
         )
 
 
-def _controlled_executor(*, nonce: str, source_change: Path, log_root: Path, issue_numbers: tuple[int, int] = (12, 12)) -> str:
+def _controlled_executor(*, nonce: str, source_change: Path, log_root: Path, issue_numbers: tuple[int, ...] = (12, 12)) -> str:
     return f"""\
 root="$PWD"
 nonce={shlex.quote(nonce)}
 source={shlex.quote(str(source_change))}
 issue_a={issue_numbers[0]}
-issue_b={issue_numbers[1]}
-log={shlex.quote(str(log_root))}/.minime-issue817-invocations-$nonce-$(basename "$root").log
+issue_b={issue_numbers[1] if len(issue_numbers) > 1 else issue_numbers[0]}
+case "$root" in *private-b*) fixture_id=repo-private-b ;; *) fixture_id=repo-private-a ;; esac
+log={shlex.quote(str(log_root))}/.minime-issue817-invocations-$nonce-$fixture_id.log
 case "$0" in
   *"Assess this Request's implementation complexity"*)
     printf '%s\\n' '{{"complexity":"low","evidence":"private closure fixture"}}'

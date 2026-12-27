@@ -58,6 +58,36 @@ def _gh(repo: str, *args: str) -> str:
     return result.stdout
 
 
+def _run_evidence(db: DatabaseSessionManager, project_ids: tuple[str, ...], runtime_root: Path) -> dict:
+    evidence = {}
+    with db.session() as session:
+        for project_id in project_ids:
+            run = session.scalars(
+                select(OrchestrationRunModel).where(OrchestrationRunModel.project_id == project_id)
+            ).first()
+            if run is None:
+                evidence[project_id] = {"status": "no-run"}
+                continue
+            last_event = session.scalars(
+                select(OrchestrationStageEventModel)
+                .where(OrchestrationStageEventModel.run_id == run.id)
+                .order_by(OrchestrationStageEventModel.created_at.desc())
+            ).first()
+            fixture_id = "repo-private-b" if "-b-" in project_id else "repo-private-a"
+            log_path = runtime_root / f".minime-issue817-invocations-{runtime_root.name.rsplit('-', 1)[-1]}-{fixture_id}.log"
+            details = run.stop_details or {}
+            evidence[project_id] = {
+                "run": run.id,
+                "stage": str(run.current_stage),
+                "is_active": run.is_active,
+                "last_event": last_event.event_type if last_event else None,
+                "message": str(details.get("last_error") or details.get("message") or "")[:500],
+                "exit_code": (details.get("explore_attempt") or {}).get("exit_code"),
+                "invocations": log_path.read_text(encoding="utf-8").splitlines()[-40:] if log_path.exists() else [],
+            }
+    return evidence
+
+
 def main() -> None:
     if os.environ.get("MINIME_ISSUE_817_REAL_GITHUB") != "1":
         raise SystemExit("set MINIME_ISSUE_817_REAL_GITHUB=1 to authorize real GitHub mutations")
@@ -68,11 +98,15 @@ def main() -> None:
     project_ids = (f"issue817-real-a-{nonce}", f"issue817-real-b-{nonce}")
     repos = (_env("MINIME_ISSUE_815_REPO_A"), _env("MINIME_ISSUE_815_REPO_B"))
     issue_numbers = (int(_env("MINIME_ISSUE_817_REAL_ISSUE_A")), int(_env("MINIME_ISSUE_817_REAL_ISSUE_B")))
+    explore_only = os.environ.get("MINIME_ISSUE_817_REAL_EXPLORE_ONLY") == "1"
+    if explore_only:
+        repos = (repos[0],)
+        issue_numbers = (issue_numbers[0],)
+        project_ids = (project_ids[0],)
     fixture_root = Path(tempfile.mkdtemp(prefix=f"mini-me-issue817-real-{nonce}-"))
-    roots = {
-        project_ids[0]: fixture_root / "repo-private-a",
-        project_ids[1]: fixture_root / "repo-private-b",
-    }
+    roots = {project_ids[0]: fixture_root / "repo-private-a"}
+    if not explore_only:
+        roots[project_ids[1]] = fixture_root / "repo-private-b"
     runtime_root = Path(f"/tmp/mini-me-issue817-real-{nonce}")
     runtime_root.mkdir(mode=0o700, exist_ok=True)
     os.environ["MINIME_RUNTIME_ROOT"] = str(runtime_root)
@@ -148,6 +182,15 @@ def main() -> None:
 
         GitHubAdapter.merge_pull_request = controlled_merge
         app_module.github_adapter_registry.start()
+
+        if explore_only:
+            cli_main.scheduler_run_cmd(poll_interval=1, max_iterations=120)
+            evidence = _run_evidence(db, project_ids, runtime_root)
+            print("ISSUE_817_EXPLORE_EVIDENCE", json.dumps(evidence, sort_keys=True))
+            run_evidence = next(iter(evidence.values()))
+            assert run_evidence.get("stage") not in {"ADMITTED", "PREPARING_EXECUTION"}
+            assert run_evidence.get("last_event") or run_evidence.get("invocations")
+            return
 
         observer_error: list[BaseException] = []
         observed: dict[str, object] = {"a_pr2": None, "b_closed": False}
@@ -245,6 +288,10 @@ def main() -> None:
         }
         assert before_resweep == after_resweep, "post-closure sweep created a duplicate external effect"
     finally:
+        try:
+            print("ISSUE_817_REAL_FAILURE_EVIDENCE", json.dumps(_run_evidence(db, project_ids, runtime_root), sort_keys=True))
+        except Exception as evidence_error:
+            print("ISSUE_817_REAL_FAILURE_EVIDENCE", json.dumps({"evidence_error": type(evidence_error).__name__}))
         GitHubAdapter.merge_pull_request = original_merge
         app_module.github_adapter_registry.close_all()
         with db.session() as session:
