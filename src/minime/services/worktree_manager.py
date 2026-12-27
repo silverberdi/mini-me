@@ -4787,7 +4787,28 @@ class WorktreeManager:
                 if run
                 else None
             )
-            if candidate_sha != head_sha:
+            # A successful test pass can commit the candidate before the final
+            # clean-worktree freeze. If generated test debris makes that freeze
+            # fail, the Run remains in RUNNING_TESTS with durable test evidence
+            # but without current_candidate_sha. Permit only that narrow,
+            # ancestry-checked re-entry so a subsequent scheduler tick can
+            # observe the cleaned worktree and freeze the same candidate. Other
+            # divergent heads remain fail-closed.
+            recoverable_test_freeze = False
+            if run and getattr(run, "current_stage", None) == OrchestrationStage.RUNNING_TESTS:
+                details = getattr(run, "stop_details", {}) or {}
+                recoverable_test_freeze = bool(details.get("test_evidence")) and not isinstance(
+                    details.get("verify_candidate"), dict
+                )
+                if recoverable_test_freeze:
+                    try:
+                        await self._git(
+                            ["merge-base", "--is-ancestor", frozen_base_sha, head_sha],
+                            cwd=self.project_root,
+                        )
+                    except Exception:
+                        recoverable_test_freeze = False
+            if candidate_sha != head_sha and not recoverable_test_freeze:
                 raise RuntimeError(
                     "Existing request worktree HEAD does not match its source base or durable candidate."
                 )
