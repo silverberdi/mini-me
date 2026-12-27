@@ -9,9 +9,8 @@ on:
   workflow_dispatch:
     inputs:
       commit_sha:
-        description: 'Candidate commit SHA or ref to deploy and smoke-test in Staging LAN (optional)'
-        required: false
-        default: ''
+        description: 'Full 40-character candidate commit SHA to deploy and verify in Staging LAN'
+        required: true
 
 concurrency:
   group: staging-lan-instance
@@ -21,47 +20,109 @@ permissions:
   contents: read
 
 jobs:
+  authorize:
+    name: Authorize Staging LAN candidate
+    runs-on: ubuntu-latest
+    outputs:
+      approved_sha: ${{ steps.gate.outputs.approved_sha }}
+      trigger_mode: ${{ steps.gate.outputs.trigger_mode }}
+    steps:
+      - name: Validate trusted ref or full 40-hex SHA
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SHA: ${{ github.event.inputs.commit_sha }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::commit_sha must be a full 40-character lowercase hex SHA."
+              exit 1
+            fi
+            echo "approved_sha=$INPUT_SHA" >> "$GITHUB_OUTPUT"
+            echo "trigger_mode=manual_dispatch" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ "$WR_CONCLUSION" != "success" ]]; then
+              echo "::error::PR Validation did not succeed ($WR_CONCLUSION)."
+              exit 1
+            fi
+            if [[ "$WR_HEAD_REPO" != "$REPO_FULL_NAME" ]]; then
+              echo "::error::Refusing untrusted fork repository: $WR_HEAD_REPO"
+              exit 1
+            fi
+            if [[ "$WR_HEAD_BRANCH" != "main" && "$WR_HEAD_BRANCH" != release/* ]]; then
+              echo "::error::Automatic Staging LAN runs only on managed branches (main, release/*); got '$WR_HEAD_BRANCH'. Use approved workflow_dispatch for candidate SHAs."
+              exit 1
+            fi
+            if [[ ! "$WR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid workflow_run head_sha: $WR_HEAD_SHA"
+              exit 1
+            fi
+            echo "approved_sha=$WR_HEAD_SHA" >> "$GITHUB_OUTPUT"
+            echo "trigger_mode=managed_branch" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::error::Unsupported event: $EVENT_NAME"
+          exit 1
+
   staging-lan:
     name: Staging LAN (UI & API smoke)
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository
-      )
+    needs: authorize
+    environment: staging-lan
     runs-on: [self-hosted, Linux, X64, mini-me-staging]
     timeout-minutes: 20
 
     steps:
-      - name: Resolve candidate SHA
-        id: target
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ github.event.inputs.commit_sha }}" ]]; then
-            echo "ref=${{ github.event.inputs.commit_sha }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event_name }}" == "workflow_run" ]]; then
-            echo "ref=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout candidate SHA
+      - name: Checkout authorized candidate SHA
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.target.outputs.ref }}
-          fetch-depth: 0
+          ref: ${{ needs.authorize.outputs.approved_sha }}
+          fetch-depth: 1
 
       - name: Lock exact candidate SHA
         id: sha
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.authorize.outputs.approved_sha }}
         run: |
           set -euo pipefail
           RESOLVED_SHA="$(git rev-parse HEAD)"
+          if [[ "$RESOLVED_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Checked out SHA ($RESOLVED_SHA) != authorized SHA ($EXPECTED_SHA)"
+            exit 1
+          fi
           SHORT_SHA="${RESOLVED_SHA:0:12}"
           echo "sha=$RESOLVED_SHA" >> "$GITHUB_OUTPUT"
           echo "tag=staging-$SHORT_SHA" >> "$GITHUB_OUTPUT"
-          echo "Staging candidate SHA: $RESOLVED_SHA"
+
+      - name: Verify runner isolation and scheduler OFF before startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          if docker ps >/dev/null 2>&1; then
+            echo "::error::Staging runner must not have Docker socket access."
+            exit 1
+          fi
+          if test -r /etc/minime/minime.env 2>/dev/null; then
+            echo "::error::Staging runner must not read production secrets."
+            exit 1
+          fi
+          /opt/minime-staging/bin/staging-ctl.sh scheduler-stop
+          if pgrep -u minime-staging -f "minime.cli.main scheduler" >/dev/null 2>&1; then
+            echo "::error::Staging scheduler process is still running before startup."
+            exit 1
+          fi
+          echo "Isolation OK (no docker, no prod secrets) and staging scheduler OFF."
 
       - name: Install Python dependencies into isolated staging venv
         shell: bash
@@ -74,10 +135,11 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.sha.outputs.tag }}
+          COMMIT_SHA: ${{ steps.sha.outputs.sha }}
         run: |
           set -euo pipefail
-          python3 scripts/generate_version.py --component api --commit-sha "${{ steps.sha.outputs.sha }}"
-          python3 scripts/generate_version.py --component pwa --commit-sha "${{ steps.sha.outputs.sha }}"
+          python3 scripts/generate_version.py --component api --commit-sha "$COMMIT_SHA"
+          python3 scripts/generate_version.py --component pwa --commit-sha "$COMMIT_SHA"
 
       - name: Build frontend application
         working-directory: frontend
@@ -89,12 +151,15 @@ jobs:
 
       - name: Package immutable Staging LAN API and PWA artifacts
         shell: bash
+        env:
+          STAGING_TAG: ${{ steps.sha.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 scripts/release_component.py package --repo . --component api --tag "${{ steps.sha.outputs.tag }}" --output-dir staging-artifacts
-          python3 scripts/release_component.py package --repo . --component pwa --tag "${{ steps.sha.outputs.tag }}" --output-dir staging-artifacts
+          rm -rf staging-artifacts
+          python3 scripts/release_component.py package --repo . --component api --tag "$STAGING_TAG" --output-dir staging-artifacts
+          python3 scripts/release_component.py package --repo . --component pwa --tag "$STAGING_TAG" --output-dir staging-artifacts
 
-      - name: Verify isolated PostgreSQL database and migrate
+      - name: Verify exclusive PostgreSQL database, deny prod/shared DBs, and migrate
         shell: bash
         run: |
           set -euo pipefail
@@ -102,38 +167,46 @@ jobs:
           source /opt/minime-staging/config/staging.env
           set +a
           /opt/minime-staging/runtime/venv/bin/python - <<'PY'
-          import os, urllib.parse
-          u = urllib.parse.urlparse(os.environ["MINIME_DATABASE_URL"])
-          db = u.path.lstrip("/")
-          user = u.username
-          assert db == "minime_staging", f"Unexpected staging DB: {db}"
-          assert user == "minime_staging_app", f"Unexpected staging DB user: {user}"
-          assert u.hostname in ("127.0.0.1", "localhost"), f"Unexpected host: {u.hostname}"
-          print(f"Verified staging DB={db} user={user} host={u.hostname}")
+          import os
+          import psycopg
+          from urllib.parse import urlparse
+
+          raw_url = os.environ["MINIME_DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          with psycopg.connect(raw_url, connect_timeout=5) as conn:
+              row = conn.execute("SELECT current_database(), current_user;").fetchone()
+          assert row == ("minime_staging", "minime_staging_app"), f"Unexpected DB identity: {row}"
+          print(f"Verified live PostgreSQL identity: db={row[0]} user={row[1]}")
+
+          parsed = urlparse(raw_url)
+          for forbidden in ("minime", "minime_test"):
+              forbidden_url = parsed._replace(path=f"/{forbidden}").geturl()
+              try:
+                  with psycopg.connect(forbidden_url, connect_timeout=3):
+                      raise AssertionError(f"Staging role unexpectedly connected to {forbidden}!")
+              except psycopg.Error:
+                  print(f"Verified access denied to {forbidden}")
           PY
           /opt/minime-staging/runtime/venv/bin/alembic upgrade head
 
       - name: Deploy API and PWA to private loopback staging instance
         shell: bash
+        env:
+          STAGING_TAG: ${{ steps.sha.outputs.tag }}
+          COMMIT_SHA: ${{ steps.sha.outputs.sha }}
         run: |
           set -euo pipefail
-          bash scripts/deploy_release.sh \
-            --component pwa \
-            --archive "staging-artifacts/minime-pwa-${{ steps.sha.outputs.tag }}.tar.gz" \
-            --deploy-path /opt/minime-staging/app \
-            --tag "${{ steps.sha.outputs.tag }}" \
-            --commit-sha "${{ steps.sha.outputs.sha }}" \
-            --origin-url http://127.0.0.1:8797 \
-            --skip-systemd \
-            --health-retries 5 \
-            --health-sleep 1 || true
+          # Stage PWA files cleanly before starting API so current-pwa points to this SHA without masking errors
+          PWA_RELEASE_DIR="/opt/minime-staging/app/releases/pwa/$STAGING_TAG"
+          mkdir -p "$PWA_RELEASE_DIR"
+          tar --no-same-owner --no-permissions -xzf "staging-artifacts/minime-pwa-${STAGING_TAG}.tar.gz" -C "$PWA_RELEASE_DIR"
+          ln -sfn "$PWA_RELEASE_DIR" /opt/minime-staging/app/current-pwa
 
           bash scripts/deploy_release.sh \
             --component api \
-            --archive "staging-artifacts/minime-api-${{ steps.sha.outputs.tag }}.tar.gz" \
+            --archive "staging-artifacts/minime-api-${STAGING_TAG}.tar.gz" \
             --deploy-path /opt/minime-staging/app \
-            --tag "${{ steps.sha.outputs.tag }}" \
-            --commit-sha "${{ steps.sha.outputs.sha }}" \
+            --tag "$STAGING_TAG" \
+            --commit-sha "$COMMIT_SHA" \
             --origin-url http://127.0.0.1:8797 \
             --restart-cmd "/opt/minime-staging/bin/staging-ctl.sh restart" \
             --health-retries 30 \
@@ -141,10 +214,10 @@ jobs:
 
           bash scripts/deploy_release.sh \
             --component pwa \
-            --archive "staging-artifacts/minime-pwa-${{ steps.sha.outputs.tag }}.tar.gz" \
+            --archive "staging-artifacts/minime-pwa-${STAGING_TAG}.tar.gz" \
             --deploy-path /opt/minime-staging/app \
-            --tag "${{ steps.sha.outputs.tag }}" \
-            --commit-sha "${{ steps.sha.outputs.sha }}" \
+            --tag "$STAGING_TAG" \
+            --commit-sha "$COMMIT_SHA" \
             --origin-url http://127.0.0.1:8797 \
             --skip-systemd \
             --health-retries 10 \
@@ -152,50 +225,91 @@ jobs:
 
       - name: Run UI and API smoke verification on Staging LAN
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.sha.outputs.sha }}
         run: |
           set -euo pipefail
-          EXPECTED_SHA="${{ steps.sha.outputs.sha }}"
-          ORIGIN="http://127.0.0.1:8797"
+          set -a
+          source /opt/minime-staging/config/staging.env
+          set +a
 
-          python3 - "$ORIGIN" "$EXPECTED_SHA" <<'PY'
+          /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
           import json
+          import os
           import re
           import subprocess
           import sys
-
           import urllib.error
           import urllib.request
 
-          origin, expected_sha = sys.argv[1], sys.argv[2]
+          from minime.db.session import DatabaseManager
+          from minime.db.repository import PostgresPersistenceUnitOfWork
+          from minime.domain.models import AuthorizedOperator
+          from minime.services.auth_service import SessionManager
 
-          def get(path: str) -> str:
-              return subprocess.check_output(
-                  ["curl", "--fail", "--silent", "--show-error", "--max-time", "10", f"{origin}{path}"],
-                  text=True,
-              )
+          expected_sha = sys.argv[1]
+          origin = "http://127.0.0.1:8797"
+
+          def get(path: str, headers: dict[str, str] | None = None) -> str:
+              req = urllib.request.Request(f"{origin}{path}", headers=headers or {})
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  assert resp.status == 200, f"{path} returned {resp.status}"
+                  return resp.read().decode("utf-8")
 
           health = json.loads(get("/health"))
           assert health["status"] == "healthy", health
           assert health["database"]["healthy"] is True, health
-          assert health["commit_sha"] == expected_sha, f"SHA mismatch: {health['commit_sha']} != {expected_sha}"
+          assert health["commit_sha"] == expected_sha, f"API SHA mismatch: {health['commit_sha']} != {expected_sha}"
 
           status_payload = json.loads(get("/status"))
-          assert isinstance(status_payload, dict), status_payload
+          assert "projects_count" in status_payload or "status" in status_payload, status_payload
 
           sched = json.loads(get("/scheduler/status"))
-          assert isinstance(sched, dict), sched
+          assert sched.get("running") is False or sched.get("is_running") is False, sched
 
           auth_me = json.loads(get("/api/v1/auth/me"))
-          assert isinstance(auth_me, dict), auth_me
+          assert isinstance(auth_me, dict) and "authenticated" in auth_me, auth_me
 
-          # Protected API route must fail closed (401) without operator session
-          req = urllib.request.Request(f"{origin}/api/v1/projects")
+          # Unauthenticated /api/v1/projects must fail closed (401)
           try:
-              with urllib.request.urlopen(req, timeout=10) as resp:
-                  projects_status = resp.status
+              urllib.request.urlopen(f"{origin}/api/v1/projects", timeout=10)
+              raise AssertionError("Expected 401 on unauthenticated /api/v1/projects")
           except urllib.error.HTTPError as err:
-              projects_status = err.code
-          assert projects_status in (200, 401), f"Unexpected /api/v1/projects status: {projects_status}"
+              assert err.code == 401, f"Expected 401, got {err.code}"
+
+          # Authenticated /api/v1/projects with ephemeral smoke session must return 200 and 0 prod projects
+          db_mgr = DatabaseManager(os.environ["MINIME_DATABASE_URL"])
+          session = db_mgr.sessionmaker()
+          smoke_email = "staging-smoke@local.invalid"
+          try:
+              uow = PostgresPersistenceUnitOfWork(session)
+              if uow.authorized_operators.get_by_email(smoke_email) is None:
+                  uow.authorized_operators.save(
+                      AuthorizedOperator(
+                          operator_id="staging-smoke",
+                          email=smoke_email,
+                          display_name="Staging Smoke",
+                          is_active=True,
+                      )
+                  )
+              raw_token, auth_sess = SessionManager(uow).create_session(smoke_email, lifetime_seconds=60)
+              uow.commit()
+
+              projects = json.loads(get("/api/v1/projects", headers={"Authorization": f"Bearer {raw_token}"}))
+              assert isinstance(projects, list), projects
+              assert len(projects) == 0, f"Unexpected imported projects in staging DB: {len(projects)}"
+          finally:
+              session.execute(
+                  __import__("sqlalchemy").text("DELETE FROM auth_sessions WHERE operator_email = :e"),
+                  {"e": smoke_email},
+              )
+              session.execute(
+                  __import__("sqlalchemy").text("DELETE FROM authorized_operators WHERE email = :e"),
+                  {"e": smoke_email},
+              )
+              session.commit()
+              session.close()
+              db_mgr.dispose()
 
           index_html = get("/")
           assert "<app-root" in index_html, "Missing <app-root> in UI index.html"
@@ -210,27 +324,34 @@ jobs:
           pwa_ver = json.loads(get("/version.json"))
           assert pwa_ver["commit_sha"] == expected_sha, f"PWA SHA mismatch: {pwa_ver}"
 
-          print(f"SMOKE_OK sha={expected_sha} db_healthy={health['database']['healthy']} projects_status={projects_status} bundle={m.group(1)}")
+          print(f"SMOKE_OK sha={expected_sha} db=minime_staging projects=0 bundle={m.group(1)}")
           PY
 
-          # Verify loopback-only binding and scheduler OFF
           ss -tln | grep -E '127\.0\.0\.1:8797\b'
           if ss -tln | grep -E '(0\.0\.0\.0|\*|\[::\]):8797\b'; then
-            echo "ERROR: Port 8797 is exposed outside loopback!" >&2
+            echo "::error::Port 8797 is exposed outside loopback!"
             exit 1
           fi
           /opt/minime-staging/bin/staging-ctl.sh scheduler-stop
+          if pgrep -u minime-staging -f "minime.cli.main scheduler" >/dev/null 2>&1; then
+            echo "::error::Staging scheduler must remain OFF after smoke exit."
+            exit 1
+          fi
           /opt/minime-staging/bin/staging-ctl.sh status
 
       - name: Write sanitized Staging LAN summary
         if: always()
         shell: bash
+        env:
+          CANDIDATE_SHA: ${{ steps.sha.outputs.sha }}
+          TRIGGER_MODE: ${{ needs.authorize.outputs.trigger_mode }}
         run: |
           {
             echo "### Staging LAN Smoke Result"
-            echo "- **Candidate SHA:** \`${{ steps.sha.outputs.sha }}\`"
+            echo "- **Candidate SHA:** \`$CANDIDATE_SHA\`"
+            echo "- **Authorization mode:** \`$TRIGGER_MODE\`"
             echo "- **Runner:** \`mini-me-staging-lan\` (isolated user \`minime-staging\`, no Docker socket)"
             echo "- **Database:** \`minime_staging\` (role \`minime_staging_app\`, loopback \`127.0.0.1:5432\`)"
             echo "- **Origin:** \`http://127.0.0.1:8797\` (loopback-only; access via SSH tunnel)"
-            echo "- **Scheduler:** OFF by default"
+            echo "- **Scheduler:** OFF before & after"
           } >> "$GITHUB_STEP_SUMMARY"

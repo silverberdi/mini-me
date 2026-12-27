@@ -17,10 +17,15 @@ Luego abrir en el navegador:
 - UI: `http://127.0.0.1:8797`
 - Health API + SHA: `curl -sS http://127.0.0.1:8797/health | python3 -m json.tool`
 
-## 2. Actualizar a otro SHA candidato (por GitHub Actions o manual)
+## 2. Activación del workflow y actualización a otro SHA candidato
+### Registro inicial sin disparar producción
+GitHub Actions exige que los workflows `workflow_dispatch` / `workflow_run` existan en la rama por defecto (`main`) antes de poder invocarlos (`HTTP 404` si solo viven en una rama de PR).
+- Al fusionar únicamente los cambios de infraestructura (`.github/workflows/staging-lan.yml`, `docs/STAGING_LAN.md`, `openspec/`), `release-and-deploy.yml` detecta `deploy_api=false` y `deploy_pwa=false`, por lo que **no promociona ni reinicia producción**.
+- Para SHAs candidatos fuera de `main`/`release/*` (como `#830`), se requiere aprobación del Environment `staging-lan` antes de reservar el runner y pasar el SHA completo de 40 caracteres:
+
 ### Vía GitHub Actions (recomendado)
 ```bash
-gh workflow run staging-lan.yml --ref main -f commit_sha=<SHA_CANDIDATO>
+gh workflow run staging-lan.yml --ref main -f commit_sha=<SHA_40_CARACTERES>
 ```
 ### Vía SSH (sin tocar producción)
 ```bash
