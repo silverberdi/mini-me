@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-26
+goal: Prove scheduler concurrency, executor identity continuity,
+  worktree/candidate evidence isolation, and failure containment for Issue 815.

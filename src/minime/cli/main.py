@@ -1090,7 +1090,8 @@ def scheduler_run_cmd(
 
                 uow = uow_factory()
                 recovered = DurableSequentialDispatcher(session).reconcile_pending(
-                    owner_instance_id=scheduler_owner
+                    owner_instance_id=scheduler_owner,
+                    excluded_projects=set(background_project_futures),
                 )
                 session.commit()
                 recovered_leases = {

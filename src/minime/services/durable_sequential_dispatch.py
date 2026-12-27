@@ -264,6 +264,7 @@ class DurableSequentialDispatcher:
         owner_instance_id: str,
         process_state: Callable[[dict[str, Any]], str] = process_identity_state,
         excluded_stages: set[str] | None = None,
+        excluded_projects: set[str] | None = None,
     ) -> list[RecoveryObservation]:
         """Rediscover durable dispatches and recover only proven-dead owners.
 
@@ -272,6 +273,7 @@ class DurableSequentialDispatcher:
         """
         now = datetime.now(UTC)
         excluded_stages = excluded_stages or set()
+        excluded_projects = excluded_projects or set()
         observations: list[RecoveryObservation] = []
         claims = self.session.scalars(
             select(RecoveryClaimModel)
@@ -287,6 +289,8 @@ class DurableSequentialDispatcher:
         for claim in claims:
             project_id, run_id, stage, generation, candidate_sha = self._identity_from_claim_key(claim.claim_key)
             if run_id is None:
+                continue
+            if project_id in excluded_projects:
                 continue
             if stage in excluded_stages:
                 continue
@@ -352,6 +356,8 @@ class DurableSequentialDispatcher:
         # of waiting work in another project.  Keep the observations as
         # evidence, but continue evaluating every project FIFO head.
         for project_id, runs in self._waiting_by_project().items():
+            if project_id in excluded_projects:
+                continue
             run = runs[0]
             if run.current_stage in excluded_stages:
                 continue
