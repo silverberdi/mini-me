@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import threading
 from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -2184,6 +2185,17 @@ async def _execute_request_in_fresh_session(
             from minime.services.capacity_lifecycle_service import CapacityLifecycleService
             from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
             from minime.services.worktree_manager import WorktreeManager
+
+            # Persist the handoff at the worker boundary before any coordinator
+            # work can fail. Recovery must inspect the worker that received this
+            # lease, not the scheduler that reserved it.
+            if dispatch_lease is not None:
+                worker_identity = local_process_identity()
+                worker_identity["thread_id"] = threading.get_ident()
+                DurableSequentialDispatcher(session).attach_worker(
+                    dispatch_lease, worker_identity
+                )
+                session.commit()
 
             if dispatch_lease is not None and target_run_id is not None and intent_key is None:
                 auto_response = NativeOrchestrationCoordinator.pending_auto_gate_response(

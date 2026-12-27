@@ -255,6 +255,17 @@ class DurableSequentialDispatcher:
         """
         if not self._valid(lease):
             raise StaleClaimError("Worker handoff rejected: owner or fencing token is stale.")
+        already_attached = self.session.scalar(
+            select(OrchestrationStageEventModel.id).where(
+                OrchestrationStageEventModel.run_id == lease.run_id,
+                OrchestrationStageEventModel.event_type == "DISPATCH_WORKER_ATTACHED",
+                OrchestrationStageEventModel.evidence_references["claim_key"].as_string() == lease.claim_key,
+                OrchestrationStageEventModel.evidence_references["fence_token"].as_integer() == lease.fence_token,
+                OrchestrationStageEventModel.evidence_references["attempt_id"].as_string() == lease.attempt_id,
+            ).limit(1)
+        )
+        if already_attached is not None:
+            return
         self._event(lease.run_id, lease.stage, "DISPATCH_WORKER_ATTACHED", {
             "claim_key": lease.claim_key,
             "fence_token": lease.fence_token,
