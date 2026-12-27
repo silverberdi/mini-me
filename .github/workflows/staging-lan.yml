@@ -59,16 +59,12 @@ jobs:
               echo "::error::Refusing untrusted fork repository: $WR_HEAD_REPO"
               exit 1
             fi
-            if [[ "$WR_HEAD_BRANCH" != "main" && "$WR_HEAD_BRANCH" != release/* ]]; then
-              echo "::error::Automatic Staging LAN runs only on managed branches (main, release/*); got '$WR_HEAD_BRANCH'. Use approved workflow_dispatch for candidate SHAs."
-              exit 1
-            fi
             if [[ ! "$WR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::Invalid workflow_run head_sha: $WR_HEAD_SHA"
               exit 1
             fi
             echo "approved_sha=$WR_HEAD_SHA" >> "$GITHUB_OUTPUT"
-            echo "trigger_mode=managed_branch" >> "$GITHUB_OUTPUT"
+            echo "trigger_mode=pr_validation" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
