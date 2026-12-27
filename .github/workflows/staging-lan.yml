@@ -70,6 +70,15 @@ jobs:
           /opt/minime-staging/runtime/venv/bin/python -m pip install --upgrade pip --quiet
           /opt/minime-staging/runtime/venv/bin/pip install -e . --quiet
 
+      - name: Generate Staging LAN version metadata
+        shell: bash
+        env:
+          VERSION: ${{ steps.sha.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_version.py --component api --commit-sha "${{ steps.sha.outputs.sha }}"
+          python3 scripts/generate_version.py --component pwa --commit-sha "${{ steps.sha.outputs.sha }}"
+
       - name: Build frontend application
         working-directory: frontend
         shell: bash
@@ -80,12 +89,8 @@ jobs:
 
       - name: Package immutable Staging LAN API and PWA artifacts
         shell: bash
-        env:
-          VERSION: ${{ steps.sha.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 scripts/generate_version.py --component api --commit-sha "${{ steps.sha.outputs.sha }}"
-          python3 scripts/generate_version.py --component pwa --commit-sha "${{ steps.sha.outputs.sha }}"
           python3 scripts/release_component.py package --repo . --component api --tag "${{ steps.sha.outputs.tag }}" --output-dir staging-artifacts
           python3 scripts/release_component.py package --repo . --component pwa --tag "${{ steps.sha.outputs.tag }}" --output-dir staging-artifacts
 
