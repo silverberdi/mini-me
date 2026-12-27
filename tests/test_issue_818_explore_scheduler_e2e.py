@@ -266,7 +266,7 @@ def _install_executor(
     monkeypatch.setattr(agent_runner_module, "load_config", lambda: config)
     original = CliAgentRunner.for_project_profiles
 
-    def configured_runner(cls, project_profiles, *, config=None, capacity_service=None):
+    def configured_runner(cls, project_profiles, *, config=None, capacity_service=None, **_kwargs):
         return original(
             project_profiles,
             config=config or config_value,
