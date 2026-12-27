@@ -343,6 +343,7 @@ class NativeOrchestrationCoordinator:
     ) -> None:
         self.dispatch_lease = dispatch_lease
         self._dispatch = None
+        self._started_stage_name: str | None = None
         self.uow_factory = uow_factory
         self.github_adapter = github_adapter
         self.ticket_adapter = ticket_adapter or github_adapter
@@ -2549,9 +2550,10 @@ class NativeOrchestrationCoordinator:
         partial_recovery_gate: dict[str, Any] | None = None,
     ) -> StageInvocation | None:
         if self._dispatch:
-            if self._started_stage:
+            if self._started_stage and {self._started_stage_name, stage} != {"SYNC", "ARCHIVE"}:
                 raise _StageBoundary()
             self._started_stage = True
+            self._started_stage_name = stage
         execution_identity = self._stage_execution_identity(uow, run, execution_role)
         claims = getattr(uow, "claims", None)
         if claims is None or not all(
@@ -4093,6 +4095,7 @@ class NativeOrchestrationCoordinator:
     ) -> OrchestrationCoordinationResult:
         """Deliver at most one native stage per planner cycle."""
         self._started_stage = False
+        self._started_stage_name = None
         try:
             try:
                 result = await self._execute_project_request_once(
@@ -8568,7 +8571,12 @@ class NativeOrchestrationCoordinator:
         return isinstance(data, dict) and str(data.get("state", "")).lower() == "closed"
 
     def _update_stage(self, uow: Any, run: OrchestrationRun, stage: OrchestrationStage) -> None:
-        boundary = self._dispatch and self._started_stage and run.current_stage != stage
+        boundary = (
+            self._dispatch
+            and self._started_stage
+            and run.current_stage != stage
+            and self._started_stage_name not in {"SYNC", "ARCHIVE"}
+        )
         run.current_stage = stage
         run.resumable_stage = stage
         run.updated_at = utc_now()
