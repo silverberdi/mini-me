@@ -5092,6 +5092,34 @@ class WorktreeManager:
             await self._verify_creation_postconditions(
                 worktree_path, ownership, expected_branch=branch_name
             )
+            # A DOC_CLOSING worktree can outlive PR1.  The managed repository
+            # is then legitimately ahead of the base from which this worktree
+            # was first created.  Refresh only an untouched worktree whose
+            # HEAD is still that recorded base; never discard documentary
+            # edits or an in-flight native OpenSpec operation.
+            if base_sha_str and ownership.source_base_sha != base_sha_str:
+                current_head = (await self._git(["rev-parse", "HEAD"], cwd=worktree_path)).strip()
+                status = await self._git(
+                    ["status", "--porcelain=v1", "--untracked-files=all"], cwd=worktree_path
+                )
+                if current_head != ownership.source_base_sha or status:
+                    raise RuntimeError(
+                        "Documentation worktree is stale but not an untouched recorded base; preserving it."
+                    )
+                await self._git(
+                    ["reset", "--hard", base_sha_str],
+                    cwd=worktree_path,
+                    job_id=run_id,
+                    project_id=project_id,
+                    operation_type="documentation_worktree_refresh",
+                    managed_worktree_path=worktree_path,
+                )
+                ownership.source_base_sha = base_sha_str
+                ownership.updated_at = utc_now()
+                ownership_repo.save(ownership)
+                self._write_ownership_marker(worktree_path, ownership)
+                self._flush_uow()
+                self.uow.commit()
             await self._provision_worktree_capabilities(worktree_path)
             return WorktreeInfo(
                 path=worktree_path,
