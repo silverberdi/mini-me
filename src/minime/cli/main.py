@@ -1408,6 +1408,31 @@ def scheduler_run_cmd(
 
                     if (
                         active_run is not None
+                        and dispatch_lease is None
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and active_run.current_stage == OrchestrationStage.RUNNING_TESTS
+                        and (active_run.stop_details or {}).get("test_evidence")
+                    ):
+                        # A worker can disappear after durable test evidence
+                        # is saved but before it advances to VERIFYING. Re-enter
+                        # the saved stage once through the normal dispatcher;
+                        # no external action or state transition is replayed.
+                        decision = DurableSequentialDispatcher(session).take(
+                            project_id=project_id, run_id=active_run.run_id,
+                            stage=active_run.current_stage.value,
+                            generation=active_run.current_generation or 1,
+                            candidate_sha=active_run.current_candidate_sha,
+                            owner_instance_id=scheduler_owner,
+                            process_identity=local_process_identity(),
+                        )
+                        session.commit()
+                        if decision.status == "DISPATCH":
+                            dispatch_lease = decision.lease
+                            recovered_dispatch_lease = dispatch_lease is not None
+
+                    if (
+                        active_run is not None
                         and not recovered_dispatch_lease
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
