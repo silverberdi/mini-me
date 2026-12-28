@@ -1,5 +1,6 @@
 """Unit tests for polyglot CandidateTestResolver (Ref #359)."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -221,6 +222,61 @@ async def test_coordinator_python_test_child_does_not_receive_host_provider_cred
 
     assert passed, evidence
     assert "exit_code: 0" in evidence
+
+
+@pytest.mark.asyncio
+async def test_python_candidate_tests_disable_bytecode_without_changing_candidate(
+    tmp_path,
+):
+    repo = _git_init_repo(tmp_path)
+    subprocess.run(
+        ["git", "switch", "-c", "candidate"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "inventory.py").write_text("AVAILABLE = 9\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_inventory.py").write_text(
+        "from src.inventory import AVAILABLE\n\n"
+        "def test_inventory_import():\n"
+        "    assert AVAILABLE == 9\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "candidate inventory"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    candidate_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    coord = NativeOrchestrationCoordinator(
+        uow_factory=lambda: None,
+        github_adapter=None,
+        worktree_manager=None,
+        agent_runner=None,
+    )
+    passed, evidence = await coord._run_automated_tests(repo, "main")
+
+    assert passed, evidence
+    assert "passed" in evidence
+    assert subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip() == candidate_sha
+    assert not list(repo.rglob("*.pyc"))
+    assert subprocess.check_output(
+        ["git", "status", "--porcelain"], cwd=repo, text=True
+    ).strip() == ""
+
+    (repo / "foreign.txt").write_text("unapproved\n", encoding="utf-8")
+    from minime.services.candidate_integrity import validate_post_review_integrity
+
+    clean, reason = validate_post_review_integrity(repo, candidate_sha)
+    assert clean is False
+    assert "uncommitted changes" in (reason or "")
 
 
 @pytest.mark.asyncio

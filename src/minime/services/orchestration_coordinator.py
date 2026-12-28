@@ -11803,6 +11803,10 @@ class NativeOrchestrationCoordinator:
         clean_env = AgentProcessConfinement.prepare_candidate_test_environment()
         clean_env.pop("MINIME_DATABASE_URL", None)
         clean_env.pop("MINIME_EXPECTED_DATABASE", None)
+        if plan.kind == CandidateTestStrategyKind.PYTHON_PYTEST:
+            # Keep Python test execution from mutating the candidate with interpreter
+            # caches. This is fixed for this strategy, not an arbitrary inherited env.
+            clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         cmd = plan.command
         command_text = plan.command_text
