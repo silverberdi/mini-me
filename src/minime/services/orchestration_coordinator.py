@@ -2741,7 +2741,11 @@ class NativeOrchestrationCoordinator:
                         "Installed minime-request-normalizer skill is missing for "
                     )
                     and previous_start.get("candidate") == candidate
-                    and int(previous_start.get("recovery_count", 0)) == 0
+                    # The first retry may have run before the worker received
+                    # the corrected canonical capability mount. A second
+                    # retry remains fail-closed: same candidate, no process,
+                    # and the same missing-skill preflight evidence.
+                    and int(previous_start.get("recovery_count", 0)) <= 1
                     and not process_was_observed
                     and previous_attempt_id is not None
                 )
