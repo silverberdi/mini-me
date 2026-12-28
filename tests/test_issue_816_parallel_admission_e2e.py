@@ -181,7 +181,7 @@ def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_dupl
                     print(
                         "ISSUE831_BOUNDARY "
                         f"order={','.join(arrivals)} "
-                        f"runs={','.join(f'{run.project_id}:{run.run_id}:{run.current_stage}' for run in sorted(runs, key=lambda item: item.project_id))} "
+                        f"runs={','.join(f'{run.project_id}:{run.id}:{run.current_stage}' for run in sorted(runs, key=lambda item: item.project_id))} "
                         "external_cli=0 unauthorized_runs=0"
                     )
                     assert not any(run.project_id == project_c for run in runs)
