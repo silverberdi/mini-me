@@ -13538,7 +13538,7 @@ class NativeOrchestrationCoordinator:
                     line.strip() for line in ignored_check.stdout.splitlines() if line.strip()
                 }
                 untracked_paths = [p for p in untracked_paths if p not in ignored_set]
-        if not tracked_paths and not untracked_paths:
+        if not tracked_paths and not untracked_paths and not deleted_generated_paths:
             return
         if tracked_paths:
             await self._git_run(worktree_path, ["add", "-u", "--", *tracked_paths])
