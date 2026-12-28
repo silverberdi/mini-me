@@ -4781,6 +4781,9 @@ class WorktreeManager:
             candidate_sha = (
                 getattr(run, "candidate_sha", None)
                 or getattr(run, "current_candidate_sha", None)
+                or ((getattr(run, "stop_details", {}) or {}).get("verify_candidate_recovered") or {}).get(
+                    "sha"
+                )
                 or ((getattr(run, "stop_details", {}) or {}).get("code_review") or {}).get(
                     "candidate_sha"
                 )
