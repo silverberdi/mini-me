@@ -221,6 +221,8 @@ async def test_coordinator_python_test_child_does_not_receive_host_provider_cred
 
     assert passed, evidence
     assert "exit_code: 0" in evidence
+    assert not list(repo.rglob("*.pyc"))
+    assert not list(repo.rglob("__pycache__"))
 
 
 @pytest.mark.asyncio

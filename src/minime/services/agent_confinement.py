@@ -1679,6 +1679,10 @@ class AgentProcessConfinement:
             "NUGET_PACKAGES",
             "NODE_PATH",
             "PYTHONPATH",
+            # Candidate tests must not mutate their worktree with interpreter
+            # bytecode.  Keep this explicit in the sanitized allowlist because
+            # the direct resolver path does not use ChecksRunner's cache prefix.
+            "PYTHONDONTWRITEBYTECODE",
             "GOPATH",
             "GOROOT",
             "GOCACHE",
