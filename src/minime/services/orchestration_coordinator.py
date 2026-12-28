@@ -13466,6 +13466,13 @@ class NativeOrchestrationCoordinator:
 
     async def _ensure_candidate_commit(self, worktree_path: Path, issue_number: int) -> None:
         """Persist Apply output before publishing it; never publish a dirty worktree."""
+        # Test executors are untrusted with respect to workspace hygiene.  Drop
+        # only untracked runtime artifacts before inspecting the candidate;
+        # tracked bytecode is handled below as an explicit deletion so the
+        # resulting candidate cannot retain it.
+        from minime.services.candidate_manifest import purge_transient_generated_artifacts
+
+        purge_transient_generated_artifacts(worktree_path)
         staged_before = await self._git_run(
             worktree_path, ["diff", "--cached", "--name-only", "-z"]
         )
@@ -13475,6 +13482,15 @@ class NativeOrchestrationCoordinator:
         untracked = await self._git_run(
             worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
         )
+        deleted_generated = await self._git_run(
+            worktree_path, ["diff", "--name-status", "--diff-filter=D", "-z"]
+        )
+        deleted_generated_paths = []
+        deleted_fields = [field for field in deleted_generated.stdout.split("\0") if field]
+        for index in range(0, len(deleted_fields) - 1, 2):
+            path = deleted_fields[index + 1]
+            if path.endswith((".pyc", ".pyo")) or "__pycache__/" in path:
+                deleted_generated_paths.append(path)
         tracked_paths = sorted(
             {
                 path
@@ -13489,7 +13505,7 @@ class NativeOrchestrationCoordinator:
                 if path and not path.endswith((".pyc",)) and "__pycache__/" not in path
             }
         )
-        paths = sorted({*tracked_paths, *untracked_paths})
+        paths = sorted({*tracked_paths, *untracked_paths, *deleted_generated_paths})
         unsafe_paths = [
             path
             for path in paths
@@ -13526,6 +13542,8 @@ class NativeOrchestrationCoordinator:
             return
         if tracked_paths:
             await self._git_run(worktree_path, ["add", "-u", "--", *tracked_paths])
+        if deleted_generated_paths:
+            await self._git_run(worktree_path, ["add", "-u", "--", *deleted_generated_paths])
         if untracked_paths:
             await self._git_run(worktree_path, ["add", "-A", "--", *untracked_paths])
         staged = await self._git_run(worktree_path, ["diff", "--cached", "--name-only", "-z"])
