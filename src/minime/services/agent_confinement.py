@@ -1276,6 +1276,7 @@ class AgentProcessConfinement:
 
         if self.confinement_mechanism == "bubblewrap":
             worktree_mount = "--ro-bind" if read_only_worktree else "--bind"
+            git_metadata_root = self._worktree_git_metadata_root()
             wrapped = [
                 "bwrap",
                 "--ro-bind",
@@ -1292,6 +1293,15 @@ class AgentProcessConfinement:
                 self.runtime_root,
                 self.runtime_root,
             ]
+            # Linked worktrees keep their common .git directory beside the
+            # worktree. Bind that metadata read-only so native Verify can
+            # inspect HEAD and cleanliness inside the confined process.
+            if git_metadata_root is not None:
+                wrapped.extend([
+                    "--ro-bind",
+                    str(git_metadata_root),
+                    str(git_metadata_root),
+                ])
             if validated_cache is not None:
                 cache_str = str(validated_cache)
                 wrapped.extend(["--dir", cache_str, "--bind", cache_str, cache_str])
@@ -1343,6 +1353,29 @@ class AgentProcessConfinement:
         raise AgentConfinementError(
             f"Unsupported or fail-open confinement mechanism: '{self.confinement_mechanism}'."
         )
+
+    def _worktree_git_metadata_root(self) -> Path | None:
+        """Return a linked worktree's common .git directory when safely local."""
+        git_marker = Path(self.allowed_worktree_path) / ".git"
+        if not git_marker.is_file():
+            return None
+        try:
+            marker = git_marker.read_text(encoding="utf-8").strip()
+            prefix = "gitdir:"
+            if not marker.lower().startswith(prefix):
+                return None
+            gitdir = Path(marker[len(prefix):].strip()).resolve()
+            common_root = next(
+                (parent for parent in gitdir.parents if parent.name == ".git"),
+                None,
+            )
+            if common_root is None or not common_root.is_dir():
+                return None
+            if common_root.parent != Path(self.allowed_worktree_path).parents[1]:
+                return None
+            return common_root
+        except (OSError, RuntimeError, ValueError):
+            return None
 
     async def run_confined_async_subprocess(
         self,
