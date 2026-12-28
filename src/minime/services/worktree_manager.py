@@ -4897,6 +4897,11 @@ class WorktreeManager:
                 branch=branch_name,
                 source_base_sha=base_sha_str,
             )
+            # Reused worktrees may predate the canonical-capability provisioner
+            # (or may have been created by a different worker profile).  Run the
+            # same native provisioning path before returning so every worker
+            # observes the canonical skills/workflows in its own sandbox.
+            await self._provision_worktree_capabilities(worktree_path)
             existing_repo = getattr(self.uow, "orchestration_worktree_ownerships", None)
             existing_owner = (
                 existing_repo.get_by_canonical_path(str(worktree_path)) if existing_repo else None
