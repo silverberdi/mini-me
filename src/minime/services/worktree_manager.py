@@ -4869,7 +4869,15 @@ class WorktreeManager:
             )
 
         try:
-            await self._git(["fetch", remote, base_branch], project_id=project_id)
+            await self._git(
+                [
+                    "fetch",
+                    "--no-write-fetch-head",
+                    remote,
+                    f"{base_branch}:refs/remotes/{remote}/{base_branch}",
+                ],
+                project_id=project_id,
+            )
         except Exception as exc:
             logger.debug(f"Fetch remote base branch {remote}/{base_branch} skipped: {exc}")
 
@@ -5022,7 +5030,15 @@ class WorktreeManager:
             )
 
         try:
-            await self._git(["fetch", remote, base_branch], project_id=project_id)
+            await self._git(
+                [
+                    "fetch",
+                    "--no-write-fetch-head",
+                    remote,
+                    f"{base_branch}:refs/remotes/{remote}/{base_branch}",
+                ],
+                project_id=project_id,
+            )
         except Exception as exc:
             logger.debug(f"Fetch remote base branch {remote}/{base_branch} skipped: {exc}")
 
