@@ -2733,13 +2733,31 @@ class NativeOrchestrationCoordinator:
                     and int(previous_start.get("recovery_count", 0)) == 0
                     and previous_attempt_id is not None
                 )
-                if not (safe_preflight_retry or safe_propose_retry):
+                safe_capability_preflight_retry = (
+                    stage == "PREPARING_EXECUTION"
+                    and last_status == "FAILED"
+                    and isinstance(previous_result.get("message"), str)
+                    and previous_result["message"].startswith(
+                        "Installed minime-request-normalizer skill is missing for "
+                    )
+                    and previous_start.get("candidate") == candidate
+                    and int(previous_start.get("recovery_count", 0)) == 0
+                    and not process_was_observed
+                    and previous_attempt_id is not None
+                )
+                if not (safe_preflight_retry or safe_propose_retry or safe_capability_preflight_retry):
                     release_recovery_claim()
                     return None
                 recovery_count = 1
                 recovered_from_attempt_id = previous_attempt_id
                 recovery_reason = (
-                    "incomplete_propose_retry" if safe_propose_retry else "known_preflight_failure"
+                    "incomplete_propose_retry"
+                    if safe_propose_retry
+                    else (
+                        "missing_canonical_skill_preflight"
+                        if safe_capability_preflight_retry
+                        else "known_preflight_failure"
+                    )
                 )
         incomplete = [item for key, item in starts.items() if key not in terminal]
         abandoned_attempt: dict[str, Any] | None = None
