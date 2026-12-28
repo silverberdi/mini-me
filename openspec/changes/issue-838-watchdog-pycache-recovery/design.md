@@ -9,54 +9,57 @@
    - `_ensure_candidate_commit` (`orchestration_coordinator.py:13400-13491`) excluye `.pyc` y `__pycache__/` de `git add`, pero luego ejecuta `git status --porcelain --untracked-files=all` (`line 13484`), falla con `GitOperationError("Candidate commit did not leave a clean worktree.")`, y el coordinador (`lines 6570-6578`) devuelve `PAUSED` en `RUNNING_TESTS` dejando `current_candidate_sha = None` y `stop_details["test_evidence"]` guardado (`exit_code=0`, `9 passed`).
 2. **Evaluación de `purge_transient_generated_artifacts`** (`src/minime/services/candidate_manifest.py:50-100`):
    - Ya es llamada por `ChecksRunner.run` (`checks_runner.py:452`) y `WorktreeManager` (`worktree_manager.py:4051`).
-   - En su forma actual **no permite limitar el borrado a archivos verificados**: hace `wt.rglob` sobre `__pycache__`, `.pytest_cache`, `*.pyc`, `*.pyo`, `.coverage*`, usa `shutil.rmtree(..., ignore_errors=True)` y no valida symlinks, tipo regular de archivo ni confinamiento de cada ruta resuelta dentro de `wt`.
-3. **Bloqueos en la ruta Watchdog → Reentrada → Mejora Continua**:
-   - `WatchdogObservationService.observe` (`src/minime/services/watchdog_service.py:137-382`) detecta el Run en `RUNNING_TESTS` sin proceso activo como `no_recent_activity`, pero el scheduler (`src/minime/cli/main.py:1244-1289`) exige `add_semantic_diagnosis` (invocación de modelo LLM; si falta o falla, `is_semantic_recovery_blocked` bloquea).
-   - `main.py:1349-1354` filtra `accepted_recovery_action` solo para `{"explore", "propose", "proposal_review", "code_review"}`, ignorando `running_tests`.
-   - `execute_watchdog_playbook` (`orchestration_coordinator.py:921-1030, 4528`) solo soporta playbooks `D`, `E`, `F`.
-   - **Riesgo de bucle en reentrada**: en `orchestration_coordinator.py:6518-6531`, al reentrar directamente en `RUNNING_TESTS`, `outcome` es `None`, por lo que `if tests_ok is None:` vuelve a ejecutar `_run_automated_tests`, lo que recrearía `__pycache__/` y repetiría el fallo.
-   - **Mejora Continua**: `/api/v1/admin/watchdog/diagnoses` (`src/minime/api/app.py:1137-1151`) consulta `uow.watchdog.list_diagnoses(..., suggestions_only=True)`, que filtra `WatchdogDiagnosisModel.improvement_suggestion.is_not(None)` (`src/minime/services/watchdog_repository.py:208-209`). Además `save_diagnosis` exige que `candidate_sha` no cambie respecto al `event_identity` persistido (`watchdog_repository.py:109-116`).
+   - En su forma actual **no permite limitar el borrado a archivos verificados**: hace `wt.rglob` sobre `__pycache__`, `.pytest_cache`, `*.pyc`, `*.pyo`, `.coverage*`, usa `shutil.rmtree(..., ignore_errors=True)` y no valida symlinks ni confinamiento estricto por ruta.
+3. **Autoridades existentes de reserva y exclusión mutua**:
+   - `uow.claims` (`acquire_or_reacquire`, `validate_cas`, `release_claim`) ya gobierna recuperaciones concurrentes de Watchdog con token de fencing (`orchestration_coordinator.py:2034-2065`, `2187-2205`).
+   - `DurableSequentialDispatcher.take` (`src/minime/cli/main.py:1379-1388`) serializa el despacho del Run en el scheduler.
+   - `WatchdogRepository.save_diagnosis` (`src/minime/services/watchdog_repository.py:62-125`) usa `SELECT ... WITH FOR UPDATE` y clave única `(run_id, stage, candidate_generation, event_identity)` para garantizar un único registro en Mejora Continua (`/api/v1/admin/watchdog/diagnoses`, `suggestions_only=True`).
 
 ## Goals / Non-Goals
 
 **Goals:**
-- Recuperar de forma determinista y sin consumo de modelos un Run detenido en `RUNNING_TESTS` cuando solo lo bloquea bytecode no rastreado en `__pycache__/` tras pruebas exitosas.
-- Reutilizar `purge_transient_generated_artifacts` añadiendo soporte opcional de borrado estricto por lista blanca de rutas verificadas.
-- Garantizar la reentrada normal del mismo Run hasta congelar el candidato y avanzar a `VERIFYING`, deteniéndose fail-closed sin bucle si la caché reaparece.
-- Persistir un único registro en Mejora Continua (`watchdog_diagnoses`) marcado como `recuperado` solo tras comprobar avance real del Run.
+- Vincular la validez de `test_evidence` al contenido exacto del worktree e índice (descontando únicamente caché transitoria en `__pycache__/`) y distinguir `pre_rescue_head_sha` de `post_rescue_candidate_sha`.
+- Reservar la operación de rescate con `uow.claims` (fencing token) antes de cualquier borrado, revalidar bajo la reserva y resistir competencia entre workers, pérdida de reserva o reinicio entre borrado y reentrada.
+- Reutilizar `purge_transient_generated_artifacts` con lista blanca estricta de rutas verificadas.
+- Separar control de ejecución única (claim + checkpoint durable) del registro único en Mejora Continua (`watchdog_diagnoses`), marcado `recuperado` solo tras avance real a `VERIFYING`.
 
 **Non-Goals:**
-- Modificar `.gitignore`, `CandidateManifestService`, `_ensure_candidate_commit` ni la generación de caché en `_run_automated_tests`.
-- Añadir nuevas tablas o APIs fuera de `watchdog_diagnoses` / `orchestration_stage_events` / `operator_actions`.
+- Modificar `.gitignore`, `CandidateManifestService`, `_ensure_candidate_commit`, el `.pyc` rastreado del #831 ni la generación de caché en `_run_automated_tests`.
+- Añadir nuevas tablas o APIs fuera de `watchdog_diagnoses`, `orchestration_claims`, `orchestration_stage_events` y `operator_actions`.
 
 ## Decisions
 
-1. **Extensión retrocompatible de `purge_transient_generated_artifacts`** (`src/minime/services/candidate_manifest.py`):
-   - Añadir parámetro opcional `target_paths: Sequence[str | Path] | None = None`.
-   - Cuando `target_paths is None`, mantener exactamente el comportamiento actual para `ChecksRunner` y `WorktreeManager`.
-   - Cuando `target_paths` se provee, validar cada ruta individualmente: rechazar (`ValueError` o fallo cerrado sin borrar nada) si es symlink (`is_symlink()` o cualquier componente padre dentro del worktree es symlink), si `resolve()` sale de `wt`, si no está dentro de un directorio `__pycache__`, si no tiene extensión `.pyc`/`.pyo`, si es un archivo rastreado por Git, o si no es archivo regular. Solo tras validar TODA la lista se eliminan esos archivos y los directorios `__pycache__` que queden vacíos.
+1. **Identidad de contenido del candidato probado vs congelado** (`src/minime/services/candidate_manifest.py` y `orchestration_coordinator.py`):
+   - Al ejecutar `_run_automated_tests` en `RUNNING_TESTS`, calcular un digest determinista (`test_content_digest`) antes de congelar, compuesto por:
+     - `pre_rescue_head_sha` (`git rev-parse HEAD`),
+     - `index_tree_sha` (`git write-tree`, que captura exactamente el índice/staging),
+     - el mapa ordenado `(ruta, sha256 | DELETED)` de todos los archivos modificados o no rastreados en el worktree según `git status --porcelain --untracked-files=all -z`, **descontando únicamente** los archivos `.pyc`/`.pyo` nuevos no rastreados bajo `__pycache__/`.
+   - Persistir en `stop_details`: `test_worktree_path`, `test_head_sha` (`pre_rescue_head_sha`), `test_index_tree_sha` y `test_content_digest`.
+   - **Cotejo en el rescate y entrada a Verify:**
+     - Antes de limpiar, recalcular el digest actual del worktree/índice descontando únicamente las rutas `.pyc`/`.pyo` verificadas en `__pycache__/`. Si `test_content_digest` falta o difiere (p. ej. mismo `HEAD`, pero cambió el worktree o el índice), **no reutilizar las pruebas** y detenerse (`bloqueado`) sin borrar nada.
+     - Tras limpiar y ejecutar `_ensure_candidate_commit`, la vía normal puede conservar `HEAD` (`post_rescue_candidate_sha == pre_rescue_head_sha`) o crear un commit nuevo (`post_rescue_candidate_sha != pre_rescue_head_sha`) si había cambios legítimos pendientes de commit. En ambos casos se verifica que `git status --porcelain --untracked-files=all` queda vacío y que el árbol del commit congelado (`git rev-parse <post_rescue_candidate_sha>^{tree}`) coincide con el snapshot de contenido cuyo digest fue probado (sin contenido nuevo ni divergente).
 
-2. **Inspección y precondiciones estrictas en Watchdog** (`src/minime/services/watchdog_service.py`):
-   - Añadir un detector/evaluador determinista (Playbook `G` o `pycache_post_test_recovery` bajo `mechanical_remediation`) para Runs en `RUNNING_TESTS` sin `current_candidate_sha` y con `process_absence_proven=True`.
-   - Verificar que `stop_details["test_evidence"]` existe y demuestra pruebas exitosas (`exit_code=0`, p. ej. `exit_code: 0` en el bloque de evidencia) y que el `HEAD` actual del worktree administrado coincide con el `HEAD` asociado a esa evidencia (persistiendo `test_worktree_path` y `test_head_sha` en `stop_details` al guardar `test_evidence` en `RUNNING_TESTS`, y permitiendo validar contra el worktree administrado del Run).
-   - Inspeccionar `git status --porcelain --untracked-files=all -z` en el worktree administrado y verificar entrada por entrada con `lstat`/tipo: si hay cualquier entrada distinta de archivos regulares `.pyc`/`.pyo` nuevos y no rastreados bajo `__pycache__/` dentro del worktree (p. ej. modificaciones rastreadas, staging, symlinks, archivos fuera del worktree, archivos no bytecode dentro de `__pycache__/`), no borrar nada y registrar `bloqueado` (o `no aplicable` si no aplica la etapa/evidencia) sin mutar el Run.
-   - Esta ruta determinista no requiere llamada a modelo LLM (funciona sin `provider_id` ni consumo de tokens).
+2. **Reserva con fencing antes del primer borrado y tolerancia a reinicios** (`uow.claims` + `stop_details`):
+   - **Autoridad y dueño:** El worker/coordinador que ejecuta el rescate adquiere un claim durable en `uow.claims.acquire_or_reacquire(claim_key=f"watchdog-pycache-recovery:{run.run_id}:{stage}:{generation}", owner_instance_id=f"watchdog-pycache:{uuid4()}", lease_seconds=120)` dentro de transacción antes de tocar el worktree.
+   - **Competencia y pérdida de reserva:**
+     - Si otro worker ya posee el claim vigente, `acquire_or_reacquire` devuelve `None`: el segundo observador no borra nada, no crea ni dispara otra ejecución y deja intacto el estado.
+     - Antes de borrar y antes de persistir el checkpoint/reentrada, el dueño verifica `uow.claims.validate_cas(claim_key, owner_instance_id, fence_token)`. Si pierde la reserva (lease expirado y tomado por otro), aborta inmediatamente (`RuntimeError` / retorno `PAUSED`) sin borrar ni mutar estado.
+   - **Revalidación bajo reserva:** Con el claim adquirido, revalida etapa (`RUNNING_TESTS`), `current_candidate_sha is None`, `process_absence_proven`, `test_content_digest` y cada entrada de `git status --porcelain --untracked-files=all -z`.
+   - **Checkpoint entre borrado y reentrada (reinicio seguro):**
+     - Tras llamar a `purge_transient_generated_artifacts(worktree_path, target_paths=verified_paths)` y comprobar worktree limpio + `pre_rescue_head_sha` intacto, persiste en `stop_details["pycache_recovery"]` (bajo `validate_cas` + `uow.commit()`): `{"status": "CLEANED", "pre_rescue_head_sha": ..., "test_content_digest": ..., "purged_paths": ..., "claim_key": ..., "fence_token": ...}`.
+     - Si el proceso se interrumpe después de limpiar y antes de entrar a `VERIFYING`, un nuevo worker adquiere el claim, observa `pycache_recovery.status == "CLEANED"`, verifica que el worktree sigue limpio y que el digest de contenido actual (`HEAD` + índice + árbol limpio) sigue coincidiendo con `test_content_digest`, y completa la reentrada a `_ensure_candidate_commit` → `VERIFYING` sin repetir borrados ni etapas previas.
 
-3. **Ejecución acotada, reentrada normal y corte sin bucle** (`src/minime/services/orchestration_coordinator.py` y `src/minime/cli/main.py`):
-   - En `main.py:1349-1354`, incluir `"running_tests"` en el conjunto de etapas elegibles para `accepted_recovery_action` (`RETRY` de Watchdog).
-   - En `orchestration_coordinator.py`, al ejecutar la recuperación de Watchdog para `RUNNING_TESTS` (antes de congelar el candidato):
-     - Re-verificar las precondiciones en el worktree administrado y el `HEAD` SHA.
-     - Llamar a `purge_transient_generated_artifacts(worktree_path, target_paths=verified_paths)`.
-     - Verificar `git status --porcelain --untracked-files=all` vacío y `git rev-parse HEAD` intacto.
-     - Reutilizar la evidencia de pruebas ya verificada para ese mismo `worktree_path` y `HEAD` SHA en esa reentrada controlada (evitando re-ejecutar `_run_automated_tests` sobre el mismo SHA limpio) para proceder por la vía normal a `_ensure_candidate_commit` → `current_candidate_sha` → `VERIFYING`.
-     - Si al intentar congelar (`_ensure_candidate_commit` o comprobación previa a `VERIFYING`) vuelve a aparecer `__pycache__/` o cualquier suciedad, marcar una guarda durable en `stop_details` (p. ej. `pycache_recovery_attempted_sha`) y detenerse fail-closed (`PAUSED` / `HUMAN_REQUIRED`) sin reintentar en bucle.
+3. **Reentrada normal, corte sin bucle y extensión de `purge_transient_generated_artifacts`**:
+   - Extender `purge_transient_generated_artifacts(worktree_path, target_paths=None)` en `src/minime/services/candidate_manifest.py`: si `target_paths` se provee, valida cada ruta (no symlink en el archivo ni en componentes padres dentro del worktree, `resolve()` dentro de `wt`, extensión `.pyc`/`.pyo` dentro de `__pycache__/`, archivo regular, no rastreado) antes de borrar; si cualquiera falla, no borra nada.
+   - En `src/minime/cli/main.py:1349-1354`, incluir `"running_tests"` en las etapas aceptadas para `accepted_recovery_action`.
+   - En `orchestration_coordinator.py`, durante la reentrada con evidencia y contenido verificados, reutilizar `test_evidence` sin re-ejecutar `_run_automated_tests`. Si al congelar el candidato vuelve a aparecer `__pycache__/` o cualquier suciedad, marcar `pycache_recovery.status = "REAPPEARED_BLOCKED"` en `stop_details` y detenerse fail-closed sin bucle.
 
-4. **Registro único en Mejora Continua y transición a `recuperado`** (`src/minime/services/watchdog_service.py` y `watchdog_repository.py`):
-   - Persistir el diagnóstico en `watchdog_diagnoses` con `improvement_suggestion` descriptivo no nulo (para visibilidad en `/mejora-continua`), `root_cause="post_test_pycache_dirty"` (o equivalente en `evidence`), `affected_component="verification"`, `candidate_sha` consistente con `event_identity`, y `evidence` con `project_id`, `run_id`, `stage`, `worktree_head_sha`, `cause`, `action`, `origin="watchdog"`, y `outcome` (`"pending"` / `"bloqueado"` / `"no aplicable"`).
-   - Actualizar el mismo registro (por `diagnosis["id"]` via `update_diagnosis`) a `outcome="recuperado"` y `status="RECOVERED"` **solo después** de comprobar que el Run avanzó a `VERIFYING` con `current_candidate_sha` congelado igual al `HEAD` intacto.
-   - Deduplicación por `event_identity` (que incluye `run_id`, `stage`, `candidate_generation`, `worktree_head_sha` / `root_cause`) para que observar repetidamente el mismo incidente no repita la limpieza ni duplique filas en `watchdog_diagnoses`.
+4. **Registro único en Mejora Continua vs ejecución única efectiva**:
+   - **Ejecución única efectiva:** garantizada por `uow.claims` (fencing) + `stop_details["pycache_recovery"]` (máquina de estados finita: `CLEANED` → `RECOVERED` o `REAPPEARED_BLOCKED` / `BLOCKED`).
+   - **Registro único en Mejora Continua:** persistido en `watchdog_diagnoses` mediante `WatchdogRepository.save_diagnosis` (transacción con `WITH FOR UPDATE` y `uq_watchdog_run_stage_generation_event` sobre `(run_id, stage, candidate_generation, event_identity)`), con `improvement_suggestion` no nulo y `evidence` conteniendo `project_id`, `run_id`, `stage`, `pre_rescue_head_sha`, `post_rescue_candidate_sha` (si avanzó), `cause`, `action`, `origin="watchdog"` y `outcome` (`pendiente` | `recuperado` | `bloqueado` | `no aplicable`).
+   - Se actualiza a `outcome="recuperado"` (`update_diagnosis`) **únicamente después** de verificar `active_run.current_stage == OrchestrationStage.VERIFYING` y `active_run.current_candidate_sha == post_rescue_candidate_sha`.
 
 ## Risks / Trade-offs
 
-- **Evidencia de `HEAD` SHA en Runs previos al cambio**: `stop_details["test_evidence"]` en `CandidateTestStrategyKind.PYTHON_PYTEST` hoy no incluye explícitamente una línea `candidate_sha:` (a diferencia de `ChecksRunner`). Mitigación: persistir `test_head_sha` y `test_worktree_path` en `stop_details` al completar `_run_automated_tests` en `RUNNING_TESTS`, y para Runs que ya traigan `candidate_sha:` dentro de `test_evidence` extraerlo/validarlo también; si no puede probarse el mismo worktree y SHA, fail-closed (`bloqueado`).
-- **Consistencia de `candidate_sha` en `WatchdogRepository.save_diagnosis`**: `save_diagnosis` falla si `candidate_sha` cambia para el mismo `event_identity`. Mitigación: mantener `candidate_sha` inmutable en el registro de diagnóstico (tal como estaba al observar) y registrar el `worktree_head_sha` verificado en `evidence` y `action_result`, actualizando el resultado mediante `update_diagnosis`.
+- **Runs históricos sin `test_content_digest`:** Un Run previo a este cambio que solo tenga `test_evidence` textual sin `test_content_digest` no puede demostrar identidad de contenido del árbol/índice. Mitigación: fail-closed (`bloqueado` con razón explícita) en lugar de asumir que el contenido no cambió.
+- **Consistencia de `candidate_sha` en `WatchdogRepository.save_diagnosis`:** Como `save_diagnosis` rechaza cambios en `candidate_sha` para un mismo `event_identity`, el campo `candidate_sha` del diagnóstico conserva el valor observado inicialmente (`None` antes de congelar) y tanto `pre_rescue_head_sha` como `post_rescue_candidate_sha` se registran en `evidence` y `action_result` al actualizar con `update_diagnosis`.
