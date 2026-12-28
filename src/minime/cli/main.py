@@ -1412,40 +1412,54 @@ def scheduler_run_cmd(
                         and dispatch_lease is None
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
-                        and active_run.current_stage == OrchestrationStage.RUNNING_TESTS
-                        and (active_run.stop_details or {}).get("test_evidence")
+                        and (
+                            (
+                                active_run.current_stage == OrchestrationStage.RUNNING_TESTS
+                                and (active_run.stop_details or {}).get("test_evidence")
+                            )
+                            or (
+                                active_run.current_stage == OrchestrationStage.IMPLEMENTING
+                                and (active_run.stop_details or {}).get("pending_corrections")
+                            )
+                        )
                     ):
                         # A worker can disappear after durable test evidence
                         # is saved but before it advances to VERIFYING. Re-enter
                         # the saved stage once through the normal dispatcher;
                         # no external action or state transition is replayed.
+                        # The same durable re-entry is used for an evidence-based
+                        # Apply correction left by a worker before it could
+                        # launch the next attempt.  It is bounded by the
+                        # coordinator's correction budget and does not create a
+                        # second queue or bypass the dispatcher.
                         # The worker may have died between saving test evidence
                         # and freezing the candidate. Recover that durable
                         # identity from the owned worktree, never from SQL or
                         # an unbound filesystem path.
-                        ownership_repo = getattr(uow, "orchestration_worktree_ownerships", None)
-                        ownerships = (
-                            ownership_repo.list_by_run(active_run.run_id)
-                            if ownership_repo is not None
-                            else []
-                        )
-                        if len(ownerships) == 1:
-                            candidate_probe = subprocess.run(
-                                ["git", "-C", ownerships[0].canonical_worktree_path, "rev-parse", "HEAD"],
-                                capture_output=True, text=True, check=False,
+                        if active_run.current_stage == OrchestrationStage.RUNNING_TESTS:
+                            ownership_repo = getattr(uow, "orchestration_worktree_ownerships", None)
+                            ownerships = (
+                                ownership_repo.list_by_run(active_run.run_id)
+                                if ownership_repo is not None
+                                else []
                             )
-                            candidate_sha = candidate_probe.stdout.strip()
-                            if candidate_probe.returncode == 0 and len(candidate_sha) in {40, 64}:
-                                active_run.current_candidate_sha = candidate_sha
-                                details = dict(active_run.stop_details or {})
-                                details["verify_candidate_recovered"] = {
-                                    "sha": candidate_sha,
-                                    "reason": "worker_lost_after_tests_before_candidate_freeze",
-                                    "recorded_at": utc_now().isoformat(),
-                                }
-                                active_run.stop_details = details
-                                uow.orchestration_runs.save(active_run)
-                                session.commit()
+                            if len(ownerships) == 1:
+                                candidate_probe = subprocess.run(
+                                    ["git", "-C", ownerships[0].canonical_worktree_path, "rev-parse", "HEAD"],
+                                    capture_output=True, text=True, check=False,
+                                )
+                                candidate_sha = candidate_probe.stdout.strip()
+                                if candidate_probe.returncode == 0 and len(candidate_sha) in {40, 64}:
+                                    active_run.current_candidate_sha = candidate_sha
+                                    details = dict(active_run.stop_details or {})
+                                    details["verify_candidate_recovered"] = {
+                                        "sha": candidate_sha,
+                                        "reason": "worker_lost_after_tests_before_candidate_freeze",
+                                        "recorded_at": utc_now().isoformat(),
+                                    }
+                                    active_run.stop_details = details
+                                    uow.orchestration_runs.save(active_run)
+                                    session.commit()
                         decision = DurableSequentialDispatcher(session).take(
                             project_id=project_id, run_id=active_run.run_id,
                             stage=active_run.current_stage.value,
