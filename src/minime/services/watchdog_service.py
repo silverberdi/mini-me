@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -475,6 +476,7 @@ class WatchdogObservationService:
             "no_recent_activity",
             "recovery_hold",
             "pr1_merge_conflict",
+            "post_test_pycache_dirty",
         }:
             return False, "La causa observada no pertenece a un playbook de recuperación mecánica."
         if details.get("retry_exhausted") is True or details.get("recovery_exhausted") is True:
@@ -949,6 +951,277 @@ class WatchdogObservationService:
             (item.get("event_identity") or (item.get("evidence") or {}).get("event_identity"))
             == event_identity
             for item in list_diagnoses(project_id=diagnosis.get("project_id"), limit=200)
+        )
+
+    @staticmethod
+    def _test_evidence_passed(test_evidence: Any) -> bool:
+        """Verify persisted test_evidence reflects a passing test run."""
+        if not isinstance(test_evidence, str) or not test_evidence.strip():
+            return False
+        if re.search(r"exit_code:\s*[1-9]\d*", test_evidence):
+            return False
+        if "NO_HARNESS_DETECTED" in test_evidence:
+            return True
+        if re.search(r"exit_code:\s*0\b", test_evidence):
+            return True
+        return bool(re.search(r"\b[1-9]\d*\s+passed\b", test_evidence.lower()))
+
+    @classmethod
+    def evaluate_post_test_pycache_recovery(
+        cls,
+        run: Any,
+        worktree_path: str | Path | None,
+        *,
+        process_absence_proven: bool = True,
+    ) -> dict[str, Any]:
+        """Deterministically evaluate whether a RUNNING_TESTS stall is eligible for __pycache__ rescue."""
+        stage = getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None))
+        if stage != "RUNNING_TESTS":
+            return {
+                "applicable": False,
+                "eligible": False,
+                "outcome": "no aplicable",
+                "reason": f"La etapa actual ({stage}) no es RUNNING_TESTS.",
+            }
+        if getattr(run, "current_candidate_sha", None):
+            return {
+                "applicable": False,
+                "eligible": False,
+                "outcome": "no aplicable",
+                "reason": "El Run ya tiene current_candidate_sha congelado.",
+            }
+        if not process_absence_proven:
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "No se ha probado la ausencia de un proceso activo.",
+            }
+        if not worktree_path or not Path(worktree_path).is_dir():
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "El worktree administrado del Run no está disponible.",
+            }
+
+        details = dict(getattr(run, "stop_details", None) or {})
+        pycache_recovery = details.get("pycache_recovery")
+        if isinstance(pycache_recovery, dict) and pycache_recovery.get("status") == "REAPPEARED_BLOCKED":
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "La caché __pycache__ reapareció tras un rescate previo; se detiene fail-closed sin bucle.",
+            }
+
+        if not cls._test_evidence_passed(details.get("test_evidence")):
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "No existe evidencia de pruebas exitosas (exit_code=0) para este Run.",
+            }
+
+        test_wt = details.get("test_worktree_path")
+        test_head_sha = details.get("test_head_sha")
+        test_content_digest = details.get("test_content_digest")
+        if not test_wt or not test_head_sha or not test_content_digest:
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "Falta la identidad de contenido (worktree/HEAD/digest) de las pruebas previas.",
+            }
+
+        if Path(str(test_wt)).resolve() != Path(worktree_path).resolve():
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "La evidencia de pruebas pertenece a un worktree distinto.",
+            }
+
+        from minime.services.candidate_manifest import inspect_worktree_content_and_pycache
+
+        inspection = inspect_worktree_content_and_pycache(worktree_path)
+        if inspection["head_sha"] != test_head_sha or inspection["content_digest"] != test_content_digest:
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": (
+                    "El contenido del worktree o del índice cambió respecto al snapshot probado; "
+                    "no se reutilizan las pruebas ni se borra ningún archivo."
+                ),
+                "pre_rescue_head_sha": inspection["head_sha"],
+            }
+
+        if (
+            isinstance(pycache_recovery, dict)
+            and pycache_recovery.get("status") in {"CLEANING_STARTED", "CLEANED"}
+            and pycache_recovery.get("test_content_digest") == test_content_digest
+            and pycache_recovery.get("pre_rescue_head_sha") == test_head_sha
+        ):
+            if inspection["clean"]:
+                return {
+                    "applicable": True,
+                    "eligible": True,
+                    "already_cleaned": True,
+                    "verified_paths": [],
+                    "pre_rescue_head_sha": test_head_sha,
+                    "test_content_digest": test_content_digest,
+                    "inspection": inspection,
+                }
+            if inspection["only_untracked_pycache"]:
+                if pycache_recovery.get("status") == "CLEANED":
+                    return {
+                        "applicable": True,
+                        "eligible": False,
+                        "outcome": "bloqueado",
+                        "reason": "La caché __pycache__ reapareció tras haberse limpiado; se detiene fail-closed sin bucle.",
+                        "pre_rescue_head_sha": test_head_sha,
+                    }
+                return {
+                    "applicable": True,
+                    "eligible": True,
+                    "already_cleaned": False,
+                    "verified_paths": inspection["cache_paths"],
+                    "pre_rescue_head_sha": test_head_sha,
+                    "test_content_digest": test_content_digest,
+                    "inspection": inspection,
+                }
+
+        if not inspection["only_untracked_pycache"]:
+            if inspection["clean"]:
+                return {
+                    "applicable": False,
+                    "eligible": False,
+                    "outcome": "no aplicable",
+                    "reason": "El worktree está limpio sin residuos __pycache__.",
+                    "pre_rescue_head_sha": test_head_sha,
+                }
+            return {
+                "applicable": True,
+                "eligible": False,
+                "outcome": "bloqueado",
+                "reason": "Residuos no elegibles acompañan o sustituyen la caché: "
+                + ", ".join(inspection["blocking_reasons"]),
+                "pre_rescue_head_sha": test_head_sha,
+            }
+
+        return {
+            "applicable": True,
+            "eligible": True,
+            "already_cleaned": False,
+            "verified_paths": inspection["cache_paths"],
+            "pre_rescue_head_sha": test_head_sha,
+            "test_content_digest": test_content_digest,
+            "inspection": inspection,
+        }
+
+    @classmethod
+    def record_pycache_recovery_diagnosis(
+        cls,
+        uow: Any,
+        run: Any,
+        *,
+        pre_rescue_head_sha: str | None,
+        post_rescue_candidate_sha: str | None,
+        outcome: str,
+        reason: str,
+        verified_paths: list[str] | None = None,
+        origin: str = "watchdog",
+    ) -> dict[str, Any] | None:
+        """Persist or update a single Mejora Continua diagnosis record for post-test __pycache__ recovery."""
+        watchdog_repo = getattr(uow, "watchdog", None)
+        if watchdog_repo is None or not callable(getattr(watchdog_repo, "save_diagnosis", None)):
+            return None
+        generation = int(getattr(run, "current_generation", 1) or 1)
+        event_identity = hashlib.sha256(
+            json.dumps(
+                {
+                    "run_id": run.run_id,
+                    "stage": "RUNNING_TESTS",
+                    "candidate_generation": generation,
+                    "root_cause": "post_test_pycache_dirty",
+                    "pre_rescue_head_sha": pre_rescue_head_sha,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode()
+        ).hexdigest()
+        existing = (
+            watchdog_repo.get_by_event_identity(event_identity)
+            if callable(getattr(watchdog_repo, "get_by_event_identity", None))
+            else None
+        )
+        status = (
+            "RECOVERED"
+            if outcome == "recuperado"
+            else "BLOCKED"
+            if outcome == "bloqueado"
+            else "NOT_APPLICABLE"
+        )
+        evidence_payload = redact_secrets(
+            {
+                "event_identity": event_identity,
+                "project_id": run.project_id,
+                "run_id": run.run_id,
+                "stage": "RUNNING_TESTS",
+                "pre_rescue_head_sha": pre_rescue_head_sha,
+                "post_rescue_candidate_sha": post_rescue_candidate_sha,
+                "cause": "post_test_pycache_dirty",
+                "action": "purge_verified_pycache_and_reenter",
+                "origin": origin,
+                "outcome": outcome,
+                "reason": reason,
+                "verified_paths": list(verified_paths or []),
+            }
+        )
+        action_result = {
+            "status": status,
+            "outcome": outcome,
+            "pre_rescue_head_sha": pre_rescue_head_sha,
+            "post_rescue_candidate_sha": post_rescue_candidate_sha,
+            "origin": origin,
+            "reason": redact_secrets(reason),
+        }
+        suggestion = (
+            "Aislar PYTHONPYCACHEPREFIX y purgar __pycache__ en pruebas Python de RUNNING_TESTS "
+            "para evitar bloqueos al congelar el candidato antes de Verify."
+        )
+        if existing is not None and callable(getattr(watchdog_repo, "update_diagnosis", None)):
+            merged_evidence = {**(existing.get("evidence") or {}), **evidence_payload}
+            return watchdog_repo.update_diagnosis(
+                existing["id"],
+                {
+                    "status": status,
+                    "summary": redact_secrets(reason)[:1000],
+                    "evidence": merged_evidence,
+                    "action": "purge_verified_pycache_and_reenter",
+                    "action_result": action_result,
+                    "improvement_suggestion": existing.get("improvement_suggestion") or suggestion,
+                },
+            )
+        return watchdog_repo.save_diagnosis(
+            {
+                "project_id": run.project_id,
+                "run_id": run.run_id,
+                "change_name": run.change_name,
+                "stage": "RUNNING_TESTS",
+                "candidate_sha": None,
+                "candidate_generation": generation,
+                "event_identity": event_identity,
+                "status": status,
+                "root_cause": "post_test_pycache_dirty",
+                "affected_component": "verification",
+                "summary": redact_secrets(reason)[:1000],
+                "evidence": evidence_payload,
+                "action": "purge_verified_pycache_and_reenter",
+                "action_result": action_result,
+                "improvement_suggestion": suggestion,
+            }
         )
 
     @staticmethod

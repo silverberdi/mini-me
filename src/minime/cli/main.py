@@ -1348,7 +1348,7 @@ def scheduler_run_cmd(
                         accepted_recovery_action = next((action for action in run_actions
                             if action.action_type == OperatorActionType.RETRY
                             and getattr(action.status, "value", action.status) == OperatorActionStatus.ACCEPTED.value
-                            and str(action.parameters_json.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore") in {"explore", "propose", "proposal_review", "code_review"}
+                            and str(action.parameters_json.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore") in {"explore", "propose", "proposal_review", "code_review", "running_tests"}
                         ), None)
                         run_details = dict(active_run.stop_details or {})
                         is_auto_recoverable_gate = isinstance(gate_payload, dict) and (

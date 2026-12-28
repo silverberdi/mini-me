@@ -1030,6 +1030,190 @@ class NativeOrchestrationCoordinator:
             uow.commit()
         return outcome
 
+    async def recover_post_test_pycache(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        worktree_path: Path,
+        *,
+        process_absence_proven: bool = True,
+        pre_cleaned_persist_hook: Any = None,
+    ) -> dict[str, Any]:
+        """Recover a RUNNING_TESTS stall caused solely by untracked __pycache__ bytecode under a fenced claim."""
+        from minime.services.candidate_manifest import (
+            inspect_worktree_content_and_pycache,
+            purge_transient_generated_artifacts,
+        )
+
+        claims = getattr(uow, "claims", None)
+        if claims is None:
+            return {
+                "status": "BLOCKED",
+                "outcome": "bloqueado",
+                "reason": "La autoridad de reserva (uow.claims) no está disponible.",
+            }
+
+        generation = int(getattr(run, "current_generation", 1) or 1)
+        claim_key = f"watchdog-pycache-recovery:{run.run_id}:RUNNING_TESTS:{generation}"
+        owner_id = f"watchdog-pycache:{uuid4()}"
+        claim = claims.acquire_or_reacquire(
+            claim_key=claim_key,
+            owner_instance_id=owner_id,
+            lease_seconds=120,
+        )
+        if claim is None:
+            return {
+                "status": "CONTENDED",
+                "outcome": "bloqueado",
+                "reason": "Otro worker ya posee la reserva de rescate para este Run.",
+            }
+        claim_ctx = RecoveryClaimContext(
+            claim_key=claim.claim_key,
+            owner_instance_id=claim.owner_instance_id,
+            fence_token=claim.fence_token,
+            lease_expires_at=claim.lease_expires_at,
+        )
+        try:
+            eval_res = WatchdogObservationService.evaluate_post_test_pycache_recovery(
+                run, worktree_path, process_absence_proven=process_absence_proven
+            )
+            if not eval_res.get("eligible"):
+                outcome = str(eval_res.get("outcome") or "bloqueado")
+                reason = str(eval_res.get("reason") or "Precondiciones de rescate no cumplidas.")
+                if eval_res.get("applicable"):
+                    WatchdogObservationService.record_pycache_recovery_diagnosis(
+                        uow,
+                        run,
+                        pre_rescue_head_sha=eval_res.get("pre_rescue_head_sha"),
+                        post_rescue_candidate_sha=None,
+                        outcome=outcome,
+                        reason=reason,
+                        verified_paths=[],
+                    )
+                    uow.commit()
+                return {"status": "BLOCKED", "outcome": outcome, "reason": reason}
+
+            if not claims.validate_cas(
+                claim_ctx.claim_key, claim_ctx.owner_instance_id, claim_ctx.fence_token
+            ):
+                return {
+                    "status": "FENCE_LOST",
+                    "outcome": "bloqueado",
+                    "reason": "Se perdió la reserva con fencing antes de iniciar la limpieza.",
+                }
+
+            verified_paths: list[str] = list(eval_res.get("verified_paths") or [])
+            pre_rescue_head_sha = str(eval_res["pre_rescue_head_sha"])
+            test_content_digest = str(eval_res["test_content_digest"])
+            purged_paths: list[str] = list(
+                (dict(run.stop_details or {}).get("pycache_recovery") or {}).get("verified_paths")
+                or verified_paths
+            )
+
+            if not eval_res.get("already_cleaned"):
+                details = dict(run.stop_details or {})
+                details["pycache_recovery"] = {
+                    "status": "CLEANING_STARTED",
+                    "pre_rescue_head_sha": pre_rescue_head_sha,
+                    "test_content_digest": test_content_digest,
+                    "verified_paths": verified_paths,
+                    "claim_key": claim_ctx.claim_key,
+                    "fence_token": claim_ctx.fence_token,
+                }
+                run.stop_details = details
+                uow.orchestration_runs.save(run)
+                uow.commit()
+
+                if not claims.validate_cas(
+                    claim_ctx.claim_key, claim_ctx.owner_instance_id, claim_ctx.fence_token
+                ):
+                    return {
+                        "status": "FENCE_LOST",
+                        "outcome": "bloqueado",
+                        "reason": "Se perdió la reserva con fencing justo antes de borrar.",
+                    }
+
+                purged_paths = purge_transient_generated_artifacts(
+                    worktree_path, target_paths=verified_paths
+                )
+                if pre_cleaned_persist_hook is not None:
+                    pre_cleaned_persist_hook()
+
+            post_clean = inspect_worktree_content_and_pycache(worktree_path)
+            if (
+                not post_clean["clean"]
+                or post_clean["head_sha"] != pre_rescue_head_sha
+                or post_clean["content_digest"] != test_content_digest
+            ):
+                details = dict(run.stop_details or {})
+                details["pycache_recovery"] = {
+                    "status": "REAPPEARED_BLOCKED",
+                    "pre_rescue_head_sha": pre_rescue_head_sha,
+                    "test_content_digest": test_content_digest,
+                    "purged_paths": purged_paths,
+                }
+                run.stop_details = details
+                uow.orchestration_runs.save(run)
+                WatchdogObservationService.record_pycache_recovery_diagnosis(
+                    uow,
+                    run,
+                    pre_rescue_head_sha=pre_rescue_head_sha,
+                    post_rescue_candidate_sha=None,
+                    outcome="bloqueado",
+                    reason="Tras limpiar, el worktree no quedó limpio o cambió el SHA/contenido.",
+                    verified_paths=purged_paths,
+                )
+                uow.commit()
+                return {
+                    "status": "BLOCKED",
+                    "outcome": "bloqueado",
+                    "reason": "Tras limpiar, el worktree no quedó limpio o cambió el SHA/contenido.",
+                }
+
+            if not claims.validate_cas(
+                claim_ctx.claim_key, claim_ctx.owner_instance_id, claim_ctx.fence_token
+            ):
+                return {
+                    "status": "FENCE_LOST",
+                    "outcome": "bloqueado",
+                    "reason": "Se perdió la reserva con fencing antes de persistir CLEANED.",
+                }
+
+            details = dict(run.stop_details or {})
+            details["pycache_recovery"] = {
+                "status": "CLEANED",
+                "pre_rescue_head_sha": pre_rescue_head_sha,
+                "test_content_digest": test_content_digest,
+                "purged_paths": purged_paths,
+                "claim_key": claim_ctx.claim_key,
+                "fence_token": claim_ctx.fence_token,
+            }
+            run.stop_details = details
+            uow.orchestration_runs.save(run)
+            WatchdogObservationService.record_pycache_recovery_diagnosis(
+                uow,
+                run,
+                pre_rescue_head_sha=pre_rescue_head_sha,
+                post_rescue_candidate_sha=None,
+                outcome="pendiente",
+                reason="Caché verificada eliminada bajo reserva; pendiente reentrada normal a VERIFYING.",
+                verified_paths=purged_paths,
+            )
+            uow.commit()
+            return {
+                "status": "CLEANED",
+                "pre_rescue_head_sha": pre_rescue_head_sha,
+                "test_content_digest": test_content_digest,
+                "purged_paths": purged_paths,
+                "recovered_from_interruption": bool(eval_res.get("already_cleaned")),
+            }
+        finally:
+            try:
+                claims.release_claim(claim_ctx)
+                uow.commit()
+            except Exception:
+                pass
+
     def _can_auto_recover_watchdog_escalation(
         self,
         uow: Any,
@@ -6516,9 +6700,73 @@ class NativeOrchestrationCoordinator:
             self._update_stage(uow, active_run, OrchestrationStage.RUNNING_TESTS)
 
         if active_run.current_stage == OrchestrationStage.RUNNING_TESTS:
-            tests_ok, test_evidence = (
-                (outcome.tests_passed, outcome.test_evidence) if outcome else (None, "")
-            )
+            details_before_tests = dict(active_run.stop_details or {})
+            pycache_recovery_state = details_before_tests.get("pycache_recovery")
+            if (
+                isinstance(pycache_recovery_state, dict)
+                and pycache_recovery_state.get("status") == "REAPPEARED_BLOCKED"
+            ):
+                return OrchestrationCoordinationResult(
+                    status="PAUSED",
+                    run_id=active_run.run_id,
+                    current_stage=OrchestrationStage.RUNNING_TESTS,
+                    message="Post-test __pycache__ recovery stopped fail-closed because cache reappeared.",
+                )
+
+            if outcome is None and operator_action_id and getattr(uow, "operator_actions", None):
+                wd_action = uow.operator_actions.get_by_request_id(operator_action_id)
+                if (
+                    wd_action is not None
+                    and getattr(wd_action, "source_interface", None) == "watchdog"
+                    and getattr(wd_action, "action_type", None) == OperatorActionType.RETRY
+                    and str((getattr(wd_action, "parameters_json", None) or {}).get("stage") or "").strip().lower()
+                    == "running_tests"
+                ):
+                    rescue_res = await self.recover_post_test_pycache(uow, active_run, worktree_path)
+                    if rescue_res.get("status") != "CLEANED":
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.RUNNING_TESTS,
+                            message=str(rescue_res.get("reason") or "Watchdog pycache recovery blocked."),
+                        )
+                    wd_action.status = OperatorActionStatus.COMPLETED
+                    wd_action.result_payload_json = {
+                        **(getattr(wd_action, "result_payload_json", None) or {}),
+                        **rescue_res,
+                    }
+                    uow.operator_actions.save(wd_action)
+                    uow.commit()
+                    details_before_tests = dict(active_run.stop_details or {})
+                    pycache_recovery_state = details_before_tests.get("pycache_recovery")
+
+            reused_verified_tests = False
+            if (
+                outcome is None
+                and isinstance(pycache_recovery_state, dict)
+                and pycache_recovery_state.get("status") == "CLEANED"
+            ):
+                from minime.services.candidate_manifest import inspect_worktree_content_and_pycache
+
+                current_snapshot = inspect_worktree_content_and_pycache(worktree_path)
+                if (
+                    current_snapshot["clean"]
+                    and current_snapshot["head_sha"] == pycache_recovery_state.get("pre_rescue_head_sha")
+                    and current_snapshot["content_digest"] == pycache_recovery_state.get("test_content_digest")
+                    and WatchdogObservationService._test_evidence_passed(
+                        details_before_tests.get("test_evidence")
+                    )
+                ):
+                    tests_ok = True
+                    test_evidence = str(details_before_tests.get("test_evidence") or "")
+                    reused_verified_tests = True
+                else:
+                    tests_ok, test_evidence = (None, "")
+            else:
+                tests_ok, test_evidence = (
+                    (outcome.tests_passed, outcome.test_evidence) if outcome else (None, "")
+                )
+
             if tests_ok is None:
                 try:
                     tests_ok, test_evidence = await self._run_automated_tests(
@@ -6530,6 +6778,14 @@ class NativeOrchestrationCoordinator:
                     )
             active_run.stop_details = dict(active_run.stop_details or {})
             active_run.stop_details["test_evidence"] = test_evidence
+            if not reused_verified_tests:
+                from minime.services.candidate_manifest import inspect_worktree_content_and_pycache
+
+                snapshot = inspect_worktree_content_and_pycache(worktree_path)
+                active_run.stop_details["test_worktree_path"] = snapshot["worktree_path"]
+                active_run.stop_details["test_head_sha"] = snapshot["head_sha"]
+                active_run.stop_details["test_index_tree_sha"] = snapshot["index_tree_sha"]
+                active_run.stop_details["test_content_digest"] = snapshot["content_digest"]
             if tests_ok:
                 active_run.stop_details.pop("test_correction_attempts", None)
             if hasattr(uow, "orchestration_runs"):
@@ -6562,6 +6818,8 @@ class NativeOrchestrationCoordinator:
                 details = dict(active_run.stop_details or {})
                 details["verify_candidate"] = {
                     "sha": candidate_sha,
+                    "pre_rescue_head_sha": details.get("test_head_sha"),
+                    "test_content_digest": details.get("test_content_digest"),
                     "test_evidence": test_evidence,
                     "recorded_at": utc_now().isoformat(),
                 }
@@ -6569,6 +6827,25 @@ class NativeOrchestrationCoordinator:
                 uow.orchestration_runs.save(active_run)
                 uow.commit()
             except (GitOperationError, AttributeError) as exc:
+                details_on_fail = dict(active_run.stop_details or {})
+                rec_state = details_on_fail.get("pycache_recovery")
+                if isinstance(rec_state, dict) and rec_state.get("status") == "CLEANED":
+                    rec_state = dict(rec_state)
+                    rec_state["status"] = "REAPPEARED_BLOCKED"
+                    rec_state["reappeared_error"] = str(exc)[:500]
+                    details_on_fail["pycache_recovery"] = rec_state
+                    active_run.stop_details = details_on_fail
+                    uow.orchestration_runs.save(active_run)
+                    WatchdogObservationService.record_pycache_recovery_diagnosis(
+                        uow,
+                        active_run,
+                        pre_rescue_head_sha=rec_state.get("pre_rescue_head_sha"),
+                        post_rescue_candidate_sha=None,
+                        outcome="bloqueado",
+                        reason="La caché __pycache__ reapareció durante la congelación del candidato; detenido fail-closed sin bucle.",
+                        verified_paths=rec_state.get("purged_paths") or [],
+                    )
+                    uow.commit()
                 return OrchestrationCoordinationResult(
                     status="PAUSED",
                     run_id=active_run.run_id,
@@ -6577,6 +6854,33 @@ class NativeOrchestrationCoordinator:
                 )
 
             self._update_stage(uow, active_run, OrchestrationStage.VERIFYING)
+            post_freeze_details = dict(active_run.stop_details or {})
+            rec_state = post_freeze_details.get("pycache_recovery")
+            if (
+                isinstance(rec_state, dict)
+                and rec_state.get("status") == "CLEANED"
+                and active_run.current_stage == OrchestrationStage.VERIFYING
+                and active_run.current_candidate_sha == candidate_sha
+            ):
+                rec_state = dict(rec_state)
+                rec_state["status"] = "RECOVERED"
+                rec_state["post_rescue_candidate_sha"] = candidate_sha
+                post_freeze_details["pycache_recovery"] = rec_state
+                active_run.stop_details = post_freeze_details
+                uow.orchestration_runs.save(active_run)
+                WatchdogObservationService.record_pycache_recovery_diagnosis(
+                    uow,
+                    active_run,
+                    pre_rescue_head_sha=rec_state.get("pre_rescue_head_sha"),
+                    post_rescue_candidate_sha=candidate_sha,
+                    outcome="recuperado",
+                    reason=(
+                        "Rescate acotado completado: caché verificada eliminada, worktree limpio "
+                        "y mismo Run avanzado a VERIFYING."
+                    ),
+                    verified_paths=rec_state.get("purged_paths") or [],
+                )
+                uow.commit()
 
         if active_run.current_stage == OrchestrationStage.VERIFYING:
             verify_candidate = (active_run.stop_details or {}).get("verify_candidate")
