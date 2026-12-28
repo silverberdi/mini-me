@@ -142,6 +142,84 @@ async def test_doc_archive_recovery_dispatches_sync_before_archive(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_doc_closing_reuses_completed_sync_and_dispatches_archive_only(tmp_path: Path):
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun, OrchestrationStageEvent
+    from minime.services.agent_runner import ResolvedWorkflow
+
+    uow = InMemoryPersistenceUnitOfWork()
+    run_id = "run-517-sync-complete"
+    run = OrchestrationRun(
+        run_id=run_id,
+        project_id="project-517-sync-complete",
+        change_name="issue-517-doc-close",
+        base_sha="main",
+        current_stage=OrchestrationStage.DOC_CLOSING,
+    )
+    doc_path = tmp_path / "doc-worktree"
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run_id,
+        from_stage=OrchestrationStage.DOC_CLOSING,
+        to_stage=OrchestrationStage.DOC_CLOSING,
+        event_type="STAGE_INVOCATION_COMPLETED",
+        evidence_references={
+            "attempt_id": "sync-done",
+            "claim_key": f"stage-invocation:{run_id}:SYNC:sync-fingerprint",
+            "candidate": {"run_id": run_id, "worktree": str(doc_path.resolve())},
+            "result": {"effect_verified": True},
+        },
+    ))
+    workflows = {}
+
+    def resolve_workflow(**kwargs):
+        operation = kwargs["operation"]
+        workflow = ResolvedWorkflow(
+            provider="codex",
+            operation=operation,
+            workflow_name=operation,
+            workflow_path=f".agents/skills/openspec-{operation}/SKILL.md",
+            workflow_sha256=f"{operation}-sha",
+            change_name=run.change_name,
+            dispatch_command=f"openspec {operation} {run.change_name}",
+        )
+        workflows[operation] = workflow
+        return workflow
+
+    agent_runner = SimpleNamespace(resolve_workflow=MagicMock(side_effect=resolve_workflow))
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=object(),
+        worktree_manager=object(),
+        agent_runner=agent_runner,
+    )
+    coordinator._begin_stage_invocation = AsyncMock(
+        side_effect=lambda *_args, **_kwargs: SimpleNamespace(claim=object())
+    )
+    coordinator._run_claimed = AsyncMock(
+        return_value=SimpleNamespace(exit_code=0, timed_out=False, workflow_handoff=None)
+    )
+    coordinator._finish_stage_invocation = AsyncMock()
+    coordinator._observe_doc_closing_change = MagicMock(return_value=("archived_complete", ""))
+
+    completed = await coordinator._run_sync_and_archive(
+        doc_path,
+        provider="codex",
+        change_name=run.change_name,
+        project_id=run.project_id,
+        uow=uow,
+        run=run,
+    )
+
+    assert completed
+    assert [call.args[3] for call in coordinator._begin_stage_invocation.await_args_list] == [
+        "ARCHIVE"
+    ]
+    assert [call.kwargs["operation"] for call in agent_runner.resolve_workflow.call_args_list] == [
+        "sync", "archive"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_orchestration_continuity_worktree_preserved_on_failure(tmp_path: Path):
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()

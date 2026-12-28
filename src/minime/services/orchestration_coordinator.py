@@ -13131,6 +13131,25 @@ class NativeOrchestrationCoordinator:
         if uow is not None and run is not None:
             events_repo = getattr(uow, "orchestration_stage_events", None)
             prior_events = events_repo.list_by_run(run.run_id) if events_repo else []
+            # A completed native Sync is durable evidence for this exact
+            # documentation worktree.  On the next scheduler sweep, continue
+            # with Archive instead of attempting the same Sync again.  A
+            # documented archive recovery reset remains the sole exception;
+            # `_doc_archive_reset_requires_sync_replay` below then requires a
+            # fresh native Sync over the preserved candidate.
+            sync_already_completed = any(
+                event.event_type == "STAGE_INVOCATION_COMPLETED"
+                and str((event.evidence_references or {}).get("claim_key") or "").startswith(
+                    f"stage-invocation:{run.run_id}:SYNC:"
+                )
+                and (event.evidence_references or {}).get("candidate", {}).get("run_id")
+                == run.run_id
+                and (event.evidence_references or {}).get("candidate", {}).get("worktree")
+                == str(doc_path.resolve())
+                and (event.evidence_references or {}).get("result", {}).get("effect_verified")
+                is True
+                for event in prior_events
+            )
             if operator_action_id:
                 sync_starts = {
                     str((event.evidence_references or {}).get("attempt_id"))
