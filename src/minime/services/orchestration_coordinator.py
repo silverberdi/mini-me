@@ -2816,8 +2816,18 @@ class NativeOrchestrationCoordinator:
                 recovery_count=prior_recovery_count,
                 max_recoveries=max_recoveries,
             ):
-                release_recovery_claim()
-                return None
+                no_workflow_process = not any(
+                    event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+                    for event in stage_events
+                )
+                if not (
+                    proven_preflight_recovery
+                    and previous.get("candidate") == candidate
+                    and no_workflow_process
+                ):
+                    release_recovery_claim()
+                    return None
             recovery_count = prior_recovery_count + 1
             abandoned_attempt = previous
         elif incomplete:
