@@ -6778,7 +6778,7 @@ class NativeOrchestrationCoordinator:
                     )
             active_run.stop_details = dict(active_run.stop_details or {})
             active_run.stop_details["test_evidence"] = test_evidence
-            if not reused_verified_tests:
+            if not reused_verified_tests and (worktree_path / ".git").exists():
                 from minime.services.candidate_manifest import inspect_worktree_content_and_pycache
 
                 snapshot = inspect_worktree_content_and_pycache(worktree_path)
