@@ -5045,7 +5045,13 @@ class NativeOrchestrationCoordinator:
                 and isinstance(stored_explore, dict)
                 and stored_explore.get("run_id") == active_run.run_id
                 and stored_explore.get("provider") == thinker_provider
-                and stored_explore.get("status") in {"HUMAN_REQUIRED", "READY_TO_PROPOSE"}
+                # A human response clears the active gate and marks the
+                # checkpoint RESOLVED.  That resolved checkpoint still is the
+                # authoritative evidence for the same Explore response; it
+                # must remain eligible for the one explicitly authorized
+                # clarification re-entry instead of being treated as lost.
+                and stored_explore.get("status")
+                in {"HUMAN_REQUIRED", "READY_TO_PROPOSE", "RESOLVED"}
                 and stored_explore.get("checkpoint_version") == 2
                 and stored_explore.get("response_status") == "COMPLETE"
                 and stored_explore.get("response_source")
@@ -5061,7 +5067,7 @@ class NativeOrchestrationCoordinator:
             authorized_clarification = (
                 checkpoint_verified
                 and not same_context
-                and stored_explore.get("status") == "HUMAN_REQUIRED"
+                and stored_explore.get("status") in {"HUMAN_REQUIRED", "RESOLVED"}
                 and isinstance(operator_clarification, str)
                 and bool(operator_clarification.strip())
             )
