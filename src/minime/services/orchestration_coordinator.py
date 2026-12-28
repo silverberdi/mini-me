@@ -2622,6 +2622,20 @@ class NativeOrchestrationCoordinator:
             for event in all_stage_events
             if (event.evidence_references or {}).get("claim_key") == claim_key
         ]
+        proven_preflight_recovery = False
+        actions_repo = getattr(uow, "orchestration_external_actions", None)
+        if actions_repo is not None and callable(getattr(actions_repo, "list_by_run", None)):
+            action_prefix = f"{stage.lower()}:{run.run_id}:"
+            for action in actions_repo.list_by_run(run.run_id):
+                payload = getattr(action, "result_payload", {}) or {}
+                if (
+                    str(getattr(action, "action_key", "")).startswith(action_prefix)
+                    and getattr(getattr(action, "status", None), "value", getattr(action, "status", None)) == "FAILED"
+                    and payload.get("failure_kind") == "capacity_preflight"
+                    and payload.get("preflight_failure_proven") is True
+                ):
+                    proven_preflight_recovery = True
+                    break
         starts: dict[str, dict[str, Any]] = {}
         terminal: set[str] = set()
         terminal_status: dict[str, str] = {}
@@ -2754,6 +2768,20 @@ class NativeOrchestrationCoordinator:
                     recovery_count=int(prev_attempt.get("recovery_count", 0)),
                     max_recoveries=max_recoveries,
                 ):
+                    reclaim_dead_process_claim = True
+                elif (
+                    proven_preflight_recovery
+                    and prev_attempt.get("candidate") == candidate
+                    and not any(
+                    event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prev_attempt.get("attempt_id")
+                    for event in stage_events
+                    )
+                ):
+                    # The provider rejected the dispatch before a CLI process
+                    # existed.  That durable proof is sufficient to reclaim
+                    # this stage-index claim once; generic ambiguous work
+                    # remains fail-closed.
                     reclaim_dead_process_claim = True
             if not reclaim_dead_process_claim:
                 return None
