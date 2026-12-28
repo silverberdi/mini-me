@@ -192,7 +192,7 @@ jobs:
           DATABASE_URL: postgresql+psycopg://postgres:postgrespassword@localhost:5432/minime_test
           MINIME_JWT_SECRET: test-secret-key-for-pr-validation-only-not-for-prod
           CI: 'true'
-        run: npm run test:e2e
+        run: npx playwright test
 
   pr-gate:
     name: PR validation gate
