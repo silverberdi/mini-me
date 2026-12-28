@@ -3194,6 +3194,19 @@ class NativeOrchestrationCoordinator:
                 uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS", None
             )
             raise
+        except CapacityExhaustedError as exc:
+            # Capacity is checked before the provider CLI is started.  Close
+            # that proven pre-dispatch refusal as a retryable failure instead
+            # of poisoning the Run with an ambiguous external effect.
+            if await self._close_preflight_failed_invocation(uow, run, invocation, exc):
+                self._finish_native_dispatch(
+                    uow, run, operation, attempt_id, action_key, claim, "FAILED", str(exc)
+                )
+            else:
+                self._finish_native_dispatch(
+                    uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS", str(exc)
+                )
+            raise
         except Exception as exc:
             self._finish_native_dispatch(
                 uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS", str(exc)
