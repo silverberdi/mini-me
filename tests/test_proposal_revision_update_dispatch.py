@@ -252,4 +252,9 @@ async def test_run_native_dispatch_closes_capacity_preflight_as_failed_not_ambig
     coord._finish_native_dispatch.assert_called_once_with(
         uow, run, "explore", "att-id", "action-key", claim_ctx, "FAILED",
         "Capacity service rejected admission before CLI launch.",
+        result_payload={
+            "failure_kind": "capacity_preflight",
+            "preflight_failure_proven": True,
+            "provider_id": "codex",
+        },
     )

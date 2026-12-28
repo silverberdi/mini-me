@@ -3200,7 +3200,12 @@ class NativeOrchestrationCoordinator:
             # of poisoning the Run with an ambiguous external effect.
             if await self._close_preflight_failed_invocation(uow, run, invocation, exc):
                 self._finish_native_dispatch(
-                    uow, run, operation, attempt_id, action_key, claim, "FAILED", str(exc)
+                    uow, run, operation, attempt_id, action_key, claim, "FAILED", str(exc),
+                    result_payload={
+                        "failure_kind": "capacity_preflight",
+                        "preflight_failure_proven": True,
+                        "provider_id": getattr(exc, "provider_id", None),
+                    },
                 )
             else:
                 self._finish_native_dispatch(
@@ -9270,6 +9275,7 @@ class NativeOrchestrationCoordinator:
         claim_context: RecoveryClaimContext,
         attempt_status: str,
         error_message: str | None,
+        result_payload: dict[str, Any] | None = None,
     ) -> None:
         """Close one observed native result; crashes remain in-progress/ambiguous."""
         validate = getattr(uow.claims, "validate_cas", None)
@@ -9301,6 +9307,7 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_external_actions.update_status(
                 action_key=action_key,
                 status=status,
+                result_payload=result_payload,
                 error_message=redact_secrets(error_message)[:1000] if error_message else None,
             )
             uow.commit()

@@ -448,11 +448,29 @@ class DurableSequentialDispatcher:
         external_actions = PostgresOrchestrationExternalActionRepository(self.session)
         for action in self.session.scalars(select(OrchestrationExternalActionModel).where(
                 OrchestrationExternalActionModel.run_id == run_id).with_for_update()):
+            payload = action.result_payload or {}
+            if (
+                action.status == "FAILED"
+                and payload.get("failure_kind") == "capacity_preflight"
+                and payload.get("preflight_failure_proven") is True
+            ):
+                # This is an explicit, durable proof that the provider was
+                # rejected before its CLI could start.  It is a resolved
+                # no-effect failure, not an unknown external mutation.
+                self._event(run_id, stage, "DISPATCH_EXTERNAL_RECONCILED", {
+                    "action_key": action.action_key,
+                    "status": "FAILED",
+                    "remote_identifier": action.remote_identifier,
+                    "evidence": payload,
+                }, transition_key=hashlib.sha256(
+                    f"{key}:{action.action_key}:FAILED_PRE_DISPATCH".encode()
+                ).hexdigest())
+                continue
             observed = ExternalActionResult(
                 outcome=(ExternalOutcome.SUCCESS if action.status == "COMPLETED"
                          else ExternalOutcome.UNKNOWN),
                 source_adapter="durable-recovery",
-                observed_evidence=action.result_payload or {},
+                observed_evidence=payload,
                 external_id=action.remote_identifier,
                 error_message=action.error_message,
             )
