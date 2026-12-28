@@ -12223,6 +12223,11 @@ class NativeOrchestrationCoordinator:
         clean_env = AgentProcessConfinement.prepare_candidate_test_environment()
         clean_env.pop("MINIME_DATABASE_URL", None)
         clean_env.pop("MINIME_EXPECTED_DATABASE", None)
+        # Candidate tests must not mutate the candidate with interpreter
+        # bytecode, even when the parent worker was launched without the
+        # process-wide guard.  Keep this boundary explicit for every Python
+        # test subprocess.
+        clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         cmd = plan.command
         command_text = plan.command_text
