@@ -138,6 +138,57 @@ async def test_active_claim_suppresses_duplicate_and_completed_verify_reentry(tm
 
 
 @pytest.mark.asyncio
+async def test_authorized_retry_recovers_incomplete_invocation_after_claim_release(
+    tmp_path, monkeypatch
+):
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        project_id="project-orphaned-propose",
+        change_name="orphaned-propose",
+        base_sha="main",
+        current_stage=OrchestrationStage.PROPOSING,
+    )
+    uow.orchestration_runs.save(run)
+    candidate = tmp_path / "candidate"
+    _git_candidate(candidate)
+    coordinator = _coordinator(uow)
+
+    first = await coordinator._begin_stage_invocation(uow, run, candidate, "PROPOSE")
+    assert first is not None
+    identity = process_identity()
+    uow.orchestration_stage_events.save(
+        OrchestrationStageEvent(
+            run_id=run.run_id,
+            from_stage=run.current_stage,
+            to_stage=run.current_stage,
+            event_type="STAGE_INVOCATION_PROCESS_STARTED",
+            evidence_references={
+                "attempt_id": first.attempt_id,
+                "claim_key": first.claim_key,
+                "process_identity": identity,
+            },
+        )
+    )
+    assert uow.claims.release_claim(first.claim)
+    monkeypatch.setattr(coordinator_module, "process_identity_state", lambda _: "GONE")
+    monkeypatch.setattr(coordinator_module, "process_group_state", lambda _: "GONE")
+
+    recovered = await coordinator._begin_stage_invocation(
+        uow,
+        run,
+        candidate,
+        "PROPOSE",
+        authorized_retry=True,
+        operator_action_id="proposal-recovery-1",
+    )
+
+    assert recovered is not None
+    assert recovered.recovered_from_attempt_id == first.attempt_id
+    events = uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert any(event.event_type == "STAGE_INVOCATION_ABANDONED" for event in events)
+
+
+@pytest.mark.asyncio
 async def test_completed_stage_settles_explicit_provider_cost_in_same_terminal_event(tmp_path):
     uow = InMemoryPersistenceUnitOfWork()
     run = OrchestrationRun(

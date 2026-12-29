@@ -2853,10 +2853,43 @@ class NativeOrchestrationCoordinator:
             recovery_count = prior_recovery_count + 1
             abandoned_attempt = previous
         elif incomplete:
-            # A different candidate cannot bypass an active or ambiguous
-            # run/stage attempt merely by producing a different fingerprint.
-            release_recovery_claim()
-            return None
+            # A released claim can still have an incomplete invocation event
+            # when the worker disappeared after the dispatcher released its
+            # lease.  Re-enter only with an explicit Run-bound recovery
+            # authorization and proof that both recorded processes are gone;
+            # otherwise preserve the fail-closed ambiguity boundary.
+            previous = incomplete[-1]
+            if (
+                not authorized_retry
+                or previous.get("candidate") != candidate
+                or previous.get("claim_key") != claim_key
+            ):
+                release_recovery_claim()
+                return None
+            prior_attempt_id = previous.get("attempt_id")
+            process_event = next(
+                (
+                    event.evidence_references or {}
+                    for event in reversed(stage_events)
+                    if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+                ),
+                None,
+            )
+            if not self._stage_recovery_is_safe(
+                previous.get("coordinator_process"),
+                (process_event or {}).get("process_identity"),
+                process_identity(),
+                candidate_matches=True,
+                recovery_count=int(previous.get("recovery_count", 0)),
+                max_recoveries=max_recoveries,
+            ):
+                release_recovery_claim()
+                return None
+            recovery_count = int(previous.get("recovery_count", 0)) + 1
+            recovered_from_attempt_id = prior_attempt_id
+            recovery_reason = "authorized_orphaned_stage_resume"
+            abandoned_attempt = previous
         owner = f"stage:{stage}:{uuid4()}"
         claim = recovery_claim or claims.acquire_or_reacquire(
             claim_key=claim_key,
