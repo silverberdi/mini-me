@@ -187,3 +187,82 @@ def test_ephemeral_db_isolation_and_uncertain_run_protection(tmp_path: Path):
         manifest_dir=manifest_dir,
         run_env_file=manifest_dir / f"{m3['db_name']}.env",
     )
+
+
+def test_host_installer_and_staging_ctl_dispatch_isolated(tmp_path: Path):
+    staging_root = tmp_path / "opt-minime-staging"
+    admin_env_dir = tmp_path / "etc-minime-staging"
+    bin_dir = staging_root / "bin"
+    config_dir = staging_root / "config"
+    venv_bin = staging_root / "runtime" / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    config_dir.mkdir(parents=True)
+    venv_bin.mkdir(parents=True)
+
+    # Wrap current test python (preserves .venv site-packages with psycopg)
+    import sys
+
+    (venv_bin / "python").write_text(f"#!/usr/bin/env bash\nexec \"{sys.executable}\" \"$@\"\n", encoding="utf-8")
+    os.chmod(venv_bin / "python", 0o755)
+    (config_dir / "staging.env").write_text(f"MINIME_DATABASE_URL={STAGING_ROLE_URL}\n", encoding="utf-8")
+    (bin_dir / "staging-ctl.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\necho 'base-ctl'\n", encoding="utf-8")
+    os.chmod(bin_dir / "staging-ctl.sh", 0o755)
+
+    install_res = subprocess.run(
+        ["bash", "scripts/install_staging_ephemeral_db_host.sh"],
+        env={**os.environ, "STAGING_ROOT": str(staging_root), "ADMIN_ENV_DIR": str(admin_env_dir)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert install_res.returncode == 0, install_res.stderr
+    assert (bin_dir / "staging-ephemeral-db.py").is_file()
+    assert (bin_dir / "staging-db-ctl.sh").is_file()
+
+    # Populate trusted admin DSN (never passed to candidate or workflow)
+    admin_env_file = admin_env_dir / "pg-admin.env"
+    admin_env_file.write_text(f"STAGING_PG_ADMIN_URL={ADMIN_URL}\n", encoding="utf-8")
+    os.chmod(admin_env_file, 0o600)
+
+    manifest_dir = staging_root / "run" / "ephemeral-dbs"
+    prov = subprocess.run(
+        [
+            str(bin_dir / "staging-ctl.sh"),
+            "db-provision",
+            "--run-id",
+            "900005",
+            "--attempt",
+            "1",
+            "--commit-sha",
+            "e" * 40,
+            "--manifest-dir",
+            str(manifest_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prov.returncode == 0, prov.stderr
+    manifest = json.loads(prov.stdout)
+    db_name = manifest["db_name"]
+    assert _db_exists(ADMIN_URL, db_name)
+
+    clean = subprocess.run(
+        [
+            str(bin_dir / "staging-ctl.sh"),
+            "db-cleanup",
+            "--db-name",
+            db_name,
+            "--run-id",
+            "900005",
+            "--attempt",
+            "1",
+            "--manifest-dir",
+            str(manifest_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean.returncode == 0, clean.stderr
+    assert not _db_exists(ADMIN_URL, db_name)
