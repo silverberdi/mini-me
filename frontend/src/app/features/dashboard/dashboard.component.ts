@@ -752,7 +752,6 @@ export class DashboardComponent implements OnInit {
 
   selectTab(tab: 'active' | 'telemetry'): void {
     this.activeTab.set(tab);
-    if (tab === 'telemetry') void this.refresh.refreshDashboard();
   }
 
   workCurrentQuery(run: OrchestrationRun): { run: string; project: string } {
