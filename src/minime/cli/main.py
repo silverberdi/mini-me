@@ -1491,6 +1491,20 @@ def scheduler_run_cmd(
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
                         and active_run.current_stage != OrchestrationStage.DOC_CLOSING
+                        and not (
+                            active_run.current_stage == OrchestrationStage.EXPLORING
+                            and isinstance(
+                                (active_run.stop_details or {}).get("explore_checkpoint"),
+                                dict,
+                            )
+                            and (active_run.stop_details or {})["explore_checkpoint"].get(
+                                "status"
+                            )
+                            == "RESOLVED"
+                            and bool(
+                                (active_run.stop_details or {}).get("resolved_human_gates")
+                            )
+                        )
                     ):
                         # Watchdog observation/diagnosis is scheduler work; do
                         # not re-enter the native executor unless it produced
