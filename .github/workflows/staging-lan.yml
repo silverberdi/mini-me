@@ -155,33 +155,46 @@ jobs:
           python3 scripts/release_component.py package --repo . --component api --tag "$STAGING_TAG" --output-dir staging-artifacts
           python3 scripts/release_component.py package --repo . --component pwa --tag "$STAGING_TAG" --output-dir staging-artifacts
 
-      - name: Verify exclusive PostgreSQL database, deny prod/shared DBs, and migrate
+      - name: Provision exclusive ephemeral PostgreSQL database and migrate
+        id: db
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CANDIDATE_SHA: ${{ steps.sha.outputs.sha }}
         run: |
           set -euo pipefail
           set -a
           source /opt/minime-staging/config/staging.env
           set +a
-          /opt/minime-staging/runtime/venv/bin/python - <<'PY'
-          import os
-          import psycopg
-          from urllib.parse import urlparse
+          MANIFEST_DIR="/opt/minime-staging/run/ephemeral-dbs"
+          ADMIN_URL="${STAGING_PG_ADMIN_URL:-$MINIME_DATABASE_URL}"
 
-          raw_url = os.environ["MINIME_DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
-          with psycopg.connect(raw_url, connect_timeout=5) as conn:
-              row = conn.execute("SELECT current_database(), current_user;").fetchone()
-          assert row == ("minime_staging", "minime_staging_app"), f"Unexpected DB identity: {row}"
-          print(f"Verified live PostgreSQL identity: db={row[0]} user={row[1]}")
+          /opt/minime-staging/runtime/venv/bin/python scripts/staging_ephemeral_db.py reap-orphans \
+            --admin-url "$ADMIN_URL" \
+            --manifest-dir "$MANIFEST_DIR" \
+            --repo "$GITHUB_REPOSITORY" \
+            --env-file /opt/minime-staging/config/staging.env
 
-          parsed = urlparse(raw_url)
-          for forbidden in ("minime", "minime_test"):
-              forbidden_url = parsed._replace(path=f"/{forbidden}").geturl()
-              try:
-                  with psycopg.connect(forbidden_url, connect_timeout=3):
-                      raise AssertionError(f"Staging role unexpectedly connected to {forbidden}!")
-              except psycopg.Error:
-                  print(f"Verified access denied to {forbidden}")
-          PY
+          MANIFEST_JSON="$(/opt/minime-staging/runtime/venv/bin/python scripts/staging_ephemeral_db.py provision \
+            --admin-url "$ADMIN_URL" \
+            --run-id "$RUN_ID" \
+            --attempt "$RUN_ATTEMPT" \
+            --commit-sha "$CANDIDATE_SHA" \
+            --manifest-dir "$MANIFEST_DIR" \
+            --owner-role minime_staging_app \
+            --env-file /opt/minime-staging/config/staging.env)"
+
+          DB_NAME="$(/opt/minime-staging/runtime/venv/bin/python -c 'import json,sys; print(json.loads(sys.argv[1])["db_name"])' "$MANIFEST_JSON")"
+          echo "db_name=$DB_NAME" >> "$GITHUB_OUTPUT"
+          echo "manifest_dir=$MANIFEST_DIR" >> "$GITHUB_OUTPUT"
+          echo "Provisioned isolated ephemeral DB: $DB_NAME"
+
+          set -a
+          source /opt/minime-staging/config/staging.env
+          set +a
           /opt/minime-staging/runtime/venv/bin/alembic upgrade head
 
       - name: Deploy API and PWA to private loopback staging instance
@@ -223,13 +236,14 @@ jobs:
         shell: bash
         env:
           EXPECTED_SHA: ${{ steps.sha.outputs.sha }}
+          EXPECTED_DB: ${{ steps.db.outputs.db_name }}
         run: |
           set -euo pipefail
           set -a
           source /opt/minime-staging/config/staging.env
           set +a
 
-          PYTHONPATH=/opt/minime-staging/app/current-api/src /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
+          PYTHONPATH=/opt/minime-staging/app/current-api/src /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" "$EXPECTED_DB" <<'PY'
           import json
           import os
           import re
@@ -244,6 +258,7 @@ jobs:
           from minime.services.auth_service import SessionManager
 
           expected_sha = sys.argv[1]
+          expected_db = sys.argv[2]
           origin = "http://127.0.0.1:8797"
 
           def get(path: str, headers: dict[str, str] | None = None) -> str:
@@ -320,7 +335,7 @@ jobs:
           pwa_ver = json.loads(get("/version.json"))
           assert pwa_ver["commit_sha"] == expected_sha, f"PWA SHA mismatch: {pwa_ver}"
 
-          print(f"SMOKE_OK sha={expected_sha} db=minime_staging projects=0 bundle={m.group(1)}")
+          print(f"SMOKE_OK sha={expected_sha} db={expected_db} projects=0 bundle={m.group(1)}")
           PY
 
           ss -tln | grep -E '127\.0\.0\.1:8797\b'
@@ -335,19 +350,48 @@ jobs:
           fi
           /opt/minime-staging/bin/staging-ctl.sh status
 
+      - name: Cleanup ephemeral Staging LAN database
+        if: always() && steps.db.outputs.db_name != ''
+        shell: bash
+        env:
+          DB_NAME: ${{ steps.db.outputs.db_name }}
+          MANIFEST_DIR: ${{ steps.db.outputs.manifest_dir }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          /opt/minime-staging/bin/staging-ctl.sh scheduler-stop || true
+          /opt/minime-staging/bin/staging-ctl.sh stop || true
+          set -a
+          source /opt/minime-staging/config/staging.env
+          set +a
+          ADMIN_URL="${STAGING_PG_ADMIN_URL:-$MINIME_DATABASE_URL}"
+          /opt/minime-staging/runtime/venv/bin/python scripts/staging_ephemeral_db.py cleanup \
+            --admin-url "$ADMIN_URL" \
+            --db-name "$DB_NAME" \
+            --run-id "$RUN_ID" \
+            --attempt "$RUN_ATTEMPT" \
+            --manifest-dir "$MANIFEST_DIR" \
+            --env-file /opt/minime-staging/config/staging.env
+          if pgrep -u minime-staging -f "minime.cli.main scheduler" >/dev/null 2>&1; then
+            echo "::error::Staging scheduler must remain OFF after cleanup."
+            exit 1
+          fi
+
       - name: Write sanitized Staging LAN summary
         if: always()
         shell: bash
         env:
           CANDIDATE_SHA: ${{ steps.sha.outputs.sha }}
           TRIGGER_MODE: ${{ needs.authorize.outputs.trigger_mode }}
+          DB_NAME: ${{ steps.db.outputs.db_name }}
         run: |
           {
             echo "### Staging LAN Smoke Result"
             echo "- **Candidate SHA:** \`$CANDIDATE_SHA\`"
             echo "- **Authorization mode:** \`$TRIGGER_MODE\`"
             echo "- **Runner:** \`mini-me-staging-lan\` (isolated user \`minime-staging\`, no Docker socket)"
-            echo "- **Database:** \`minime_staging\` (role \`minime_staging_app\`, loopback \`127.0.0.1:5432\`)"
+            echo "- **Database:** \`${DB_NAME:-ephemeral}\` (role \`minime_staging_app\`, loopback \`127.0.0.1:5432\`, dropped on exit)"
             echo "- **Origin:** \`http://127.0.0.1:8797\` (loopback-only; access via SSH tunnel)"
             echo "- **Scheduler:** OFF before & after"
           } >> "$GITHUB_STEP_SUMMARY"
