@@ -1,8 +1,8 @@
 from types import SimpleNamespace
 
+from minime.domain.models import Project
 from minime.services.project_rotation_selector import ProjectRotationSelector
 from minime.services.project_service import ProjectService
-from minime.domain.models import Project
 
 
 def project(project_id, *, executor=True, paused=False, rotation=False):
@@ -50,34 +50,20 @@ def test_rotation_mode_is_off_when_legacy_policy_has_no_value():
 def test_parallel_scheduler_selects_all_authorized_projects_without_rotation():
     from minime.cli.main import _select_active_scheduler_projects
 
-    projects = [
-        project("b", rotation=False),
-        project("a", rotation=False),
-        project("unauthorized", executor=False, rotation=False),
-    ]
+    projects = [project("b"), project("a"), project("unauthorized", executor=False)]
     runs = SimpleNamespace(list_runs=lambda *, project_id, is_active=True: [])
-
     selected = _select_active_scheduler_projects(projects, runs)
-
     assert [item.project_id for item in selected] == ["a", "b"]
 
 
 def test_parallel_scheduler_keeps_authorized_idle_and_active_projects_only():
     from minime.cli.main import _select_active_scheduler_projects
 
-    projects = [
-        project("active", rotation=False),
-        project("idle", rotation=False),
-        project("unauthorized", executor=False, rotation=False),
-    ]
+    projects = [project("active"), project("idle"), project("unauthorized", executor=False)]
     runs = SimpleNamespace(
-        list_runs=lambda *, project_id, is_active=True: [object()]
-        if project_id == "active"
-        else []
+        list_runs=lambda *, project_id, is_active=True: [object()] if project_id == "active" else []
     )
-
     selected = _select_active_scheduler_projects(projects, runs)
-
     assert [item.project_id for item in selected] == ["idle", "active"]
 
 
@@ -115,12 +101,8 @@ def test_global_mode_persists_in_existing_policy_and_does_not_resume_paused_proj
 
 def test_participation_is_exclusive_when_global_rotation_is_off():
     values = [
-        Project(
-            project_id="a", display_name="a", repository="org/a", execution_policy={"is_executor": False}
-        ),
-        Project(
-            project_id="b", display_name="b", repository="org/b", execution_policy={"is_executor": False}
-        ),
+        Project(project_id="a", display_name="a", repository="org/a", execution_policy={"is_executor": False}),
+        Project(project_id="b", display_name="b", repository="org/b", execution_policy={"is_executor": False}),
     ]
     uow = _Uow(values)
     result = ProjectService(uow).set_project_participation("b", enabled=True)

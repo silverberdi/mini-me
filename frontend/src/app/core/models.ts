@@ -17,6 +17,8 @@ export interface ProjectExecutionPolicy {
   global_pause?: boolean;
   is_executor?: boolean;
   rotation_enabled?: boolean;
+  shared_capacity_resource?: string | null;
+  shared_capacity_limit?: number | null;
 }
 
 export interface Project {

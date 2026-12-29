@@ -12,11 +12,7 @@ def _policy(project: Any) -> dict[str, Any]:
 
 
 class ProjectRotationSelector:
-    """Derive the next project from durable projects and run history.
-
-    The selector deliberately owns no cursor or queue.  Its input is the
-    persisted project list and the existing orchestration run repository.
-    """
+    """Derive the next project from durable projects and run history."""
 
     @staticmethod
     def rotation_enabled(projects: Iterable[Any]) -> bool:
@@ -44,7 +40,6 @@ class ProjectRotationSelector:
 
     @staticmethod
     def parallel_authorized_projects(projects: Iterable[Any]) -> list[Any]:
-        """Return every authorized project for the normal parallel scheduler path."""
         return ProjectRotationSelector.authorized_projects(projects, rotation_enabled=True)
 
     @staticmethod

@@ -275,6 +275,8 @@ class ProjectExecutionPolicy(BaseModel):
     code_review_policy: str = Field(default="risk_based", pattern="^(required|risk_based|disabled)$")
     is_executor: bool = False
     rotation_enabled: bool = False
+    shared_capacity_resource: str | None = Field(default=None, min_length=1, max_length=128)
+    shared_capacity_limit: int | None = Field(default=None, ge=1, le=1000)
     effective_pause: bool = False
     global_pause: bool = False
 

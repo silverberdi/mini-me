@@ -6,9 +6,9 @@ execution remains outside this service and receives the returned identity.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import hashlib
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -19,14 +19,16 @@ from minime.db.models import (
     OrchestrationExternalActionModel,
     OrchestrationRunModel,
     OrchestrationStageEventModel,
+    ProjectModel,
     RecoveryClaimModel,
 )
 from minime.domain.exceptions import StaleClaimError
-from minime.services.agent_confinement import process_identity_state, process_identity as local_identity
+from minime.services.agent_confinement import process_identity as local_identity
+from minime.services.agent_confinement import process_identity_state
 
-
+# Compatibility names retained for older read-only callers/tests. The global
+# sequential claim is no longer acquired or enforced by this Change.
 LEGACY_GLOBAL_CLAIM_KEY = "dispatch:global:sequential"
-# Kept as an import-compatible name for older callers; new claims never use it.
 GLOBAL_CLAIM_KEY = LEGACY_GLOBAL_CLAIM_KEY
 PROJECT_CLAIM_PREFIX = "dispatch:project:"
 
@@ -121,6 +123,22 @@ class DurableSequentialDispatcher:
         if self._completed_identity(run_id, stage, generation, candidate_sha):
             return DispatchDecision("WAIT", "dispatch_already_completed")
         now = datetime.now(UTC)
+        project_policy = self._project_policy(project_id)
+        shared_resource = self._shared_resource(project_policy)
+        if shared_resource is not None:
+            resource_id, capacity = shared_resource
+            resource_lock = self.session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"dispatch:resource:{resource_id}"},
+            )
+            if not resource_lock:
+                self._event(run_id, stage, "DISPATCH_WAITING", {
+                    "dispatch_status": "WAITING",
+                    "reason": "shared_resource_lock",
+                    "resource_id": resource_id,
+                    "resource_capacity": capacity,
+                })
+                return DispatchDecision("WAIT", "shared_resource_lock")
         active = self.session.scalars(
             select(RecoveryClaimModel)
             .where(
@@ -134,6 +152,23 @@ class DurableSequentialDispatcher:
             if (not owned or owned.owner_instance_id != owner or owned.released_at
                     or min(owned.lease_expires_at, active.lease_expires_at) <= now):
                 return DispatchDecision("WAIT", "project_concurrency_capacity")
+        active_project_ids = self._active_project_claim_project_ids(now)
+        current_claim_is_owned = active is not None and active.owner_instance_id == owner
+        if not current_claim_is_owned and shared_resource is not None:
+            resource_id, capacity = shared_resource
+            occupied = sum(
+                1 for candidate_id in active_project_ids
+                if self._shared_resource(self._project_policy(candidate_id)) == shared_resource
+            )
+            if occupied >= capacity:
+                self._event(run_id, stage, "DISPATCH_WAITING", {
+                    "dispatch_status": "WAITING",
+                    "reason": "shared_resource_capacity",
+                    "resource_id": resource_id,
+                    "resource_capacity": capacity,
+                    "resource_occupied": occupied,
+                })
+                return DispatchDecision("WAIT", "shared_resource_capacity")
         head = self._waiting(project_id) if active is None else []
         if (active and active.owner_instance_id != owner) or (head and head[0].id != run_id):
             self._event(run_id, stage, "DISPATCH_WAITING", {
@@ -217,6 +252,35 @@ class DurableSequentialDispatcher:
     @staticmethod
     def project_claim_key(project_id: str) -> str:
         return f"{PROJECT_CLAIM_PREFIX}{project_id}"
+
+    def _project_policy(self, project_id: str) -> dict[str, Any]:
+        row = self.session.get(ProjectModel, project_id)
+        value = getattr(row, "execution_policy", None) if row is not None else None
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _shared_resource(policy: dict[str, Any]) -> tuple[str, int] | None:
+        resource = policy.get("shared_capacity_resource")
+        capacity = policy.get("shared_capacity_limit")
+        if not isinstance(resource, str) or not resource.strip():
+            return None
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            return None
+        return resource.strip(), capacity
+
+    def _active_project_claim_project_ids(self, now: datetime) -> set[str]:
+        claims = self.session.scalars(
+            select(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"{PROJECT_CLAIM_PREFIX}%"),
+                RecoveryClaimModel.released_at.is_(None),
+                RecoveryClaimModel.lease_expires_at > now,
+            )
+        ).all()
+        return {
+            claim.claim_key[len(PROJECT_CLAIM_PREFIX):]
+            for claim in claims
+            if claim.claim_key.startswith(PROJECT_CLAIM_PREFIX)
+        }
 
     @staticmethod
     def claim_key(project_id: str, run_id: str, stage: str, generation: int, candidate_sha: str | None) -> str:
@@ -667,6 +731,7 @@ class StageDelivery:
 
     def start(self, lease):
         from threading import Event, Thread
+
         from sqlalchemy import event
 
         run = self.run
