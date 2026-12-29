@@ -679,7 +679,7 @@ async def test_resolved_explore_checkpoint_accepts_recorded_gate_clarification(m
     ]
     uow.orchestration_runs.save(run)
 
-    coordinator._run_explore = AsyncMock(return_value={"status": "READY_TO_PROPOSE"})
+    coordinator._run_explore = AsyncMock(side_effect=AssertionError("resolved checkpoint must not re-run Explore"))
     coordinator._run_propose = AsyncMock(
         return_value={"status": "FAILED", "message": "Boundary stop"}
     )
@@ -691,7 +691,6 @@ async def test_resolved_explore_checkpoint_accepts_recorded_gate_clarification(m
     )
     assert resumed.status == "PAUSED"
     assert resumed.current_stage == OrchestrationStage.PROPOSING
-    coordinator._run_explore.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -5087,6 +5087,9 @@ class NativeOrchestrationCoordinator:
             same_context = (
                 checkpoint_verified and stored_explore.get("context_sha256") == explore_context_sha
             )
+            resolved_checkpoint = (
+                checkpoint_verified and stored_explore.get("status") == "RESOLVED"
+            )
             authorized_clarification = (
                 checkpoint_verified
                 and not same_context
@@ -5103,7 +5106,8 @@ class NativeOrchestrationCoordinator:
             # ambiguous. Never turn an ordinary resumed API call into another
             # paid inference. Recovery is explicit, Run-bound and one-use.
             recovery_needed = (
-                stored_explore is not None and not (same_context or authorized_clarification)
+                stored_explore is not None
+                and not (same_context or authorized_clarification or resolved_checkpoint)
             ) or (
                 stored_explore is None
                 and stage_before_explore == OrchestrationStage.EXPLORING
@@ -5145,9 +5149,18 @@ class NativeOrchestrationCoordinator:
                         current_stage=OrchestrationStage.EXPLORING,
                         message="Explore recovery authorization has already been consumed.",
                     )
-            if same_context:
+            if same_context or resolved_checkpoint:
+                # A resolved Explore checkpoint already contains the durable
+                # human decision.  Reuse it as a successful Explore result;
+                # do not spend another CLI turn or leave the Run paused with
+                # the misleading "Explore failed" outcome.
+                resolved_status = (
+                    "READY_TO_PROPOSE"
+                    if stored_explore.get("status") == "RESOLVED"
+                    else stored_explore["status"]
+                )
                 explore_result = {
-                    "status": stored_explore["status"],
+                    "status": resolved_status,
                     "human_payload": self._safe_human_payload(stored_explore.get("human_payload")),
                 }
             else:
