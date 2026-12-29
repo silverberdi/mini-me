@@ -1757,6 +1757,11 @@ class AgentProcessConfinement:
             ):
                 continue
             env[key] = value
+        # Apply/Verify providers can execute Python checks inside the
+        # candidate sandbox without inheriting the coordinator's test env.
+        # Keep interpreter bytecode out of the managed worktree at this
+        # boundary as well.
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
 
     @staticmethod
