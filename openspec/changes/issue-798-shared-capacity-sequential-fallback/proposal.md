@@ -6,11 +6,13 @@ The scheduler now allows independent projects to progress, but it has no durable
 
 ## What Changes
 
-- Apply an explicit shared-resource identifier and positive capacity only to projects that configure it; projects without that configuration remain unconstrained by the resource.
+- Apply an explicit shared-resource identifier and positive capacity only to projects that configure it; projects without that configuration remain unconstrained by the resource. A resource identifier has one durable explicit capacity across projects.
+- Reject a project-policy write that would introduce a different capacity for an already configured resource, with a legible diagnostic and without changing the prior configuration; serialize this validation for concurrent writes.
 - Make the existing durable dispatcher record a truthful wait for a project whose configured resource is full, while preserving the project's FIFO and allowing projects using another resource to advance.
 - Add an explicit, reversible sequential-fallback setting that drains existing Runs, admits no new Run while draining, then permits at most one effective dispatch globally until disabled.
 - Remove the legacy Round Robin selector and its Proyectos/API control after the normal parallel path and fallback are covered by focused tests; retain old persisted JSON as inert compatibility data.
 - Preserve project authorization, manual pauses, durable claims, Run identity, and existing OpenSpec execution stages.
+- Preserve the existing provider-capacity wait and authorized per-project provider fallback; this Change does not add provider routes, cost rules, or model calls.
 
 ## Capabilities
 

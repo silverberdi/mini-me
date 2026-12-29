@@ -29,7 +29,11 @@ class ProjectAdmissionPolicy:
 
     @staticmethod
     def resource_config(project: Any) -> tuple[str, int] | None:
-        policy = _policy(project)
+        return ProjectAdmissionPolicy.resource_config_from_policy(_policy(project))
+
+    @staticmethod
+    def resource_config_from_policy(policy: dict[str, Any] | None) -> tuple[str, int] | None:
+        policy = policy if isinstance(policy, dict) else {}
         resource = policy.get("shared_capacity_resource")
         capacity = policy.get("shared_capacity_limit")
         if not isinstance(resource, str) or not resource.strip():

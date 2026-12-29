@@ -20,6 +20,7 @@ from minime.domain.models import (
     utc_now,
 )
 from minime.logging import redact_secrets
+from minime.services.project_admission_policy import ProjectAdmissionPolicy
 from minime.services.project_credential_store import ProjectCredentialStore
 from minime.services.project_profile_independence import validate_independent_project_profiles
 from minime.services.repository_identity import (
@@ -75,6 +76,36 @@ class ProjectService:
             close = getattr(adapter, "close", None)
             if callable(close):
                 close()
+
+    def _validate_shared_capacity_write(
+        self, project_id: str, execution_policy: dict[str, Any]
+    ) -> None:
+        """Reject conflicting resource capacities before a project policy is mutated."""
+        requested = ProjectAdmissionPolicy.resource_config_from_policy(execution_policy)
+        if requested is None:
+            return
+        resource_id, requested_capacity = requested
+        session = getattr(self.uow, "session", None)
+        if session is not None:
+            bind = session.get_bind()
+            if "postgres" in str(getattr(getattr(bind, "url", None), "drivername", bind)).lower():
+                from sqlalchemy import text
+
+                session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {"key": f"project:shared-capacity:{resource_id}"},
+                )
+        for other in self.uow.projects.list_all():
+            if other.project_id == project_id:
+                continue
+            existing = ProjectAdmissionPolicy.resource_config(other)
+            if existing is None or existing[0] != resource_id or existing[1] == requested_capacity:
+                continue
+            raise ValueError(
+                f"Shared capacity conflict for resource '{resource_id}': "
+                f"project '{other.project_id}' has capacity {existing[1]}, "
+                f"requested capacity {requested_capacity}; previous configuration remains unchanged"
+            )
 
     def create_configured_project(
         self,
@@ -134,6 +165,7 @@ class ProjectService:
             now = utc_now()
             exec_policy = configuration.execution_policy.model_dump(mode="json")
             exec_policy["effective_pause"] = True
+            self._validate_shared_capacity_write(project_id, exec_policy)
 
             provisional_project = Project(
                 project_id=project_id,
@@ -553,7 +585,9 @@ class ProjectService:
                 }
                 project.sync_role_providers_from_profiles()
             if patch.execution_policy is not None:
-                project.execution_policy = patch.execution_policy.model_dump(mode="json")
+                execution_policy = patch.execution_policy.model_dump(mode="json")
+                self._validate_shared_capacity_write(project_id, execution_policy)
+                project.execution_policy = execution_policy
             if patch.deployment_preview is not None:
                 project.deployment_preview = patch.deployment_preview.model_dump(mode="json")
             if "test_database" in patch.model_fields_set:

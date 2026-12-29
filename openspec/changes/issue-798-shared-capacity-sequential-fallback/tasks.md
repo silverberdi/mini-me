@@ -5,6 +5,7 @@
 - [x] 1.1 Add validated shared-resource and sequential-fallback fields to the existing project execution policy, defaulting to unconfigured/normal mode; verify legacy policy JSON still loads and missing configuration does not block admission.
 - [x] 1.2 Extend the existing durable dispatcher to enforce configured shared-resource capacity and emit a durable wait reason while preserving the existing project claim, release, fencing, and recovery paths; verify with a focused PostgreSQL dispatcher test.
 - [x] 1.3 Enforce the explicit sequential fallback at scheduler admission and dispatcher claim boundaries, preserving active Runs and project pauses; verify enable, drain, one-dispatch, and disable transitions with focused tests.
+- [x] 1.4 Validate the single explicit capacity at the authoritative project-policy write boundary, serialize concurrent writes per resource, reject conflicting saves before mutation, and verify both write orders plus a concurrent PostgreSQL save while preserving unrelated/unconfigured projects.
 
 ## 2. Remove legacy rotation decision path
 

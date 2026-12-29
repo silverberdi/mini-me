@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -369,3 +370,84 @@ def test_postgres_observes_undefined_same_resource_conflicting_capacity():
             session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id.in_(all_run_ids)))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id.in_(all_run_ids)))
             session.execute(delete(ProjectModel).where(ProjectModel.id.in_(all_project_ids)))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MINIME_TEST_DATABASE_URL"),
+    reason="MINIME_TEST_DATABASE_URL is required for the private PostgreSQL proof",
+)
+def test_postgres_rejects_conflicting_capacity_writes_and_serializes_concurrency():
+    from minime.db.models import ProjectModel
+    from minime.db.repository import PostgresPersistenceUnitOfWork
+    from minime.db.session import DatabaseSessionManager
+    from minime.domain.models import ProjectConfigurationPatch, ProjectExecutionPolicy
+    from minime.services.project_service import ProjectService
+
+    suffix = uuid4().hex
+    project_ids = [f"issue798-write-{suffix}-{name}" for name in ("a", "b", "c", "d")]
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    try:
+        with manager.session() as session:
+            for project_id in project_ids:
+                session.add(ProjectModel(
+                    id=project_id,
+                    display_name=project_id,
+                    repository=f"issue798-{project_id}",
+                    execution_policy={"is_executor": True},
+                ))
+
+        def save_capacity(project_id: str, capacity: int) -> str:
+            local_manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+            with local_manager.session() as session:
+                patch = ProjectConfigurationPatch(
+                    execution_policy=ProjectExecutionPolicy(
+                        is_executor=True,
+                        shared_capacity_resource="r-write",
+                        shared_capacity_limit=capacity,
+                    )
+                )
+                ProjectService(PostgresPersistenceUnitOfWork(session)).update_configuration(project_id, patch)
+            return project_id
+
+        for first, second in (("a", "b"), ("b", "a")):
+            first_id = project_ids[("a", "b", "c", "d").index(first)]
+            second_id = project_ids[("a", "b", "c", "d").index(second)]
+            save_capacity(first_id, 1)
+            with pytest.raises(ValueError, match="Shared capacity conflict.*r-write"):
+                save_capacity(second_id, 2)
+            with manager.session() as session:
+                stored = session.get(ProjectModel, second_id)
+                assert stored.execution_policy == {"is_executor": True}
+            with manager.session() as session:
+                session.query(ProjectModel).filter(ProjectModel.id == first_id).update(
+                    {ProjectModel.execution_policy: {"is_executor": True}}
+                )
+                session.commit()
+
+        concurrent_ids = project_ids[2:]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                lambda args: _capture_capacity_write(save_capacity, *args),
+                ((concurrent_ids[0], 3), (concurrent_ids[1], 4)),
+            ))
+        assert sorted(result[0] for result in results if result[0] is not None) in ([concurrent_ids[0]], [concurrent_ids[1]])
+        assert sum(result[1] is not None for result in results) == 1
+        with manager.session() as session:
+            saved = [session.get(ProjectModel, project_id) for project_id in concurrent_ids]
+            capacities = sorted(
+                policy.get("shared_capacity_limit")
+                for project in saved
+                for policy in [project.execution_policy]
+                if policy.get("shared_capacity_resource") == "r-write"
+            )
+            assert capacities in ([3], [4])
+    finally:
+        with manager.session() as session:
+            session.execute(delete(ProjectModel).where(ProjectModel.id.in_(project_ids)))
+
+
+def _capture_capacity_write(save_capacity, project_id, capacity):
+    try:
+        return save_capacity(project_id, capacity), None
+    except ValueError as exc:
+        return None, str(exc)
