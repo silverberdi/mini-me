@@ -7615,6 +7615,7 @@ class NativeOrchestrationCoordinator:
                 change_name=change_name,
                 base_branch=base_branch,
                 run_id=active_run.run_id,
+                source_worktree_path=worktree_path,
             )
             doc_path = doc_worktree_info.path
 

@@ -5000,6 +5000,7 @@ class WorktreeManager:
         remote: str = "origin",
         reuse_existing: bool = True,
         run_id: str | None = None,
+        source_worktree_path: str | Path | None = None,
     ) -> WorktreeInfo:
         """Create fresh documentation worktree rooted at the latest merged main commit."""
         if not run_id:
@@ -5121,6 +5122,10 @@ class WorktreeManager:
                 self._flush_uow()
                 self.uow.commit()
             await self._provision_worktree_capabilities(worktree_path)
+            if source_worktree_path is not None:
+                await self._hydrate_documentation_change(
+                    worktree_path, Path(source_worktree_path), change_name, project_id, run_id
+                )
             return WorktreeInfo(
                 path=worktree_path,
                 branch_name=branch_name,
@@ -5188,11 +5193,57 @@ class WorktreeManager:
 
         await self._provision_worktree_capabilities(worktree_path)
 
+        if source_worktree_path is not None:
+            await self._hydrate_documentation_change(
+                worktree_path, Path(source_worktree_path), change_name, project_id, run_id
+            )
+
         return WorktreeInfo(
             path=worktree_path,
             branch_name=branch_name,
             base_sha=worktree_base_sha,
         )
+
+    async def _hydrate_documentation_change(
+        self,
+        documentation_worktree: Path,
+        source_worktree: Path,
+        change_name: str,
+        project_id: str,
+        run_id: str,
+    ) -> None:
+        """Bring the exact candidate OpenSpec change into the documentation worktree.
+
+        PR1 and PR2 are deliberately separate branches.  The native Sync/Archive
+        workflows nevertheless require the same change directory in the fresh PR2
+        worktree.  Transfer only that directory from the verified candidate commit;
+        never copy the candidate's implementation or arbitrary working-tree files.
+        """
+        source = source_worktree.resolve()
+        if not source.is_dir() or source == documentation_worktree.resolve():
+            raise RuntimeError("Documentation change source worktree is not a valid distinct directory.")
+        source_change = source / "openspec" / "changes" / change_name
+        if not source_change.is_dir():
+            raise RuntimeError(
+                f"Candidate worktree does not contain the OpenSpec change '{change_name}'."
+            )
+        destination_change = documentation_worktree / "openspec" / "changes" / change_name
+        if destination_change.exists():
+            return
+
+        candidate_sha = (await self._git(["rev-parse", "HEAD"], cwd=source)).strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+            raise RuntimeError("Candidate worktree HEAD is not a verified Git commit.")
+        await self._git(
+            ["checkout", candidate_sha, "--", f"openspec/changes/{change_name}"],
+            cwd=documentation_worktree,
+            job_id=run_id,
+            project_id=project_id,
+            operation_type="documentation_change_hydrate",
+            managed_worktree_path=documentation_worktree,
+        )
+        if not destination_change.is_dir():
+            raise RuntimeError("Native Git hydration did not produce the OpenSpec change directory.")
 
     def _validate_documentation_worktree_owner(
         self,
