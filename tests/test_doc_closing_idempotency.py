@@ -267,6 +267,21 @@ def test_doc_closing_probe_rejects_active_and_archived_change_together(tmp_path:
     assert "both an active Change" in detail
 
 
+def test_doc_closing_probe_accepts_identical_native_archive_copy(tmp_path: Path):
+    change_name = "issue-263-doc-closing-idempotency"
+    archived = _archived_change(tmp_path, change_name)
+    active = tmp_path / "openspec" / "changes" / change_name
+    import shutil
+    shutil.copytree(archived, active)
+
+    state, detail = NativeOrchestrationCoordinator._observe_doc_closing_change(
+        tmp_path, change_name
+    )
+
+    assert state == "archived_complete"
+    assert "archive" in detail
+
+
 @pytest.mark.asyncio
 async def test_reentry_with_archived_change_skips_workflows_and_continues_to_pr2(
     tmp_path: Path,

@@ -2208,7 +2208,9 @@ async def _execute_request_in_fresh_session(
                 uow_factory=lambda: worker_uow,
                 github_adapter=git_pr_adapter,
                 worktree_manager=WorktreeManager(
-                    project_root=Path(binding.managed_repository_root), uow=worker_uow
+                    project_root=Path(binding.managed_repository_root),
+                    uow=worker_uow,
+                    github_adapter=git_pr_adapter,
                 ),
                 agent_runner=runner,
                 semantic_pr_agent=True,

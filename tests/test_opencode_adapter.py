@@ -1268,6 +1268,7 @@ async def test_confined_subprocess_strips_external_and_minime_secrets_for_all_ro
     assert "MINIME_DATABASE_URL" not in env
     assert "DEPLOY_SECRET" not in env
     assert "OPENAI_API_KEY" not in env
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 @pytest.mark.asyncio

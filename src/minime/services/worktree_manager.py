@@ -4781,6 +4781,9 @@ class WorktreeManager:
             candidate_sha = (
                 getattr(run, "candidate_sha", None)
                 or getattr(run, "current_candidate_sha", None)
+                or ((getattr(run, "stop_details", {}) or {}).get("verify_candidate_recovered") or {}).get(
+                    "sha"
+                )
                 or ((getattr(run, "stop_details", {}) or {}).get("code_review") or {}).get(
                     "candidate_sha"
                 )
@@ -4866,7 +4869,15 @@ class WorktreeManager:
             )
 
         try:
-            await self._git(["fetch", remote, base_branch], project_id=project_id)
+            await self._git(
+                [
+                    "fetch",
+                    "--no-write-fetch-head",
+                    remote,
+                    f"{base_branch}:refs/remotes/{remote}/{base_branch}",
+                ],
+                project_id=project_id,
+            )
         except Exception as exc:
             logger.debug(f"Fetch remote base branch {remote}/{base_branch} skipped: {exc}")
 
@@ -4894,6 +4905,11 @@ class WorktreeManager:
                 branch=branch_name,
                 source_base_sha=base_sha_str,
             )
+            # Reused worktrees may predate the canonical-capability provisioner
+            # (or may have been created by a different worker profile).  Run the
+            # same native provisioning path before returning so every worker
+            # observes the canonical skills/workflows in its own sandbox.
+            await self._provision_worktree_capabilities(worktree_path)
             existing_repo = getattr(self.uow, "orchestration_worktree_ownerships", None)
             existing_owner = (
                 existing_repo.get_by_canonical_path(str(worktree_path)) if existing_repo else None
@@ -4984,6 +5000,7 @@ class WorktreeManager:
         remote: str = "origin",
         reuse_existing: bool = True,
         run_id: str | None = None,
+        source_worktree_path: str | Path | None = None,
     ) -> WorktreeInfo:
         """Create fresh documentation worktree rooted at the latest merged main commit."""
         if not run_id:
@@ -5014,7 +5031,15 @@ class WorktreeManager:
             )
 
         try:
-            await self._git(["fetch", remote, base_branch], project_id=project_id)
+            await self._git(
+                [
+                    "fetch",
+                    "--no-write-fetch-head",
+                    remote,
+                    f"{base_branch}:refs/remotes/{remote}/{base_branch}",
+                ],
+                project_id=project_id,
+            )
         except Exception as exc:
             logger.debug(f"Fetch remote base branch {remote}/{base_branch} skipped: {exc}")
 
@@ -5068,7 +5093,39 @@ class WorktreeManager:
             await self._verify_creation_postconditions(
                 worktree_path, ownership, expected_branch=branch_name
             )
+            # A DOC_CLOSING worktree can outlive PR1.  The managed repository
+            # is then legitimately ahead of the base from which this worktree
+            # was first created.  Refresh only an untouched worktree whose
+            # HEAD is still that recorded base; never discard documentary
+            # edits or an in-flight native OpenSpec operation.
+            if base_sha_str and ownership.source_base_sha != base_sha_str:
+                current_head = (await self._git(["rev-parse", "HEAD"], cwd=worktree_path)).strip()
+                status = await self._git(
+                    ["status", "--porcelain=v1", "--untracked-files=all"], cwd=worktree_path
+                )
+                if current_head != ownership.source_base_sha or status:
+                    raise RuntimeError(
+                        "Documentation worktree is stale but not an untouched recorded base; preserving it."
+                    )
+                await self._git(
+                    ["reset", "--hard", base_sha_str],
+                    cwd=worktree_path,
+                    job_id=run_id,
+                    project_id=project_id,
+                    operation_type="documentation_worktree_refresh",
+                    managed_worktree_path=worktree_path,
+                )
+                ownership.source_base_sha = base_sha_str
+                ownership.updated_at = utc_now()
+                ownership_repo.save(ownership)
+                self._write_ownership_marker(worktree_path, ownership)
+                self._flush_uow()
+                self.uow.commit()
             await self._provision_worktree_capabilities(worktree_path)
+            if source_worktree_path is not None:
+                await self._hydrate_documentation_change(
+                    worktree_path, Path(source_worktree_path), change_name, project_id, run_id
+                )
             return WorktreeInfo(
                 path=worktree_path,
                 branch_name=branch_name,
@@ -5136,11 +5193,57 @@ class WorktreeManager:
 
         await self._provision_worktree_capabilities(worktree_path)
 
+        if source_worktree_path is not None:
+            await self._hydrate_documentation_change(
+                worktree_path, Path(source_worktree_path), change_name, project_id, run_id
+            )
+
         return WorktreeInfo(
             path=worktree_path,
             branch_name=branch_name,
             base_sha=worktree_base_sha,
         )
+
+    async def _hydrate_documentation_change(
+        self,
+        documentation_worktree: Path,
+        source_worktree: Path,
+        change_name: str,
+        project_id: str,
+        run_id: str,
+    ) -> None:
+        """Bring the exact candidate OpenSpec change into the documentation worktree.
+
+        PR1 and PR2 are deliberately separate branches.  The native Sync/Archive
+        workflows nevertheless require the same change directory in the fresh PR2
+        worktree.  Transfer only that directory from the verified candidate commit;
+        never copy the candidate's implementation or arbitrary working-tree files.
+        """
+        source = source_worktree.resolve()
+        if not source.is_dir() or source == documentation_worktree.resolve():
+            raise RuntimeError("Documentation change source worktree is not a valid distinct directory.")
+        source_change = source / "openspec" / "changes" / change_name
+        if not source_change.is_dir():
+            raise RuntimeError(
+                f"Candidate worktree does not contain the OpenSpec change '{change_name}'."
+            )
+        destination_change = documentation_worktree / "openspec" / "changes" / change_name
+        if destination_change.exists():
+            return
+
+        candidate_sha = (await self._git(["rev-parse", "HEAD"], cwd=source)).strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+            raise RuntimeError("Candidate worktree HEAD is not a verified Git commit.")
+        await self._git(
+            ["checkout", candidate_sha, "--", f"openspec/changes/{change_name}"],
+            cwd=documentation_worktree,
+            job_id=run_id,
+            project_id=project_id,
+            operation_type="documentation_change_hydrate",
+            managed_worktree_path=documentation_worktree,
+        )
+        if not destination_change.is_dir():
+            raise RuntimeError("Native Git hydration did not produce the OpenSpec change directory.")
 
     def _validate_documentation_worktree_owner(
         self,

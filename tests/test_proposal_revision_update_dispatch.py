@@ -7,6 +7,7 @@ import pytest
 
 from minime.domain.enums import OrchestrationStage
 from minime.domain.models import OrchestrationRun, RecoveryClaimContext
+from minime.services.agent_runner import CapacityExhaustedError
 from minime.services.orchestration_coordinator import (
     NativeOrchestrationCoordinator,
     StageInvocation,
@@ -195,4 +196,65 @@ async def test_run_native_dispatch_releases_claim_when_invocation_is_none(tmp_pa
     coord._finish_native_dispatch.assert_called_once_with(
         uow, run, "propose", "att-id", "action-key", claim_ctx, "AMBIGUOUS",
         "Propose stage invocation is already active or ambiguous",
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_native_dispatch_closes_capacity_preflight_as_failed_not_ambiguous(
+    tmp_path: Path,
+):
+    coord = NativeOrchestrationCoordinator(
+        uow_factory=lambda: MagicMock(),
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+    )
+    invocation = object()
+    coord._begin_stage_invocation = AsyncMock(return_value=invocation)
+    coord._run_claimed = AsyncMock(
+        side_effect=CapacityExhaustedError(
+            provider_id="codex",
+            message="Capacity service rejected admission before CLI launch.",
+        )
+    )
+    coord._close_preflight_failed_invocation = AsyncMock(return_value=True)
+    coord._finish_native_dispatch = MagicMock()
+
+    uow = MagicMock()
+    run = OrchestrationRun(
+        project_id="test",
+        run_id="test-run",
+        change_name="test-change",
+        base_sha="base",
+        current_stage=OrchestrationStage.EXPLORING,
+    )
+    claim_ctx = RecoveryClaimContext(
+        claim_key="run:test-run",
+        owner_instance_id="explore:123",
+        fence_token=1,
+        lease_expires_at=datetime.now(timezone.utc),
+    )
+
+    with pytest.raises(CapacityExhaustedError):
+        await coord._run_native_dispatch(
+            uow,
+            run,
+            "explore",
+            ("att-id", "action-key", claim_ctx),
+            work=AsyncMock(),
+            complete=lambda result: True,
+            worktree_path=tmp_path,
+        )
+
+    coord._close_preflight_failed_invocation.assert_awaited_once_with(
+        uow, run, invocation, coord._run_claimed.side_effect,
+    )
+    coord._finish_native_dispatch.assert_called_once_with(
+        uow, run, "explore", "att-id", "action-key", claim_ctx, "FAILED",
+        "Capacity service rejected admission before CLI launch.",
+        result_payload={
+            "failure_kind": "capacity_preflight",
+            "preflight_failure_proven": True,
+            "provider_id": "codex",
+        },
     )

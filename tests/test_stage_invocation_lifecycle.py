@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -135,6 +135,119 @@ async def test_active_claim_suppresses_duplicate_and_completed_verify_reentry(tm
         "STAGE_INVOCATION_COMPLETED",
     ]
     assert events[1].evidence_references["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_authorized_retry_recovers_incomplete_invocation_after_claim_release(
+    tmp_path, monkeypatch
+):
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        project_id="project-orphaned-propose",
+        change_name="orphaned-propose",
+        base_sha="main",
+        current_stage=OrchestrationStage.PROPOSING,
+    )
+    uow.orchestration_runs.save(run)
+    candidate = tmp_path / "candidate"
+    _git_candidate(candidate)
+    coordinator = _coordinator(uow)
+
+    first = await coordinator._begin_stage_invocation(uow, run, candidate, "PROPOSE")
+    assert first is not None
+    identity = process_identity()
+    uow.orchestration_stage_events.save(
+        OrchestrationStageEvent(
+            run_id=run.run_id,
+            from_stage=run.current_stage,
+            to_stage=run.current_stage,
+            event_type="STAGE_INVOCATION_PROCESS_STARTED",
+            evidence_references={
+                "attempt_id": first.attempt_id,
+                "claim_key": first.claim_key,
+                "process_identity": identity,
+            },
+        )
+    )
+    assert uow.claims.release_claim(first.claim)
+    monkeypatch.setattr(coordinator_module, "process_identity_state", lambda _: "GONE")
+    monkeypatch.setattr(coordinator_module, "process_group_state", lambda _: "GONE")
+
+    recovered = await coordinator._begin_stage_invocation(
+        uow,
+        run,
+        candidate,
+        "PROPOSE",
+        authorized_retry=True,
+        operator_action_id="proposal-recovery-1",
+    )
+
+    assert recovered is not None
+    assert recovered.recovered_from_attempt_id == first.attempt_id
+    events = uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert any(event.event_type == "STAGE_INVOCATION_ABANDONED" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_recovery_accepts_partial_propose_fingerprint_change(
+    tmp_path, monkeypatch
+):
+    """A partial native proposal may change only the worktree fingerprint."""
+    uow = InMemoryPersistenceUnitOfWork()
+    run = OrchestrationRun(
+        project_id="project-watchdog-propose",
+        change_name="watchdog-propose",
+        base_sha="main",
+        current_stage=OrchestrationStage.PROPOSING,
+        active_job_id="job-watchdog-propose",
+    )
+    uow.orchestration_runs.save(run)
+    candidate = tmp_path / "candidate"
+    _git_candidate(candidate)
+    coordinator = _coordinator(uow)
+    coordinator.watchdog_mechanical_remediation = True
+
+    first = await coordinator._begin_stage_invocation(uow, run, candidate, "PROPOSE")
+    assert first is not None
+    identity = process_identity()
+    uow.orchestration_stage_events.save(
+        OrchestrationStageEvent(
+            run_id=run.run_id,
+            from_stage=run.current_stage,
+            to_stage=run.current_stage,
+            event_type="STAGE_INVOCATION_PROCESS_STARTED",
+            evidence_references={
+                "attempt_id": first.attempt_id,
+                "claim_key": first.claim_key,
+                "process_identity": identity,
+            },
+        )
+    )
+    old_claim = uow.claims.get_by_key(first.claim_key)
+    assert old_claim is not None
+    uow.claims._claims[first.claim_key] = old_claim.model_copy(
+        update={"lease_expires_at": datetime.now(UTC) - timedelta(seconds=1)}
+    )
+    (candidate / "openspec-change").write_text("partial proposal\n")
+    monkeypatch.setattr(coordinator_module, "process_identity_state", lambda _: "GONE")
+    monkeypatch.setattr(coordinator_module, "process_group_state", lambda _: "GONE")
+    coordinator.worktree_manager.recover_orphaned_index_lock = AsyncMock(
+        return_value={"recovered": True}
+    )
+    recovered = await coordinator._begin_stage_invocation(
+        uow,
+        run,
+        candidate,
+        "PROPOSE",
+        authorized_retry=True,
+        operator_action_id="proposal-watchdog-recovery-1",
+    )
+
+    assert recovered is not None
+    assert recovered.recovered_from_attempt_id == first.attempt_id
+    assert recovered.candidate["candidate_sha"] == first.candidate["candidate_sha"]
+    events = uow.orchestration_stage_events.list_by_run(run.run_id)
+    assert any(event.event_type == "STAGE_INVOCATION_ABANDONED" for event in events)
 
 
 @pytest.mark.asyncio

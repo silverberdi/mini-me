@@ -550,6 +550,9 @@ async def test_explore_checkpoint_survives_reentry_without_paid_repeat(mock_env)
     run.current_stage = OrchestrationStage.EXPLORING
     run.resumable_stage = OrchestrationStage.EXPLORING
     run.stop_details["request_normalization"] = {"normalized_body": "We need redis caching layer"}
+    run.stop_details["resolved_human_gates"] = [
+        {"stage": "EXPLORING", "response": "Contrato aprobado con semántica semiabierta"}
+    ]
     uow.orchestration_runs.save(run)
     coordinator._run_explore = AsyncMock(
         side_effect=AssertionError("Exploration should reuse its verified checkpoint")
@@ -630,6 +633,64 @@ async def test_explore_checkpoint_rejects_different_clarification(mock_env):
     )
     assert third.current_stage == OrchestrationStage.PROPOSING
     coordinator._run_explore.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_resolved_explore_checkpoint_accepts_recorded_gate_clarification(mock_env):
+    coordinator, uow, _, repo_dir = mock_env
+    human_answer = "READY_TO_PROPOSE\nLa aclaración resolvió el gate anterior."
+    real_wf = coordinator.agent_runner.resolve_workflow(
+        worktree_path=repo_dir,
+        provider="antigravity",
+        operation="explore",
+        change_name="issue-101",
+    )
+    coordinator.agent_runner.run = AsyncMock(
+        return_value=AgentExecutionResult(
+            exit_code=0,
+            timed_out=False,
+            stdout=[human_answer],
+            stderr=[],
+            duration_ms=11,
+            final_response=human_answer,
+            final_response_status="COMPLETE",
+            final_response_source="stdout_text",
+            workflow=real_wf,
+        )
+    )
+    first = await coordinator.execute_project_request(
+        "proj-1",
+        operator_clarification="Contrato inicial",
+        thinker_provider="antigravity",
+        implementer_provider="antigravity",
+        reviewer_provider="antigravity",
+    )
+    run = uow.orchestration_runs.get_by_id(first.run_id)
+    assert run is not None
+
+    # This is the durable state after the native human response path cleared
+    # the gate, while the checkpoint still carries the original evidence.
+    run.stop_details["explore_checkpoint"]["status"] = "RESOLVED"
+    run.current_stage = OrchestrationStage.EXPLORING
+    run.resumable_stage = OrchestrationStage.EXPLORING
+    run.stop_details["request_normalization"] = {"normalized_body": "We need redis caching layer"}
+    run.stop_details["resolved_human_gates"] = [
+        {"stage": "EXPLORING", "response": "Contrato aprobado con semántica semiabierta"}
+    ]
+    uow.orchestration_runs.save(run)
+
+    coordinator._run_explore = AsyncMock(side_effect=AssertionError("resolved checkpoint must not re-run Explore"))
+    coordinator._run_propose = AsyncMock(
+        return_value={"status": "FAILED", "message": "Boundary stop"}
+    )
+    resumed = await coordinator.execute_project_request(
+        "proj-1",
+        thinker_provider="antigravity",
+        implementer_provider="antigravity",
+        reviewer_provider="antigravity",
+    )
+    assert resumed.status == "PAUSED"
+    assert resumed.current_stage == OrchestrationStage.PROPOSING
 
 
 @pytest.mark.asyncio
