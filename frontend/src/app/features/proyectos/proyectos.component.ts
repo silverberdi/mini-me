@@ -85,6 +85,11 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-testid="proyectos-header">
         <h1 class="text-xl font-bold tracking-tight text-white">Proyectos Administrados</h1>
         <div class="flex items-center gap-3">
+          <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <span>Rotación automática</span>
+            <input type="checkbox" [checked]="isRotationEnabled()" (change)="toggleRotation($event)"
+                   [disabled]="isActionRunning()" aria-label="Rotación automática">
+          </label>
           <button (click)="openCreateModal()"
                   class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs tracking-wide shadow-lg shadow-sky-500/20 transition-all flex items-center gap-2 cursor-pointer">
             <span>+</span>
@@ -838,6 +843,29 @@ export class ProyectosComponent implements OnInit {
 
   isGlobalPauseActive(): boolean {
     return this.refresh.projects().some(project => project.execution_policy?.global_pause === true);
+  }
+
+  isRotationEnabled(): boolean {
+    return this.refresh.projects().some(project => project.execution_policy?.rotation_enabled === true);
+  }
+
+  async toggleRotation(event: Event): Promise<void> {
+    const enabled = (event.target as HTMLInputElement).checked;
+    this.isActionRunning.set(true);
+    this.actionMsg.set(null);
+    try {
+      const res = await this.api.post(`/api/v1/system/rotation?enabled=${enabled}`, {});
+      if (!res.ok) throw new Error(res.error || 'No se pudo cambiar la rotación');
+      this.actionOk.set(true);
+      this.actionMsg.set(enabled ? 'Rotación automática activada.' : 'Rotación automática desactivada.');
+      await this.refresh.refreshProjects();
+    } catch (error: any) {
+      this.actionOk.set(false);
+      this.actionMsg.set(`Error: ${error.message || error}`);
+      await this.refresh.refreshProjects();
+    } finally {
+      this.isActionRunning.set(false);
+    }
   }
 
   async ngOnInit(): Promise<void> {

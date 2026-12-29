@@ -23,6 +23,7 @@ from minime.logging import redact_secrets
 from minime.services.project_admission_policy import ProjectAdmissionPolicy
 from minime.services.project_credential_store import ProjectCredentialStore
 from minime.services.project_profile_independence import validate_independent_project_profiles
+from minime.services.project_rotation_selector import ProjectRotationSelector
 from minime.services.repository_identity import (
     normalize_repository_identity as _normalize_repository_identity,
 )
@@ -649,12 +650,9 @@ class ProjectService:
             connection["credential_configured"] = credential_configured
         policy = payload.setdefault("execution_policy", {})
         policy.setdefault("is_executor", False)
-        # `rotation_enabled` is retained in PostgreSQL for backwards-compatible
-        # reads, but it is no longer an operational control.
-        policy.pop("rotation_enabled", None)
+        policy.setdefault("rotation_enabled", False)
         policy.setdefault("shared_capacity_resource", None)
         policy.setdefault("shared_capacity_limit", None)
-        policy.setdefault("sequential_fallback_enabled", False)
         policy.setdefault("effective_pause", False)
         policy.setdefault("global_pause", False)
         preview = payload.get("deployment_preview")
@@ -878,31 +876,46 @@ class ProjectService:
         target = self.uow.projects.get_by_id(project_id)
         if target is None:
             raise ValueError(f"Project {project_id} not found")
-        policy = dict(target.execution_policy or {})
-        policy["is_executor"] = enabled
-        target.execution_policy = policy
-        target.updated_at = utc_now()
-        self.uow.projects.save(target)
+        projects = self.uow.projects.list_all()
+        rotation_enabled = self.rotation_enabled()
+        if not rotation_enabled and enabled:
+            for project in projects:
+                policy = dict(project.execution_policy or {})
+                policy["is_executor"] = project.project_id == project_id
+                project.execution_policy = policy
+                project.updated_at = utc_now()
+                self.uow.projects.save(project)
+        else:
+            policy = dict(target.execution_policy or {})
+            policy["is_executor"] = enabled
+            target.execution_policy = policy
+            target.updated_at = utc_now()
+            self.uow.projects.save(target)
         self.uow.commit()
         return self.public_project_runtime_payload(target)
 
-    def set_sequential_fallback_enabled(self, enabled: bool) -> dict[str, Any]:
-        """Persist the explicit reversible fallback switch without pausing projects."""
+    def rotation_enabled(self) -> bool:
+        return ProjectRotationSelector.rotation_enabled(self.uow.projects.list_all())
+
+    def set_rotation_enabled(self, enabled: bool) -> dict[str, Any]:
+        projects = self.uow.projects.list_all()
+        active_project_id = None
+        for project in projects:
+            runs = self.uow.orchestration_runs.list_runs(project_id=project.project_id) if hasattr(self.uow, "orchestration_runs") else []
+            if any(getattr(run, "is_active", False) for run in runs):
+                active_project_id = project.project_id
+                break
         now = utc_now()
-        projects = self.uow.projects.list_all() if hasattr(self.uow.projects, "list_all") else []
         for project in projects:
             policy = dict(project.execution_policy or {})
-            policy["sequential_fallback_enabled"] = bool(enabled)
+            policy["rotation_enabled"] = enabled
+            if not enabled and project.project_id != active_project_id and policy.get("is_executor"):
+                policy["global_pause"] = True
             project.execution_policy = policy
             project.updated_at = now
             self.uow.projects.save(project)
         self.uow.commit()
-        return {
-            "sequential_fallback_enabled": bool(enabled),
-            "projects_affected": len(projects),
-            "message": "Sequential fallback enabled; active Runs will drain without cancellation."
-            if enabled else "Sequential fallback disabled; normal parallel admission restored.",
-        }
+        return {"rotation_enabled": enabled, "active_project_id": active_project_id}
 
     def pause_project(self, project_id: str, *, defer_if_active: bool = True) -> dict[str, Any]:
         target = self.uow.projects.get_by_id(project_id)

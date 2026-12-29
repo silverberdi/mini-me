@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Provides durable, observable admission limits only for explicitly shared resources and a reversible operator-controlled sequential fallback that preserves in-flight work and project FIFO order.
+Provides durable, observable admission limits only for explicitly shared resources while preserving existing project controls and FIFO order.
 
 ## ADDED Requirements
 
@@ -44,39 +44,3 @@ The authoritative project-policy write boundary SHALL give each resource identif
 - **THEN** one complete configuration commits and the other is rejected after serialized revalidation
 - **AND** no persisted resource has two capacities
 
-### Requirement: Reversible sequential fallback
-
-The scheduler SHALL expose one explicit durable sequential-fallback setting. When enabled, it SHALL let already admitted Runs drain without cancellation, SHALL admit no new Run while any Run remains active, and SHALL allow at most one effective dispatch globally after the drain. Disabling it SHALL restore ordinary parallel project admission without changing project authorization or explicit pauses.
-
-#### Scenario: Enable fallback while Runs are active
-- **GIVEN** A and B each have an active Run and sequential fallback is disabled
-- **WHEN** the operator enables sequential fallback
-- **THEN** neither Run is cancelled
-- **AND** no new project Run is admitted until both active Runs finish
-
-#### Scenario: Fallback limits effective dispatch after drain
-- **GIVEN** sequential fallback is enabled and no Run is active
-- **WHEN** A and B both have eligible work
-- **THEN** only one effective dispatch claim is admitted globally
-- **AND** the other project remains durably waiting with the sequential-fallback reason
-
-#### Scenario: Disable fallback restores normal admission
-- **GIVEN** sequential fallback is enabled and no active Run is being cancelled
-- **WHEN** the operator disables it
-- **THEN** independent authorized projects can be admitted in parallel again
-- **AND** existing project pauses and authorization flags are unchanged
-
-### Requirement: Legacy rotation control is inert
-
-Normal scheduler admission SHALL NOT use Round Robin history, a rotation cursor, or the legacy rotation API/UI control to authorize or pause a project. Persisted legacy rotation data SHALL be ignored for dispatch decisions.
-
-#### Scenario: Normal mode admits independent projects without turn-taking
-- **GIVEN** A and B are authorized, unpaused, and have eligible issues
-- **WHEN** the scheduler runs in normal mode
-- **THEN** both projects can be dispatched independently
-- **AND** the latest Run project does not determine the next project
-
-#### Scenario: Legacy setting cannot pause a project
-- **GIVEN** a project contains a persisted legacy `rotation_enabled` value
-- **WHEN** the scheduler evaluates admission
-- **THEN** that value does not alter project participation, pause state, or FIFO selection

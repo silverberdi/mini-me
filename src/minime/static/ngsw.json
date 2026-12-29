@@ -1,6 +1,6 @@
 {
   "configVersion": 1,
-  "timestamp": 1798575152896,
+  "timestamp": 1797788128018,
   "index": "/index.html",
   "assetGroups": [
     {
@@ -11,14 +11,6 @@
         "ignoreVary": true
       },
       "urls": [
-        "/chunk-3U2A6RQP.js",
-        "/chunk-766EWR3Q.js",
-        "/chunk-DQG76T6F.js",
-        "/chunk-IXAAQ22A.js",
-        "/chunk-NU2LHFHW.js",
-        "/chunk-PWWX2GZZ.js",
-        "/chunk-QAGSDMV4.js",
-        "/chunk-R2PUC3OP.js",
         "/favicon.ico",
         "/icons/apple-touch-icon.png",
         "/icons/icon-192.png",
@@ -26,35 +18,27 @@
         "/icons/icon-512.png",
         "/icons/icon-512.svg",
         "/index.html",
-        "/main-J73RJQRY.js",
+        "/main-CF4BE3Z3.js",
         "/manifest.webmanifest",
         "/polyfills-FFHMD2TL.js",
-        "/styles-DFWM5DYB.css"
+        "/styles-SAZCAXS2.css"
       ],
       "patterns": []
     }
   ],
   "dataGroups": [],
   "hashTable": {
-    "/chunk-3U2A6RQP.js": "865ec96e82cf33ae02658bebb2815b0ad071fd01",
-    "/chunk-766EWR3Q.js": "ef5aaf22dc39acbbe718dcbbc43c78c81718bf63",
-    "/chunk-DQG76T6F.js": "5db423591d54933eadd2832c21313a94e6da0c29",
-    "/chunk-IXAAQ22A.js": "96fed3302987c09a53c2997540ed1abcc84e8df2",
-    "/chunk-NU2LHFHW.js": "ec3a251874b8380f9792e1b9d7e754266d1bb9be",
-    "/chunk-PWWX2GZZ.js": "eb358d300b9f6c3d3bcab45bd43afcc8d12d5ecd",
-    "/chunk-QAGSDMV4.js": "b25424b8728f4c4cfa36f075621045a036260b4d",
-    "/chunk-R2PUC3OP.js": "8d766f5e51e3e16d3d756fb2d8558b4a74cd95bc",
     "/favicon.ico": "4c9c2f0f7b3f5aff756b0dd62f947eac036cf95a",
     "/icons/apple-touch-icon.png": "1faa693976b12fb20b432bd70747cc6686ddf0f2",
     "/icons/icon-192.png": "77fe4235e8e33b919edd54143f6e93cfad2361d3",
     "/icons/icon-192.svg": "6d5913fc98f70f86af8501978a7720685ed1c25c",
     "/icons/icon-512.png": "49bc17b78c8b01122512cfe9f6e60ab7f78c38fe",
     "/icons/icon-512.svg": "d97dfcd2d50300ab5b2eaf6dc8cd5c6715c033cc",
-    "/index.html": "4c186c0eb12ff01ce490823533ffc26c68475544",
-    "/main-J73RJQRY.js": "ca018ee0a4f228470ab6b51ef7c942bedfdc4a67",
+    "/index.html": "99a2f7572d965cae86b3d8be6c52893bd7aef9a6",
+    "/main-CF4BE3Z3.js": "b3e342c33bad62760f3e71d4e7e846c441bcaa18",
     "/manifest.webmanifest": "72782db2418b30bbd58296366b3544de6f011c69",
     "/polyfills-FFHMD2TL.js": "f49b49a155bc7d192db62a4c15d0a612b460a667",
-    "/styles-DFWM5DYB.css": "279a1937875f6c15abfd552476246f3590686350"
+    "/styles-SAZCAXS2.css": "fa1ba942b86953f0de35b0bd90bce814294f21bd"
   },
   "navigationUrls": [
     {

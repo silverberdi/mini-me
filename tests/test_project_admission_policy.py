@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from minime.services.project_admission_policy import ProjectAdmissionPolicy
 
 
-def project(project_id, *, executor=True, paused=False, resource=None, capacity=None, sequential=False):
+def project(project_id, *, executor=True, paused=False, resource=None, capacity=None):
     return SimpleNamespace(
         project_id=project_id,
         status="ACTIVE",
@@ -18,7 +18,6 @@ def project(project_id, *, executor=True, paused=False, resource=None, capacity=
             "effective_pause": paused,
             "shared_capacity_resource": resource,
             "shared_capacity_limit": capacity,
-            "sequential_fallback_enabled": sequential,
             "rotation_enabled": True,
         },
     )
@@ -32,24 +31,6 @@ def test_normal_admission_is_parallel_and_ignores_legacy_rotation():
 def test_resource_configuration_is_explicit_and_unconfigured_is_unbounded():
     assert ProjectAdmissionPolicy.resource_config(project("a", resource="r1", capacity=1)) == ("r1", 1)
     assert ProjectAdmissionPolicy.resource_config(project("c")) is None
-
-
-def test_sequential_fallback_is_explicit_and_reversible():
-    assert ProjectAdmissionPolicy.sequential_fallback_enabled([project("a", sequential=True)]) is True
-    assert ProjectAdmissionPolicy.sequential_fallback_enabled([project("a"), project("b")]) is False
-
-
-def test_scheduler_fallback_drains_active_runs_before_new_admission():
-    from minime.cli.main import _select_active_scheduler_projects
-
-    projects = [project("a", sequential=True), project("b", sequential=True)]
-    runs = SimpleNamespace(
-        list_runs=lambda *, project_id, is_active=True: [object()] if project_id == "a" else []
-    )
-
-    selected = _select_active_scheduler_projects(projects, runs)
-
-    assert [item.project_id for item in selected] == ["a"]
 
 
 def test_scheduler_normal_mode_keeps_independent_projects_parallel():
@@ -83,28 +64,6 @@ class _Uow:
 
     def commit(self):
         pass
-
-
-def test_fallback_toggle_is_reversible_without_changing_authorization_or_pause():
-    from minime.services.project_service import ProjectService
-
-    values = [
-        project("a", executor=True, paused=False),
-        project("b", executor=True, paused=True),
-    ]
-    service = ProjectService(_Uow(values))
-
-    assert service.set_sequential_fallback_enabled(True)["sequential_fallback_enabled"] is True
-    assert all(item.execution_policy["sequential_fallback_enabled"] for item in values)
-    assert [item.execution_policy["is_executor"] for item in values] == [True, True]
-    assert values[1].execution_policy["effective_pause"] is True
-
-    result = service.set_sequential_fallback_enabled(False)
-
-    assert result["sequential_fallback_enabled"] is False
-    assert not any(item.execution_policy["sequential_fallback_enabled"] for item in values)
-    assert [item.execution_policy["is_executor"] for item in values] == [True, True]
-    assert values[1].execution_policy["effective_pause"] is True
 
 
 @pytest.mark.skipif(
@@ -180,88 +139,6 @@ def test_postgres_dispatcher_scopes_shared_capacity_and_releases_fifo():
             assert any(
                 event.event_type == "DISPATCH_WAITING"
                 and event.evidence_references.get("reason") == "shared_resource_capacity"
-                for event in events
-            )
-    finally:
-        with manager.session() as session:
-            session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id.in_(run_ids)))
-            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id.in_(run_ids)))
-            session.execute(delete(ProjectModel).where(ProjectModel.id.in_(project_ids)))
-
-
-@pytest.mark.skipif(
-    not os.environ.get("MINIME_TEST_DATABASE_URL"),
-    reason="MINIME_TEST_DATABASE_URL is required for the private PostgreSQL proof",
-)
-def test_postgres_sequential_fallback_is_single_claim_and_reversible():
-    from minime.db.models import OrchestrationRunModel, OrchestrationStageEventModel, ProjectModel
-    from minime.db.session import DatabaseSessionManager
-    from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
-
-    suffix = uuid4().hex
-    project_ids = [f"issue798-fallback-{suffix}-{name}" for name in ("a", "b")]
-    run_ids = [f"issue798-fallback-run-{suffix}-{name}" for name in ("a", "b")]
-    owners = [f"issue798-fallback-owner-{suffix}-{name}" for name in ("a", "b")]
-    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
-    try:
-        with manager.session() as session:
-            for project_id, run_id in zip(project_ids, run_ids):
-                session.add(ProjectModel(
-                    id=project_id,
-                    display_name=project_id,
-                    repository="issue798-test",
-                    execution_policy={"is_executor": True, "sequential_fallback_enabled": True},
-                ))
-                session.add(OrchestrationRunModel(
-                    id=run_id,
-                    project_id=project_id,
-                    change_name=run_id,
-                    base_sha="0" * 40,
-                    current_stage="ADMITTED",
-                    resumable_stage="ADMITTED",
-                    current_generation=1,
-                    is_active=True,
-                ))
-
-        with manager.session() as session_a:
-            first = DurableSequentialDispatcher(session_a).take(
-                run_id=run_ids[0], stage="ADMITTED", generation=1,
-                candidate_sha=None, owner_instance_id=owners[0],
-            )
-            assert first.status == "DISPATCH"
-            session_a.commit()
-
-        with manager.session() as session_b:
-            blocked = DurableSequentialDispatcher(session_b).take(
-                run_id=run_ids[1], stage="ADMITTED", generation=1,
-                candidate_sha=None, owner_instance_id=owners[1],
-            )
-            assert blocked.status == "WAIT"
-            assert blocked.reason == "sequential_fallback_capacity"
-            session_b.commit()
-
-        with manager.session() as session_a:
-            dispatcher = DurableSequentialDispatcher(session_a)
-            dispatcher.complete(first.lease, status="COMPLETED", evidence={"controlled": True})
-            dispatcher.release(first.lease)
-            session_a.commit()
-
-        with manager.session() as session_b:
-            resumed = DurableSequentialDispatcher(session_b).take(
-                run_id=run_ids[1], stage="ADMITTED", generation=1,
-                candidate_sha=None, owner_instance_id=owners[1],
-            )
-            assert resumed.status == "DISPATCH"
-            DurableSequentialDispatcher(session_b).release(resumed.lease)
-            session_b.commit()
-            events = session_b.scalars(
-                select(OrchestrationStageEventModel).where(
-                    OrchestrationStageEventModel.run_id.in_(run_ids)
-                )
-            ).all()
-            assert any(
-                event.event_type == "DISPATCH_WAITING"
-                and event.evidence_references.get("reason") == "sequential_fallback_capacity"
                 for event in events
             )
     finally:

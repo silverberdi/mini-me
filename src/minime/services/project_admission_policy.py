@@ -42,6 +42,3 @@ class ProjectAdmissionPolicy:
             return None
         return resource.strip(), capacity
 
-    @staticmethod
-    def sequential_fallback_enabled(projects: Iterable[Any]) -> bool:
-        return any(bool(_policy(project).get("sequential_fallback_enabled")) for project in projects)

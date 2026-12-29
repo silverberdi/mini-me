@@ -26,9 +26,6 @@ from minime.domain.exceptions import StaleClaimError
 from minime.services.agent_confinement import process_identity as local_identity
 from minime.services.agent_confinement import process_identity_state
 
-LEGACY_GLOBAL_CLAIM_KEY = "dispatch:global:sequential"
-# Kept as an import-compatible name for older callers; new claims never use it.
-GLOBAL_CLAIM_KEY = LEGACY_GLOBAL_CLAIM_KEY
 PROJECT_CLAIM_PREFIX = "dispatch:project:"
 
 
@@ -153,21 +150,6 @@ class DurableSequentialDispatcher:
                 return DispatchDecision("WAIT", "project_concurrency_capacity")
         active_project_ids = self._active_project_claim_project_ids(now)
         current_claim_is_owned = active is not None and active.owner_instance_id == owner
-        sequential_fallback_enabled = self._sequential_fallback_enabled()
-        if sequential_fallback_enabled:
-            fallback_lock = self.session.scalar(
-                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {"key": GLOBAL_CLAIM_KEY},
-            )
-            if not fallback_lock:
-                self._event(run_id, stage, "DISPATCH_WAITING", {
-                    "dispatch_status": "WAITING",
-                    "reason": "sequential_fallback_lock",
-                })
-                return DispatchDecision("WAIT", "sequential_fallback_lock")
-            # Re-read after acquiring the global transaction lock so two
-            # scheduler sessions cannot both observe an empty fallback scope.
-            active_project_ids = self._active_project_claim_project_ids(now)
         if not current_claim_is_owned and shared_resource is not None:
             resource_id, capacity = shared_resource
             occupied = sum(
@@ -183,15 +165,6 @@ class DurableSequentialDispatcher:
                     "resource_occupied": occupied,
                 })
                 return DispatchDecision("WAIT", "shared_resource_capacity")
-        if not current_claim_is_owned and sequential_fallback_enabled:
-            other_active = [candidate_id for candidate_id in active_project_ids if candidate_id != project_id]
-            if other_active:
-                self._event(run_id, stage, "DISPATCH_WAITING", {
-                    "dispatch_status": "WAITING",
-                    "reason": "sequential_fallback_capacity",
-                    "active_project_ids": sorted(other_active),
-                })
-                return DispatchDecision("WAIT", "sequential_fallback_capacity")
         head = self._waiting(project_id) if active is None else []
         if (active and active.owner_instance_id != owner) or (head and head[0].id != run_id):
             self._event(run_id, stage, "DISPATCH_WAITING", {
@@ -290,13 +263,6 @@ class DurableSequentialDispatcher:
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
             return None
         return resource.strip(), capacity
-
-    def _sequential_fallback_enabled(self) -> bool:
-        policies = self.session.execute(select(ProjectModel.execution_policy)).all()
-        return any(
-            isinstance(row[0], dict) and bool(row[0].get("sequential_fallback_enabled"))
-            for row in policies
-        )
 
     def _active_project_claim_project_ids(self, now: datetime) -> set[str]:
         claims = self.session.scalars(

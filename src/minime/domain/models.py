@@ -277,7 +277,6 @@ class ProjectExecutionPolicy(BaseModel):
     rotation_enabled: bool = False
     shared_capacity_resource: str | None = Field(default=None, min_length=1, max_length=128)
     shared_capacity_limit: int | None = Field(default=None, ge=1, le=1000)
-    sequential_fallback_enabled: bool = False
     effective_pause: bool = False
     global_pause: bool = False
 
