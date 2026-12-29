@@ -74,7 +74,7 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
 
   await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
-  await expect(page.getByTestId('active-change-card')).toBeVisible();
+  await expect(page.getByTestId('active-project-cards')).toBeVisible();
   } finally {
     runFixture('cleanup');
   }

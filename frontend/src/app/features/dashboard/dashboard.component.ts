@@ -12,7 +12,10 @@ import {
   getStagePanelClass,
   PIPELINE_STAGES,
 } from '../../shared/pipeline-stage-presentation';
-import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, SettledCostDetail, StageBottleneckStage, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
+import type { ConfigurationComparisonPoint, OrchestrationRun, Project, QuotaObservation, SettledCostDetail, StageBottleneckStage, TemporalTelemetryProjection, TemporalTelemetrySeries } from '../../core/models';
+import { getGlobalPipelineProgress } from '../../shared/pipeline-stage-presentation';
+
+type DashboardProjectCard = { project: Project; run: OrchestrationRun | null };
 
 @Component({
   selector: 'app-dashboard',
@@ -52,108 +55,54 @@ import type { ConfigurationComparisonPoint, OrchestrationRun, QuotaObservation, 
         </a>
       </div>
 
-      <!-- Active Change Summary (Project-independent) -->
-      <section class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 sm:p-5 backdrop-blur-sm space-y-4" aria-labelledby="active-change-heading" data-testid="active-change-card">
+      <!-- Independent cards per active project -->
+      <section *ngIf="activeProjectCards().length > 0; else noActiveProjects" class="space-y-3" aria-labelledby="active-projects-heading" data-testid="active-project-cards">
         <div class="flex items-center justify-between gap-3">
-          <h2 id="active-change-heading" class="text-base font-semibold text-white">Change activo</h2>
-          <span *ngIf="activeRun()?.project_id as runProjectId" class="text-xs font-mono px-2.5 py-0.5 rounded-full bg-sky-500/10 text-sky-400 border border-sky-500/20 truncate">{{ runProjectId }}</span>
+          <h2 id="active-projects-heading" class="text-sm font-bold text-white uppercase tracking-wider font-mono">Trabajo por proyecto activo</h2>
+          <span class="text-xs text-slate-500 font-mono">{{ activeProjectCards().length }} activos</span>
         </div>
-
-        <ng-container *ngIf="activeRun() as run; else noActiveRun">
-          <div class="flex items-start gap-3 sm:gap-5 min-w-0">
-            <div class="flex-1 min-w-0 space-y-2">
-              <h3 class="text-sm sm:text-base font-bold text-white break-words" data-testid="active-change-name">
-                {{ run.change_name || 'Change sin nombre asignado' }}
-              </h3>
-              <div *ngIf="activeRequest() as request" class="text-xs sm:text-sm text-slate-300 break-words" data-testid="active-change-request">
-                <span *ngIf="request.issue_number || request.number" class="font-mono font-bold text-sky-400 mr-1">
-                  #{{ request.issue_number || request.number }}
-                </span>
-                <span>{{ request.title }}</span>
+        <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" data-testid="project-work-grid">
+          <article *ngFor="let card of activeProjectCards()" class="rounded-2xl bg-slate-800/40 border border-slate-700/50 p-4 space-y-4 min-w-0" [attr.data-testid]="'project-work-card-' + card.project.project_id">
+            <div class="flex items-start justify-between gap-3">
+              <h3 class="text-base font-semibold text-white truncate">{{ card.project.display_name || card.project.name || card.project.project_id }}</h3>
+              <span *ngIf="card.run && isHumanRequired(card.run)" class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-300" data-testid="project-attention">Requiere atención</span>
+            </div>
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between text-xs text-slate-300">
+                <span>Avance general</span>
+                <span *ngIf="progressPercent(card.project.project_id) !== null" class="font-mono text-emerald-300">{{ progressPercent(card.project.project_id) }}%</span>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="px-2.5 py-1 text-xs font-semibold rounded-lg border"
-                      [ngClass]="getStageBadgeClass(run.stage, run.stage)"
-                      [title]="run.stage"
-                      data-testid="active-change-stage">
-                  Etapa: {{ stageLabel(run.stage) }}
-                </span>
-                <span class="px-2.5 py-1 text-xs font-semibold rounded-lg border"
-                      [ngClass]="runStatusClass(run.status)"
-                      data-testid="active-change-status">
-                  {{ run.status }}
-                </span>
+              <div class="h-2 w-full overflow-hidden rounded-full border border-slate-600/60 bg-slate-700/80" role="progressbar" [attr.aria-valuenow]="progressPercent(card.project.project_id)" aria-valuemin="0" aria-valuemax="100" [attr.aria-label]="'Avance general de ' + (card.project.display_name || card.project.name || card.project.project_id)">
+                <div *ngIf="progressPercent(card.project.project_id) !== null" class="h-2 rounded-full bg-emerald-500 transition-all duration-500" [style.width.%]="progressPercent(card.project.project_id)"></div>
               </div>
+              <p class="text-[11px] font-mono text-slate-400">{{ progressSublabel(card.project.project_id) }}</p>
             </div>
-            <div *ngIf="stageIllustrationPath(run.stage) as illustrationPath" class="h-20 w-24 sm:h-24 sm:w-32 shrink-0 flex items-center justify-center" data-testid="active-change-illustration-slot">
-              <img [src]="illustrationPath" [alt]="'Ilustración de la etapa ' + stageLabel(run.stage)" class="max-h-full max-w-full object-contain" data-testid="active-change-illustration" />
-            </div>
-          </div>
-
-          <div *ngIf="activeStageIndex(run) !== -1" class="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2" role="list" aria-label="Avance por etapas" data-testid="active-change-stage-progress">
-            <div *ngFor="let stage of pipelineStages; let idx = index"
-                 class="p-2.5 rounded-xl border flex flex-col items-center text-center transition-all"
-                 [ngClass]="getStagePanelClass(stage.key, run.stage)"
-                 [attr.aria-current]="stage.key === run.stage ? 'step' : null"
-                 [attr.aria-label]="stage.label + (stage.key === run.stage ? ', etapa actual' : idx < activeStageIndex(run) ? ', completada' : ', pendiente')"
-                 [title]="stage.label"
-                 data-testid="active-change-stage-card"
-                 role="listitem">
-              <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold font-mono mb-1.5"
-                    [ngClass]="getStageBadgeClass(stage.key, run.stage)">
-                {{ idx + 1 }}
-              </span>
-              <span class="text-[11px] font-semibold leading-tight line-clamp-2">
-                {{ stage.label }}
-              </span>
-            </div>
-          </div>
-
-          <div class="flex justify-end pt-1">
-            <a routerLink="/trabajo-actual" [queryParams]="{ run: run.run_id, project: run.project_id }"
-               class="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-300"
-               data-testid="active-change-link">
-              Supervisar en Trabajo Actual <span aria-hidden="true">&rarr;</span>
-            </a>
-          </div>
-        </ng-container>
-
-        <ng-template #noActiveRun>
-          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 py-1">
-            <p class="text-sm text-slate-300" role="status" data-testid="active-change-idle">Sin ejecución activa en este momento</p>
-            <a routerLink="/backlog" class="inline-flex min-h-10 items-center justify-center gap-1.5 self-start rounded-xl bg-slate-700 px-4 py-2 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-300" data-testid="active-change-backlog-link">
-              Iniciar o consultar en Backlog <span aria-hidden="true">&rarr;</span>
-            </a>
-          </div>
-        </ng-template>
-      </section>
-
-      <!-- Independent Progress Bars per Active Project -->
-      <section *ngIf="activeProjects().length > 0" class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-4 sm:p-5 backdrop-blur-sm space-y-3" aria-labelledby="active-projects-progress-heading" data-testid="active-projects-progress">
-        <div class="flex items-center justify-between gap-3">
-          <h2 id="active-projects-progress-heading" class="text-sm font-bold text-white uppercase tracking-wider font-mono">Avance por Proyecto Activo</h2>
-          <span class="text-xs text-slate-500 font-mono">{{ activeProjects().length }} activos</span>
-        </div>
-
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div *ngFor="let proj of activeProjects()" class="p-3.5 rounded-xl bg-slate-900/60 border border-slate-700/50 space-y-2" [attr.data-testid]="'project-progress-' + proj.project_id">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="text-sm font-semibold text-white truncate">{{ proj.display_name || proj.name || proj.project_id }}</span>
-                <span class="text-[11px] font-mono text-slate-400 shrink-0">{{ proj.project_id }}</span>
+            <ng-container *ngIf="card.run as run; else noProjectRun">
+              <div class="space-y-2 border-t border-slate-700/60 pt-3">
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span class="truncate text-slate-300">{{ requestForRun(run)?.issue_number || requestForRun(run)?.number ? '#' + (requestForRun(run)?.issue_number || requestForRun(run)?.number) : (run.change_name || 'Issue en ejecución') }}</span>
+                  <span class="shrink-0 rounded-lg border px-2 py-1 font-semibold" [ngClass]="getStageBadgeClass(run.stage, run.stage)">{{ stageLabel(run.stage) }}</span>
+                </div>
+                <div class="h-2 w-full overflow-hidden rounded-full bg-slate-700/80" role="progressbar" [attr.aria-valuenow]="issueProgress(run)" aria-valuemin="0" aria-valuemax="100" aria-label="Avance del issue">
+                  <div *ngIf="issueProgress(run) !== null" class="h-2 rounded-full bg-sky-500" [style.width.%]="issueProgress(run)"></div>
+                </div>
+                <div class="flex items-center justify-between text-[11px] font-mono text-slate-400">
+                  <span>{{ run.change_name || 'Change sin nombre asignado' }}</span>
+                  <span [ngClass]="runStatusClass(run.status)">{{ run.status }}</span>
+                </div>
               </div>
-              <span class="text-xs font-mono font-bold text-emerald-400 shrink-0">{{ progressPercent(proj.project_id) }}%</span>
-            </div>
-            <div class="w-full bg-slate-700/80 rounded-full h-2 overflow-hidden border border-slate-600/60">
-              <div class="bg-emerald-500 h-2 rounded-full transition-all duration-500" [style.width.%]="progressPercent(proj.project_id)"></div>
-            </div>
-            <div class="flex items-center justify-between text-[11px] font-mono text-slate-400">
-              <span>{{ progressSublabel(proj.project_id) }}</span>
-              <span *ngIf="proj.execution_policy?.effective_pause" class="text-amber-400">Pausado</span>
-            </div>
-          </div>
+            </ng-container>
+            <ng-template #noProjectRun>
+              <p class="border-t border-slate-700/60 pt-3 text-sm text-slate-300" role="status" data-testid="project-idle">Sin ejecución en curso</p>
+            </ng-template>
+          </article>
         </div>
       </section>
+      <ng-template #noActiveProjects>
+        <section class="rounded-2xl border border-slate-700/50 bg-slate-800/40 p-5" data-testid="active-projects-empty" role="status">
+          <p class="text-sm text-slate-300">Sin proyectos activos</p>
+        </section>
+      </ng-template>
 
       <!-- Dashboard Charts Grid (2 per row, clean cards + on-demand modals for 1 & 5) -->
       <section class="space-y-4" aria-labelledby="dashboard-charts-heading" data-testid="temporal-telemetry-chart">
@@ -764,28 +713,50 @@ export class DashboardComponent implements OnInit {
     };
   });
   readonly pipelineStages = PIPELINE_STAGES;
-  readonly activeProjects = computed(() =>
-    this.refresh.projects().filter(p => (p.status || 'ACTIVE') === 'ACTIVE')
-  );
-  readonly activeRun = computed(() =>
-    this.refresh.allRuns().find(run => run.is_active) ?? null
-  );
-  readonly activeRequest = computed(() => {
-    const run = this.activeRun();
-    if (!run?.request_id) return null;
-    const projectReqs = this.refresh.projectRequestsById()[run.project_id] ?? [];
-    return [...projectReqs, ...this.refresh.allRequests(), ...this.refresh.closedRequests()]
-      .find(request => request.request_id === run.request_id) ?? null;
+  readonly activeProjectCards = computed<DashboardProjectCard[]>(() => {
+    const runs = this.refresh.allRuns();
+    return this.refresh.projects()
+      .filter(project => (project.status || 'ACTIVE') === 'ACTIVE')
+      .map(project => {
+        const activeRunId = project.active_run?.run_id || project.active_run_id || null;
+        const run = activeRunId
+          ? runs.find(candidate => candidate.run_id === activeRunId && candidate.project_id === project.project_id && candidate.is_active) ?? null
+          : null;
+        return { project, run };
+      });
   });
 
-  progressPercent(projectId: string): number {
-    return this.refresh.projectProgressMap()[projectId]?.percent ?? 0;
+  progressPercent(projectId: string): number | null {
+    const entry = this.refresh.projectProgressMap()[projectId];
+    return entry && entry.total > 0 ? entry.percent : null;
   }
 
   progressSublabel(projectId: string): string {
     const entry = this.refresh.projectProgressMap()[projectId];
-    if (!entry) return 'Cargando...';
-    return entry.total === 0 ? '0 solicitudes' : `${entry.closed} de ${entry.total} cerradas`;
+    if (!entry || entry.total === 0) return 'Sin evidencia de avance';
+    return `${entry.closed} de ${entry.total} cerradas`;
+  }
+
+  requestForRun(run: OrchestrationRun) {
+    const projectRequests = this.refresh.projectRequestsById()[run.project_id] ?? [];
+    return [...projectRequests, ...this.refresh.allRequests(), ...this.refresh.closedRequests()]
+      .find(request => request.request_id === run.request_id) ?? null;
+  }
+
+  issueProgress(run: OrchestrationRun): number | null {
+    const progress = getGlobalPipelineProgress(run.stage);
+    return progress.step > 0 ? progress.percent : null;
+  }
+
+  isHumanRequired(run: OrchestrationRun): boolean {
+    return Boolean(
+      run.is_active && (
+        run.status === 'HUMAN_REQUIRED' ||
+        run.human_gate === 'HUMAN_REQUIRED' ||
+        run.metadata?.['human_payload'] ||
+        run.stop_details?.['human_payload']
+      )
+    );
   }
 
   constructor(public refresh: RefreshService) {}
