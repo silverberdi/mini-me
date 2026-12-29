@@ -245,3 +245,62 @@ def test_scoped_smoke_session_preserves_preexisting_operator_and_sessions_on_suc
         s.commit()
         s.close()
         db_mgr.close()
+
+
+def test_authorize_workflow_dispatch_enforces_workflow_sha_matches_commit_sha(tmp_path: Path):
+    wf = yaml.safe_load(Path(".github/workflows/staging-lan.yml").read_text(encoding="utf-8"))
+    staging_job = wf["jobs"]["staging-lan"]
+    assert staging_job["needs"] == "authorize"
+    assert staging_job["environment"] == "staging-lan"
+
+    gate_step = wf["jobs"]["authorize"]["steps"][0]
+    assert gate_step["env"]["WORKFLOW_SHA"] == "${{ github.sha }}"
+    script = gate_step["run"]
+
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+
+    def _run_gate(workflow_sha: str, input_sha: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        gh_out = tmp_path / f"gh_out_{workflow_sha[:6]}_{input_sha[:6]}.txt"
+        gh_out.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "EVENT_NAME": "workflow_dispatch",
+                "INPUT_SHA": input_sha,
+                "WORKFLOW_SHA": workflow_sha,
+                "WR_CONCLUSION": "",
+                "WR_HEAD_REPO": "",
+                "WR_HEAD_BRANCH": "",
+                "WR_HEAD_SHA": "",
+                "REPO_FULL_NAME": "silverberdi/mini-me",
+                "GITHUB_OUTPUT": str(gh_out),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc, gh_out.read_text(encoding="utf-8")
+
+    # 1) Exact match passes and authorizes the candidate SHA
+    ok_proc, ok_out = _run_gate(sha_a, sha_a)
+    assert ok_proc.returncode == 0, ok_proc.stderr + ok_proc.stdout
+    assert f"approved_sha={sha_a}" in ok_out
+    assert "trigger_mode=manual_dispatch" in ok_out
+
+    # 2) Mismatch fails before reaching staging-lan approval gate
+    bad_proc, bad_out = _run_gate(sha_a, sha_b)
+    assert bad_proc.returncode != 0
+    assert f"Workflow definition SHA ({sha_a}) does not match commit_sha ({sha_b})" in (
+        bad_proc.stdout + bad_proc.stderr
+    )
+    assert bad_out == ""
+
+    # 3) Invalid format still fails
+    fmt_proc, fmt_out = _run_gate(sha_a, "not-a-sha")
+    assert fmt_proc.returncode != 0
+    assert "commit_sha must be a full 40-character lowercase hex SHA" in (
+        fmt_proc.stdout + fmt_proc.stderr
+    )
+    assert fmt_out == ""
