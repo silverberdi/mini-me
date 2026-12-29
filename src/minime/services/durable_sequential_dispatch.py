@@ -26,6 +26,10 @@ from minime.domain.exceptions import StaleClaimError
 from minime.services.agent_confinement import process_identity as local_identity
 from minime.services.agent_confinement import process_identity_state
 
+# Compatibility names retained for older read-only callers/tests. The global
+# sequential claim is no longer acquired or enforced by this Change.
+LEGACY_GLOBAL_CLAIM_KEY = "dispatch:global:sequential"
+GLOBAL_CLAIM_KEY = LEGACY_GLOBAL_CLAIM_KEY
 PROJECT_CLAIM_PREFIX = "dispatch:project:"
 
 
