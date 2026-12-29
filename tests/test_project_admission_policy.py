@@ -268,3 +268,79 @@ def test_postgres_sequential_fallback_is_single_claim_and_reversible():
             session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id.in_(run_ids)))
             session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id.in_(run_ids)))
             session.execute(delete(ProjectModel).where(ProjectModel.id.in_(project_ids)))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MINIME_TEST_DATABASE_URL"),
+    reason="MINIME_TEST_DATABASE_URL is required for the private PostgreSQL proof",
+)
+def test_postgres_observes_undefined_same_resource_conflicting_capacity():
+    from minime.db.models import OrchestrationRunModel, OrchestrationStageEventModel, ProjectModel
+    from minime.db.session import DatabaseSessionManager
+    from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
+
+    suffix = uuid4().hex
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    all_project_ids: list[str] = []
+    all_run_ids: list[str] = []
+    observations: list[str] = []
+    try:
+        for order in (("a", "b"), ("b", "a")):
+            project_ids = [f"issue798-conflict-{suffix}-{order[0]}-{name}" for name in ("a", "b", "c", "d")]
+            run_ids = [f"issue798-conflict-run-{suffix}-{order[0]}-{name}" for name in ("a", "b", "c", "d")]
+            all_project_ids.extend(project_ids)
+            all_run_ids.extend(run_ids)
+            policies = [
+                {"is_executor": True, "shared_capacity_resource": "r1", "shared_capacity_limit": 1},
+                {"is_executor": True, "shared_capacity_resource": "r1", "shared_capacity_limit": 2},
+                {"is_executor": True, "shared_capacity_resource": "r2", "shared_capacity_limit": 1},
+                {"is_executor": True},
+            ]
+            with manager.session() as session:
+                for project_id, run_id, policy in zip(project_ids, run_ids, policies):
+                    session.add(ProjectModel(
+                        id=project_id, display_name=project_id, repository="issue798-test",
+                        execution_policy=policy,
+                    ))
+                    session.add(OrchestrationRunModel(
+                        id=run_id, project_id=project_id, change_name=run_id,
+                        base_sha="0" * 40, current_stage="ADMITTED", resumable_stage="ADMITTED",
+                        current_generation=1, is_active=True,
+                    ))
+
+            decisions = {}
+            for index in (*order, "c", "d"):
+                project_index = ("a", "b", "c", "d").index(index)
+                with manager.session() as session:
+                    decision = DurableSequentialDispatcher(session).take(
+                        run_id=run_ids[project_index], stage="ADMITTED", generation=1,
+                        candidate_sha=None, owner_instance_id=f"issue798-conflict-owner-{suffix}-{order[0]}-{index}",
+                    )
+                    decisions[index] = decision
+                    assert decision.status == "DISPATCH"
+                    DurableSequentialDispatcher(session).release(decision.lease)
+                    session.commit()
+            observations.append(
+                f"order={order[0]}->{order[1]} "
+                f"A={decisions['a'].status} B={decisions['b'].status} "
+                f"C={decisions['c'].status} D={decisions['d'].status}"
+            )
+
+        with manager.session() as session:
+            events = session.scalars(
+                select(OrchestrationStageEventModel).where(
+                    OrchestrationStageEventModel.run_id.in_(all_run_ids)
+                )
+            ).all()
+            diagnostics = sorted({
+                event.evidence_references.get("reason")
+                for event in events
+                if event.evidence_references.get("reason")
+            })
+            print(f"ISSUE798_RESOURCE_CONFLICT {'; '.join(observations)} diagnostics={diagnostics}")
+            assert "shared_resource_capacity" not in diagnostics
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id.in_(all_run_ids)))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id.in_(all_run_ids)))
+            session.execute(delete(ProjectModel).where(ProjectModel.id.in_(all_project_ids)))
