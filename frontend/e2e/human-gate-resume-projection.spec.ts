@@ -3,11 +3,12 @@ import { E2E_SESSION_TOKEN, setupAuthSession, waitForAppMounted } from './helper
 
 test.use({ serviceWorkers: 'block' });
 
+const runId = 'run-gate-projection-e2e';
 const project = {
   project_id: 'e2e-human-gate-project', name: 'Gate E2E', status: 'ACTIVE', local_path: '',
   github_repo: 'owner/gate-e2e',
+  active_run: { run_id: runId, stage: 'IMPLEMENTING', is_active: true },
 };
-const runId = 'run-gate-projection-e2e';
 const pendingGate = {
   gate_id: 'gate-before-resume', gate: 'apply_escalation', stage: 'IMPLEMENTING', run_id: runId,
   question: 'Continue after the first review?', question_es: '¿Continuar después de la primera revisión?',
@@ -79,7 +80,7 @@ test('Dashboard and Trabajo Actual follow the authoritative same-Run gate projec
   await page.goto('/dashboard');
   await waitForAppMounted(page);
   await expect(page.getByText('Atención Humana Requerida (HUMAN_REQUIRED)')).toBeVisible();
-  await expect(page.getByTestId('active-change-name')).toHaveText(currentRun.change_name);
+  await expect(page.getByTestId('project-work-card-e2e-human-gate-project')).toContainText(currentRun.change_name);
 
   await page.getByRole('link', { name: 'Trabajo Actual', exact: true }).click();
   await expect(page).toHaveURL(/\/trabajo-actual$/);

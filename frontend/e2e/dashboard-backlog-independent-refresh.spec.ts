@@ -5,6 +5,7 @@ test.use({ serviceWorkers: 'block' });
 
 const project = {
   project_id: 'e2e-project', name: 'E2E', status: 'ACTIVE', local_path: '', github_repo: 'owner/repo',
+  active_run: { run_id: 'run-refresh-e2e', stage: 'IMPLEMENTING', is_active: true },
 };
 const run = {
   run_id: 'run-refresh-e2e', project_id: project.project_id, change_name: 'issue-657-refresh-e2e',
@@ -103,7 +104,7 @@ test('local Dashboard renders while remote Requests are pending and navigation r
   // Initial read plus the authoritative reconciliation on EventSource open.
   expect([...runQueryCounts.values()]).toEqual([2, 2]);
   releaseRuns();
-  await expect(page.getByTestId('active-change-name')).toHaveText(run.change_name);
+  await expect(page.getByTestId('project-work-card-e2e-project')).toContainText(run.change_name);
   await expect(page.getByTestId('capacity-gauges-section')).toBeVisible();
   await expect(page.getByTestId('backlog-observation-loading')).toHaveCount(0);
   await expect.poll(() => requestCount).toBe(2);
