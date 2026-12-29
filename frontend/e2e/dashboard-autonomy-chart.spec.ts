@@ -28,6 +28,7 @@ test('Dashboard Calidad / Autonomía renders with Chart.js 4 preserving parity a
     await setupAuthSession(context, process.env['MINIME_E2E_AUTH_TOKEN'] || E2E_SESSION_TOKEN);
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
     await expect(page.getByTestId('autonomy-line-chart-panel')).toBeVisible();
     await expect(page.getByTestId('autonomy-line-chart-panel').locator('canvas')).toBeVisible();

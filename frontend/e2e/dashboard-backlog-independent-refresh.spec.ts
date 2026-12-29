@@ -105,6 +105,7 @@ test('local Dashboard renders while remote Requests are pending and navigation r
   expect([...runQueryCounts.values()]).toEqual([2, 2]);
   releaseRuns();
   await expect(page.getByTestId('project-work-card-e2e-project')).toContainText(run.change_name);
+  await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
   await expect(page.getByTestId('capacity-gauges-section')).toBeVisible();
   await expect(page.getByTestId('backlog-observation-loading')).toHaveCount(0);
   await expect.poll(() => requestCount).toBe(2);

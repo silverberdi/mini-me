@@ -10,7 +10,10 @@ El Dashboard sigue reduciendo la actividad a un único Run global, por lo que oc
 - Resolver cada Run exclusivamente desde el `active_run` del proyecto y la colección de Runs ya cargada; no usar fechas ni el primer Run global.
 - Mostrar nombre, progreso general solo cuando existe evidencia, progreso del issue con su etapa real, estados de espera y el indicador no interactivo de atención humana real.
 - Aplicar una, dos o tres columnas según el ancho de pantalla, manteniendo las demás secciones del Dashboard y las rutas existentes sin cambios.
+- Agrupar la vista en dos pestañas accesibles: “Trabajo activo” como pestaña predeterminada y “Telemetría y cuota” para las gráficas, métricas, filtros y cuota existentes.
+- Compactar las tarjetas sin limitar su cantidad; mostrar el porcentaje y la barra solo cuando exista evidencia, separar visualmente cambio/etapa e issue/estado, y enlazar únicamente la atención humana al Run y proyecto exactos.
 - Añadir pruebas unitarias enfocadas y Playwright privado para cuatro proyectos, estados vacíos, gates humanos, esperas técnicas, reconexión y separación por proyecto.
+- Ampliar la prueba privada a 3, 6 y 8 proyectos activos, dos gates humanos simultáneos y la navegación/visibilidad de ambas pestañas en los tres anchos.
 
 ## Capabilities
 

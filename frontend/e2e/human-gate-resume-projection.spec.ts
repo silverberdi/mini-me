@@ -79,11 +79,11 @@ test('Dashboard and Trabajo Actual follow the authoritative same-Run gate projec
 
   await page.goto('/dashboard');
   await waitForAppMounted(page);
-  await expect(page.getByText('Atención Humana Requerida (HUMAN_REQUIRED)')).toBeVisible();
   await expect(page.getByTestId('project-work-card-e2e-human-gate-project')).toContainText(currentRun.change_name);
+  await expect(page.getByTestId('project-work-card-e2e-human-gate-project').getByTestId('project-attention')).toHaveAttribute('href', '/trabajo-actual?run=run-gate-projection-e2e&project=e2e-human-gate-project');
 
-  await page.getByRole('link', { name: 'Trabajo Actual', exact: true }).click();
-  await expect(page).toHaveURL(/\/trabajo-actual$/);
+  await page.getByTestId('project-work-card-e2e-human-gate-project').getByTestId('project-attention').click();
+  await expect(page).toHaveURL(/\/trabajo-actual\?run=run-gate-projection-e2e&project=e2e-human-gate-project$/);
   await expect(page.getByTestId('human-gate-summary')).toContainText(pendingGate.question);
 
   currentRun = runProjection(null);
@@ -91,12 +91,12 @@ test('Dashboard and Trabajo Actual follow the authoritative same-Run gate projec
   await expect(page.getByTestId('human-gate-summary')).toHaveCount(0);
   expect(observedRunProjections).toContain('resolved');
   await page.getByRole('link', { name: 'Dashboard' }).click();
-  await expect(page.getByText('Atención Humana Requerida (HUMAN_REQUIRED)')).toHaveCount(0);
+  await expect(page.getByTestId('project-work-card-e2e-human-gate-project').getByTestId('project-attention')).toHaveCount(0);
 
   currentRun = runProjection(subsequentGate);
   await page.evaluate(() => (window as any).__gateTestEventSource.dispatch('run.transition'));
-  await expect(page.getByText('Atención Humana Requerida (HUMAN_REQUIRED)')).toBeVisible();
-  await page.getByRole('link', { name: 'Trabajo Actual', exact: true }).click();
+  await expect(page.getByTestId('project-work-card-e2e-human-gate-project').getByTestId('project-attention')).toBeVisible();
+  await page.getByTestId('project-work-card-e2e-human-gate-project').getByTestId('project-attention').click();
   await expect(page.getByTestId('human-gate-summary')).toContainText(subsequentGate.question);
   await expect(page.getByTestId('human-gate-summary')).not.toContainText(pendingGate.question);
   expect(observedRunProjections).toContain(subsequentGate.gate_id);

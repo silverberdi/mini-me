@@ -2,7 +2,7 @@
 
 ### Requirement: Compact Active Change summary on Dashboard
 
-The Dashboard SHALL render one read-only card for each project whose authoritative project payload reports `status=ACTIVE`, using that project's own `active_run` identity when present. It SHALL NOT select a single global Run, infer activity from dates, or use the first Run from another project. Each card SHALL show only the project name, the existing measured general progress when evidence exists, the issue progress with its actual stage, and a non-interactive “Requiere atención” indicator only for an unresolved human intervention gate. Technical waiting SHALL NOT be labeled as human attention. A project without an active Run SHALL show “Sin ejecución en curso”; a project without progress evidence SHALL not display an invented percentage.
+The Dashboard SHALL render one compact card for each project whose authoritative project payload reports `status=ACTIVE`, using that project's own `active_run` identity when present. It SHALL NOT select a single global Run, infer activity from dates, or use the first Run from another project. The default “Trabajo activo” tab SHALL show the project grid. Each card SHALL show the project name, measured general progress only when evidence exists (including a real 0% with a bar), one Change/issue row with the actual stage at the right, and one issue-progress/status row. A project without an active Run SHALL show “Sin ejecución en curso”; a project without progress evidence SHALL show a dash and no empty progress bar. `WAITING_CAPACITY` SHALL be a technical wait and SHALL NOT be labeled “En curso” or human attention. An unresolved human intervention gate SHALL render exactly one “Requiere atención” link to that card’s own project and Run in Trabajo Actual. Dashboard SHALL not render a global human-attention banner. The “Telemetría y cuota” tab SHALL preserve the existing telemetry, charts, metrics, filters, and quota controls without changing their calculations.
 
 #### Scenario: Render independent cards for active projects
 
@@ -22,14 +22,14 @@ The Dashboard SHALL render one read-only card for each project whose authoritati
 
 - **GIVEN** one project has an authoritative unresolved `HUMAN_REQUIRED` gate and another is waiting for capacity
 - **WHEN** the cards render
-- **THEN** only the first card shows the non-interactive “Requiere atención” indicator
+        - **THEN** only the first card shows a “Requiere atención” link to its own Run
 - **AND** the waiting project shows its stage/status without an attention indicator
 
 #### Scenario: No active Run or progress evidence
 
 - **GIVEN** an active project has no authoritative `active_run`, or its progress source has no measured total
 - **WHEN** the Dashboard renders that card
-- **THEN** it shows “Sin ejecución en curso” or “Sin evidencia de avance” respectively
+        - **THEN** it shows “Sin ejecución en curso” or a dash respectively
 - **AND** it does not display a zero or guessed percentage
 
 #### Scenario: Independent reconnection refresh

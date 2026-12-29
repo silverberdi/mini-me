@@ -35,60 +35,49 @@ type DashboardProjectCard = { project: Project; run: OrchestrationRun | null };
   template: `
     <div class="space-y-6">
 
-      <!-- Human Attention Required Alert Banner -->
-      <div *ngIf="refresh.humanRequiredRun()" class="p-5 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-lg shadow-rose-500/5 animate-pulse">
-        <div class="flex items-start gap-3.5">
-          <div class="w-10 h-10 rounded-xl bg-rose-500/20 text-rose-300 flex items-center justify-center text-xl shrink-0">
-            ⚠️
-          </div>
-          <div>
-            <h3 class="text-base font-bold text-white">Atención Humana Requerida (HUMAN_REQUIRED)</h3>
-            <p class="text-xs text-slate-300 mt-0.5">
-              El orquestador autónomo se encuentra detenido esperando una decisión, aclaración o confirmación del operador en el Run
-              <span class="font-mono font-bold text-sky-300">{{ refresh.humanRequiredRun()?.run_id }}</span>.
-            </p>
-          </div>
-        </div>
-        <a routerLink="/trabajo-actual" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs tracking-wide shadow-md transition-all self-end md:self-center shrink-0 flex items-center gap-1.5">
-          <span>Responder en Trabajo Actual</span>
-          <span>&rarr;</span>
-        </a>
+      <div class="flex gap-2 border-b border-slate-700/60" role="tablist" aria-label="Secciones del Dashboard">
+        <button type="button" role="tab" id="active-work-tab" aria-controls="active-work-panel" [attr.aria-selected]="activeTab() === 'active'" (click)="selectTab('active')" class="rounded-t-lg px-3 py-2 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-sky-300" [ngClass]="activeTab() === 'active' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'">
+          Trabajo activo
+        </button>
+        <button type="button" role="tab" id="telemetry-tab" aria-controls="telemetry-panel" [attr.aria-selected]="activeTab() === 'telemetry'" (click)="selectTab('telemetry')" class="rounded-t-lg px-3 py-2 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-sky-300" [ngClass]="activeTab() === 'telemetry' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'">
+          Telemetría y cuota
+        </button>
       </div>
 
       <!-- Independent cards per active project -->
+      <section [hidden]="activeTab() !== 'active'" id="active-work-panel" role="tabpanel" aria-labelledby="active-work-tab" data-testid="active-work-panel">
       <section *ngIf="activeProjectCards().length > 0; else noActiveProjects" class="space-y-3" aria-labelledby="active-projects-heading" data-testid="active-project-cards">
         <div class="flex items-center justify-between gap-3">
           <h2 id="active-projects-heading" class="text-sm font-bold text-white uppercase tracking-wider font-mono">Trabajo por proyecto activo</h2>
           <span class="text-xs text-slate-500 font-mono">{{ activeProjectCards().length }} activos</span>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" data-testid="project-work-grid">
-          <article *ngFor="let card of activeProjectCards()" class="rounded-2xl bg-slate-800/40 border border-slate-700/50 p-4 space-y-4 min-w-0" [attr.data-testid]="'project-work-card-' + card.project.project_id">
+          <article *ngFor="let card of activeProjectCards()" class="rounded-2xl bg-slate-800/40 border border-slate-700/50 p-3 space-y-3 min-w-0" [attr.data-testid]="'project-work-card-' + card.project.project_id">
             <div class="flex items-start justify-between gap-3">
               <h3 class="text-base font-semibold text-white truncate">{{ card.project.display_name || card.project.name || card.project.project_id }}</h3>
-              <span *ngIf="card.run && isHumanRequired(card.run)" class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-300" data-testid="project-attention">Requiere atención</span>
+              <a *ngIf="card.run && isHumanRequired(card.run)" routerLink="/trabajo-actual" [queryParams]="workCurrentQuery(card.run)" class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/20 focus:outline-none focus:ring-2 focus:ring-rose-300" data-testid="project-attention">Requiere atención</a>
             </div>
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between text-xs text-slate-300">
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2 text-xs text-slate-300">
                 <span>Avance general</span>
                 <span *ngIf="progressPercent(card.project.project_id) !== null" class="font-mono text-emerald-300">{{ progressPercent(card.project.project_id) }}%</span>
+                <span *ngIf="progressPercent(card.project.project_id) === null" class="font-mono text-slate-500">—</span>
               </div>
-              <div class="h-2 w-full overflow-hidden rounded-full border border-slate-600/60 bg-slate-700/80" role="progressbar" [attr.aria-valuenow]="progressPercent(card.project.project_id)" aria-valuemin="0" aria-valuemax="100" [attr.aria-label]="'Avance general de ' + (card.project.display_name || card.project.name || card.project.project_id)">
+              <div *ngIf="progressPercent(card.project.project_id) !== null" class="h-2 w-full overflow-hidden rounded-full border border-slate-600/60 bg-slate-700/80" role="progressbar" [attr.aria-valuenow]="progressPercent(card.project.project_id)" aria-valuemin="0" aria-valuemax="100" [attr.aria-label]="'Avance general de ' + (card.project.display_name || card.project.name || card.project.project_id)">
                 <div *ngIf="progressPercent(card.project.project_id) !== null" class="h-2 rounded-full bg-emerald-500 transition-all duration-500" [style.width.%]="progressPercent(card.project.project_id)"></div>
               </div>
-              <p class="text-[11px] font-mono text-slate-400">{{ progressSublabel(card.project.project_id) }}</p>
             </div>
             <ng-container *ngIf="card.run as run; else noProjectRun">
-              <div class="space-y-2 border-t border-slate-700/60 pt-3">
+              <div class="space-y-2">
                 <div class="flex items-center justify-between gap-2 text-xs">
-                  <span class="truncate text-slate-300">{{ requestForRun(run)?.issue_number || requestForRun(run)?.number ? '#' + (requestForRun(run)?.issue_number || requestForRun(run)?.number) : (run.change_name || 'Issue en ejecución') }}</span>
+                  <span class="truncate text-slate-300">{{ run.change_name || 'Issue en ejecución' }}</span>
                   <span class="shrink-0 rounded-lg border px-2 py-1 font-semibold" [ngClass]="getStageBadgeClass(run.stage, run.stage)">{{ stageLabel(run.stage) }}</span>
                 </div>
-                <div class="h-2 w-full overflow-hidden rounded-full bg-slate-700/80" role="progressbar" [attr.aria-valuenow]="issueProgress(run)" aria-valuemin="0" aria-valuemax="100" aria-label="Avance del issue">
+                <div class="flex items-center gap-3">
+                  <div *ngIf="issueProgress(run) !== null" class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-slate-700/80" role="progressbar" [attr.aria-valuenow]="issueProgress(run)" aria-valuemin="0" aria-valuemax="100" aria-label="Avance del issue">
                   <div *ngIf="issueProgress(run) !== null" class="h-2 rounded-full bg-sky-500" [style.width.%]="issueProgress(run)"></div>
-                </div>
-                <div class="flex items-center justify-between text-[11px] font-mono text-slate-400">
-                  <span>{{ run.change_name || 'Change sin nombre asignado' }}</span>
-                  <span [ngClass]="runStatusClass(run.status)">{{ run.status }}</span>
+                  </div>
+                  <span class="shrink-0 text-[11px] font-mono" [ngClass]="runStatusClass(run.status)">{{ displayRunStatus(run) }}</span>
                 </div>
               </div>
             </ng-container>
@@ -103,9 +92,10 @@ type DashboardProjectCard = { project: Project; run: OrchestrationRun | null };
           <p class="text-sm text-slate-300">Sin proyectos activos</p>
         </section>
       </ng-template>
+      </section>
 
       <!-- Dashboard Charts Grid (2 per row, clean cards + on-demand modals for 1 & 5) -->
-      <section class="space-y-4" aria-labelledby="dashboard-charts-heading" data-testid="temporal-telemetry-chart">
+      <section [hidden]="activeTab() !== 'telemetry'" id="telemetry-panel" role="tabpanel" aria-labelledby="telemetry-tab" class="space-y-4" data-testid="telemetry-panel">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 id="dashboard-charts-heading" class="text-base font-bold text-white">Telemetría y Efectividad</h2>
@@ -580,6 +570,7 @@ export class DashboardComponent implements OnInit {
   readonly costBreakdownMode = signal<'by_project' | 'by_model'>('by_project');
   readonly costProjectFilter = signal<string>('all');
   readonly selectedCostBucket = signal<string | null>(null);
+  readonly activeTab = signal<'active' | 'telemetry'>('active');
   readonly availableWindowDays: readonly (7 | 14 | 30 | 90)[] = [7, 14, 30, 90] as const;
   private readonly visibleSeriesIds = signal<Set<string>>(new Set());
   hoveredSeriesId: string | null = null;
@@ -757,6 +748,25 @@ export class DashboardComponent implements OnInit {
         run.stop_details?.['human_payload']
       )
     );
+  }
+
+  selectTab(tab: 'active' | 'telemetry'): void {
+    this.activeTab.set(tab);
+    if (tab === 'telemetry') void this.refresh.refreshDashboard();
+  }
+
+  workCurrentQuery(run: OrchestrationRun): { run: string; project: string } {
+    return { run: run.run_id, project: run.project_id };
+  }
+
+  displayRunStatus(run: OrchestrationRun): string {
+    if (run.stage === 'WAITING_CAPACITY' || run.metadata?.['stop_outcome'] === 'WAITING_CAPACITY') {
+      return 'Esperando capacidad';
+    }
+    if (run.status === 'RUNNING' || run.status === 'IN_PROGRESS') {
+      return 'En curso';
+    }
+    return run.status;
   }
 
   constructor(public refresh: RefreshService) {}

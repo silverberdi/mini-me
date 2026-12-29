@@ -10,6 +10,17 @@ const projects = [
   { project_id: 'inactive', display_name: 'Inactive', status: 'PAUSED', active_run: null },
 ];
 
+function projectsForCount(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    project_id: `project-${index + 1}`,
+    display_name: `Project ${index + 1}`,
+    status: 'ACTIVE',
+    active_run: index < 2
+      ? { run_id: `run-project-${index + 1}`, stage: index === 0 ? 'IMPLEMENTING' : 'VERIFYING', is_active: true }
+      : null,
+  }));
+}
+
 let betaStage = 'WAITING_CAPACITY';
 
 function runs() {
@@ -59,10 +70,12 @@ test.describe('Dashboard multi-project work cards', () => {
       await expect(page.getByTestId('project-work-card-gamma')).toContainText('Sin ejecución en curso');
       await expect(page.getByTestId('project-work-card-inactive')).toHaveCount(0);
       await expect(page.getByTestId('project-work-card-delta').getByTestId('project-attention')).toHaveText('Requiere atención');
+      await expect(page.getByTestId('project-work-card-delta').getByTestId('project-attention')).toHaveAttribute('href', '/trabajo-actual?run=run-delta&project=delta');
       await expect(page.getByTestId('project-work-card-beta').getByTestId('project-attention')).toHaveCount(0);
+      await expect(page.getByTestId('project-work-card-beta')).toContainText('Esperando capacidad');
 
-      const columns = await page.getByTestId('project-work-grid').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length);
-      expect(columns).toBe(expectedColumns);
+      const columns = await page.getByTestId('project-work-grid').evaluate(element => getComputedStyle(element).gridTemplateColumns);
+      expect(columns.split(' ').length).toBe(expectedColumns);
       expect(await page.locator('html').evaluate(element => element.scrollWidth)).toBeLessThanOrEqual(viewport.width);
       await page.screenshot({ path: testInfo.outputPath(`dashboard-${viewportName}.png`), fullPage: true });
     });
@@ -72,18 +85,63 @@ test.describe('Dashboard multi-project work cards', () => {
     await stubDashboardApi(page);
     await page.goto('/dashboard');
     const gamma = page.getByTestId('project-work-card-gamma');
-    await expect(gamma).toContainText('Sin evidencia de avance');
+    await expect(gamma).toContainText('—');
+    await expect(gamma).not.toContainText('Sin evidencia de avance');
     await expect(gamma.getByText(/%/)).toHaveCount(0);
+    await expect(gamma.getByRole('progressbar')).toHaveCount(0);
   });
 
   test('reconnect refresh keeps project/run identity isolated', async ({ page }) => {
     await stubDashboardApi(page);
     await page.goto('/dashboard');
-    await expect(page.getByTestId('project-work-card-beta')).toContainText('WAITING_CAPACITY');
+    await expect(page.getByTestId('project-work-card-beta')).toContainText('Esperando capacidad');
     betaStage = 'VERIFYING';
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await expect(page.getByTestId('project-work-card-beta')).toContainText('Verificación');
     await expect(page.getByTestId('project-work-card-alpha')).toContainText('alpha-change');
     await expect(page.getByTestId('project-work-card-delta')).toContainText('delta-change');
+  });
+
+  test('supports 3, 6 and 8 active projects and two independent human gates', async ({ page }) => {
+    for (const count of [3, 6, 8]) {
+      const fixtureProjects = projectsForCount(count);
+      await page.route('**/api/**', async route => {
+        const url = new URL(route.request().url());
+        let body: unknown = [];
+        if (url.pathname === '/api/v1/auth/me') body = { authenticated: true, user: { email: 'e2e@example.com', name: 'E2E' } };
+        else if (url.pathname === '/api/v1/projects') body = fixtureProjects;
+        else if (url.pathname === '/api/v1/orchestration/runs') body = fixtureProjects.slice(0, 2).map((project, index) => ({
+          run_id: project.active_run!.run_id,
+          project_id: project.project_id,
+          change_name: `${project.project_id}-change`,
+          stage: project.active_run!.stage,
+          status: 'HUMAN_REQUIRED',
+          human_gate: 'HUMAN_REQUIRED',
+          is_active: true,
+        }));
+        else if (url.pathname.endsWith('/requests')) body = [];
+        else if (url.pathname === '/api/v1/events') return route.abort();
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+      });
+      await page.goto('/dashboard');
+      await expect(page.getByTestId('project-work-grid')).toBeVisible();
+      await expect(page.getByTestId('project-work-card-project-1')).toHaveCount(1);
+      await expect(page.getByTestId('project-work-card-project-2')).toHaveCount(1);
+      await expect(page.getByTestId('project-work-card-project-1').getByTestId('project-attention')).toHaveAttribute('href', '/trabajo-actual?run=run-project-1&project=project-1');
+      await expect(page.getByTestId('project-work-card-project-2').getByTestId('project-attention')).toHaveAttribute('href', '/trabajo-actual?run=run-project-2&project=project-2');
+      await expect(page.getByTestId('project-work-card-project-3')).toHaveCount(1);
+    }
+  });
+
+  test('switches to telemetry without changing its existing controls', async ({ page }) => {
+    await stubDashboardApi(page);
+    await page.goto('/dashboard');
+    await expect(page.getByRole('tab', { name: 'Trabajo activo' })).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
+    await expect(page.getByRole('tab', { name: 'Telemetría y cuota' })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByTestId('telemetry-panel')).toBeVisible();
+    await expect(page.getByTestId('chart-card-autonomy')).toBeVisible();
+    await expect(page.getByTestId('capacity-gauges-section')).toBeVisible();
+    await expect(page.getByTestId('active-project-cards')).not.toBeVisible();
   });
 });
