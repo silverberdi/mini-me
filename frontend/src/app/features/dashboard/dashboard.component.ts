@@ -114,7 +114,7 @@ type DashboardProjectCard = { project: Project; run: OrchestrationRun | null };
           </div>
         </div>
 
-        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" data-testid="dashboard-charts-grid">
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" data-testid="temporal-telemetry-chart">
           <!-- Card 1: Calidad / Autonomía -->
           <article class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 backdrop-blur-sm space-y-3 shadow-lg flex flex-col justify-between" data-testid="chart-card-autonomy">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
