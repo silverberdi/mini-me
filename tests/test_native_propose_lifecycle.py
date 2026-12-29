@@ -550,6 +550,9 @@ async def test_explore_checkpoint_survives_reentry_without_paid_repeat(mock_env)
     run.current_stage = OrchestrationStage.EXPLORING
     run.resumable_stage = OrchestrationStage.EXPLORING
     run.stop_details["request_normalization"] = {"normalized_body": "We need redis caching layer"}
+    run.stop_details["resolved_human_gates"] = [
+        {"stage": "EXPLORING", "response": "Contrato aprobado con semántica semiabierta"}
+    ]
     uow.orchestration_runs.save(run)
     coordinator._run_explore = AsyncMock(
         side_effect=AssertionError("Exploration should reuse its verified checkpoint")
@@ -671,6 +674,9 @@ async def test_resolved_explore_checkpoint_accepts_recorded_gate_clarification(m
     run.current_stage = OrchestrationStage.EXPLORING
     run.resumable_stage = OrchestrationStage.EXPLORING
     run.stop_details["request_normalization"] = {"normalized_body": "We need redis caching layer"}
+    run.stop_details["resolved_human_gates"] = [
+        {"stage": "EXPLORING", "response": "Contrato aprobado con semántica semiabierta"}
+    ]
     uow.orchestration_runs.save(run)
 
     coordinator._run_explore = AsyncMock(return_value={"status": "READY_TO_PROPOSE"})
@@ -679,7 +685,6 @@ async def test_resolved_explore_checkpoint_accepts_recorded_gate_clarification(m
     )
     resumed = await coordinator.execute_project_request(
         "proj-1",
-        operator_clarification="Contrato aprobado con semántica semiabierta",
         thinker_provider="antigravity",
         implementer_provider="antigravity",
         reviewer_provider="antigravity",

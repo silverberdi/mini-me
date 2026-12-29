@@ -5040,6 +5040,29 @@ class NativeOrchestrationCoordinator:
                 expected_explore_wf = None
 
             stored_explore = (active_run.stop_details or {}).get("explore_checkpoint")
+            if not operator_clarification and isinstance(stored_explore, dict):
+                resolved_gates = (active_run.stop_details or {}).get("resolved_human_gates") or []
+                checkpoint_gate_id = (stored_explore.get("human_payload") or {}).get("gate_id")
+                recorded_response = next(
+                    (
+                        item.get("response")
+                        for item in reversed(resolved_gates)
+                        if isinstance(item, dict)
+                        and item.get("response")
+                        and (
+                            not checkpoint_gate_id
+                            or item.get("gate_id") == checkpoint_gate_id
+                        )
+                        and str(item.get("stage") or "").upper() == "EXPLORING"
+                    ),
+                    None,
+                )
+                if isinstance(recorded_response, str) and recorded_response.strip():
+                    # The scheduler may re-enter after the accepted native
+                    # response has already been marked COMPLETED. Reuse only
+                    # the response durably recorded for this checkpoint; do
+                    # not synthesize or accept a new authorization here.
+                    operator_clarification = recorded_response
             checkpoint_verified = (
                 expected_explore_wf is not None
                 and isinstance(stored_explore, dict)
