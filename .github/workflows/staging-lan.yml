@@ -102,6 +102,7 @@ jobs:
           echo "tag=staging-$SHORT_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Verify runner isolation and scheduler OFF before startup
+        id: sched_before
         shell: bash
         run: |
           set -euo pipefail
@@ -118,6 +119,7 @@ jobs:
             echo "::error::Staging scheduler process is still running before startup."
             exit 1
           fi
+          echo "scheduler_before=OFF" >> "$GITHUB_OUTPUT"
           echo "Isolation OK (no docker, no prod secrets) and staging scheduler OFF."
 
       - name: Install Python dependencies into isolated staging venv
@@ -208,6 +210,7 @@ jobs:
             --health-sleep 1
 
       - name: Run UI and API smoke verification on Staging LAN
+        id: smoke
         shell: bash
         env:
           EXPECTED_SHA: ${{ steps.sha.outputs.sha }}
@@ -217,7 +220,7 @@ jobs:
           source /opt/minime-staging/config/staging.env
           set +a
 
-          PYTHONPATH=/opt/minime-staging/app/current-api/src /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
+          PYTHONPATH=".:/opt/minime-staging/app/current-api/src" /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
           import json
           import os
           import re
@@ -226,10 +229,7 @@ jobs:
           import urllib.error
           import urllib.request
 
-          from minime.db.session import DatabaseSessionManager
-          from minime.db.repository import PostgresPersistenceUnitOfWork
-          from minime.domain.models import AuthorizedOperator
-          from minime.services.auth_service import SessionManager
+          from scripts.staging_smoke_session import run_with_scoped_smoke_session
 
           expected_sha = sys.argv[1]
           origin = "http://127.0.0.1:8797"
@@ -261,39 +261,13 @@ jobs:
           except urllib.error.HTTPError as err:
               assert err.code == 401, f"Expected 401, got {err.code}"
 
-          # Authenticated /api/v1/projects with ephemeral smoke session must return 200 and 0 prod projects
-          db_mgr = DatabaseSessionManager(os.environ["MINIME_DATABASE_URL"])
-          session = db_mgr.sessionmaker()
-          smoke_email = "staging-smoke@local.invalid"
-          try:
-              uow = PostgresPersistenceUnitOfWork(session)
-              if uow.authorized_operators.get_by_email(smoke_email) is None:
-                  uow.authorized_operators.save(
-                      AuthorizedOperator(
-                          operator_id="staging-smoke",
-                          email=smoke_email,
-                          display_name="Staging Smoke",
-                          is_active=True,
-                      )
-                  )
-              raw_token, auth_sess = SessionManager(uow).create_session(smoke_email, lifetime_seconds=60)
-              uow.commit()
-
+          # Authenticated /api/v1/projects with ID-scoped ephemeral session (never deletes pre-existing fixtures/sessions)
+          def _check_projects(raw_token: str) -> int:
               projects = json.loads(get("/api/v1/projects", headers={"Authorization": f"Bearer {raw_token}"}))
               assert isinstance(projects, list), projects
-              projects_count = len(projects)
-          finally:
-              session.execute(
-                  __import__("sqlalchemy").text("DELETE FROM auth_sessions WHERE operator_email = :e"),
-                  {"e": smoke_email},
-              )
-              session.execute(
-                  __import__("sqlalchemy").text("DELETE FROM authorized_operators WHERE email = :e"),
-                  {"e": smoke_email},
-              )
-              session.commit()
-              session.close()
-              db_mgr.close()
+              return len(projects)
+
+          projects_count = run_with_scoped_smoke_session(os.environ["MINIME_DATABASE_URL"], _check_projects)
 
           index_html = get("/")
           assert "<app-root" in index_html, "Missing <app-root> in UI index.html"
@@ -321,6 +295,7 @@ jobs:
             echo "::error::Staging scheduler must remain OFF after smoke exit."
             exit 1
           fi
+          echo "scheduler_after=OFF" >> "$GITHUB_OUTPUT"
           /opt/minime-staging/bin/staging-ctl.sh status
 
       - name: Write sanitized Staging LAN summary
@@ -329,6 +304,8 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ steps.sha.outputs.sha }}
           TRIGGER_MODE: ${{ needs.authorize.outputs.trigger_mode }}
+          SCHEDULER_BEFORE: ${{ steps.sched_before.outputs.scheduler_before }}
+          SCHEDULER_AFTER: ${{ steps.smoke.outputs.scheduler_after }}
         run: |
           {
             echo "### Staging LAN Smoke Result"
@@ -337,5 +314,5 @@ jobs:
             echo "- **Runner:** \`mini-me-staging-lan\` (isolated user \`minime-staging\`, no Docker socket)"
             echo "- **Database:** \`minime_test\` (role \`minime_staging_app\`, loopback \`127.0.0.1:5432\`, no migrations in staging)"
             echo "- **Origin:** \`http://127.0.0.1:8797\` (loopback-only; access via SSH tunnel)"
-            echo "- **Scheduler:** OFF before & after"
+            echo "- **Scheduler:** before=\`${SCHEDULER_BEFORE:-no verificado}\`, after=\`${SCHEDULER_AFTER:-no verificado}\`"
           } >> "$GITHUB_STEP_SUMMARY"

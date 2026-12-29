@@ -51,13 +51,9 @@ Si falta la variable, apunta a otra base (p. ej. `minime`), el rol tiene `CREATE
 
 ## 3. Flujo previo de migración/prueba en `minime_test` y coordinación exclusiva
 
-1. **Coordinar uso exclusivo:** antes de migrar o lanzar Staging LAN, confirmar que ningún otro proceso de pruebas o runner esté conectado a `minime_test` (`--check-exclusive` valida `pg_stat_activity`).
-2. **Migrar y probar el candidato en `minime_test`:**
-   ```bash
-   MINIME_DATABASE_URL="$MINIME_TEST_DATABASE_URL" alembic upgrade head
-   python3 scripts/db_preflight.py --env-name test --env-var MINIME_TEST_DATABASE_URL --expected-db minime_test --repo-root .
-   ```
-3. **Ejecutar Staging LAN sobre el SHA exacto:** `.github/workflows/staging-lan.yml` verifica `HEAD == EXPECTED_SHA`, ejecuta `db_preflight.py --check-exclusive`, despliega API + PWA en `127.0.0.1:8797`, conserva los fixtures existentes en `minime_test` (no borra ni vacía datos) y mantiene el scheduler de Staging apagado antes y después.
+1. **Probar previamente en `minime_test` con el mismo SHA:** ejecutar las pruebas del candidato contra `minime_test` (y `alembic upgrade head` si hay migración nueva, antes de Staging LAN).
+2. **Coordinar ventana de uso exclusivo:** confirmar con los demás consumidores que ningún proceso externo usará `minime_test` durante toda la prueba (`--check-exclusive` valida `pg_stat_activity` al arranque, pero no bloquea consumidores posteriores).
+3. **Ejecutar Staging LAN sobre el SHA exacto:** `.github/workflows/staging-lan.yml` verifica `HEAD == EXPECTED_SHA`, ejecuta `db_preflight.py --check-exclusive`, despliega API + PWA en `127.0.0.1:8797`, conserva los fixtures y operadores/sesiones preexistentes en `minime_test`, y reporta el estado real del scheduler (`before` y `after`, mostrando `no verificado` si el paso final se omitió).
 
 ---
 

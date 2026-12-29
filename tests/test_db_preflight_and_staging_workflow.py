@@ -9,6 +9,7 @@ import psycopg
 import pytest
 import yaml
 from scripts.db_preflight import expected_alembic_heads, run_db_preflight
+from scripts.staging_smoke_session import run_with_scoped_smoke_session
 
 ADMIN_URL = os.environ.get("MINIME_STAGING_QA_ADMIN_URL")
 TEST_ROLE_URL = os.environ.get("MINIME_STAGING_QA_TEST_URL")
@@ -28,6 +29,11 @@ def test_staging_workflow_uses_shared_minime_test_without_migrations_or_drops():
     assert "STAGING_PG_ADMIN_URL" not in raw
     assert "scripts/db_preflight.py" in raw
     assert "assert len(projects) == 0" not in raw
+    assert "DELETE FROM auth_sessions WHERE operator_email" not in raw
+    assert "DELETE FROM authorized_operators WHERE email" not in raw
+    assert "run_with_scoped_smoke_session" in raw
+    assert "SCHEDULER_BEFORE:-no verificado" in raw
+    assert "SCHEDULER_AFTER:-no verificado" in raw
 
     wf = yaml.safe_load(raw)
     steps = wf["jobs"]["staging-lan"]["steps"]
@@ -171,3 +177,71 @@ def test_db_preflight_success_and_rejections(tmp_path: Path):
             check=False,
             capture_output=True,
         )
+
+
+def test_scoped_smoke_session_preserves_preexisting_operator_and_sessions_on_success_and_failure():
+    from minime.db.repository import PostgresPersistenceUnitOfWork
+    from minime.db.session import DatabaseSessionManager
+    from minime.domain.models import AuthorizedOperator
+    from minime.services.auth_service import SessionManager
+
+    smoke_email = "staging-smoke@local.invalid"
+    pre_op_id = "preexisting-smoke-op"
+    db_mgr = DatabaseSessionManager(STAGING_ROLE_URL)
+    s = db_mgr.sessionmaker()
+    pre_sess_id: str | None = None
+    try:
+        uow = PostgresPersistenceUnitOfWork(s)
+        if uow.authorized_operators.get_by_email(smoke_email) is None:
+            uow.authorized_operators.save(
+                AuthorizedOperator(
+                    operator_id=pre_op_id,
+                    email=smoke_email,
+                    display_name="Preexisting Operator",
+                    is_active=True,
+                )
+            )
+        _, pre_sess = SessionManager(uow).create_session(smoke_email, lifetime_seconds=300)
+        pre_sess_id = getattr(pre_sess, "session_id", None) or getattr(pre_sess, "id", None)
+        uow.commit()
+
+        # 1) Success path: creates & cleans up only its own session, preserves preexisting op + session
+        seen_tokens: list[str] = []
+        run_with_scoped_smoke_session(
+            STAGING_ROLE_URL,
+            lambda tok: seen_tokens.append(tok),
+            smoke_email=smoke_email,
+        )
+        assert len(seen_tokens) == 1
+
+        # 2) Failure path: callback raises, still cleans up only its own session, preserves preexisting op + session
+        with pytest.raises(RuntimeError, match="simulated smoke failure"):
+            run_with_scoped_smoke_session(
+                STAGING_ROLE_URL,
+                lambda _tok: (_ for _ in ()).throw(RuntimeError("simulated smoke failure")),
+                smoke_email=smoke_email,
+            )
+
+        # Verify preexisting operator and its preexisting session remain intact, and only 1 session exists
+        with psycopg.connect(STAGING_ROLE_URL.replace("postgresql+psycopg://", "postgresql://", 1)) as conn:
+            ops = conn.execute(
+                "SELECT id FROM authorized_operators WHERE email = %s;", (smoke_email,)
+            ).fetchall()
+            sessions = conn.execute(
+                "SELECT id FROM auth_sessions WHERE operator_email = %s;", (smoke_email,)
+            ).fetchall()
+            assert [r[0] for r in ops] == [pre_op_id]
+            assert [r[0] for r in sessions] == [pre_sess_id]
+    finally:
+        if pre_sess_id is not None:
+            s.execute(
+                __import__("sqlalchemy").text("DELETE FROM auth_sessions WHERE id = :sid"),
+                {"sid": pre_sess_id},
+            )
+        s.execute(
+            __import__("sqlalchemy").text("DELETE FROM authorized_operators WHERE id = :oid"),
+            {"oid": pre_op_id},
+        )
+        s.commit()
+        s.close()
+        db_mgr.close()
