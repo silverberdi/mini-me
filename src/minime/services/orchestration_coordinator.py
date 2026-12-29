@@ -2601,9 +2601,21 @@ class NativeOrchestrationCoordinator:
         claim_prefix = f"stage-invocation:{run.run_id}:{stage}:"
         claim_key = f"{claim_prefix}{candidate['fingerprint']}"
         if recovery_claim is not None and recovery_claim.claim_key != claim_key:
+            # Propose fingerprints include the native OpenSpec files.  A
+            # worker can die after writing a partial proposal, so the
+            # watchdog may have safely reacquired the old fingerprint claim
+            # before this method observes the worktree.  The recovery gate
+            # below already proves the old processes are gone; release that
+            # temporary old-key lock and let the authorized same-run resume
+            # acquire the current fingerprint instead.  Other stages retain
+            # the exact-key fail-closed rule.
+            if stage != "PROPOSE":
+                claims.release_claim(recovery_claim)
+                uow.commit()
+                return None
             claims.release_claim(recovery_claim)
             uow.commit()
-            return None
+            recovery_claim = None
         prior_claim = claims.get_by_key(claim_key)
         events_repo = getattr(uow, "orchestration_stage_events", None)
         if events_repo is None or not callable(getattr(events_repo, "list_by_run", None)):
@@ -2820,7 +2832,13 @@ class NativeOrchestrationCoordinator:
             process_event = next(
                 (
                     event.evidence_references or {}
-                    for event in reversed(stage_events)
+                    # The partial proposal may have changed the candidate
+                    # fingerprint (for example by writing proposal.md) while
+                    # retaining the same run, worktree, branch and HEAD.  In
+                    # that case the process-start event still carries the
+                    # old fingerprint claim, so search the run/stage prefix
+                    # rather than only the newly computed claim key.
+                    for event in reversed(all_stage_events)
                     if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
                     and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
                 ),
@@ -2880,7 +2898,7 @@ class NativeOrchestrationCoordinator:
             process_event = next(
                 (
                     event.evidence_references or {}
-                    for event in reversed(stage_events)
+                    for event in reversed(all_stage_events)
                     if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
                     and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
                 ),
