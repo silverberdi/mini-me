@@ -38,6 +38,7 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     page = await context.newPage();
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
     await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
 
@@ -65,6 +66,7 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     // Reload and verify settledCost hydrates immediately on initial load (RefreshService.read())
     await page.reload();
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
     await page.getByLabel('Filtrar costo por proyecto').selectOption(projectId);
     await expect(page.getByTestId('settled-cost-total')).toContainText('0.42');
   } finally {

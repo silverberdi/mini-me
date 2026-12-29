@@ -30,7 +30,8 @@ async function stubQuotaObservations(page: import('@playwright/test').Page, prov
 }
 
 function providerCard(page: import('@playwright/test').Page, label: string) {
-  return page.locator('app-analog-gauge', { hasText: label });
+  const index = { Codex: 0, Antigravity: 1, DeepSeek: 2, OpenRouter: 3 }[label as 'Codex' | 'Antigravity' | 'DeepSeek' | 'OpenRouter'];
+  return page.locator('app-analog-gauge').nth(index);
 }
 
 async function arcOffset(card: ReturnType<typeof providerCard>): Promise<number> {
@@ -50,6 +51,7 @@ test.describe('Dashboard capacity balance', () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
     await expect(page.getByTestId('capacity-reference-note')).toContainText('$20 como referencia visual del 100%');
     await expect(page.locator('app-analog-gauge')).toHaveCount(4);
@@ -94,10 +96,15 @@ test.describe('Dashboard capacity balance', () => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
     for (const balance of balances) {
       currentBalance = balance;
-      if (balance !== balances[0]) await page.reload();
+      if (balance !== balances[0]) {
+        await page.reload();
+        await waitForAppMounted(page);
+        await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
+      }
       const card = providerCard(page, 'DeepSeek');
       const expectedPercent = Math.min(100, Math.max(0, Math.round(balance / 20 * 100)));
       await expect(card.getByTestId('gauge-text-value')).toHaveText(`${expectedPercent}%`);
@@ -114,6 +121,7 @@ test.describe('Dashboard capacity balance', () => {
     ]);
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
     const deepseek = providerCard(page, 'DeepSeek');
     await expect(deepseek.getByTestId('gauge-text-value')).toHaveText('—');

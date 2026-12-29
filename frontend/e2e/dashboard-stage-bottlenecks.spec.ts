@@ -140,6 +140,7 @@ test('Dashboard Cuellos de Botella (Etapas) renders stacked min-run bars, dispat
   await setupAuthSession(context, process.env['MINIME_E2E_AUTH_TOKEN'] || E2E_SESSION_TOKEN);
   await page.goto('/dashboard');
   await waitForAppMounted(page);
+  await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
   const section = page.getByTestId('stage-bottlenecks-section');
   await expect(section).toBeVisible();

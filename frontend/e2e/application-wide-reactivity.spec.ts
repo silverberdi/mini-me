@@ -124,6 +124,7 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
 
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
     const dashboardResponses: number[] = [];
     page.on('response', (response) => {
       if (new URL(response.url()).pathname === '/api/v1/dashboard/overview') dashboardResponses.push(response.status());
@@ -133,6 +134,7 @@ test('separate PostgreSQL writers update reservation and Mejora Continua views o
     fixture('ledger-create', projectId, runId);
     await expect.poll(() => dashboardResponses.length).toBeGreaterThan(dashboardReadsBeforeLedger);
     expect(dashboardResponses.at(-1)).toBe(200);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
     await expect(page.getByTestId('temporal-telemetry-chart')).toContainText('0.42');
   } finally {
     if (page) await page.close();

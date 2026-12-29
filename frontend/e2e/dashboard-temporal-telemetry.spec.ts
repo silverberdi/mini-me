@@ -39,6 +39,8 @@ test('renders the real temporal projection and preserves active work', async ({ 
   });
   await page.goto('/dashboard');
   await waitForAppMounted(page);
+  await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
+  await expect(page.getByTestId('telemetry-panel')).toBeVisible();
   expect(Object.keys(payload.temporal_telemetry)).toEqual(expect.arrayContaining(['autonomy', 'time', 'cost']));
   expect(payload.temporal_telemetry.autonomy.coverage_limitations?.[0]).toContain('ayuda externa no registrada');
   expect(payload.temporal_telemetry.autonomy.series[0].series_id).toBe('global');
@@ -74,7 +76,8 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await expect(effectiveWorkToggle).toHaveAttribute('aria-pressed', 'true');
 
   await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
-  await expect(page.getByTestId('active-change-card')).toBeVisible();
+  await page.getByRole('tab', { name: 'Trabajo activo' }).click();
+  await expect(page.getByTestId('active-project-cards')).toBeVisible();
   } finally {
     runFixture('cleanup');
   }
@@ -103,6 +106,7 @@ test('renders the no-data UI state for a projection with no eligible stage evide
     });
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
     await expect(page.getByTestId('chart-card-autonomy').getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
   } finally {
     runFixture('cleanup');

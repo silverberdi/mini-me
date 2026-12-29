@@ -235,8 +235,9 @@ test('Dashboard Configuración (Dispersión) renders Chart.js 4 scatter, mixed c
   await setupAuthSession(context, process.env['MINIME_E2E_AUTH_TOKEN'] || E2E_SESSION_TOKEN);
   await page.goto('/dashboard');
   await waitForAppMounted(page);
+  await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
-  // All 5 chart cards render simultaneously in the 2-column grid without tabs
+  // All chart cards remain in the telemetry tab and preserve the 2-column grid.
   await expect(page.getByTestId('dashboard-charts-grid')).toBeVisible();
   await expect(page.getByTestId('chart-card-autonomy')).toBeVisible();
   await expect(page.getByTestId('chart-card-time')).toBeVisible();

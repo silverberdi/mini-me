@@ -28,20 +28,29 @@ describe('Dashboard multi-project layout and header cleanup', () => {
     assert.ok(!trabajoSource.includes('data-testid="trabajo-project-selector"'));
   });
 
-  it('orders Dashboard sections as active change, active project progress, charts, and quota gauges', () => {
-    const activeChangeIdx = dashboardSource.indexOf('data-testid="active-change-card"');
-    const progressIdx = dashboardSource.indexOf('data-testid="active-projects-progress"');
-    const chartIdx = dashboardSource.indexOf('data-testid="temporal-telemetry-chart"');
+  it('renders the multi-project card grid and tabbed telemetry surface', () => {
+    const cardsIdx = dashboardSource.indexOf('data-testid="active-project-cards"');
+    const chartIdx = dashboardSource.indexOf('data-testid="telemetry-panel"');
     const gaugesIdx = dashboardSource.indexOf('data-testid="capacity-gauges-section"');
 
-    assert.ok(activeChangeIdx > -1);
-    assert.ok(progressIdx > activeChangeIdx);
-    assert.ok(chartIdx > progressIdx);
+    assert.ok(cardsIdx > -1);
+    assert.ok(chartIdx > cardsIdx);
     assert.ok(gaugesIdx > chartIdx);
+    assert.ok(dashboardSource.includes('role="tablist"'));
+    assert.ok(dashboardSource.includes('Trabajo activo'));
+    assert.ok(dashboardSource.includes('Telemetría y cuota'));
+    assert.ok(dashboardSource.includes('aria-selected'));
   });
 
-  it('resolves activeRun independently of selected project and tracks per-project progress', () => {
-    assert.ok(dashboardSource.includes('this.refresh.allRuns().find(run => run.is_active) ?? null'));
+  it('joins each project active_run to its own active Run and never selects a global first Run', () => {
+    assert.ok(dashboardSource.includes('project.active_run?.run_id || project.active_run_id || null'));
+    assert.ok(dashboardSource.includes('candidate.run_id === activeRunId && candidate.project_id === project.project_id'));
+    assert.doesNotMatch(dashboardSource, /allRuns\(\)\.find\(run => run\.is_active\)/);
+    assert.ok(dashboardSource.includes("class=\"font-mono text-slate-500\">—</span>"));
+    assert.ok(dashboardSource.includes('isHumanRequired(card.run)'));
+    assert.ok(dashboardSource.includes('workCurrentQuery(card.run)'));
+    assert.ok(dashboardSource.includes('Esperando capacidad'));
+    assert.doesNotMatch(dashboardSource, /Atención Humana Requerida \(HUMAN_REQUIRED\)/);
     assert.ok(refreshSource.includes("'/api/v1/orchestration/runs'") || refreshSource.includes('`/api/v1/orchestration/runs`'));
     assert.ok(refreshSource.includes('projectProgressMap'));
   });
