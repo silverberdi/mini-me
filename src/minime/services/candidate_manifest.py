@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -47,11 +50,130 @@ class CandidateArtifactRejectionError(ValueError):
         self.violating_paths = violating_paths or []
 
 
-def purge_transient_generated_artifacts(worktree_path: str | Path) -> list[str]:
+def _is_verified_untracked_pycache_file(wt: Path, rel_path: str, tracked_set: set[str]) -> tuple[bool, str | None]:
+    """Validate that rel_path is an untracked regular .pyc/.pyo file inside __pycache__/ without symlinks."""
+    if not rel_path or rel_path in tracked_set:
+        return False, f"tracked_or_empty:{rel_path}"
+    p = Path(rel_path)
+    if p.is_absolute() or ".." in p.parts:
+        return False, f"outside_worktree:{rel_path}"
+    if "__pycache__" not in p.parts or p.suffix.lower() not in GENERATED_ARTIFACT_EXTENSIONS:
+        return False, f"not_pycache_bytecode:{rel_path}"
+    cur = wt
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False, f"symlink_detected:{rel_path}"
+    try:
+        resolved = (wt / p).resolve(strict=True)
+        resolved.relative_to(wt)
+    except (OSError, ValueError):
+        return False, f"outside_worktree_or_missing:{rel_path}"
+    if not resolved.is_file():
+        return False, f"not_regular_file:{rel_path}"
+    return True, None
+
+
+def inspect_worktree_content_and_pycache(worktree_path: str | Path) -> dict[str, Any]:
+    """Inspect HEAD, index tree, and working-tree content, separating verified __pycache__ bytecode."""
+    wt = Path(worktree_path).resolve()
+    head_proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=wt, capture_output=True, text=True, check=False
+    )
+    tree_proc = subprocess.run(
+        ["git", "write-tree"], cwd=wt, capture_output=True, text=True, check=False
+    )
+    tracked_proc = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=wt, capture_output=True, text=True, check=False
+    )
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if (
+        head_proc.returncode != 0
+        or tree_proc.returncode != 0
+        or tracked_proc.returncode != 0
+        or status_proc.returncode != 0
+    ):
+        raise RuntimeError("Failed to inspect git worktree content identity.")
+
+    head_sha = head_proc.stdout.strip()
+    index_tree_sha = tree_proc.stdout.strip()
+    tracked_set = {p for p in tracked_proc.stdout.split("\0") if p}
+
+    raw_tokens = status_proc.stdout.split("\0")
+    cache_paths: list[str] = []
+    non_cache_entries: list[dict[str, Any]] = []
+    blocking_reasons: list[str] = []
+
+    idx = 0
+    while idx < len(raw_tokens):
+        token = raw_tokens[idx]
+        idx += 1
+        if not token:
+            continue
+        xy = token[:2]
+        rel_path = token[3:]
+        if xy[0] in {"R", "C"} and idx < len(raw_tokens):
+            idx += 1  # skip original path in -z output
+        if xy == "??":
+            ok, reason = _is_verified_untracked_pycache_file(wt, rel_path, tracked_set)
+            if ok:
+                cache_paths.append(rel_path)
+                continue
+            blocking_reasons.append(reason or f"untracked_non_cache:{rel_path}")
+        else:
+            blocking_reasons.append(f"git_status_{xy.strip() or 'dirty'}:{rel_path}")
+
+        target = wt / rel_path
+        if target.is_symlink():
+            file_digest = f"symlink:{os.readlink(target)}"
+        elif target.is_file():
+            file_digest = compute_file_sha256(target)
+        elif not target.exists():
+            file_digest = "deleted"
+        else:
+            file_digest = "non_file"
+        non_cache_entries.append({"xy": xy, "path": rel_path, "digest": file_digest})
+
+    non_cache_entries.sort(key=lambda item: (item["path"], item["xy"]))
+    content_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "head_sha": head_sha,
+                "index_tree_sha": index_tree_sha,
+                "non_cache_entries": non_cache_entries,
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+    return {
+        "worktree_path": str(wt),
+        "head_sha": head_sha,
+        "index_tree_sha": index_tree_sha,
+        "content_digest": content_digest,
+        "cache_paths": sorted(cache_paths),
+        "non_cache_entries": non_cache_entries,
+        "only_untracked_pycache": bool(cache_paths) and not non_cache_entries and not blocking_reasons,
+        "clean": not cache_paths and not non_cache_entries and not blocking_reasons,
+        "blocking_reasons": blocking_reasons,
+    }
+
+
+def purge_transient_generated_artifacts(
+    worktree_path: str | Path,
+    target_paths: Sequence[str | Path] | None = None,
+) -> list[str]:
     """Non-destructively remove untracked compiler and runtime artifacts from worktree.
 
-    Tracked files are preserved so that CandidateManifestService can detect and reject them.
-    Only untracked/ignored bytecode, cache directories, and test artifacts are purged.
+    When target_paths is provided, strictly validates every path as an untracked regular
+    .pyc/.pyo file inside __pycache__/ within worktree_path (no symlinks) before deleting
+    only those verified files and any resulting empty __pycache__ directories.
     """
     wt = Path(worktree_path).resolve()
     if not wt.exists() or not wt.is_dir():
@@ -66,7 +188,31 @@ def purge_transient_generated_artifacts(worktree_path: str | Path) -> list[str]:
     )
     tracked_set = set(tracked_proc.stdout.splitlines()) if tracked_proc.returncode == 0 else set()
 
-    purged: list[str] = []
+    if target_paths is not None:
+        validated: list[tuple[str, Path]] = []
+        for raw_target in target_paths:
+            rel_str = str(raw_target)
+            ok, reason = _is_verified_untracked_pycache_file(wt, rel_str, tracked_set)
+            if not ok:
+                raise ValueError(f"Refusing to purge unverified artifact path ({reason})")
+            validated.append((rel_str, wt / rel_str))
+
+        purged: list[str] = []
+        pycache_dirs: set[Path] = set()
+        for rel_str, file_path in validated:
+            file_path.unlink(missing_ok=True)
+            purged.append(rel_str)
+            for parent in file_path.parents:
+                if parent == wt:
+                    break
+                if parent.name == "__pycache__":
+                    pycache_dirs.add(parent)
+        for d in sorted(pycache_dirs, key=lambda p: len(p.parts), reverse=True):
+            if d.is_dir() and not d.is_symlink() and not any(d.iterdir()):
+                d.rmdir()
+        return purged
+
+    purged = []
 
     # Target directories: __pycache__, .pytest_cache
     for dir_name in GENERATED_ARTIFACT_DIRS:
