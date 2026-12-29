@@ -40,6 +40,7 @@ test('renders the real temporal projection and preserves active work', async ({ 
   await page.goto('/dashboard');
   await waitForAppMounted(page);
   await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
+  await expect(page.getByTestId('telemetry-panel')).toBeVisible();
   expect(Object.keys(payload.temporal_telemetry)).toEqual(expect.arrayContaining(['autonomy', 'time', 'cost']));
   expect(payload.temporal_telemetry.autonomy.coverage_limitations?.[0]).toContain('ayuda externa no registrada');
   expect(payload.temporal_telemetry.autonomy.series[0].series_id).toBe('global');

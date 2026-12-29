@@ -119,6 +119,7 @@ test.describe('Watchdog operator surfaces', () => {
         await route.fulfill({ response, json: payload });
       });
       await page.reload();
+      await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
       await expect(page.getByTestId('chart-card-autonomy').getByText('Sin datos verificables para esta dimensión', { exact: true })).toBeVisible();
 
       await page.goto(`/trabajo-actual?run=watchdog-ui-${fixtureSuffix}-active&project=${encodeURIComponent(projectOne)}`);
