@@ -5,6 +5,7 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -13,13 +14,10 @@ from sqlalchemy.orm import sessionmaker
 
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import (
-    OperatorActionStatus,
-    OperatorActionType,
     OrchestrationStage,
     WorktreeCreationState,
 )
 from minime.domain.models import (
-    OperatorActionRecord,
     OrchestrationRun,
     OrchestrationWorktreeOwnership,
     Project,
