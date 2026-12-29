@@ -615,7 +615,12 @@ class ProjectService:
             connection["credential_configured"] = credential_configured
         policy = payload.setdefault("execution_policy", {})
         policy.setdefault("is_executor", False)
-        policy.setdefault("rotation_enabled", False)
+        # `rotation_enabled` is retained in PostgreSQL for backwards-compatible
+        # reads, but it is no longer an operational control.
+        policy.pop("rotation_enabled", None)
+        policy.setdefault("shared_capacity_resource", None)
+        policy.setdefault("shared_capacity_limit", None)
+        policy.setdefault("sequential_fallback_enabled", False)
         policy.setdefault("effective_pause", False)
         policy.setdefault("global_pause", False)
         preview = payload.get("deployment_preview")
@@ -839,47 +844,31 @@ class ProjectService:
         target = self.uow.projects.get_by_id(project_id)
         if target is None:
             raise ValueError(f"Project {project_id} not found")
-        projects = self.uow.projects.list_all()
-        rotation_enabled = self.rotation_enabled()
-        if not rotation_enabled and enabled:
-            for project in projects:
-                policy = dict(project.execution_policy or {})
-                policy["is_executor"] = project.project_id == project_id
-                project.execution_policy = policy
-                project.updated_at = utc_now()
-                self.uow.projects.save(project)
-        else:
-            policy = dict(target.execution_policy or {})
-            policy["is_executor"] = enabled
-            target.execution_policy = policy
-            target.updated_at = utc_now()
-            self.uow.projects.save(target)
+        policy = dict(target.execution_policy or {})
+        policy["is_executor"] = enabled
+        target.execution_policy = policy
+        target.updated_at = utc_now()
+        self.uow.projects.save(target)
         self.uow.commit()
         return self.public_project_runtime_payload(target)
 
-    def rotation_enabled(self) -> bool:
-        from minime.services.project_rotation_selector import ProjectRotationSelector
-        return ProjectRotationSelector.rotation_enabled(self.uow.projects.list_all())
-
-    def set_rotation_enabled(self, enabled: bool) -> dict[str, Any]:
-        projects = self.uow.projects.list_all()
-        active_project_id = None
-        for project in projects:
-            runs = self.uow.orchestration_runs.list_runs(project_id=project.project_id) if hasattr(self.uow, "orchestration_runs") else []
-            if any(getattr(run, "is_active", False) for run in runs):
-                active_project_id = project.project_id
-                break
+    def set_sequential_fallback_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Persist the explicit reversible fallback switch without pausing projects."""
         now = utc_now()
+        projects = self.uow.projects.list_all() if hasattr(self.uow.projects, "list_all") else []
         for project in projects:
             policy = dict(project.execution_policy or {})
-            policy["rotation_enabled"] = enabled
-            if not enabled and project.project_id != active_project_id and policy.get("is_executor"):
-                policy["global_pause"] = True
+            policy["sequential_fallback_enabled"] = bool(enabled)
             project.execution_policy = policy
             project.updated_at = now
             self.uow.projects.save(project)
         self.uow.commit()
-        return {"rotation_enabled": enabled, "active_project_id": active_project_id}
+        return {
+            "sequential_fallback_enabled": bool(enabled),
+            "projects_affected": len(projects),
+            "message": "Sequential fallback enabled; active Runs will drain without cancellation."
+            if enabled else "Sequential fallback disabled; normal parallel admission restored.",
+        }
 
     def pause_project(self, project_id: str, *, defer_if_active: bool = True) -> dict[str, Any]:
         target = self.uow.projects.get_by_id(project_id)

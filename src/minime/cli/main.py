@@ -926,9 +926,9 @@ def _is_project_paused(p: Any) -> bool:
 
 def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> list[Any]:
     """Select active work and idle projects that may be admitted concurrently."""
-    from minime.services.project_rotation_selector import ProjectRotationSelector
+    from minime.services.project_admission_policy import ProjectAdmissionPolicy
 
-    eligible_projects = ProjectRotationSelector.parallel_authorized_projects(
+    eligible_projects = ProjectAdmissionPolicy.authorized_projects(
         [p for p in projects if not _is_project_paused(p)]
     )
     active_run_projects = [
@@ -938,6 +938,11 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
     ]
     if active_run_projects:
         active_ids = {p.project_id for p in active_run_projects}
+        if ProjectAdmissionPolicy.sequential_fallback_enabled(projects):
+            # Fallback drains admitted Runs and refuses fresh admissions until
+            # the durable active set is empty. The dispatcher enforces the
+            # corresponding one-effective-claim limit after the drain.
+            return active_run_projects
         idle_projects = [p for p in eligible_projects if p.project_id not in active_ids]
         # Start idle projects before entering a potentially long active Run.
         # Their admission is then independent of the active project's executor.
