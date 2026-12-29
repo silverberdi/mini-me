@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -10,7 +11,7 @@ import yaml
 from scripts.staging_ephemeral_db import (
     cleanup_ephemeral_db,
     provision_ephemeral_db,
-    read_env_database_url,
+    read_env_key,
     reap_orphaned_ephemeral_dbs,
 )
 
@@ -30,40 +31,64 @@ def _db_exists(admin_url: str, db_name: str) -> bool:
         return row is not None
 
 
-def test_staging_workflow_preserves_sha_scheduler_off_and_always_cleanup():
-    wf = yaml.safe_load(Path(".github/workflows/staging-lan.yml").read_text(encoding="utf-8"))
+def test_staging_workflow_delegates_to_trusted_helper_without_admin_creds():
+    raw_text = Path(".github/workflows/staging-lan.yml").read_text(encoding="utf-8")
+    assert "STAGING_PG_ADMIN_URL" not in raw_text
+    assert "CREATEDB" not in raw_text
+
+    wf = yaml.safe_load(raw_text)
     assert "authorize" in wf["jobs"]
     steps = wf["jobs"]["staging-lan"]["steps"]
     names = [s.get("name", "") for s in steps]
     assert "Lock exact candidate SHA" in names
     assert "Verify runner isolation and scheduler OFF before startup" in names
-    assert "Provision exclusive ephemeral PostgreSQL database and migrate" in names
-    cleanup_step = next(s for s in steps if s.get("name") == "Cleanup ephemeral Staging LAN database")
+
+    prov_step = next(
+        s for s in steps if s.get("name") == "Provision exclusive ephemeral PostgreSQL database via trusted host helper and migrate"
+    )
+    assert "/opt/minime-staging/bin/staging-ctl.sh db-reap-orphans" in prov_step["run"]
+    assert "/opt/minime-staging/bin/staging-ctl.sh db-provision" in prov_step["run"]
+
+    cleanup_step = next(
+        s for s in steps if s.get("name") == "Cleanup ephemeral Staging LAN database via trusted host helper"
+    )
     assert "always()" in str(cleanup_step.get("if", ""))
     assert "scheduler-stop" in cleanup_step["run"]
-    assert "staging_ephemeral_db.py cleanup" in cleanup_step["run"]
+    assert "/opt/minime-staging/bin/staging-ctl.sh db-cleanup" in cleanup_step["run"]
 
 
-def test_ephemeral_db_success_with_alembic_and_immediate_cleanup(tmp_path: Path):
-    env_file = tmp_path / "staging.env"
-    env_file.write_text(f"MINIME_DATABASE_URL={STAGING_ROLE_URL}\n", encoding="utf-8")
+def test_ephemeral_db_success_least_privilege_and_zero_credential_leak(tmp_path: Path):
+    shared_staging_env = tmp_path / "staging.env"
+    original_env_content = f"MINIME_DATABASE_URL={STAGING_ROLE_URL}\n"
+    shared_staging_env.write_text(original_env_content, encoding="utf-8")
     manifest_dir = tmp_path / "manifests"
+    run_env_file = manifest_dir / "minime_staging_r900001_a1.env"
 
     manifest = provision_ephemeral_db(
-        admin_url=STAGING_ROLE_URL,
+        admin_url=ADMIN_URL,
+        candidate_base_url=STAGING_ROLE_URL,
         run_id="900001",
         attempt="1",
         commit_sha="a" * 40,
         manifest_dir=manifest_dir,
         owner_role="minime_staging_app",
-        env_file=env_file,
+        run_env_file=run_env_file,
     )
     db_name = manifest["db_name"]
     assert _db_exists(ADMIN_URL, db_name)
-    assert read_env_database_url(env_file) == manifest["ephemeral_database_url"]
 
-    # Run real Alembic migrations against the provisioned ephemeral DB
-    env = {**os.environ, "MINIME_DATABASE_URL": manifest["ephemeral_database_url"]}
+    # Shared staging.env must NEVER be rewritten
+    assert shared_staging_env.read_text(encoding="utf-8") == original_env_content
+
+    # Manifest must contain ZERO URLs or credentials
+    manifest_text = (manifest_dir / f"{db_name}.json").read_text(encoding="utf-8")
+    assert "://" not in manifest_text
+    assert "staging_pw" not in manifest_text
+    assert json.loads(manifest_text)["db_name"] == db_name
+
+    # Run real Alembic migrations using the per-run 0600 env file (limited to minime_staging_app)
+    per_run_url = read_env_key(run_env_file, "MINIME_DATABASE_URL")
+    env = {**os.environ, "MINIME_DATABASE_URL": per_run_url}
     res = subprocess.run(
         ["uv", "run", "alembic", "upgrade", "head"],
         env=env,
@@ -73,71 +98,92 @@ def test_ephemeral_db_success_with_alembic_and_immediate_cleanup(tmp_path: Path)
     )
     assert res.returncode == 0, res.stderr
 
+    # Simulate failure or immediate cleanup -> drops DB, removes manifest and per-run env
     removed = cleanup_ephemeral_db(
-        admin_url=STAGING_ROLE_URL,
+        admin_url=ADMIN_URL,
         db_name=db_name,
         run_id="900001",
         attempt="1",
         manifest_dir=manifest_dir,
-        env_file=env_file,
+        run_env_file=run_env_file,
     )
     assert removed is True
     assert not _db_exists(ADMIN_URL, db_name)
-    assert read_env_database_url(env_file) == STAGING_ROLE_URL
+    assert not run_env_file.exists()
     assert list(manifest_dir.glob("*.json")) == []
+    assert shared_staging_env.read_text(encoding="utf-8") == original_env_content
 
 
-def test_ephemeral_db_isolation_and_terminal_only_reap(tmp_path: Path):
+def test_ephemeral_db_isolation_and_uncertain_run_protection(tmp_path: Path):
     manifest_dir = tmp_path / "manifests"
-    env_file = tmp_path / "staging.env"
-    env_file.write_text(f"MINIME_DATABASE_URL={STAGING_ROLE_URL}\n", encoding="utf-8")
 
     m1 = provision_ephemeral_db(
-        admin_url=STAGING_ROLE_URL,
+        admin_url=ADMIN_URL,
+        candidate_base_url=STAGING_ROLE_URL,
         run_id="900002",
         attempt="1",
         commit_sha="b" * 40,
         manifest_dir=manifest_dir,
         owner_role="minime_staging_app",
-        env_file=env_file,
+        run_env_file=manifest_dir / "minime_staging_r900002_a1.env",
     )
     m2 = provision_ephemeral_db(
-        admin_url=STAGING_ROLE_URL,
+        admin_url=ADMIN_URL,
+        candidate_base_url=STAGING_ROLE_URL,
         run_id="900003",
         attempt="1",
         commit_sha="c" * 40,
         manifest_dir=manifest_dir,
         owner_role="minime_staging_app",
+        run_env_file=manifest_dir / "minime_staging_r900003_a1.env",
     )
-    assert m1["db_name"] != m2["db_name"]
+    m3 = provision_ephemeral_db(
+        admin_url=ADMIN_URL,
+        candidate_base_url=STAGING_ROLE_URL,
+        run_id="900004",
+        attempt="1",
+        commit_sha="d" * 40,
+        manifest_dir=manifest_dir,
+        owner_role="minime_staging_app",
+        run_env_file=manifest_dir / "minime_staging_r900004_a1.env",
+    )
 
-    # Write a table in DB1 and verify DB2 cannot see it
-    with psycopg.connect(m1["ephemeral_database_url"].replace("postgresql+psycopg://", "postgresql://", 1)) as c1:
+    url1 = read_env_key(manifest_dir / f"{m1['db_name']}.env", "MINIME_DATABASE_URL")
+    url2 = read_env_key(manifest_dir / f"{m2['db_name']}.env", "MINIME_DATABASE_URL")
+    with psycopg.connect(url1.replace("postgresql+psycopg://", "postgresql://", 1)) as c1:
         c1.execute("CREATE TABLE iso_probe (v TEXT); INSERT INTO iso_probe VALUES ('only-run-1');")
         c1.commit()
-    with psycopg.connect(m2["ephemeral_database_url"].replace("postgresql+psycopg://", "postgresql://", 1)) as c2:
-        row = c2.execute("SELECT to_regclass('public.iso_probe');").fetchone()
-        assert row == (None,)
+    with psycopg.connect(url2.replace("postgresql+psycopg://", "postgresql://", 1)) as c2:
+        assert c2.execute("SELECT to_regclass('public.iso_probe');").fetchone() == (None,)
 
-    # Simulate run 900002 cancelled/terminal while 900003 is still active
+    # 900002 is completed (cancelled/failed), 900003 is in_progress, 900004 is unknown/uncertain.
+    # Reap must drop ONLY 900002, never active or uncertain DBs, and never minime_staging.
+    status_map = {"900002": "completed", "900003": "in_progress", "900004": "unknown"}
     reaped = reap_orphaned_ephemeral_dbs(
-        admin_url=STAGING_ROLE_URL,
+        admin_url=ADMIN_URL,
         manifest_dir=manifest_dir,
-        is_run_terminal=lambda rid: rid == "900002",
-        env_file=env_file,
+        get_run_status=lambda rid: status_map.get(rid, "unknown"),
     )
     assert reaped == [m1["db_name"]]
     assert not _db_exists(ADMIN_URL, m1["db_name"])
     assert _db_exists(ADMIN_URL, m2["db_name"])
+    assert _db_exists(ADMIN_URL, m3["db_name"])
     assert _db_exists(ADMIN_URL, "minime_staging")
-    assert read_env_database_url(env_file) == STAGING_ROLE_URL
 
-    # Cleanup remaining run 900003
+    # Cleanup remaining test DBs
     assert cleanup_ephemeral_db(
-        admin_url=STAGING_ROLE_URL,
+        admin_url=ADMIN_URL,
         db_name=m2["db_name"],
         run_id="900003",
         attempt="1",
         manifest_dir=manifest_dir,
+        run_env_file=manifest_dir / f"{m2['db_name']}.env",
     )
-    assert not _db_exists(ADMIN_URL, m2["db_name"])
+    assert cleanup_ephemeral_db(
+        admin_url=ADMIN_URL,
+        db_name=m3["db_name"],
+        run_id="900004",
+        attempt="1",
+        manifest_dir=manifest_dir,
+        run_env_file=manifest_dir / f"{m3['db_name']}.env",
+    )

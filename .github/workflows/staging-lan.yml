@@ -155,7 +155,7 @@ jobs:
           python3 scripts/release_component.py package --repo . --component api --tag "$STAGING_TAG" --output-dir staging-artifacts
           python3 scripts/release_component.py package --repo . --component pwa --tag "$STAGING_TAG" --output-dir staging-artifacts
 
-      - name: Provision exclusive ephemeral PostgreSQL database and migrate
+      - name: Provision exclusive ephemeral PostgreSQL database via trusted host helper and migrate
         id: db
         shell: bash
         env:
@@ -166,34 +166,28 @@ jobs:
           CANDIDATE_SHA: ${{ steps.sha.outputs.sha }}
         run: |
           set -euo pipefail
-          set -a
-          source /opt/minime-staging/config/staging.env
-          set +a
           MANIFEST_DIR="/opt/minime-staging/run/ephemeral-dbs"
-          ADMIN_URL="${STAGING_PG_ADMIN_URL:-$MINIME_DATABASE_URL}"
 
-          /opt/minime-staging/runtime/venv/bin/python scripts/staging_ephemeral_db.py reap-orphans \
-            --admin-url "$ADMIN_URL" \
+          /opt/minime-staging/bin/staging-ctl.sh db-reap-orphans \
             --manifest-dir "$MANIFEST_DIR" \
-            --repo "$GITHUB_REPOSITORY" \
-            --env-file /opt/minime-staging/config/staging.env
+            --repo "$GITHUB_REPOSITORY"
 
-          MANIFEST_JSON="$(/opt/minime-staging/runtime/venv/bin/python scripts/staging_ephemeral_db.py provision \
-            --admin-url "$ADMIN_URL" \
+          MANIFEST_JSON="$(/opt/minime-staging/bin/staging-ctl.sh db-provision \
             --run-id "$RUN_ID" \
             --attempt "$RUN_ATTEMPT" \
             --commit-sha "$CANDIDATE_SHA" \
-            --manifest-dir "$MANIFEST_DIR" \
-            --owner-role minime_staging_app \
-            --env-file /opt/minime-staging/config/staging.env)"
+            --manifest-dir "$MANIFEST_DIR")"
 
           DB_NAME="$(/opt/minime-staging/runtime/venv/bin/python -c 'import json,sys; print(json.loads(sys.argv[1])["db_name"])' "$MANIFEST_JSON")"
+          RUN_ENV_FILE="${MANIFEST_DIR}/${DB_NAME}.env"
           echo "db_name=$DB_NAME" >> "$GITHUB_OUTPUT"
           echo "manifest_dir=$MANIFEST_DIR" >> "$GITHUB_OUTPUT"
-          echo "Provisioned isolated ephemeral DB: $DB_NAME"
+          echo "run_env_file=$RUN_ENV_FILE" >> "$GITHUB_OUTPUT"
+          echo "Provisioned isolated ephemeral DB via trusted host helper: $DB_NAME"
 
           set -a
           source /opt/minime-staging/config/staging.env
+          source "$RUN_ENV_FILE"
           set +a
           /opt/minime-staging/runtime/venv/bin/alembic upgrade head
 
@@ -202,6 +196,7 @@ jobs:
         env:
           STAGING_TAG: ${{ steps.sha.outputs.tag }}
           COMMIT_SHA: ${{ steps.sha.outputs.sha }}
+          MINIME_STAGING_RUN_ENV_FILE: ${{ steps.db.outputs.run_env_file }}
         run: |
           set -euo pipefail
           # Stage PWA files cleanly before starting API so current-pwa points to this SHA without masking errors
@@ -237,10 +232,12 @@ jobs:
         env:
           EXPECTED_SHA: ${{ steps.sha.outputs.sha }}
           EXPECTED_DB: ${{ steps.db.outputs.db_name }}
+          RUN_ENV_FILE: ${{ steps.db.outputs.run_env_file }}
         run: |
           set -euo pipefail
           set -a
           source /opt/minime-staging/config/staging.env
+          source "$RUN_ENV_FILE"
           set +a
 
           PYTHONPATH=/opt/minime-staging/app/current-api/src /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" "$EXPECTED_DB" <<'PY'
@@ -350,7 +347,7 @@ jobs:
           fi
           /opt/minime-staging/bin/staging-ctl.sh status
 
-      - name: Cleanup ephemeral Staging LAN database
+      - name: Cleanup ephemeral Staging LAN database via trusted host helper
         if: always() && steps.db.outputs.db_name != ''
         shell: bash
         env:
@@ -362,17 +359,11 @@ jobs:
           set -euo pipefail
           /opt/minime-staging/bin/staging-ctl.sh scheduler-stop || true
           /opt/minime-staging/bin/staging-ctl.sh stop || true
-          set -a
-          source /opt/minime-staging/config/staging.env
-          set +a
-          ADMIN_URL="${STAGING_PG_ADMIN_URL:-$MINIME_DATABASE_URL}"
-          /opt/minime-staging/runtime/venv/bin/python scripts/staging_ephemeral_db.py cleanup \
-            --admin-url "$ADMIN_URL" \
+          /opt/minime-staging/bin/staging-ctl.sh db-cleanup \
             --db-name "$DB_NAME" \
             --run-id "$RUN_ID" \
             --attempt "$RUN_ATTEMPT" \
-            --manifest-dir "$MANIFEST_DIR" \
-            --env-file /opt/minime-staging/config/staging.env
+            --manifest-dir "$MANIFEST_DIR"
           if pgrep -u minime-staging -f "minime.cli.main scheduler" >/dev/null 2>&1; then
             echo "::error::Staging scheduler must remain OFF after cleanup."
             exit 1
