@@ -28,6 +28,7 @@ test('renders the committed ledger projection and preserves provider/model attri
   const response = page.waitForResponse(response => response.url().includes('/api/v1/dashboard/overview'));
   await page.goto('/dashboard');
   await waitForAppMounted(page);
+  await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
   const dashboardResponse = await response;
   expect(dashboardResponse.status()).toBe(200);
   const payload = (await dashboardResponse.json()) as { cost: { status: string; providers: Array<{ provider: string; models: Array<{ model: string }> }> } };
@@ -53,6 +54,7 @@ test('renders an explicit no-data state without synthetic attribution', async ({
   await page.addInitScript((projectId: string) => localStorage.setItem('minime_selected_project_id', projectId), emptyProjectId);
   await page.goto('/dashboard');
   await waitForAppMounted(page);
+  await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
   await expect(page.getByText('Sin datos de costo liquidado', { exact: true })).toBeVisible();
   await expect(page.getByText('No existe un importe verificable en el ledger.', { exact: true })).toBeVisible();
   await expect(page.getByText('CLI', { exact: true })).toHaveCount(0);

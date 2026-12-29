@@ -38,6 +38,7 @@ test('Dashboard Costos renders Chart.js stacked bars, reconciles ledger, and pre
     page = await context.newPage();
     await page.goto('/dashboard');
     await waitForAppMounted(page);
+    await page.getByRole('tab', { name: 'Telemetría y cuota' }).click();
 
     await expect(page.getByTestId('settled-cost-chart-panel')).toBeVisible();
 
