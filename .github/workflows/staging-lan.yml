@@ -33,6 +33,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SHA: ${{ github.event.inputs.commit_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
           WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WR_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -43,6 +44,10 @@ jobs:
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::commit_sha must be a full 40-character lowercase hex SHA."
+              exit 1
+            fi
+            if [[ "$WORKFLOW_SHA" != "$INPUT_SHA" ]]; then
+              echo "::error::Workflow definition SHA ($WORKFLOW_SHA) does not match commit_sha ($INPUT_SHA)."
               exit 1
             fi
             echo "approved_sha=$INPUT_SHA" >> "$GITHUB_OUTPUT"
@@ -102,6 +107,7 @@ jobs:
           echo "tag=staging-$SHORT_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Verify runner isolation and scheduler OFF before startup
+        id: sched_before
         shell: bash
         run: |
           set -euo pipefail
@@ -118,6 +124,7 @@ jobs:
             echo "::error::Staging scheduler process is still running before startup."
             exit 1
           fi
+          echo "scheduler_before=OFF" >> "$GITHUB_OUTPUT"
           echo "Isolation OK (no docker, no prod secrets) and staging scheduler OFF."
 
       - name: Install Python dependencies into isolated staging venv
@@ -155,34 +162,22 @@ jobs:
           python3 scripts/release_component.py package --repo . --component api --tag "$STAGING_TAG" --output-dir staging-artifacts
           python3 scripts/release_component.py package --repo . --component pwa --tag "$STAGING_TAG" --output-dir staging-artifacts
 
-      - name: Verify exclusive PostgreSQL database, deny prod/shared DBs, and migrate
+      - name: Verify shared minime_test identity, exclusive access, and Alembic schema
         shell: bash
         run: |
           set -euo pipefail
           set -a
           source /opt/minime-staging/config/staging.env
           set +a
-          /opt/minime-staging/runtime/venv/bin/python - <<'PY'
-          import os
-          import psycopg
-          from urllib.parse import urlparse
-
-          raw_url = os.environ["MINIME_DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
-          with psycopg.connect(raw_url, connect_timeout=5) as conn:
-              row = conn.execute("SELECT current_database(), current_user;").fetchone()
-          assert row == ("minime_staging", "minime_staging_app"), f"Unexpected DB identity: {row}"
-          print(f"Verified live PostgreSQL identity: db={row[0]} user={row[1]}")
-
-          parsed = urlparse(raw_url)
-          for forbidden in ("minime", "minime_test"):
-              forbidden_url = parsed._replace(path=f"/{forbidden}").geturl()
-              try:
-                  with psycopg.connect(forbidden_url, connect_timeout=3):
-                      raise AssertionError(f"Staging role unexpectedly connected to {forbidden}!")
-              except psycopg.Error:
-                  print(f"Verified access denied to {forbidden}")
-          PY
-          /opt/minime-staging/runtime/venv/bin/alembic upgrade head
+          /opt/minime-staging/runtime/venv/bin/python scripts/db_preflight.py \
+            --env-name staging-lan \
+            --env-var MINIME_DATABASE_URL \
+            --expected-db minime_test \
+            --expected-role minime_staging_app \
+            --require-non-admin \
+            --forbidden-dbs minime \
+            --check-exclusive \
+            --repo-root .
 
       - name: Deploy API and PWA to private loopback staging instance
         shell: bash
@@ -220,6 +215,7 @@ jobs:
             --health-sleep 1
 
       - name: Run UI and API smoke verification on Staging LAN
+        id: smoke
         shell: bash
         env:
           EXPECTED_SHA: ${{ steps.sha.outputs.sha }}
@@ -229,7 +225,7 @@ jobs:
           source /opt/minime-staging/config/staging.env
           set +a
 
-          PYTHONPATH=/opt/minime-staging/app/current-api/src /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
+          PYTHONPATH=".:/opt/minime-staging/app/current-api/src" /opt/minime-staging/runtime/venv/bin/python - "$EXPECTED_SHA" <<'PY'
           import json
           import os
           import re
@@ -238,10 +234,7 @@ jobs:
           import urllib.error
           import urllib.request
 
-          from minime.db.session import DatabaseSessionManager
-          from minime.db.repository import PostgresPersistenceUnitOfWork
-          from minime.domain.models import AuthorizedOperator
-          from minime.services.auth_service import SessionManager
+          from scripts.staging_smoke_session import run_with_scoped_smoke_session
 
           expected_sha = sys.argv[1]
           origin = "http://127.0.0.1:8797"
@@ -273,39 +266,13 @@ jobs:
           except urllib.error.HTTPError as err:
               assert err.code == 401, f"Expected 401, got {err.code}"
 
-          # Authenticated /api/v1/projects with ephemeral smoke session must return 200 and 0 prod projects
-          db_mgr = DatabaseSessionManager(os.environ["MINIME_DATABASE_URL"])
-          session = db_mgr.sessionmaker()
-          smoke_email = "staging-smoke@local.invalid"
-          try:
-              uow = PostgresPersistenceUnitOfWork(session)
-              if uow.authorized_operators.get_by_email(smoke_email) is None:
-                  uow.authorized_operators.save(
-                      AuthorizedOperator(
-                          operator_id="staging-smoke",
-                          email=smoke_email,
-                          display_name="Staging Smoke",
-                          is_active=True,
-                      )
-                  )
-              raw_token, auth_sess = SessionManager(uow).create_session(smoke_email, lifetime_seconds=60)
-              uow.commit()
-
+          # Authenticated /api/v1/projects with ID-scoped ephemeral session (never deletes pre-existing fixtures/sessions)
+          def _check_projects(raw_token: str) -> int:
               projects = json.loads(get("/api/v1/projects", headers={"Authorization": f"Bearer {raw_token}"}))
               assert isinstance(projects, list), projects
-              assert len(projects) == 0, f"Unexpected imported projects in staging DB: {len(projects)}"
-          finally:
-              session.execute(
-                  __import__("sqlalchemy").text("DELETE FROM auth_sessions WHERE operator_email = :e"),
-                  {"e": smoke_email},
-              )
-              session.execute(
-                  __import__("sqlalchemy").text("DELETE FROM authorized_operators WHERE email = :e"),
-                  {"e": smoke_email},
-              )
-              session.commit()
-              session.close()
-              db_mgr.close()
+              return len(projects)
+
+          projects_count = run_with_scoped_smoke_session(os.environ["MINIME_DATABASE_URL"], _check_projects)
 
           index_html = get("/")
           assert "<app-root" in index_html, "Missing <app-root> in UI index.html"
@@ -320,7 +287,7 @@ jobs:
           pwa_ver = json.loads(get("/version.json"))
           assert pwa_ver["commit_sha"] == expected_sha, f"PWA SHA mismatch: {pwa_ver}"
 
-          print(f"SMOKE_OK sha={expected_sha} db=minime_staging projects=0 bundle={m.group(1)}")
+          print(f"SMOKE_OK sha={expected_sha} db=minime_test projects={projects_count} bundle={m.group(1)}")
           PY
 
           ss -tln | grep -E '127\.0\.0\.1:8797\b'
@@ -333,6 +300,7 @@ jobs:
             echo "::error::Staging scheduler must remain OFF after smoke exit."
             exit 1
           fi
+          echo "scheduler_after=OFF" >> "$GITHUB_OUTPUT"
           /opt/minime-staging/bin/staging-ctl.sh status
 
       - name: Write sanitized Staging LAN summary
@@ -341,13 +309,15 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ steps.sha.outputs.sha }}
           TRIGGER_MODE: ${{ needs.authorize.outputs.trigger_mode }}
+          SCHEDULER_BEFORE: ${{ steps.sched_before.outputs.scheduler_before }}
+          SCHEDULER_AFTER: ${{ steps.smoke.outputs.scheduler_after }}
         run: |
           {
             echo "### Staging LAN Smoke Result"
             echo "- **Candidate SHA:** \`$CANDIDATE_SHA\`"
             echo "- **Authorization mode:** \`$TRIGGER_MODE\`"
             echo "- **Runner:** \`mini-me-staging-lan\` (isolated user \`minime-staging\`, no Docker socket)"
-            echo "- **Database:** \`minime_staging\` (role \`minime_staging_app\`, loopback \`127.0.0.1:5432\`)"
+            echo "- **Database:** \`minime_test\` (role \`minime_staging_app\`, loopback \`127.0.0.1:5432\`, no migrations in staging)"
             echo "- **Origin:** \`http://127.0.0.1:8797\` (loopback-only; access via SSH tunnel)"
-            echo "- **Scheduler:** OFF before & after"
+            echo "- **Scheduler:** before=\`${SCHEDULER_BEFORE:-no verificado}\`, after=\`${SCHEDULER_AFTER:-no verificado}\`"
           } >> "$GITHUB_STEP_SUMMARY"
