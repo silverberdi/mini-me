@@ -2859,10 +2859,20 @@ class NativeOrchestrationCoordinator:
             # authorization and proof that both recorded processes are gone;
             # otherwise preserve the fail-closed ambiguity boundary.
             previous = incomplete[-1]
+            same_propose_candidate = (
+                stage == "PROPOSE"
+                and previous.get("candidate", {}).get("run_id") == candidate.get("run_id")
+                and previous.get("candidate", {}).get("stage") == candidate.get("stage")
+                and previous.get("candidate", {}).get("worktree") == candidate.get("worktree")
+                and previous.get("candidate", {}).get("branch") == candidate.get("branch")
+                and previous.get("candidate", {}).get("candidate_sha") == candidate.get("candidate_sha")
+            )
             if (
                 not authorized_retry
-                or previous.get("candidate") != candidate
-                or previous.get("claim_key") != claim_key
+                or not (
+                    previous.get("candidate") == candidate
+                    or same_propose_candidate
+                )
             ):
                 release_recovery_claim()
                 return None
