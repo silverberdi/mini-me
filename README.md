@@ -5,6 +5,7 @@ mini me es una aplicación personal de instalación única que coordina agentes 
 **Contrato rector:** [docs/CONTRATO_RECTOR.md](docs/CONTRATO_RECTOR.md) (versión 2.1).
 **Contexto de OpenSpec:** [openspec/config.yaml](openspec/config.yaml).
 **Instrucciones para agentes:** [AGENTS.md](AGENTS.md).
+**Runbook de Test y Staging LAN:** [docs/STAGING_LAN.md](docs/STAGING_LAN.md) (plantilla sin secretos: [config/staging.env.example](config/staging.env.example)).
 **Historial de entregas:** [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Dirección vigente

@@ -1,61 +1,73 @@
-# Mini me — Ambiente Privado Staging LAN (#832)
+# Mini me — Runbook Operativo de Test y Staging LAN
 
-Ambiente privado de pruebas en `192.168.0.194`, completamente aislado de producción (`/opt/minime`, `minime-api.service`, `minime-scheduler.service`, base `minime` y base compartida `minime_test`).
+Este documento es el único runbook operativo para **Test** y **Staging LAN**. En la arquitectura vigente existen únicamente **dos bases de datos permanentes**:
+1. `minime`: base exclusiva de producción (protegida; inaccesible desde Test y Staging LAN).
+2. `minime_test`: base compartida permanente para **Test** y **Staging LAN**.
 
-## Recursos exclusivos
-- **Usuario Linux:** `minime-staging` (sin `docker`, sin `sudo`, sin lectura de `/etc/minime/`).
-- **Directorio raíz:** `/opt/minime-staging/` (`app/`, `bin/staging-ctl.sh`, `config/staging.env`, `repos/`, `workspaces/`, `logs/`, `run/`).
-- **PostgreSQL:** base `minime_staging`, rol `minime_staging_app` en `127.0.0.1:5432`.
-- **Puerto loopback:** `127.0.0.1:8797` (sin DNS ni exposición pública).
-- **Runner GitHub Actions:** `mini-me-staging-lan` (etiqueta `mini-me-staging`, `/opt/actions-runner-minime-staging`).
+> **Nota sobre CI (`pr-validation.yml`):** el workflow de PR Validation en GitHub Actions levanta un contenedor PostgreSQL efímero en `localhost:5432/minime_test` y **no** migra la instancia compartida `minime_test` del host privado. Por ello, antes de validar un candidato en Staging LAN, el operador/flujo autorizado debe aplicar y probar la migración de ese candidato sobre `minime_test`. **Staging LAN nunca crea, borra ni migra bases.**
 
-## 1. Acceder desde el Mac por túnel SSH
+---
+
+## 1. Matriz de configuración por entorno
+
+| Entorno | Base compartida | Host / alias | Archivo / variable DSN | Cuenta / rol |
+| --- | --- | --- | --- | --- |
+| **Test (QA / local)** | `minime_test` | Alias privado resuelto por el entorno de pruebas (`<POSTGRES_HOST_ALIAS>:5432`; ver [config/staging.env.example](../config/staging.env.example)) | Variable `MINIME_TEST_DATABASE_URL` en el entorno privado de pruebas | Cuenta de pruebas autorizada sobre `minime_test` (sin acceso a `minime`) |
+| **Staging LAN** | `minime_test` | Loopback del host privado (`127.0.0.1:5432` o alias interno configurado en privado) | Archivo privado `/opt/minime-staging/config/staging.env` (`chmod 0600`), variable `MINIME_DATABASE_URL` | `minime_staging_app` (sin `CREATEDB`, sin `SUPERUSER`, sin acceso a `minime`) |
+
+- Los identificadores internos de red y credenciales reales permanecen exclusivamente en configuración privada (`/opt/minime-staging/config/staging.env` y variables privadas del entorno de pruebas), nunca en este repositorio.
+- Plantilla versionada sin secretos: [config/staging.env.example](../config/staging.env.example).
+
+---
+
+## 2. Preflight de solo lectura (obligatorio)
+
+El script [scripts/db_preflight.py](../scripts/db_preflight.py) comprueba entorno, base conectada, rol y revisión(es) Alembic **sin imprimir DSN, contraseñas ni datos** y **sin caer automáticamente en `localhost` ni en producción**:
+
 ```bash
-ssh -N -L 8797:127.0.0.1:8797 silverman@192.168.0.194
-```
-Luego abrir en el navegador:
-- UI: `http://127.0.0.1:8797`
-- Health API + SHA: `curl -sS http://127.0.0.1:8797/health | python3 -m json.tool`
+# Entorno Test (verifica MINIME_TEST_DATABASE_URL -> minime_test y revisión Alembic del checkout)
+python3 scripts/db_preflight.py \
+  --env-name test \
+  --env-var MINIME_TEST_DATABASE_URL \
+  --expected-db minime_test \
+  --forbidden-dbs minime \
+  --repo-root .
 
-## 2. Activación del workflow y actualización a otro SHA candidato
-### Registro inicial sin disparar producción
-GitHub Actions exige que los workflows `workflow_dispatch` / `workflow_run` existan en la rama por defecto (`main`) antes de poder invocarlos (`HTTP 404` si solo viven en una rama de PR).
-- Al fusionar únicamente los cambios de infraestructura (`.github/workflows/staging-lan.yml`, `docs/STAGING_LAN.md`, `openspec/`), `release-and-deploy.yml` detecta `deploy_api=false` y `deploy_pwa=false`, por lo que **no promociona ni reinicia producción**.
-- Para SHAs candidatos fuera de `main`/`release/*` (como `#830`), se requiere aprobación del Environment `staging-lan` antes de reservar el runner y pasar el SHA completo de 40 caracteres:
-
-### Vía GitHub Actions (recomendado)
-```bash
-gh workflow run staging-lan.yml --ref main -f commit_sha=<SHA_40_CARACTERES>
-```
-### Vía SSH (sin tocar producción)
-```bash
-ssh silverman@192.168.0.194 'sudo -u minime-staging /opt/minime-staging/bin/staging-ctl.sh status'
-```
-
-## 3. Base descartable para candidatos con esquema incompatible (ej. #830)
-Nunca reutilizar ni revertir la base de producción (`minime`) ni la compartida (`minime_test`). Para probar un candidato con migraciones incompatibles:
-```bash
-# Crear DB descartable en local-ai-stack-postgres-1 (solo operador autorizado):
-docker exec local-ai-stack-postgres-1 psql -U n8n -c "CREATE DATABASE minime_staging_cand OWNER minime_staging_app;"
-# Ajustar temporalmente MINIME_DATABASE_URL en /opt/minime-staging/config/staging.env, migrar con alembic upgrade head,
-# y al finalizar restaurar minime_staging y eliminar la DB descartable:
-docker exec local-ai-stack-postgres-1 psql -U n8n -c "DROP DATABASE IF EXISTS minime_staging_cand;"
-```
-
-## 4. Scheduler de pruebas (apagado por defecto) y apagado exclusivo
-```bash
-# Ver estado de Staging LAN:
-ssh silverman@192.168.0.194 'sudo -u minime-staging /opt/minime-staging/bin/staging-ctl.sh status'
-
-# Apagar SOLO la instancia de pruebas (API + scheduler de staging, sin tocar producción):
-ssh silverman@192.168.0.194 'sudo -u minime-staging /opt/minime-staging/bin/staging-ctl.sh stop'
-
-# Iniciar/detener manualmente el scheduler de pruebas (solo si se autoriza un caso):
-ssh silverman@192.168.0.194 'sudo -u minime-staging /opt/minime-staging/bin/staging-ctl.sh scheduler-start'
-ssh silverman@192.168.0.194 'sudo -u minime-staging /opt/minime-staging/bin/staging-ctl.sh scheduler-stop'
+# Entorno Staging LAN (añade verificación de rol no privilegiado y acceso exclusivo)
+python3 scripts/db_preflight.py \
+  --env-name staging-lan \
+  --env-var MINIME_DATABASE_URL \
+  --expected-db minime_test \
+  --expected-role minime_staging_app \
+  --require-non-admin \
+  --forbidden-dbs minime \
+  --check-exclusive \
+  --repo-root .
 ```
 
-## 5. Limpieza exclusiva de recursos de Staging LAN
-```bash
-ssh silverman@192.168.0.194 'sudo -u minime-staging /opt/minime-staging/bin/staging-ctl.sh stop && sudo -u minime-staging rm -rf /opt/minime-staging/workspaces/* /opt/minime-staging/repos/*'
-```
+Si falta la variable, apunta a otra base (p. ej. `minime`), el rol tiene `CREATEDB`/`SUPERUSER`, existe otro consumidor activo o la revisión Alembic no coincide con `alembic heads` del candidato, el preflight falla de forma accionable antes de iniciar Staging LAN sin alterar ni vaciar `minime_test`.
+
+---
+
+## 3. Flujo previo de migración/prueba en `minime_test` y coordinación exclusiva
+
+1. **Coordinar uso exclusivo:** antes de migrar o lanzar Staging LAN, confirmar que ningún otro proceso de pruebas o runner esté conectado a `minime_test` (`--check-exclusive` valida `pg_stat_activity`).
+2. **Migrar y probar el candidato en `minime_test`:**
+   ```bash
+   MINIME_DATABASE_URL="$MINIME_TEST_DATABASE_URL" alembic upgrade head
+   python3 scripts/db_preflight.py --env-name test --env-var MINIME_TEST_DATABASE_URL --expected-db minime_test --repo-root .
+   ```
+3. **Ejecutar Staging LAN sobre el SHA exacto:** `.github/workflows/staging-lan.yml` verifica `HEAD == EXPECTED_SHA`, ejecuta `db_preflight.py --check-exclusive`, despliega API + PWA en `127.0.0.1:8797`, conserva los fixtures existentes en `minime_test` (no borra ni vacía datos) y mantiene el scheduler de Staging apagado antes y después.
+
+---
+
+## 4. Acceso por túnel SSH y operación segura
+
+- **Túnel SSH (desde estación autorizada):** `ssh -N -L 8797:127.0.0.1:8797 <USER>@<STAGING_HOST_ALIAS>`
+  - UI: `http://127.0.0.1:8797`
+  - Health API + SHA: `curl -sS http://127.0.0.1:8797/health | python3 -m json.tool`
+- **Scheduler apagado por defecto:**
+  - Estado: `/opt/minime-staging/bin/staging-ctl.sh status`
+  - Detener scheduler/instancia: `/opt/minime-staging/bin/staging-ctl.sh scheduler-stop` / `/opt/minime-staging/bin/staging-ctl.sh stop`
+- **Limpieza de workspaces de Staging LAN (sin tocar `minime_test`):**
+  - `/opt/minime-staging/bin/staging-ctl.sh stop && rm -rf /opt/minime-staging/workspaces/* /opt/minime-staging/repos/*`
