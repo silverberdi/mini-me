@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,6 +11,8 @@ from minime.services.agent_runner import (
     NativeOpenSpecWorkflowUnavailable,
 )
 from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+from minime.domain.enums import OrchestrationStage
+from minime.domain.models import OrchestrationRun
 
 
 def test_slugify_request_and_branch_formatting():
@@ -59,6 +62,72 @@ async def test_worktree_manager_create_request_worktree(tmp_path: Path):
     assert info.branch_name == "request-171-add-openspec-orchestration"
     assert str(info.path).startswith(str(managed_root))
     assert info.base_sha == "commit123"
+
+
+@pytest.mark.asyncio
+async def test_documentation_worktree_refreshes_clean_recorded_base_after_pr1(tmp_path: Path):
+    repo_dir = tmp_path / "repo"
+    managed_root = tmp_path / "worktrees"
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow,
+        "proj-doc-refresh",
+        repo_dir,
+        managed_root,
+        canonical_repository_identity="github.com/org/doc-refresh",
+    )
+    run_id = "run-doc-refresh"
+    change_name = "issue-831-doc-refresh"
+    uow.orchestration_runs.save(
+        OrchestrationRun(
+            run_id=run_id,
+            project_id="proj-doc-refresh",
+            change_name=change_name,
+            base_sha=subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True
+            ).strip(),
+            current_stage=OrchestrationStage.DOC_CLOSING,
+        )
+    )
+    manager = WorktreeManager(repo_dir, uow=uow)
+
+    first = await manager.create_documentation_worktree(
+        project_id="proj-doc-refresh",
+        issue_number=831,
+        issue_title="Documentation refresh",
+        run_id=run_id,
+    )
+    old_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True
+    ).strip()
+    (repo_dir / "pr1-merged.txt").write_text("merged\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pr1-merged.txt"], cwd=repo_dir, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "PR1 merged"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    new_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True
+    ).strip()
+    subprocess.run(["git", "push", "origin", "HEAD:refs/heads/main"], cwd=repo_dir, check=True)
+
+    second = await manager.create_documentation_worktree(
+        project_id="proj-doc-refresh",
+        issue_number=831,
+        issue_title="Documentation refresh",
+        run_id=run_id,
+    )
+
+    assert second.path == first.path
+    assert subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=second.path, text=True
+    ).strip() == new_sha
+    assert old_sha != new_sha
+    assert (second.path / "pr1-merged.txt").read_text(encoding="utf-8") == "merged\n"
+    owner = uow.orchestration_worktree_ownerships.get_by_canonical_path(str(second.path.resolve()))
+    assert owner is not None and owner.source_base_sha == new_sha
 
 
 def test_agent_runner_dynamic_workflow_resolution_codex(tmp_path: Path):

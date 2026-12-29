@@ -327,6 +327,43 @@ async def test_documentation_worktree_persists_run_ownership_before_return(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_documentation_worktree_hydrates_only_candidate_openspec_change(tmp_path):
+    from minime.domain.enums import OrchestrationStage
+    from minime.domain.models import OrchestrationRun
+
+    repo = tmp_path / "repo"
+    uow = InMemoryPersistenceUnitOfWork()
+    setup_managed_repository_fixture(
+        uow, "doc-hydrate-project", repo, repo / ".minime" / "worktrees",
+        canonical_repository_identity="github.com/org/doc-hydrate-project",
+    )
+    change_name = "issue-518-native-doc-hydration"
+    run_record = OrchestrationRun(
+        run_id="doc-run-518", project_id="doc-hydrate-project", change_name=change_name,
+        base_sha="main", current_stage=OrchestrationStage.DOC_CLOSING,
+    )
+    uow.orchestration_runs.save(run_record)
+    candidate = tmp_path / "candidate"
+    await run(["git", "worktree", "add", "--detach", str(candidate), "HEAD"], repo)
+    change_dir = candidate / "openspec" / "changes" / change_name
+    change_dir.mkdir(parents=True)
+    (change_dir / "proposal.md").write_text("proposal\n", encoding="utf-8")
+    (candidate / "unrelated.txt").write_text("must not transfer\n", encoding="utf-8")
+    await run(["git", "add", f"openspec/changes/{change_name}/proposal.md"], candidate)
+    await run(["git", "commit", "-m", "candidate openspec change"], candidate)
+
+    manager = WorktreeManager(repo, uow=uow)
+    info = await manager.create_documentation_worktree(
+        project_id="doc-hydrate-project", issue_number=518,
+        issue_title="Native doc hydration", change_name=change_name,
+        run_id=run_record.run_id, source_worktree_path=candidate,
+    )
+
+    assert (info.path / "openspec" / "changes" / change_name / "proposal.md").read_text() == "proposal\n"
+    assert not (info.path / "unrelated.txt").exists()
+
+
+@pytest.mark.asyncio
 async def test_legacy_documentation_worktree_requires_matching_invocation_to_adopt(tmp_path):
     import json
 

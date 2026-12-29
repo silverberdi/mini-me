@@ -2601,9 +2601,21 @@ class NativeOrchestrationCoordinator:
         claim_prefix = f"stage-invocation:{run.run_id}:{stage}:"
         claim_key = f"{claim_prefix}{candidate['fingerprint']}"
         if recovery_claim is not None and recovery_claim.claim_key != claim_key:
+            # Propose fingerprints include the native OpenSpec files.  A
+            # worker can die after writing a partial proposal, so the
+            # watchdog may have safely reacquired the old fingerprint claim
+            # before this method observes the worktree.  The recovery gate
+            # below already proves the old processes are gone; release that
+            # temporary old-key lock and let the authorized same-run resume
+            # acquire the current fingerprint instead.  Other stages retain
+            # the exact-key fail-closed rule.
+            if stage != "PROPOSE":
+                claims.release_claim(recovery_claim)
+                uow.commit()
+                return None
             claims.release_claim(recovery_claim)
             uow.commit()
-            return None
+            recovery_claim = None
         prior_claim = claims.get_by_key(claim_key)
         events_repo = getattr(uow, "orchestration_stage_events", None)
         if events_repo is None or not callable(getattr(events_repo, "list_by_run", None)):
@@ -2622,6 +2634,20 @@ class NativeOrchestrationCoordinator:
             for event in all_stage_events
             if (event.evidence_references or {}).get("claim_key") == claim_key
         ]
+        proven_preflight_recovery = False
+        actions_repo = getattr(uow, "orchestration_external_actions", None)
+        if actions_repo is not None and callable(getattr(actions_repo, "list_by_run", None)):
+            action_prefix = f"{stage.lower()}:{run.run_id}:"
+            for action in actions_repo.list_by_run(run.run_id):
+                payload = getattr(action, "result_payload", {}) or {}
+                if (
+                    str(getattr(action, "action_key", "")).startswith(action_prefix)
+                    and getattr(getattr(action, "status", None), "value", getattr(action, "status", None)) == "FAILED"
+                    and payload.get("failure_kind") == "capacity_preflight"
+                    and payload.get("preflight_failure_proven") is True
+                ):
+                    proven_preflight_recovery = True
+                    break
         starts: dict[str, dict[str, Any]] = {}
         terminal: set[str] = set()
         terminal_status: dict[str, str] = {}
@@ -2719,13 +2745,35 @@ class NativeOrchestrationCoordinator:
                     and int(previous_start.get("recovery_count", 0)) == 0
                     and previous_attempt_id is not None
                 )
-                if not (safe_preflight_retry or safe_propose_retry):
+                safe_capability_preflight_retry = (
+                    stage == "PREPARING_EXECUTION"
+                    and last_status == "FAILED"
+                    and isinstance(previous_result.get("message"), str)
+                    and previous_result["message"].startswith(
+                        "Installed minime-request-normalizer skill is missing for "
+                    )
+                    and previous_start.get("candidate") == candidate
+                    # The first retry may have run before the worker received
+                    # the corrected canonical capability mount. A second
+                    # retry remains fail-closed: same candidate, no process,
+                    # and the same missing-skill preflight evidence.
+                    and int(previous_start.get("recovery_count", 0)) <= 1
+                    and not process_was_observed
+                    and previous_attempt_id is not None
+                )
+                if not (safe_preflight_retry or safe_propose_retry or safe_capability_preflight_retry):
                     release_recovery_claim()
                     return None
                 recovery_count = 1
                 recovered_from_attempt_id = previous_attempt_id
                 recovery_reason = (
-                    "incomplete_propose_retry" if safe_propose_retry else "known_preflight_failure"
+                    "incomplete_propose_retry"
+                    if safe_propose_retry
+                    else (
+                        "missing_canonical_skill_preflight"
+                        if safe_capability_preflight_retry
+                        else "known_preflight_failure"
+                    )
                 )
         incomplete = [item for key, item in starts.items() if key not in terminal]
         abandoned_attempt: dict[str, Any] | None = None
@@ -2755,6 +2803,20 @@ class NativeOrchestrationCoordinator:
                     max_recoveries=max_recoveries,
                 ):
                     reclaim_dead_process_claim = True
+                elif (
+                    proven_preflight_recovery
+                    and prev_attempt.get("candidate") == candidate
+                    and not any(
+                    event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prev_attempt.get("attempt_id")
+                    for event in stage_events
+                    )
+                ):
+                    # The provider rejected the dispatch before a CLI process
+                    # existed.  That durable proof is sufficient to reclaim
+                    # this stage-index claim once; generic ambiguous work
+                    # remains fail-closed.
+                    reclaim_dead_process_claim = True
             if not reclaim_dead_process_claim:
                 return None
         if prior_claim is not None and incomplete:
@@ -2770,7 +2832,13 @@ class NativeOrchestrationCoordinator:
             process_event = next(
                 (
                     event.evidence_references or {}
-                    for event in reversed(stage_events)
+                    # The partial proposal may have changed the candidate
+                    # fingerprint (for example by writing proposal.md) while
+                    # retaining the same run, worktree, branch and HEAD.  In
+                    # that case the process-start event still carries the
+                    # old fingerprint claim, so search the run/stage prefix
+                    # rather than only the newly computed claim key.
+                    for event in reversed(all_stage_events)
                     if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
                     and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
                 ),
@@ -2788,15 +2856,68 @@ class NativeOrchestrationCoordinator:
                 recovery_count=prior_recovery_count,
                 max_recoveries=max_recoveries,
             ):
-                release_recovery_claim()
-                return None
+                no_workflow_process = not any(
+                    event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+                    for event in stage_events
+                )
+                if not (
+                    proven_preflight_recovery
+                    and previous.get("candidate") == candidate
+                    and no_workflow_process
+                ):
+                    release_recovery_claim()
+                    return None
             recovery_count = prior_recovery_count + 1
             abandoned_attempt = previous
         elif incomplete:
-            # A different candidate cannot bypass an active or ambiguous
-            # run/stage attempt merely by producing a different fingerprint.
-            release_recovery_claim()
-            return None
+            # A released claim can still have an incomplete invocation event
+            # when the worker disappeared after the dispatcher released its
+            # lease.  Re-enter only with an explicit Run-bound recovery
+            # authorization and proof that both recorded processes are gone;
+            # otherwise preserve the fail-closed ambiguity boundary.
+            previous = incomplete[-1]
+            same_propose_candidate = (
+                stage == "PROPOSE"
+                and previous.get("candidate", {}).get("run_id") == candidate.get("run_id")
+                and previous.get("candidate", {}).get("stage") == candidate.get("stage")
+                and previous.get("candidate", {}).get("worktree") == candidate.get("worktree")
+                and previous.get("candidate", {}).get("branch") == candidate.get("branch")
+                and previous.get("candidate", {}).get("candidate_sha") == candidate.get("candidate_sha")
+            )
+            if (
+                not authorized_retry
+                or not (
+                    previous.get("candidate") == candidate
+                    or same_propose_candidate
+                )
+            ):
+                release_recovery_claim()
+                return None
+            prior_attempt_id = previous.get("attempt_id")
+            process_event = next(
+                (
+                    event.evidence_references or {}
+                    for event in reversed(all_stage_events)
+                    if event.event_type == "STAGE_INVOCATION_PROCESS_STARTED"
+                    and (event.evidence_references or {}).get("attempt_id") == prior_attempt_id
+                ),
+                None,
+            )
+            if not self._stage_recovery_is_safe(
+                previous.get("coordinator_process"),
+                (process_event or {}).get("process_identity"),
+                process_identity(),
+                candidate_matches=True,
+                recovery_count=int(previous.get("recovery_count", 0)),
+                max_recoveries=max_recoveries,
+            ):
+                release_recovery_claim()
+                return None
+            recovery_count = int(previous.get("recovery_count", 0)) + 1
+            recovered_from_attempt_id = prior_attempt_id
+            recovery_reason = "authorized_orphaned_stage_resume"
+            abandoned_attempt = previous
         owner = f"stage:{stage}:{uuid4()}"
         claim = recovery_claim or claims.acquire_or_reacquire(
             claim_key=claim_key,
@@ -3193,6 +3314,24 @@ class NativeOrchestrationCoordinator:
             self._finish_native_dispatch(
                 uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS", None
             )
+            raise
+        except CapacityExhaustedError as exc:
+            # Capacity is checked before the provider CLI is started.  Close
+            # that proven pre-dispatch refusal as a retryable failure instead
+            # of poisoning the Run with an ambiguous external effect.
+            if await self._close_preflight_failed_invocation(uow, run, invocation, exc):
+                self._finish_native_dispatch(
+                    uow, run, operation, attempt_id, action_key, claim, "FAILED", str(exc),
+                    result_payload={
+                        "failure_kind": "capacity_preflight",
+                        "preflight_failure_proven": True,
+                        "provider_id": getattr(exc, "provider_id", None),
+                    },
+                )
+            else:
+                self._finish_native_dispatch(
+                    uow, run, operation, attempt_id, action_key, claim, "AMBIGUOUS", str(exc)
+                )
             raise
         except Exception as exc:
             self._finish_native_dispatch(
@@ -4962,12 +5101,41 @@ class NativeOrchestrationCoordinator:
                 expected_explore_wf = None
 
             stored_explore = (active_run.stop_details or {}).get("explore_checkpoint")
+            if not operator_clarification and isinstance(stored_explore, dict):
+                resolved_gates = (active_run.stop_details or {}).get("resolved_human_gates") or []
+                checkpoint_gate_id = (stored_explore.get("human_payload") or {}).get("gate_id")
+                recorded_response = next(
+                    (
+                        item.get("response")
+                        for item in reversed(resolved_gates)
+                        if isinstance(item, dict)
+                        and item.get("response")
+                        and (
+                            not checkpoint_gate_id
+                            or item.get("gate_id") == checkpoint_gate_id
+                        )
+                        and str(item.get("stage") or "").upper() == "EXPLORING"
+                    ),
+                    None,
+                )
+                if isinstance(recorded_response, str) and recorded_response.strip():
+                    # The scheduler may re-enter after the accepted native
+                    # response has already been marked COMPLETED. Reuse only
+                    # the response durably recorded for this checkpoint; do
+                    # not synthesize or accept a new authorization here.
+                    operator_clarification = recorded_response
             checkpoint_verified = (
                 expected_explore_wf is not None
                 and isinstance(stored_explore, dict)
                 and stored_explore.get("run_id") == active_run.run_id
                 and stored_explore.get("provider") == thinker_provider
-                and stored_explore.get("status") in {"HUMAN_REQUIRED", "READY_TO_PROPOSE"}
+                # A human response clears the active gate and marks the
+                # checkpoint RESOLVED.  That resolved checkpoint still is the
+                # authoritative evidence for the same Explore response; it
+                # must remain eligible for the one explicitly authorized
+                # clarification re-entry instead of being treated as lost.
+                and stored_explore.get("status")
+                in {"HUMAN_REQUIRED", "READY_TO_PROPOSE", "RESOLVED"}
                 and stored_explore.get("checkpoint_version") == 2
                 and stored_explore.get("response_status") == "COMPLETE"
                 and stored_explore.get("response_source")
@@ -4980,10 +5148,13 @@ class NativeOrchestrationCoordinator:
             same_context = (
                 checkpoint_verified and stored_explore.get("context_sha256") == explore_context_sha
             )
+            resolved_checkpoint = (
+                checkpoint_verified and stored_explore.get("status") == "RESOLVED"
+            )
             authorized_clarification = (
                 checkpoint_verified
                 and not same_context
-                and stored_explore.get("status") == "HUMAN_REQUIRED"
+                and stored_explore.get("status") in {"HUMAN_REQUIRED", "RESOLVED"}
                 and isinstance(operator_clarification, str)
                 and bool(operator_clarification.strip())
             )
@@ -4996,7 +5167,8 @@ class NativeOrchestrationCoordinator:
             # ambiguous. Never turn an ordinary resumed API call into another
             # paid inference. Recovery is explicit, Run-bound and one-use.
             recovery_needed = (
-                stored_explore is not None and not (same_context or authorized_clarification)
+                stored_explore is not None
+                and not (same_context or authorized_clarification or resolved_checkpoint)
             ) or (
                 stored_explore is None
                 and stage_before_explore == OrchestrationStage.EXPLORING
@@ -5038,9 +5210,18 @@ class NativeOrchestrationCoordinator:
                         current_stage=OrchestrationStage.EXPLORING,
                         message="Explore recovery authorization has already been consumed.",
                     )
-            if same_context:
+            if same_context or resolved_checkpoint:
+                # A resolved Explore checkpoint already contains the durable
+                # human decision.  Reuse it as a successful Explore result;
+                # do not spend another CLI turn or leave the Run paused with
+                # the misleading "Explore failed" outcome.
+                resolved_status = (
+                    "READY_TO_PROPOSE"
+                    if stored_explore.get("status") == "RESOLVED"
+                    else stored_explore["status"]
+                )
                 explore_result = {
-                    "status": stored_explore["status"],
+                    "status": resolved_status,
                     "human_payload": self._safe_human_payload(stored_explore.get("human_payload")),
                 }
             else:
@@ -7434,6 +7615,7 @@ class NativeOrchestrationCoordinator:
                 change_name=change_name,
                 base_branch=base_branch,
                 run_id=active_run.run_id,
+                source_worktree_path=worktree_path,
             )
             doc_path = doc_worktree_info.path
 
@@ -9257,6 +9439,7 @@ class NativeOrchestrationCoordinator:
         claim_context: RecoveryClaimContext,
         attempt_status: str,
         error_message: str | None,
+        result_payload: dict[str, Any] | None = None,
     ) -> None:
         """Close one observed native result; crashes remain in-progress/ambiguous."""
         validate = getattr(uow.claims, "validate_cas", None)
@@ -9288,6 +9471,7 @@ class NativeOrchestrationCoordinator:
             uow.orchestration_external_actions.update_status(
                 action_key=action_key,
                 status=status,
+                result_payload=result_payload,
                 error_message=redact_secrets(error_message)[:1000] if error_message else None,
             )
             uow.commit()
@@ -12143,6 +12327,11 @@ class NativeOrchestrationCoordinator:
         clean_env = AgentProcessConfinement.prepare_candidate_test_environment()
         clean_env.pop("MINIME_DATABASE_URL", None)
         clean_env.pop("MINIME_EXPECTED_DATABASE", None)
+        # Candidate tests must not mutate the candidate with interpreter
+        # bytecode, even when the parent worker was launched without the
+        # process-wide guard.  Keep this boundary explicit for every Python
+        # test subprocess.
+        clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         cmd = plan.command
         command_text = plan.command_text
@@ -13046,6 +13235,25 @@ class NativeOrchestrationCoordinator:
         if uow is not None and run is not None:
             events_repo = getattr(uow, "orchestration_stage_events", None)
             prior_events = events_repo.list_by_run(run.run_id) if events_repo else []
+            # A completed native Sync is durable evidence for this exact
+            # documentation worktree.  On the next scheduler sweep, continue
+            # with Archive instead of attempting the same Sync again.  A
+            # documented archive recovery reset remains the sole exception;
+            # `_doc_archive_reset_requires_sync_replay` below then requires a
+            # fresh native Sync over the preserved candidate.
+            sync_already_completed = any(
+                event.event_type == "STAGE_INVOCATION_COMPLETED"
+                and str((event.evidence_references or {}).get("claim_key") or "").startswith(
+                    f"stage-invocation:{run.run_id}:SYNC:"
+                )
+                and (event.evidence_references or {}).get("candidate", {}).get("run_id")
+                == run.run_id
+                and (event.evidence_references or {}).get("candidate", {}).get("worktree")
+                == str(doc_path.resolve())
+                and (event.evidence_references or {}).get("result", {}).get("effect_verified")
+                is True
+                for event in prior_events
+            )
             if operator_action_id:
                 sync_starts = {
                     str((event.evidence_references or {}).get("attempt_id"))
@@ -13331,9 +13539,17 @@ class NativeOrchestrationCoordinator:
             return "incomplete", "active Change path is a symbolic link"
         if active_change.exists() and not active_change.is_dir():
             return "incomplete", "active Change path is not a directory"
-        if active_change.is_dir() and archived:
-            return "ambiguous", "both an active Change and matching archive entries exist"
-        if active_change.is_dir():
+        active_is_present = active_change.is_dir()
+        if active_is_present and archived:
+            # Some native OpenSpec versions retain the active directory after
+            # materializing the dated archive entry.  Accept that result only
+            # when the active and archived trees are byte-for-byte identical;
+            # divergent trees remain fail-closed as an ambiguous recovery.
+            if len(archived) == 1 and cls._same_openspec_tree(active_change, archived[0]):
+                active_is_present = False
+            else:
+                return "ambiguous", "both an active Change and matching archive entries exist"
+        if active_is_present:
             return "active", "active Change is present"
         if len(archived) != 1:
             return "ambiguous", f"expected one matching archive entry, found {len(archived)}"
@@ -13377,6 +13593,15 @@ class NativeOrchestrationCoordinator:
 
         return "archived_complete", "archived Change and corresponding main specs are present"
 
+    @staticmethod
+    def _same_openspec_tree(left: Path, right: Path) -> bool:
+        """Confirm a retained native active tree is exactly its archive copy."""
+        left_files = sorted(path.relative_to(left) for path in left.rglob("*") if path.is_file())
+        right_files = sorted(path.relative_to(right) for path in right.rglob("*") if path.is_file())
+        if left_files != right_files:
+            return False
+        return all((left / rel).read_bytes() == (right / rel).read_bytes() for rel in left_files)
+
     async def _push_branch(self, worktree_path: Path, branch_name: str) -> None:
         """Publish a candidate through the configured GitHub adapter identity."""
         candidate_sha = await self._get_git_head_sha(worktree_path)
@@ -13408,6 +13633,13 @@ class NativeOrchestrationCoordinator:
 
     async def _ensure_candidate_commit(self, worktree_path: Path, issue_number: int) -> None:
         """Persist Apply output before publishing it; never publish a dirty worktree."""
+        # Test executors are untrusted with respect to workspace hygiene.  Drop
+        # only untracked runtime artifacts before inspecting the candidate;
+        # tracked bytecode is handled below as an explicit deletion so the
+        # resulting candidate cannot retain it.
+        from minime.services.candidate_manifest import purge_transient_generated_artifacts
+
+        purge_transient_generated_artifacts(worktree_path)
         staged_before = await self._git_run(
             worktree_path, ["diff", "--cached", "--name-only", "-z"]
         )
@@ -13417,6 +13649,15 @@ class NativeOrchestrationCoordinator:
         untracked = await self._git_run(
             worktree_path, ["ls-files", "--others", "--exclude-standard", "-z"]
         )
+        deleted_generated = await self._git_run(
+            worktree_path, ["diff", "--name-status", "--diff-filter=D", "-z"]
+        )
+        deleted_generated_paths = []
+        deleted_fields = [field for field in deleted_generated.stdout.split("\0") if field]
+        for index in range(0, len(deleted_fields) - 1, 2):
+            path = deleted_fields[index + 1]
+            if path.endswith((".pyc", ".pyo")) or "__pycache__/" in path:
+                deleted_generated_paths.append(path)
         tracked_paths = sorted(
             {
                 path
@@ -13431,7 +13672,7 @@ class NativeOrchestrationCoordinator:
                 if path and not path.endswith((".pyc",)) and "__pycache__/" not in path
             }
         )
-        paths = sorted({*tracked_paths, *untracked_paths})
+        paths = sorted({*tracked_paths, *untracked_paths, *deleted_generated_paths})
         unsafe_paths = [
             path
             for path in paths
@@ -13464,10 +13705,12 @@ class NativeOrchestrationCoordinator:
                     line.strip() for line in ignored_check.stdout.splitlines() if line.strip()
                 }
                 untracked_paths = [p for p in untracked_paths if p not in ignored_set]
-        if not tracked_paths and not untracked_paths:
+        if not tracked_paths and not untracked_paths and not deleted_generated_paths:
             return
         if tracked_paths:
             await self._git_run(worktree_path, ["add", "-u", "--", *tracked_paths])
+        if deleted_generated_paths:
+            await self._git_run(worktree_path, ["add", "-u", "--", *deleted_generated_paths])
         if untracked_paths:
             await self._git_run(worktree_path, ["add", "-A", "--", *untracked_paths])
         staged = await self._git_run(worktree_path, ["diff", "--cached", "--name-only", "-z"])

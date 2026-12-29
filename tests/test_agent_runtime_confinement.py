@@ -613,6 +613,31 @@ def test_bubblewrap_command_binds_only_worktree_and_private_state(tmp_path: Path
     assert command_no_runtime[ro_root_no_rt + 3 : ro_root_no_rt + 5] == ["--dev", "/dev"]
 
 
+def test_bubblewrap_mounts_common_git_metadata_for_linked_worktree(tmp_path: Path):
+    repo = tmp_path / "repo"
+    common_git = repo / ".git"
+    worktree = repo / ".minime-worktrees" / "candidate"
+    runtime = tmp_path / "runtime"
+    (common_git / "worktrees" / "candidate").mkdir(parents=True)
+    worktree.mkdir(parents=True)
+    runtime.mkdir()
+    (worktree / ".git").write_text(
+        f"gitdir: {common_git / 'worktrees' / 'candidate'}\n",
+        encoding="utf-8",
+    )
+    confinement = AgentProcessConfinement(
+        allowed_worktree_path=str(worktree),
+        runtime_root=str(runtime),
+        private_state_parent=str(tmp_path),
+        require_kernel_confinement=False,
+    )
+    confinement.confinement_mechanism = "bubblewrap"
+    command = confinement.wrap_command(["/usr/bin/true"])
+    assert ["--ro-bind", str(common_git), str(common_git)] in [
+        command[i : i + 3] for i in range(len(command) - 2)
+    ]
+
+
 def test_resolver_projection_only_exposes_verified_target_under_private_run(tmp_path: Path):
     run_root = tmp_path / "run"
     resolver_dir = run_root / "systemd" / "resolve"
