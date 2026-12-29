@@ -309,7 +309,28 @@ def test_postgres_observes_undefined_same_resource_conflicting_capacity():
                     ))
 
             decisions = {}
-            for index in (*order, "c", "d"):
+            first_index = ("a", "b", "c", "d").index(order[0])
+            with manager.session() as session:
+                first = DurableSequentialDispatcher(session).take(
+                    run_id=run_ids[first_index], stage="ADMITTED", generation=1,
+                    candidate_sha=None, owner_instance_id=f"issue798-conflict-owner-{suffix}-{order[0]}-{order[0]}",
+                )
+                assert first.status == "DISPATCH"
+                decisions[order[0]] = first
+                session.commit()
+
+            second_index = ("a", "b", "c", "d").index(order[1])
+            with manager.session() as session:
+                second = DurableSequentialDispatcher(session).take(
+                    run_id=run_ids[second_index], stage="ADMITTED", generation=1,
+                    candidate_sha=None, owner_instance_id=f"issue798-conflict-owner-{suffix}-{order[0]}-{order[1]}",
+                )
+                assert second.status == "DISPATCH"
+                decisions[order[1]] = second
+                DurableSequentialDispatcher(session).release(second.lease)
+                session.commit()
+
+            for index in ("c", "d"):
                 project_index = ("a", "b", "c", "d").index(index)
                 with manager.session() as session:
                     decision = DurableSequentialDispatcher(session).take(
@@ -320,9 +341,13 @@ def test_postgres_observes_undefined_same_resource_conflicting_capacity():
                     assert decision.status == "DISPATCH"
                     DurableSequentialDispatcher(session).release(decision.lease)
                     session.commit()
+
+            with manager.session() as session:
+                DurableSequentialDispatcher(session).release(first.lease)
+                session.commit()
             observations.append(
                 f"order={order[0]}->{order[1]} "
-                f"A={decisions['a'].status} B={decisions['b'].status} "
+                f"active={order[0].upper()} A={decisions['a'].status} B={decisions['b'].status} "
                 f"C={decisions['c'].status} D={decisions['d'].status}"
             )
 
