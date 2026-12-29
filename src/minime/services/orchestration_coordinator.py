@@ -13539,9 +13539,17 @@ class NativeOrchestrationCoordinator:
             return "incomplete", "active Change path is a symbolic link"
         if active_change.exists() and not active_change.is_dir():
             return "incomplete", "active Change path is not a directory"
-        if active_change.is_dir() and archived:
-            return "ambiguous", "both an active Change and matching archive entries exist"
-        if active_change.is_dir():
+        active_is_present = active_change.is_dir()
+        if active_is_present and archived:
+            # Some native OpenSpec versions retain the active directory after
+            # materializing the dated archive entry.  Accept that result only
+            # when the active and archived trees are byte-for-byte identical;
+            # divergent trees remain fail-closed as an ambiguous recovery.
+            if len(archived) == 1 and cls._same_openspec_tree(active_change, archived[0]):
+                active_is_present = False
+            else:
+                return "ambiguous", "both an active Change and matching archive entries exist"
+        if active_is_present:
             return "active", "active Change is present"
         if len(archived) != 1:
             return "ambiguous", f"expected one matching archive entry, found {len(archived)}"
@@ -13584,6 +13592,15 @@ class NativeOrchestrationCoordinator:
                 )
 
         return "archived_complete", "archived Change and corresponding main specs are present"
+
+    @staticmethod
+    def _same_openspec_tree(left: Path, right: Path) -> bool:
+        """Confirm a retained native active tree is exactly its archive copy."""
+        left_files = sorted(path.relative_to(left) for path in left.rglob("*") if path.is_file())
+        right_files = sorted(path.relative_to(right) for path in right.rglob("*") if path.is_file())
+        if left_files != right_files:
+            return False
+        return all((left / rel).read_bytes() == (right / rel).read_bytes() for rel in left_files)
 
     async def _push_branch(self, worktree_path: Path, branch_name: str) -> None:
         """Publish a candidate through the configured GitHub adapter identity."""
