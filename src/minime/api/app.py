@@ -1017,7 +1017,7 @@ def _validate_live_canonical_profiles(profiles: dict[str, Any], uow: Any) -> Non
             "route": reconciled["route"],
             "account_fingerprint": reconciled["account_fingerprint"],
         }
-        if name == "execution" or (name == "fallback" and reconciled["account_fingerprint"]):
+        if name in {"execution", "fallback"}:
             selections[role_names[name]]["required_operations"] = ["apply", "verify"]
     resolver = CanonicalProfileResolver(uow.provider_model_registry, freshness=None)
     for role_name, sel in selections.items():

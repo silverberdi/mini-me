@@ -391,9 +391,7 @@ class CliAgentRunner:
                     "account_fingerprint": reconciled["account_fingerprint"] or "",
                     "effort": reconciled["effort"],
                 }
-                if profile_name == "execution" or (
-                    profile_name == "fallback" and reconciled["account_fingerprint"]
-                ):
+                if profile_name in {"execution", "fallback"}:
                     selection["required_operations"] = ["apply", "verify"]
                 canonical_resolution = CanonicalProfileResolver(
                     provider_model_repository

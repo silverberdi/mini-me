@@ -4,25 +4,31 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+import os
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, delete
+from sqlalchemy.orm import Session, sessionmaker
 
 import minime.api.app as api_module
+import minime.cli.main as cli_main
 from minime.config import AppConfig, CliInvocationConfig, ProviderConfig
 from minime.db.models import (
     Base,
+    OrchestrationRunModel,
     ProjectManagedRepositoryBindingModel,
     ProjectModel,
     ProviderModelRegistryModel,
 )
 from minime.db.repository import PostgresPersistenceUnitOfWork
-from minime.domain.models import ProjectAgentProfile
+from minime.domain.models import OrchestrationStage, ProjectAgentProfile
 from minime.services.agent_runner import CliAgentRunner
+from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.project_profile_independence import validate_independent_project_profiles
+from minime.services.provider_registry import CanonicalProfileResolver, IntrospectionResult
 from minime.services.provider_registry import CanonicalProfileResolver
 
 
@@ -248,6 +254,134 @@ def test_historical_execution_still_fails_closed_without_native_operation_eviden
         )
 
 
+@pytest.mark.parametrize(
+    ("catalog_kwargs", "profile_overrides", "expected_error"),
+    [
+        (
+            {"account_fingerprint": "", "native_operations": ["apply", "verify"]},
+            {},
+            "backup: account evidence does not match canonical identity",
+        ),
+        (
+            {"account_fingerprint": "acct-ds", "native_operations": []},
+            {},
+            "backup: missing native operation evidence apply, verify",
+        ),
+        (
+            {"account_fingerprint": "acct-ds", "native_operations": ["apply", "verify"]},
+            {"account_fingerprint": "acct-other"},
+            "backup: account evidence does not match canonical identity",
+        ),
+    ],
+)
+def test_fallback_unconditionally_enforces_account_and_native_operation_guards(
+    catalog_kwargs: dict,
+    profile_overrides: dict,
+    expected_error: str,
+):
+    repo = _InMemoryRegistryRepo(
+        [
+            _catalog_row(
+                provider_id="deepseek",
+                harness_id="opencode",
+                model_id="deepseek/deepseek-flash",
+                route="deepseek_direct",
+                **catalog_kwargs,
+            )
+        ]
+    )
+    fallback_profile = {
+        "agent_id": "opencode",
+        "model_id": "deepseek/deepseek-flash",
+        "effort": "medium",
+        **profile_overrides,
+    }
+    profiles = {
+        "thinking": {"agent_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+        "execution": {"agent_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
+        "independent_review": {"agent_id": "codex", "model_id": "gpt-5.4", "effort": "medium"},
+        "fallback": fallback_profile,
+    }
+    with pytest.raises(ValueError, match=expected_error):
+        CliAgentRunner.for_project_profiles(
+            profiles, config=_test_config(), provider_model_repository=repo
+        )
+
+
+def test_refresh_catalog_records_isolated_account_evidence_without_cross_provider_leakage(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path / 'refresh853.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+
+    def override_uow():
+        session = Session(engine)
+        try:
+            yield PostgresPersistenceUnitOfWork(session)
+        finally:
+            session.close()
+
+    cfg = AppConfig(
+        providers={
+            "opencode": ProviderConfig(command="opencode", roles=["implementer", "reviewer"]),
+            "deepseek": ProviderConfig(api_key_env="DEEPSEEK_API_KEY", roles=["reviewer"]),
+            "openrouter": ProviderConfig(api_key_env="OPENROUTER_API_KEY", roles=["reviewer"]),
+        }
+    )
+    monkeypatch.setattr(api_module, "load_config", lambda: cfg)
+    monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-secret-test-only")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    api_module.app.dependency_overrides[api_module.get_uow] = override_uow
+    api_module.app.dependency_overrides[api_module.get_current_operator] = lambda: object()
+
+    async def fake_inspect(self):
+        if self.harness_id == "opencode":
+            return IntrospectionResult(
+                harness_id="opencode",
+                status="available",
+                code="ok",
+                summary="observed",
+                cli_version="1.0",
+                models=("deepseek/deepseek-flash", "openrouter/deepseek/deepseek-r1-0528"),
+            )
+        return IntrospectionResult(
+            harness_id=self.harness_id,
+            status="unavailable",
+            code="cli_missing",
+            summary="missing",
+            models=(),
+        )
+
+    monkeypatch.setattr(api_module.SafeCliHarness, "inspect", fake_inspect)
+    monkeypatch.setattr(
+        "minime.adapters.openspec.OpenSpecAdapter.discover_official_integrations",
+        lambda _self, _agents: {
+            "runtime_compatible": True,
+            "integrations": {"opencode": ["apply-change", "verify-change", "propose", "update-change", "continue-change", "sync-specs", "archive-change"]},
+            "formats": {"opencode": "skills"},
+        },
+    )
+    try:
+        client = TestClient(api_module.app)
+        resp = client.post("/api/v1/admin/providers/refresh", json={})
+        assert resp.status_code == 200, resp.text
+        models = {m["canonical_model_id"]: m for m in resp.json()["catalog"]["models"]}
+        ds_caps = models["deepseek/deepseek-flash"]["capabilities"]
+        or_caps = models["openrouter/deepseek/deepseek-r1-0528"]["capabilities"]
+        assert ds_caps["model_route"] == "deepseek_direct"
+        assert ds_caps.get("account_fingerprint")
+        assert ds_caps.get("native_operations") == ["apply", "verify"]
+        # OpenRouter had no OPENROUTER_API_KEY in env: must NOT receive DeepSeek's fingerprint
+        assert or_caps["model_route"] == "openrouter"
+        assert "account_fingerprint" not in or_caps
+    finally:
+        api_module.app.dependency_overrides.clear()
+
+
 def test_disabled_or_ambiguous_profile_fails_closed_with_role_and_reason():
     repo = _InMemoryRegistryRepo(
         [
@@ -301,21 +435,42 @@ def test_operator_combination_rules_allow_thinking_equal_execution_and_reject_fa
         validate_independent_project_profiles(invalid_fallback)
 
 
-def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monkeypatch):
-    engine = create_engine(
-        f"sqlite+pysqlite:///{tmp_path / 'issue853.db'}",
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(engine)
+def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, monkeypatch, capsys):
+    db_url = os.environ.get("MINIME_TEST_DATABASE_URL") or f"sqlite+pysqlite:///{tmp_path / 'issue853.db'}"
+    connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+    engine = create_engine(db_url, connect_args=connect_args)
+    if db_url.startswith("sqlite"):
+        Base.metadata.create_all(engine)
+
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    from contextlib import contextmanager, nullcontext
+    from minime.services.github_adapter_registry import GitHubAdapterRegistry
+
+    @contextmanager
+    def _managed_session():
+        s = session_factory()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    fake_db_manager = SimpleNamespace(engine=engine, sessionmaker=session_factory, session=_managed_session)
+    project_id = f"mini-me-853-{uuid.uuid4().hex[:8]}"
+    ds_id = f"ds-flash-{uuid.uuid4().hex[:8]}"
+    or_id = f"or-r1-{uuid.uuid4().hex[:8]}"
+    binding_id = f"binding-{uuid.uuid4().hex[:8]}"
 
     def override_uow():
-        session = Session(engine)
+        session = session_factory()
         try:
             yield PostgresPersistenceUnitOfWork(session)
         finally:
             session.close()
 
+    monkeypatch.setattr(api_module, "db_manager", fake_db_manager)
     monkeypatch.setattr(api_module, "load_config", _test_config)
+    monkeypatch.setattr(cli_main, "load_config", _test_config)
+    monkeypatch.setattr(cli_main, "db_manager", fake_db_manager)
     monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
     api_module._accepted_operations.clear()
     api_module.app.dependency_overrides[api_module.get_uow] = override_uow
@@ -323,17 +478,65 @@ def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monke
 
     repo_root = tmp_path / "managed-repo"
     repo_root.mkdir()
-    scheduled_calls: list[str] = []
     monkeypatch.setattr(
-        api_module,
-        "_schedule_request_worker",
-        lambda project_id, _body, intent_key, _lease=None: scheduled_calls.append(f"{project_id}:{intent_key}") or f"op-{len(scheduled_calls)}",
+        GitHubAdapterRegistry,
+        "acquire",
+        lambda *_a, **_kw: nullcontext(object()),
     )
 
-    with Session(engine) as session:
+    async def persist_single_run_at_boundary(self, target_project_id, *_a, **_kw):
+        assert self.agent_runner.profiles[("independent_review", "opencode")].canonical_provider_id == "openrouter"
+        assert self.agent_runner.profiles[("fallback", "opencode")].canonical_provider_id == "deepseek"
+        with session_factory() as run_session:
+            existing = run_session.query(OrchestrationRunModel).filter_by(
+                project_id=target_project_id, is_active=True
+            ).first()
+            if existing is None:
+                run_id = f"run-{uuid.uuid4().hex[:8]}"
+                run_session.add(
+                    OrchestrationRunModel(
+                        id=run_id,
+                        project_id=target_project_id,
+                        change_name="issue-837-controlled",
+                        base_sha="a" * 40,
+                        current_stage=OrchestrationStage.EXPLORING.value,
+                        resumable_stage=OrchestrationStage.EXPLORING.value,
+                        is_active=True,
+                        stop_details={},
+                        created_at=datetime.now(UTC),
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+                run_session.commit()
+                return SimpleNamespace(
+                    run_id=run_id,
+                    current_stage=OrchestrationStage.EXPLORING,
+                    stage=OrchestrationStage.EXPLORING,
+                    status="RUNNING",
+                    outcome="RUNNING",
+                    human_payload=None,
+                    message="ok",
+                    error=None,
+                    changed=True,
+                )
+            return SimpleNamespace(
+                run_id=existing.id,
+                current_stage=existing.current_stage,
+                stage=existing.current_stage,
+                status="RUNNING",
+                outcome="RUNNING",
+                human_payload=None,
+                message="ok",
+                error=None,
+                changed=False,
+            )
+
+    monkeypatch.setattr(NativeOrchestrationCoordinator, "execute_project_request", persist_single_run_at_boundary)
+
+    with session_factory() as session:
         session.add_all([
             ProviderModelRegistryModel(
-                id="ds-flash",
+                id=ds_id,
                 provider_id="deepseek",
                 harness_id="opencode",
                 canonical_model_id="deepseek/deepseek-flash",
@@ -356,7 +559,7 @@ def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monke
                 updated_at=datetime.now(UTC),
             ),
             ProviderModelRegistryModel(
-                id="or-r1",
+                id=or_id,
                 provider_id="openrouter",
                 harness_id="opencode",
                 canonical_model_id="openrouter/deepseek/deepseek-r1-0528",
@@ -379,7 +582,7 @@ def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monke
                 updated_at=datetime.now(UTC),
             ),
             ProjectModel(
-                id="mini-me-853",
+                id=project_id,
                 display_name="mini-me",
                 repository="silverberdi/mini-me",
                 project_type="BROWNFIELD",
@@ -398,7 +601,7 @@ def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monke
                         "effort": "medium",
                     },
                 },
-                execution_policy={},
+                execution_policy={"is_executor": True},
                 onboarding_checkpoint={},
                 base_branch="main",
                 openspec_path="openspec",
@@ -420,8 +623,8 @@ def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monke
                 updated_at=datetime.now(UTC),
             ),
             ProjectManagedRepositoryBindingModel(
-                id="binding-853",
-                project_id="mini-me-853",
+                id=binding_id,
+                project_id=project_id,
                 canonical_repository_identity="github.com/silverberdi/mini-me",
                 remote_name="origin",
                 managed_repository_root=str(repo_root),
@@ -435,31 +638,60 @@ def test_requests_run_admission_and_persistence_reload_roundtrip(tmp_path, monke
     try:
         client = TestClient(api_module.app)
 
-        # 1. Valid mixed historical profiles materialize single admission without duplicates
-        r1 = client.post("/api/v1/projects/mini-me-853/requests/run", json={"idempotency_key": "k-1"})
-        r2 = client.post("/api/v1/projects/mini-me-853/requests/run", json={"idempotency_key": "k-1"})
+        # 1. Real POST /requests/run triggers background worker and persists one Run without duplicates
+        r1 = client.post(f"/api/v1/projects/{project_id}/requests/run", json={"idempotency_key": "k-1"})
         assert r1.status_code == 202, r1.text
-        assert r2.status_code == 202, r2.text
-        assert r1.json()["operation_id"] == r2.json()["operation_id"]
-        assert len(scheduled_calls) == 1
+        r2 = client.post(f"/api/v1/projects/{project_id}/requests/run", json={"idempotency_key": "k-1"})
+        # Second POST either reuses the in-flight operation (202) or rejects duplicate active run (409)
+        assert r2.status_code in {202, 409}, r2.text
+
+        with session_factory() as check_session:
+            persisted_runs = check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).all()
+            assert len(persisted_runs) == 1
+            assert persisted_runs[0].change_name == "issue-837-controlled"
 
         # 2. Persistence/reload roundtrip preserves the exact 4 roles
-        reloaded = client.get("/api/v1/projects/mini-me-853")
+        reloaded = client.get(f"/api/v1/projects/{project_id}")
         assert reloaded.status_code == 200
         reloaded_profiles = reloaded.json()["agent_profiles"]
         assert reloaded_profiles["independent_review"]["model_id"] == "openrouter/deepseek/deepseek-r1-0528"
         assert reloaded_profiles["fallback"]["model_id"] == "deepseek/deepseek-flash"
 
-        # 3. Disabling the fallback model produces an actionable role-specific rejection on admission
+        # 3. Disabling the fallback model rejects both Backlog admission and real scheduler sweep with role+cause
         api_module._accepted_operations.clear()
         disable_res = client.patch(
-            "/api/v1/admin/providers/models/ds-flash/enabled",
+            f"/api/v1/admin/providers/models/{ds_id}/enabled",
             json={"is_enabled": False, "version": 1},
         )
         assert disable_res.status_code == 200
-        rejected = client.post("/api/v1/projects/mini-me-853/requests/run", json={"idempotency_key": "k-2"})
+        rejected = client.post(f"/api/v1/projects/{project_id}/requests/run", json={"idempotency_key": "k-2"})
         assert rejected.status_code == 409
         assert "backup: model is disabled by operator" in rejected.json()["detail"]
-        assert len(scheduled_calls) == 1
+
+        # Real scheduler sweep observes the project and surfaces the exact role error without creating a duplicate run
+        with session_factory() as reset_session:
+            reset_session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.project_id == project_id))
+            reset_session.commit()
+        cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
+        captured = capsys.readouterr()
+        assert "backup: model is disabled by operator" in captured.out
+        with session_factory() as check_session:
+            assert check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).count() == 0
+
+        # Re-enable and verify real scheduler sweep admits and persists exactly 1 run
+        enable_res = client.patch(
+            f"/api/v1/admin/providers/models/{ds_id}/enabled",
+            json={"is_enabled": True, "version": 2},
+        )
+        assert enable_res.status_code == 200
+        cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
+        with session_factory() as check_session:
+            assert check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).count() == 1
     finally:
         api_module.app.dependency_overrides.clear()
+        with session_factory() as cleanup:
+            cleanup.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.project_id == project_id))
+            cleanup.execute(delete(ProjectManagedRepositoryBindingModel).where(ProjectManagedRepositoryBindingModel.project_id == project_id))
+            cleanup.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+            cleanup.execute(delete(ProviderModelRegistryModel).where(ProviderModelRegistryModel.id.in_([ds_id, or_id])))
+            cleanup.commit()

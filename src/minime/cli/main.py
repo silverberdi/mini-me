@@ -1120,6 +1120,15 @@ def scheduler_run_cmd(
                     if project_id in background_project_futures:
                         continue
                     if not active_runs:
+                        try:
+                            CliAgentRunner.for_project_profiles(
+                                proj.agent_profiles,
+                                capacity_service=CapacityLifecycleService(uow),
+                                provider_model_repository=getattr(uow, "provider_model_registry", None),
+                            )
+                        except Exception as err:
+                            typer.echo(f"[{project_id}] Agent profiles error: {err}")
+                            continue
                         background_project_futures[project_id] = submit_project_worker(project_id)
                         active_work_progress = True
                         typer.echo(f"[{project_id}] Dispatched independent project worker.")
@@ -1528,6 +1537,15 @@ def scheduler_run_cmd(
                             or accepted_recovery_action is not None
                         )
                     ):
+                        try:
+                            CliAgentRunner.for_project_profiles(
+                                proj.agent_profiles,
+                                capacity_service=CapacityLifecycleService(uow),
+                                provider_model_repository=getattr(uow, "provider_model_registry", None),
+                            )
+                        except Exception as err:
+                            typer.echo(f"[{project_id}] Agent profiles error: {err}")
+                            continue
                         recovery_stage = (
                             str(accepted_recovery_action.parameters_json.get("stage") or "")
                             .strip().lower().replace("proposing", "propose").replace("exploring", "explore")
