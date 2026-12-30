@@ -12,7 +12,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from sqlalchemy import create_engine, delete
+from sqlalchemy import create_engine, delete, text
 from sqlalchemy.orm import Session, sessionmaker
 
 import minime.api.app as api_module
@@ -515,6 +515,11 @@ def _setup_real_admission_fixture(tmp_path, monkeypatch):
     engine = create_engine(db_url, connect_args=connect_args)
     if db_url.startswith("sqlite"):
         Base.metadata.create_all(engine)
+    else:
+        with engine.connect() as conn:
+            current_db = conn.execute(text("select current_database()")).scalar_one()
+            assert current_db != "minime", "Refusing to run tests against production database"
+            assert current_db == "minime_test", f"Expected minime_test, got {current_db}"
 
     session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
