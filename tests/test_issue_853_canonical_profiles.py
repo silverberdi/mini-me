@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 import os
@@ -24,9 +26,10 @@ from minime.db.models import (
     ProviderModelRegistryModel,
 )
 from minime.db.repository import PostgresPersistenceUnitOfWork
-from minime.domain.models import OrchestrationStage, ProjectAgentProfile
+from minime.domain.models import ProjectAgentProfile
 from minime.services.agent_runner import CliAgentRunner
-from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+from minime.services.durable_sequential_dispatch import StageDelivery
+from minime.services.github_adapter_registry import GitHubAdapterRegistry
 from minime.services.project_profile_independence import validate_independent_project_profiles
 from minime.services.provider_registry import CanonicalProfileResolver, IntrospectionResult
 from minime.services.provider_registry import CanonicalProfileResolver
@@ -435,7 +438,78 @@ def test_operator_combination_rules_allow_thinking_equal_execution_and_reject_fa
         validate_independent_project_profiles(invalid_fallback)
 
 
-def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, monkeypatch, capsys):
+class _ControlledGitHubBoundaryAdapter:
+    """Minimal remote ticket/git boundary so real coordinator persists ADMITTED without network/quota."""
+
+    def __init__(self, base_sha: str):
+        self._base_sha = base_sha
+
+    def list_issues(self, *_a, **_kw):
+        from minime.domain.enums import ExternalOutcome
+        from minime.domain.models import ExternalActionResult
+
+        return ExternalActionResult(
+            outcome=ExternalOutcome.SUCCESS,
+            source_adapter="github_boundary",
+            data=[
+                {
+                    "number": 837,
+                    "title": "Controlled admission test issue",
+                    "body": "Controlled boundary issue for #853 admission proof",
+                    "state": "open",
+                    "labels": [],
+                    "created_at": "2026-12-30T10:00:00Z",
+                }
+            ],
+        )
+
+    def get_issue(self, _repo, number: int):
+        from minime.domain.enums import ExternalOutcome
+        from minime.domain.models import ExternalActionResult
+
+        return ExternalActionResult(
+            outcome=ExternalOutcome.SUCCESS,
+            source_adapter="github_boundary",
+            data={
+                "number": number,
+                "title": "Controlled admission test issue",
+                "body": "Controlled boundary issue for #853 admission proof",
+                "state": "open",
+                "labels": [],
+                "created_at": "2026-12-30T10:00:00Z",
+            },
+        )
+
+    def list_pull_requests(self, *_a, **_kw):
+        from minime.domain.enums import ExternalOutcome
+        from minime.domain.models import ExternalActionResult
+
+        return ExternalActionResult(
+            outcome=ExternalOutcome.SUCCESS,
+            source_adapter="github_boundary",
+            data=[],
+        )
+
+    def get_branch_head_sha(self, *_a, **_kw) -> str:
+        return self._base_sha
+
+    def get_default_branch_sha(self, *_a, **_kw) -> str:
+        return self._base_sha
+
+
+def _init_managed_git_repo(repo_root) -> str:
+    repo_root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@minime.local"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "MiniMe Test"], cwd=repo_root, check=True, capture_output=True)
+    (repo_root / "README.md").write_text("seed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=repo_root, check=True, capture_output=True)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, check=True, capture_output=True, text=True).stdout.strip()
+    return sha
+
+
+def _setup_real_admission_fixture(tmp_path, monkeypatch):
     db_url = os.environ.get("MINIME_TEST_DATABASE_URL") or f"sqlite+pysqlite:///{tmp_path / 'issue853.db'}"
     connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
     engine = create_engine(db_url, connect_args=connect_args)
@@ -443,8 +517,6 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
         Base.metadata.create_all(engine)
 
     session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
-    from contextlib import contextmanager, nullcontext
-    from minime.services.github_adapter_registry import GitHubAdapterRegistry
 
     @contextmanager
     def _managed_session():
@@ -467,6 +539,10 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
         finally:
             session.close()
 
+    repo_root = tmp_path / "managed-repo"
+    base_sha = _init_managed_git_repo(repo_root)
+    boundary_adapter = _ControlledGitHubBoundaryAdapter(base_sha)
+
     monkeypatch.setattr(api_module, "db_manager", fake_db_manager)
     monkeypatch.setattr(api_module, "load_config", _test_config)
     monkeypatch.setattr(cli_main, "load_config", _test_config)
@@ -475,63 +551,17 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
     api_module._accepted_operations.clear()
     api_module.app.dependency_overrides[api_module.get_uow] = override_uow
     api_module.app.dependency_overrides[api_module.get_current_operator] = lambda: object()
+    monkeypatch.setattr(GitHubAdapterRegistry, "acquire", lambda *_a, **_kw: nullcontext(boundary_adapter))
 
-    repo_root = tmp_path / "managed-repo"
-    repo_root.mkdir()
-    monkeypatch.setattr(
-        GitHubAdapterRegistry,
-        "acquire",
-        lambda *_a, **_kw: nullcontext(object()),
-    )
+    original_start = StageDelivery.start
 
-    async def persist_single_run_at_boundary(self, target_project_id, *_a, **_kw):
-        assert self.agent_runner.profiles[("independent_review", "opencode")].canonical_provider_id == "openrouter"
-        assert self.agent_runner.profiles[("fallback", "opencode")].canonical_provider_id == "deepseek"
-        with session_factory() as run_session:
-            existing = run_session.query(OrchestrationRunModel).filter_by(
-                project_id=target_project_id, is_active=True
-            ).first()
-            if existing is None:
-                run_id = f"run-{uuid.uuid4().hex[:8]}"
-                run_session.add(
-                    OrchestrationRunModel(
-                        id=run_id,
-                        project_id=target_project_id,
-                        change_name="issue-837-controlled",
-                        base_sha="a" * 40,
-                        current_stage=OrchestrationStage.EXPLORING.value,
-                        resumable_stage=OrchestrationStage.EXPLORING.value,
-                        is_active=True,
-                        stop_details={},
-                        created_at=datetime.now(UTC),
-                        updated_at=datetime.now(UTC),
-                    )
-                )
-                run_session.commit()
-                return SimpleNamespace(
-                    run_id=run_id,
-                    current_stage=OrchestrationStage.EXPLORING,
-                    stage=OrchestrationStage.EXPLORING,
-                    status="RUNNING",
-                    outcome="RUNNING",
-                    human_payload=None,
-                    message="ok",
-                    error=None,
-                    changed=True,
-                )
-            return SimpleNamespace(
-                run_id=existing.id,
-                current_stage=existing.current_stage,
-                stage=existing.current_stage,
-                status="RUNNING",
-                outcome="RUNNING",
-                human_payload=None,
-                message="ok",
-                error=None,
-                changed=False,
-            )
+    def stop_at_admitted_boundary(self, lease):
+        result = original_start(self, lease)
+        if result:
+            raise RuntimeError("controlled boundary after ADMITTED; no agent CLI invoked")
+        return result
 
-    monkeypatch.setattr(NativeOrchestrationCoordinator, "execute_project_request", persist_single_run_at_boundary)
+    monkeypatch.setattr(StageDelivery, "start", stop_at_admitted_boundary)
 
     with session_factory() as session:
         session.add_all([
@@ -586,7 +616,10 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
                 display_name="mini-me",
                 repository="silverberdi/mini-me",
                 project_type="BROWNFIELD",
-                provider_connections={},
+                provider_connections={
+                    "tickets": {"provider_id": "github", "auth_mode": "environment_app", "repository_url": "https://github.com/silverberdi/mini-me"},
+                    "git_pr": {"provider_id": "github", "auth_mode": "environment_app", "repository_url": "https://github.com/silverberdi/mini-me"},
+                },
                 agent_profiles={
                     "thinking": {"agent_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
                     "execution": {"agent_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
@@ -635,20 +668,33 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
         ])
         session.commit()
 
+    def cleanup():
+        api_module.app.dependency_overrides.clear()
+        with session_factory() as s:
+            s.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.project_id == project_id))
+            s.execute(delete(ProjectManagedRepositoryBindingModel).where(ProjectManagedRepositoryBindingModel.project_id == project_id))
+            s.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+            s.execute(delete(ProviderModelRegistryModel).where(ProviderModelRegistryModel.id.in_([ds_id, or_id])))
+            s.commit()
+
+    return session_factory, project_id, ds_id, cleanup
+
+
+def test_backlog_requests_run_admits_real_coordinator_run_and_rejects_invalid(tmp_path, monkeypatch):
+    session_factory, project_id, ds_id, cleanup = _setup_real_admission_fixture(tmp_path, monkeypatch)
     try:
         client = TestClient(api_module.app)
 
-        # 1. Real POST /requests/run triggers background worker and persists one Run without duplicates
+        # 1. Real POST /requests/run invokes real NativeOrchestrationCoordinator and persists ADMITTED Run
         r1 = client.post(f"/api/v1/projects/{project_id}/requests/run", json={"idempotency_key": "k-1"})
         assert r1.status_code == 202, r1.text
         r2 = client.post(f"/api/v1/projects/{project_id}/requests/run", json={"idempotency_key": "k-1"})
-        # Second POST either reuses the in-flight operation (202) or rejects duplicate active run (409)
         assert r2.status_code in {202, 409}, r2.text
 
         with session_factory() as check_session:
-            persisted_runs = check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).all()
-            assert len(persisted_runs) == 1
-            assert persisted_runs[0].change_name == "issue-837-controlled"
+            runs = check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).all()
+            assert len(runs) == 1
+            assert runs[0].current_stage == "ADMITTED"
 
         # 2. Persistence/reload roundtrip preserves the exact 4 roles
         reloaded = client.get(f"/api/v1/projects/{project_id}")
@@ -657,7 +703,7 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
         assert reloaded_profiles["independent_review"]["model_id"] == "openrouter/deepseek/deepseek-r1-0528"
         assert reloaded_profiles["fallback"]["model_id"] == "deepseek/deepseek-flash"
 
-        # 3. Disabling the fallback model rejects both Backlog admission and real scheduler sweep with role+cause
+        # 3. Disabling fallback model rejects Backlog admission with exact role and reason
         api_module._accepted_operations.clear()
         disable_res = client.patch(
             f"/api/v1/admin/providers/models/{ds_id}/enabled",
@@ -667,31 +713,38 @@ def test_requests_run_admission_and_scheduler_persistence_roundtrip(tmp_path, mo
         rejected = client.post(f"/api/v1/projects/{project_id}/requests/run", json={"idempotency_key": "k-2"})
         assert rejected.status_code == 409
         assert "backup: model is disabled by operator" in rejected.json()["detail"]
+    finally:
+        cleanup()
 
-        # Real scheduler sweep observes the project and surfaces the exact role error without creating a duplicate run
-        with session_factory() as reset_session:
-            reset_session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.project_id == project_id))
-            reset_session.commit()
+
+def test_scheduler_admits_real_coordinator_run_idempotently_and_rejects_invalid(tmp_path, monkeypatch, capsys):
+    session_factory, project_id, ds_id, cleanup = _setup_real_admission_fixture(tmp_path, monkeypatch)
+    try:
+        client = TestClient(api_module.app)
+
+        # 1. With fallback disabled, real scheduler rejects before dispatch and surfaces role+cause
+        disable_res = client.patch(
+            f"/api/v1/admin/providers/models/{ds_id}/enabled",
+            json={"is_enabled": False, "version": 1},
+        )
+        assert disable_res.status_code == 200
         cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
         captured = capsys.readouterr()
         assert "backup: model is disabled by operator" in captured.out
         with session_factory() as check_session:
             assert check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).count() == 0
 
-        # Re-enable and verify real scheduler sweep admits and persists exactly 1 run
+        # 2. Re-enable fallback -> real scheduler + real coordinator persist 1 ADMITTED Run; repeat sweep is idempotent
         enable_res = client.patch(
             f"/api/v1/admin/providers/models/{ds_id}/enabled",
             json={"is_enabled": True, "version": 2},
         )
         assert enable_res.status_code == 200
         cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
+        cli_main.scheduler_run_cmd(poll_interval=0, max_iterations=1)
         with session_factory() as check_session:
-            assert check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).count() == 1
+            runs = check_session.query(OrchestrationRunModel).filter_by(project_id=project_id).all()
+            assert len(runs) == 1
+            assert runs[0].current_stage == "ADMITTED"
     finally:
-        api_module.app.dependency_overrides.clear()
-        with session_factory() as cleanup:
-            cleanup.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.project_id == project_id))
-            cleanup.execute(delete(ProjectManagedRepositoryBindingModel).where(ProjectManagedRepositoryBindingModel.project_id == project_id))
-            cleanup.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
-            cleanup.execute(delete(ProviderModelRegistryModel).where(ProviderModelRegistryModel.id.in_([ds_id, or_id])))
-            cleanup.commit()
+        cleanup()
