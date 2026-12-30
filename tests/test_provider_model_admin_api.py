@@ -90,7 +90,13 @@ def persistent_api_client(monkeypatch, tmp_path):
                 "agent_id": "codex" if role == "independent_review" else "opencode",
                 "provider_id": "provider-b" if role == "independent_review" else "provider-a",
                 "harness_id": "codex" if role == "independent_review" else "opencode",
-                "model_id": "review-v1" if role == "independent_review" else "think-v1",
+                "model_id": (
+                    "review-v1"
+                    if role == "independent_review"
+                    else "think-v2"
+                    if role == "fallback"
+                    else "think-v1"
+                ),
                 "effort": "medium",
                 "route": "provider_a_route" if role != "independent_review" else "provider_b_route",
                 "account_fingerprint": "acct-provider-a" if role != "independent_review" else "acct-provider-b",

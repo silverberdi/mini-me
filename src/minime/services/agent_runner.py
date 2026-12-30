@@ -351,57 +351,73 @@ class CliAgentRunner:
         """Build verified CLI invocations from the persisted F2 profile selection."""
         if not isinstance(project_profiles, dict):
             raise ValueError("Project agent profiles are missing or invalid.")
-        role_map = {
+        invocation_role_map = {
             "thinking": "implementer",
             "execution": "implementer",
             "independent_review": "reviewer",
             "fallback": "implementer",
         }
+        canonical_role_map = {
+            "thinking": "thinker",
+            "execution": "implementer",
+            "independent_review": "reviewer",
+            "fallback": "backup",
+        }
         resolved: dict[tuple[str, str], CliInvocationProfile] = {}
-        for profile_name, role in role_map.items():
+        from minime.services.provider_registry import (
+            CanonicalProfileResolver,
+            reconcile_canonical_profile,
+        )
+
+        for profile_name, invocation_role in invocation_role_map.items():
             raw = project_profiles.get(profile_name)
             if hasattr(raw, "model_dump"):
                 raw = raw.model_dump()
             if not isinstance(raw, dict):
                 raise ValueError(f"Project profile '{profile_name}' is missing or invalid.")
-            harness = str(raw.get("harness_id") or raw.get("agent_id") or "").strip().lower()
-            canonical_provider = str(raw.get("provider_id") or harness).strip().lower()
-            if not harness:
-                raise ValueError(
-                    f"Project profile '{profile_name}' has no verified agent identity."
-                )
+            reconciled = reconcile_canonical_profile(
+                profile_name, raw, repository=provider_model_repository
+            )
+            harness = reconciled["harness_id"]
+            canonical_provider = reconciled["provider_id"]
             provider = "antigravity" if harness == "agy" else harness
             canonical_resolution = None
-            if provider_model_repository is not None and harness == "opencode" and role == "implementer" and profile_name in {"execution", "fallback"}:
-                from minime.services.provider_registry import CanonicalProfileResolver
-
-                canonical_resolution = CanonicalProfileResolver(provider_model_repository).resolve(
-                    role,
-                    {
-                        "provider_id": canonical_provider,
-                        "harness_id": harness,
-                        "canonical_model_id": str(raw.get("model_id") or "").strip(),
-                        "route": str(raw.get("route") or "").strip() or None,
-                        "account_fingerprint": str(raw.get("account_fingerprint") or "").strip(),
-                        "required_operations": ["apply", "verify"],
-                    },
-                )
+            if provider_model_repository is not None and not reconciled["is_native"]:
+                selection: dict[str, Any] = {
+                    "provider_id": canonical_provider,
+                    "harness_id": harness,
+                    "canonical_model_id": reconciled["canonical_model_id"],
+                    "route": reconciled["route"],
+                    "account_fingerprint": reconciled["account_fingerprint"] or "",
+                    "effort": reconciled["effort"],
+                }
+                if profile_name == "execution" or (
+                    profile_name == "fallback" and reconciled["account_fingerprint"]
+                ):
+                    selection["required_operations"] = ["apply", "verify"]
+                canonical_resolution = CanonicalProfileResolver(
+                    provider_model_repository
+                ).resolve(canonical_role_map[profile_name], selection)
             profile = resolve_cli_invocation(
                 provider,
-                role,
+                invocation_role,
                 config or load_config(),
-                model=str(raw.get("model_id") or "").strip() or None,
-                effort=str(raw.get("effort") or "").strip() or None,
+                model=reconciled["canonical_model_id"] or None,
+                effort=reconciled["effort"],
             )
             profile = replace(
                 profile,
                 canonical_provider_id=canonical_provider,
                 harness_id=harness,
-                route=str(raw.get("route") or "").strip() or None,
+                route=(
+                    canonical_resolution.get("route")
+                    if canonical_resolution is not None
+                    else reconciled["route"]
+                ),
                 account_fingerprint=(
                     canonical_resolution.get("account_fingerprint")
                     if canonical_resolution is not None
-                    else str(raw.get("account_fingerprint") or "").strip() or None
+                    else reconciled["account_fingerprint"]
                 ),
             )
             resolved[(profile_name, provider)] = profile

@@ -999,25 +999,28 @@ def _validate_live_canonical_profiles(profiles: dict[str, Any], uow: Any) -> Non
             "Canonical provider and harness are required for every role: "
             + ", ".join(sorted(missing))
         )
+    from minime.services.provider_registry import reconcile_canonical_profile
+
     selections = {}
     role_names = {"thinking": "thinker", "execution": "implementer", "independent_review": "reviewer", "fallback": "backup"}
     for name, data in data_by_name.items():
+        reconciled = reconcile_canonical_profile(
+            name, data, repository=uow.provider_model_registry
+        )
+        if reconciled["is_native"]:
+            continue
         selections[role_names[name]] = {
-            "provider_id": data.get("provider_id") or data.get("agent_id"),
-            "harness_id": data.get("harness_id") or data.get("agent_id"),
-            "canonical_model_id": data.get("model_id"),
-            "effort": data.get("effort"),
-            "route": data.get("route"),
-            "account_fingerprint": data.get("account_fingerprint"),
+            "provider_id": reconciled["provider_id"],
+            "harness_id": reconciled["harness_id"],
+            "canonical_model_id": reconciled["canonical_model_id"],
+            "effort": reconciled["effort"],
+            "route": reconciled["route"],
+            "account_fingerprint": reconciled["account_fingerprint"],
         }
-        if name == "execution":
+        if name == "execution" or (name == "fallback" and reconciled["account_fingerprint"]):
             selections[role_names[name]]["required_operations"] = ["apply", "verify"]
     resolver = CanonicalProfileResolver(uow.provider_model_registry, freshness=None)
     for role_name, sel in selections.items():
-        prov = str(sel.get("provider_id", "")).strip().lower()
-        harn = str(sel.get("harness_id", "")).strip().lower()
-        if harn in {"codex", "antigravity"} or prov in {"codex", "antigravity"}:
-            continue
         resolver.resolve(role_name, sel)
 
 
@@ -1529,6 +1532,9 @@ async def refresh_administrative_provider_catalog(
     """Run bounded, read-only configured harness discovery; never dispatches work."""
     results: list[dict[str, Any]] = []
     config = load_config()
+    from minime.services.opencode_adapter import effective_account_fingerprint
+
+    catalog_service = ProjectCatalogService(config)
     for harness_id in ("opencode", "ollama"):
         provider = config.providers.get(harness_id)
         executable = (provider.command if provider else None) or harness_id
@@ -1540,20 +1546,40 @@ async def refresh_administrative_provider_catalog(
         ).inspect()
         uow.provider_model_registry.record_harness_diagnostic(harness_id, result)
         results.append({"harness_id": result.harness_id, "status": result.status, "code": result.code, "summary": result.summary})
+        observed_native_ops: list[str] = []
+        try:
+            official = catalog_service.openspec.discover_official_integrations([harness_id])
+            official_ops = official.get("integrations", {}).get(harness_id, [])
+            official_fmt = official.get("formats", {}).get(harness_id)
+            if official.get("runtime_compatible") is True and ProjectCatalogService._has_required_openspec_operations(
+                harness_id, official_fmt, set(official_ops)
+            ):
+                observed_native_ops = ["apply", "verify"]
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            observed_native_ops = []
         for model_id in result.models:
             provider_id, canonical_harness, route = classify_discovered_model(harness_id, model_id)
+            route_provider_cfg = config.providers.get(provider_id) or provider
+            observed_account = effective_account_fingerprint(
+                route_provider_cfg.api_key_env if route_provider_cfg else None
+            )
+            capabilities: dict[str, Any] = {
+                "model_route": route,
+                "thinking": True,
+                "workflow": True,
+                "file_edit": True,
+                "read_only_review": True,
+            }
+            if observed_account:
+                capabilities["account_fingerprint"] = observed_account
+            if observed_native_ops:
+                capabilities["native_operations"] = list(observed_native_ops)
             uow.provider_model_registry.upsert_observation({
                 "provider_id": provider_id,
                 "harness_id": canonical_harness,
                 "canonical_model_id": model_id,
                 "origin": "discovered",
-                "capabilities": {
-                    "model_route": route,
-                    "thinking": True,
-                    "workflow": True,
-                    "file_edit": True,
-                    "read_only_review": True,
-                },
+                "capabilities": capabilities,
                 "discovery_status": "available",
                 "diagnostic_code": result.code,
                 "diagnostic_summary": result.summary,
@@ -2857,6 +2883,20 @@ async def run_project_request(
             detail="Verified managed repository binding is required",
         )
 
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+
     # Check durable orchestration runs in PostgreSQL during request admission
     active_runs = uow.orchestration_runs.list_runs(project_id=project_id, is_active=True)
     active_run_id = None
@@ -3136,6 +3176,20 @@ def authorize_explore_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
+
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3211,6 +3265,20 @@ def authorize_propose_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
+
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3283,6 +3351,20 @@ def authorize_proposal_review_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
+
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3354,6 +3436,20 @@ def authorize_code_review_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
+
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3426,6 +3522,20 @@ def authorize_validating_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
+
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3486,6 +3596,20 @@ async def ack_project_request(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
+
+    if getattr(project, "agent_profiles", None):
+        from minime.services.agent_runner import CliAgentRunner
+
+        try:
+            CliAgentRunner.for_project_profiles(
+                project.agent_profiles,
+                provider_model_repository=getattr(uow, "provider_model_registry", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
 
     return await run_project_request(
         project_id, _operator, uow, ProjectRequestRunPayload(operator_ack=True)

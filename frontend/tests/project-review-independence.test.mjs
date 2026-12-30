@@ -27,3 +27,10 @@ test('rejects author as reviewer despite routing suffix or effort variant', () =
     thinking: m4, execution: 'claude-sonnet-5-5-medium', independent_review: 'claude-sonnet-5-5-high',
   }), true);
 });
+
+test('rejects fallback identical to execution while allowing thinking to match execution', () => {
+  assert.equal(guard.isFallbackConflict({ execution: m4, fallback: m4 }), true);
+  assert.equal(guard.isFallbackConflict({ execution: m4, fallback: m4 + ':nitro' }), true);
+  assert.equal(guard.isFallbackConflict({ execution: m4, fallback: deepseek }), false);
+  assert.equal(guard.isReviewerConflict({ thinking: m4, execution: m4, independent_review: deepseek }), false);
+});

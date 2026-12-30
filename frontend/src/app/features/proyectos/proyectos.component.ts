@@ -379,6 +379,10 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                  class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
               ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe usar un modelo distinto al de Thinking y Execution.
             </div>
+            <div *ngIf="isFallbackConflict(newProjectProfiles)"
+                 class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
+              ⚠️ <strong>Respaldo distinto del ejecutor:</strong> El modelo de Fallback debe ser distinto al de Execution.
+            </div>
 
             <!-- Architecture Info Banner -->
             <div class="p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/50 text-slate-400 text-[11px] space-y-1">
@@ -585,6 +589,10 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
             <div *ngIf="isReviewerConflict(editProjectProfiles)"
                  class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
               ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe usar un modelo distinto al de Thinking y Execution.
+            </div>
+            <div *ngIf="isFallbackConflict(editProjectProfiles)"
+                 class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
+              ⚠️ <strong>Respaldo distinto del ejecutor:</strong> El modelo de Fallback debe ser distinto al de Execution.
             </div>
 
             <!-- Architecture Info Banner -->
@@ -1073,6 +1081,11 @@ export class ProyectosComponent implements OnInit {
       .some(author => this.reviewModelKey(author) === reviewer);
   }
 
+  isFallbackConflict(profiles: { execution: string; fallback: string }): boolean {
+    const fallback = this.reviewModelKey(profiles.fallback);
+    return !!fallback && this.reviewModelKey(profiles.execution) === fallback;
+  }
+
   friendlyDeepseekName(modelKey: string): string {
     // Derive a short human name from the last path segment, e.g.
     // deepseek/deepseek-v4-pro -> "V4 Pro", openrouter/deepseek/deepseek-v4-pro -> "V4 Pro".
@@ -1208,7 +1221,7 @@ export class ProyectosComponent implements OnInit {
       );
       if (!found || !found.provider_id || !found.harness_id) return false;
     }
-    return !this.isReviewerConflict(profiles);
+    return !this.isReviewerConflict(profiles) && !this.isFallbackConflict(profiles);
   }
 
   resolveAgentForModel(modelId: string): string {
@@ -1323,6 +1336,11 @@ export class ProyectosComponent implements OnInit {
       this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe usar un modelo distinto al de Thinking y Execution.');
       return;
     }
+    if (this.isFallbackConflict(this.newProjectProfiles)) {
+      this.actionOk.set(false);
+      this.actionMsg.set('Conflicto de Respaldo: El modelo de Fallback debe ser distinto al de Execution.');
+      return;
+    }
 
     if (!this.isFormValid(this.newProjectProfiles)) {
       this.actionOk.set(false);
@@ -1386,6 +1404,11 @@ export class ProyectosComponent implements OnInit {
     if (this.isReviewerConflict(this.editProjectProfiles)) {
       this.actionOk.set(false);
       this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe usar un modelo distinto al de Thinking y Execution.');
+      return;
+    }
+    if (this.isFallbackConflict(this.editProjectProfiles)) {
+      this.actionOk.set(false);
+      this.actionMsg.set('Conflicto de Respaldo: El modelo de Fallback debe ser distinto al de Execution.');
       return;
     }
 
