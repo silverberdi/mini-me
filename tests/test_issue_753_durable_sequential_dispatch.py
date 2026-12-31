@@ -1324,3 +1324,59 @@ def test_reconciliation_skips_a_locked_claim_and_dispatches_project_b():
                 OrchestrationRunModel.id.in_([run_a, run_b])
             ))
             session.execute(delete(ProjectModel).where(ProjectModel.id.in_([project_a, project_b])))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MINIME_TEST_DATABASE_URL"),
+    reason="PostgreSQL test database required",
+)
+def test_reconcile_recovers_expired_claim_owned_by_same_idle_scheduler(tmp_path):
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
+    suffix = uuid4().hex[:8]
+    project_id = f"proj-same-owner-{suffix}"
+    run_id = f"run-same-owner-{suffix}"
+    owner = f"cli-scheduler:{os.getpid()}"
+    try:
+        with manager.session() as session:
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name=project_id, repository="org/repo",
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name=run_id,
+                base_sha="0" * 40, current_stage="PR1_PENDING", resumable_stage="PR1_PENDING",
+                current_generation=1, current_candidate_sha="a" * 40, is_active=True,
+            ))
+            session.flush()
+            dispatcher = DurableSequentialDispatcher(session)
+            lease = dispatcher.take(
+                project_id=project_id, run_id=run_id, stage="PR1_PENDING", generation=1,
+                candidate_sha="a" * 40, owner_instance_id=owner,
+                process_identity={"pid": os.getpid(), "start_time": "same-owner"},
+            ).lease
+            assert lease is not None
+            session.execute(update(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.in_([
+                    lease.claim_key,
+                    DurableSequentialDispatcher.project_claim_key(project_id),
+                ])
+            ).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+            session.commit()
+
+        with manager.session() as recovery_session:
+            observations = DurableSequentialDispatcher(recovery_session).reconcile_pending(
+                owner_instance_id=owner,
+                process_state=lambda _identity: "LIVE",
+                excluded_projects=set(),
+            )
+            recovery_session.commit()
+            assert any(item.run_id == run_id and item.status == "DISPATCH" for item in observations)
+    finally:
+        with manager.session() as session:
+            session.execute(delete(OrchestrationStageEventModel).where(OrchestrationStageEventModel.run_id == run_id))
+            session.execute(delete(RecoveryClaimModel).where(
+                RecoveryClaimModel.claim_key.like(f"dispatch:{project_id}:%")
+                | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id))
+            ))
+            session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id == run_id))
+            session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))

@@ -379,7 +379,8 @@ class DurableSequentialDispatcher:
             ).first()
             identity = (event.evidence_references or {}).get("process_identity") if event else None
             state = process_state(identity) if isinstance(identity, dict) else "UNKNOWN"
-            if state != "GONE":
+            same_idle_owner = claim.owner_instance_id == owner_instance_id
+            if state != "GONE" and not same_idle_owner:
                 reason = "owner_live" if state == "LIVE" else "owner_indeterminate"
                 self._event(run_id, stage, "DISPATCH_RECOVERY_BLOCKED", {
                     "claim_key": claim.claim_key, "reason": reason, "process_state": state,
@@ -404,9 +405,10 @@ class DurableSequentialDispatcher:
                 continue
             claim.released_at = project_claim.released_at = now
             self.session.flush()
+            recovery_proof = "same_owner_idle" if (state != "GONE" and same_idle_owner) else "process_absence"
             self._event(run_id, stage, "DISPATCH_RECOVERY_STARTED", {
                 "claim_key": claim.claim_key, "recovered_from_fence": claim.fence_token,
-                "recovery_proof": "process_absence",
+                "recovery_proof": recovery_proof,
             }, transition_key=self._recovery_transition_key(claim.claim_key, claim.fence_token, "GONE"))
             decision = self.take(
                 project_id=project_id, run_id=run_id, stage=run.current_stage, generation=run.current_generation,
