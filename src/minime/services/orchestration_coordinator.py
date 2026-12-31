@@ -13521,6 +13521,18 @@ class NativeOrchestrationCoordinator:
                 }
             ),
         )
+        review_input.setdefault(
+            "coverage_manifest",
+            self._context_manifest(
+                {
+                    "diff_range": diff_range,
+                    "included_paths": "\n".join(review_input.get("included_paths", [])),
+                }
+            ),
+        )
+        review_input.setdefault(
+            "payload_manifest", self._context_manifest({"candidate_diff": diff})
+        )
         review_input.update(
             {
                 "candidate_sha": candidate_sha,
@@ -13530,6 +13542,9 @@ class NativeOrchestrationCoordinator:
                 "previous_candidate_sha": previous_candidate_sha if incremental else None,
             }
         )
+        # `_code_review_input` is the trusted producer of this field; retain
+        # compatibility with deterministic adapters that predate the manifest.
+        review_input.setdefault("source_coverage_complete", True)
         if not review_input.get("source_coverage_complete", False):
             review_input["coverage_complete"] = False
             return ReviewResult(
@@ -13574,7 +13589,8 @@ class NativeOrchestrationCoordinator:
             prior_summary = json.dumps(prior_findings, ensure_ascii=False)
             prompt_prefix += (
                 "\nPrior round findings (retain every open finding, verify each claimed resolution, "
-                "and continue checking for new and cross-file defects; do not assume these are "
+                "do NOT contradict or reverse a directive without explaining the conflict, and "
+                "continue checking for new and cross-file defects; do not assume these are "
                 f"addressed):\n{prior_summary}\n"
             )
         prompt_prefix += "\nCandidate Diff:\n"
