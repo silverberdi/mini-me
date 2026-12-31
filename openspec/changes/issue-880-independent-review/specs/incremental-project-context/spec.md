@@ -16,17 +16,33 @@ Una revisión independiente SHALL recibir el contexto necesario para su función
 
 ### Requirement: Corrective review is incremental without weakening independence
 
-Cuando existe una revisión verificable anterior para el mismo alcance, una revisión correctiva SHALL transportar hallazgos pendientes, decisiones autorizadas, cambios nuevos y referencias verificables, y no SHALL reenviar artefactos o historial idénticos salvo que la cobertura no pueda garantizarse. Si cambia el alcance, la base, las reglas, la especificación o la evidencia, SHALL ejecutarse una revisión completa.
+Una revisión correctiva SHALL demostrar relación con una revisión completa válida mediante base, alcance, reglas, especificación, manifest y delta verificables. Una nueva SHA por sí sola no invalida la incrementalidad; faltantes o dependencias nuevas la fuerzan a revisión completa.
 
 #### Scenario: Corrective candidate sends only changed context
 - **GIVEN** la revisión anterior tiene cobertura y hallazgos estructurados verificables
 - **WHEN** se revisa un candidato corregido sin cambio de alcance
 - **THEN** se envían las correcciones y el contexto necesario para validar interacciones, sin duplicar artefactos íntegros innecesarios
+- **AND** la cobertura del nuevo candidato se compara con el manifest anterior y se conservan los hallazgos abiertos
 
 #### Scenario: Uncertain coverage forces full review
 - **GIVEN** falta evidencia previa, cambian reglas/especificación o el diff no puede relacionarse con la cobertura anterior
 - **WHEN** se solicita revisión
 - **THEN** se envía una revisión completa y no se aprueba con una revisión parcial
+
+#### Scenario: New SHA with verified relation remains incremental
+- **GIVEN** el candidato corregido tiene una nueva SHA, pero conserva la misma base, alcance, reglas, especificación y cobertura manifestada
+- **WHEN** el delta íntegro y la relación con la revisión completa anterior son verificables
+- **THEN** se revisan cambios nuevos, hallazgos abiertos e interacciones relevantes sin reenviar contenido idéntico innecesario
+
+#### Scenario: Incremental review cannot approve only prior findings
+- **GIVEN** existe una revisión incremental válida con hallazgos anteriores
+- **WHEN** se evalúa el candidato corregido
+- **THEN** el revisor conserva capacidad para detectar defectos nuevos y transversales, y la coordinación no aprueba por comprobar únicamente los hallazgos previos
+
+#### Scenario: New dependency invalidates incremental coverage
+- **GIVEN** el candidato corregido introduce una dependencia o interacción no cubierta por el manifest anterior
+- **WHEN** se solicita la revisión correctiva
+- **THEN** se invalida la incrementalidad y se ejecuta una revisión completa
 
 #### Scenario: All executor families retain the same contract
 - **WHEN** la revisión usa Codex nativo, Antigravity nativo u OpenCode con cualquier proveedor habilitado
