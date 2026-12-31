@@ -141,3 +141,108 @@ def test_resolve_opencode_capability_ignores_disabled_yaml_default() -> None:
     assert cap.model == "deepseek/deepseek-v4-pro"
     assert cap.api_key_env == "DEEPSEEK_API_KEY"
 
+
+def test_close_failed_stage_job_marks_running_job_failed_and_clears_active_job_id() -> None:
+    from minime.domain.enums import JobStatus
+
+    job = SimpleNamespace(job_id="job-orphan-1", status=JobStatus.RUNNING)
+    saved_jobs: list = []
+    updated_active_jobs: list = []
+    fresh_run = SimpleNamespace(run_id="run-1", active_job_id="job-orphan-1")
+    stale_run = SimpleNamespace(run_id="run-1", active_job_id=None)
+
+    uow = SimpleNamespace(
+        orchestration_runs=SimpleNamespace(
+            get_by_id=lambda rid: fresh_run if rid == "run-1" else None,
+            update_active_job=lambda rid, jid: updated_active_jobs.append((rid, jid)),
+        ),
+        jobs=SimpleNamespace(
+            get_by_id=lambda jid: job if jid == "job-orphan-1" else None,
+            save=lambda j: saved_jobs.append(j),
+        ),
+    )
+
+    NativeOrchestrationCoordinator._close_failed_stage_job(uow, stale_run)
+
+    assert job.status == JobStatus.FAILED
+    assert saved_jobs == [job]
+    assert updated_active_jobs == [("run-1", None)]
+
+
+def test_opencode_budget_accepts_deepseek_direct_billing_origin() -> None:
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+    import hashlib
+    from minime.services.opencode_budget import prepare_authorized_opencode_stage_budget
+
+    now = datetime.now(UTC)
+    acct_fp = hashlib.sha256(b"sk-test").hexdigest()
+    cap = SimpleNamespace(
+        enabled=True,
+        provider="deepseek",
+        model="deepseek/deepseek-v4-pro",
+        api_key_env="DEEPSEEK_API_KEY",
+        stage_max_cost_usd=None,
+        stage_max_requests=None,
+        stage_max_input_tokens=None,
+        stage_max_output_tokens=None,
+    )
+    event = SimpleNamespace(
+        event_type=SimpleNamespace(value="PROVIDER_CAPACITY_OBSERVED"),
+        payload={
+            "provider": "deepseek",
+            "model": "deepseek/deepseek-v4-pro",
+            "account_fingerprint": acct_fp,
+            "source": "deepseek_account_balance",
+            "source_invocation_id": "inv-1",
+            "observed_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=60)).isoformat(),
+            "ordinary_usage_allowed": True,
+            "quota_scope": "deepseek_direct_account_balance",
+            "available_budget_usd": "35.85",
+            "state": "AVAILABLE",
+        },
+    )
+    snapshot = SimpleNamespace(
+        snapshot_id="snap-1",
+        is_verified=True,
+        provider="deepseek",
+        account_fingerprint=acct_fp,
+        billing_origin="deepseek_direct",
+        canonical_model_identity="deepseek/deepseek-v4-pro",
+        currency="USD",
+        observed_at=now,
+        prompt_price_per_token=Decimal("0.00000132"),
+        output_price_per_token=Decimal("0.00000396"),
+        additional_cost_per_request=Decimal("0"),
+    )
+    reservation_store: dict = {}
+    uow = SimpleNamespace(
+        events=SimpleNamespace(list_events=lambda **_: [event]),
+        pricing_snapshots=SimpleNamespace(list_by_model=lambda *_: [snapshot]),
+        budget_reservations=SimpleNamespace(
+            get_by_idempotency_key=lambda k: reservation_store.get(k),
+            save=lambda r: reservation_store.setdefault(r.idempotency_key, r),
+        ),
+        session=None,
+    )
+    run = SimpleNamespace(
+        run_id="run-1",
+        project_id="mini-me",
+        change_name="req-837",
+        active_job_id="job-1",
+    )
+
+    ctx, err = prepare_authorized_opencode_stage_budget(
+        uow=uow,
+        run=run,
+        capability=cap,
+        role="independent_review",
+        billing_account_key="sk-test",
+        provider_base_url="https://api.deepseek.com/v1",
+        stage="PROPOSAL_REVIEW",
+    )
+    # Reaches database bind check after passing billing_origin="deepseek_direct" pricing snapshot match
+    assert ctx is None
+    assert err == "OPENCODE_DURABLE_BUDGET_DATABASE_UNAVAILABLE"
+

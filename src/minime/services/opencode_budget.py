@@ -320,7 +320,7 @@ def prepare_authorized_opencode_stage_budget(
                 item.is_verified
                 and item.provider == provider
                 and item.account_fingerprint == account_fingerprint
-                and item.billing_origin == provider
+                and item.billing_origin in ({provider, "deepseek_direct"} if provider == "deepseek" else {provider})
                 and item.canonical_model_identity == canonical_model
                 and item.currency == "USD"
                 and item.observed_at.tzinfo is not None
