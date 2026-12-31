@@ -606,6 +606,10 @@ export class TrabajoActualComponent implements OnDestroy {
       const found = runs.find(r => r.run_id === queryRunId);
       if (found) return found;
     }
+    const queryProjectId = this.route.snapshot.queryParamMap.get('project');
+    if (queryProjectId) {
+      return runs.find(r => r.project_id === queryProjectId && r.is_active) || null;
+    }
     // Default only to current work; historical runs require explicit selection.
     return runs.find(r => r.is_active) || null;
   });

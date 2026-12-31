@@ -1,6 +1,6 @@
 import { Component, ElementRef, OnInit, ViewChild, computed, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { RouterModule } from '@angular/router';
+import { Router, RouterModule } from '@angular/router';
 import { RefreshService } from '../../core/refresh.service';
 import { AnalogGaugeComponent } from '../../shared/analog-gauge.component';
 import { LineChartComponent, type LineChartDataset } from '../../shared/line-chart/line-chart.component';
@@ -52,10 +52,15 @@ type DashboardProjectCard = { project: Project; run: OrchestrationRun | null };
           <span class="text-xs text-slate-500 font-mono">{{ activeProjectCards().length }} activos</span>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" data-testid="project-work-grid">
-          <article *ngFor="let card of activeProjectCards()" class="rounded-2xl bg-slate-800/40 border border-slate-700/50 p-3 space-y-3 min-w-0" [attr.data-testid]="'project-work-card-' + card.project.project_id">
+          <article *ngFor="let card of activeProjectCards()"
+                   (click)="openProjectCurrentWork(card)"
+                   (keydown.enter)="openProjectCurrentWork(card)"
+                   tabindex="0"
+                   class="rounded-2xl bg-slate-800/40 border border-slate-700/50 hover:border-sky-500/60 p-3 space-y-3 min-w-0 cursor-pointer transition-colors focus:outline-none focus:ring-2 focus:ring-sky-400"
+                   [attr.data-testid]="'project-work-card-' + card.project.project_id">
             <div class="flex items-start justify-between gap-3">
               <h3 class="text-base font-semibold text-white truncate">{{ card.project.display_name || card.project.name || card.project.project_id }}</h3>
-              <a *ngIf="card.run && isHumanRequired(card.run)" routerLink="/trabajo-actual" [queryParams]="workCurrentQuery(card.run)" class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/20 focus:outline-none focus:ring-2 focus:ring-rose-300" data-testid="project-attention">Requiere atención</a>
+              <a *ngIf="card.run && isHumanRequired(card.run)" routerLink="/trabajo-actual" [queryParams]="workCurrentQuery(card.run)" (click)="$event.stopPropagation()" class="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/20 focus:outline-none focus:ring-2 focus:ring-rose-300" data-testid="project-attention">Requiere atención</a>
             </div>
             <div class="space-y-1">
               <div class="flex items-center justify-between gap-2 text-xs text-slate-300">
@@ -760,6 +765,13 @@ export class DashboardComponent implements OnInit {
     return { run: run.run_id, project: run.project_id };
   }
 
+  openProjectCurrentWork(card: { project: Project; run: OrchestrationRun | null }): void {
+    const queryParams = card.run
+      ? this.workCurrentQuery(card.run)
+      : { project: card.project.project_id };
+    void this.router.navigate(['/trabajo-actual'], { queryParams });
+  }
+
   displayRunStatus(run: OrchestrationRun): string {
     if (run.stage === 'WAITING_CAPACITY' || run.metadata?.['stop_outcome'] === 'WAITING_CAPACITY') {
       return 'Esperando capacidad';
@@ -770,7 +782,7 @@ export class DashboardComponent implements OnInit {
     return run.status;
   }
 
-  constructor(public refresh: RefreshService) {}
+  constructor(public refresh: RefreshService, private router: Router) {}
 
   get selectedWindowDays(): 7 | 14 | 30 | 90 {
     return this.refresh.telemetryWindowDays();

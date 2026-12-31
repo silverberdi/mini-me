@@ -299,12 +299,20 @@ def _has_explicit_result(stdout: tuple[str, ...], *, operation: str | None = Non
     except (TypeError, json.JSONDecodeError):
         pass
 
-    # 2. Check a terminal fenced JSON block at the very end of stdout.
+    # 2. Check a terminal or verdict-first fenced JSON block / leading JSON line in stdout.
     full_text = "\n".join(stdout).strip()
-    terminal_block = re.search(r"(?:^|\n)```(?:json)?\s*(\{.*?\})\s*```\Z", full_text, re.DOTALL)
-    if terminal_block:
+    for candidate_line in (non_empty[0],):
         try:
-            payload = json.loads(terminal_block.group(1))
+            payload = json.loads(candidate_line)
+            if _is_explicit_json_result(payload, valid_results, operation=operation):
+                return True
+        except (TypeError, json.JSONDecodeError):
+            pass
+    for block_match in re.finditer(
+        r"(?:^|\n)```(?:json)?\s*(\{.*?\})\s*```(?=\s*(?:\n|\Z))", full_text, re.DOTALL
+    ):
+        try:
+            payload = json.loads(block_match.group(1))
             if _is_explicit_json_result(payload, valid_results, operation=operation):
                 return True
         except Exception:

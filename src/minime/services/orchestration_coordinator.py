@@ -6169,10 +6169,22 @@ class NativeOrchestrationCoordinator:
                 )
             else:
                 # _REVIEW_STALE, _REVIEW_TECHNICAL_FAILURE, or _REVIEW_AMBIGUOUS.
-                # Re-dispatch freely only when the prior review is stale; a
-                # technical failure or ambiguous record needs a single-use,
-                # Run-bound recovery authorization before spending again.
-                needs_auth = action in {_REVIEW_TECHNICAL_FAILURE, _REVIEW_AMBIGUOUS}
+                # Re-dispatch freely when stale or when the operator just answered
+                # a structural_improvement_required gate for this Run; otherwise a
+                # technical failure or ambiguous record needs a single-use
+                # recovery authorization before spending again.
+                active_gate = (active_run.stop_details or {}).get("human_payload")
+                structural_gate_retry_authorized = (
+                    bool(operator_clarification and operator_clarification.strip())
+                    and isinstance(active_gate, dict)
+                    and active_gate.get("gate") == "structural_improvement_required"
+                )
+                needs_auth = (
+                    action in {_REVIEW_TECHNICAL_FAILURE, _REVIEW_AMBIGUOUS}
+                    and not structural_gate_retry_authorized
+                )
+                if structural_gate_retry_authorized:
+                    self._clear_current_human_gate(uow, active_run)
                 effective_auth_id = (
                     proposal_review_recovery_authorization_id or propose_recovery_authorization_id
                 )
