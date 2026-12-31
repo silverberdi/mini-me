@@ -28,7 +28,7 @@ test('Trabajo opens a terminal Run detail with scoped evidence and omits an unre
   await page.route('**/api/v1/events*', route => route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': connected\n\n' }));
 
   await page.goto('/trabajo');
-  await page.getByTestId('trabajo-runs-grid').locator('.ag-center-cols-container .ag-row').first().click();
+  await page.getByRole('gridcell', { name: run.change_name, exact: true }).click();
   await expect(page.getByTestId('terminal-run-history-detail')).toBeVisible();
   await expect(page.getByTestId('terminal-summary')).toContainText('sin dato');
   await expect(page.getByTestId('terminal-stage-table')).toContainText('IMPLEMENTING');
