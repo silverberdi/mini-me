@@ -11907,9 +11907,12 @@ class NativeOrchestrationCoordinator:
         if not attempt_id:
             return False
         events_repo = getattr(uow, "orchestration_stage_events", None)
-        if events_repo is None or not hasattr(events_repo, "list_for_run"):
+        list_fn = getattr(events_repo, "list_by_run", None) or getattr(
+            events_repo, "list_for_run", None
+        )
+        if not callable(list_fn):
             return False
-        events = events_repo.list_for_run(run_id) or []
+        events = list_fn(run_id) or []
         saw_start = False
         claim_key = None
         for event in events:
