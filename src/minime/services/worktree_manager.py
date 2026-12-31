@@ -3677,8 +3677,92 @@ class WorktreeManager:
             prefix += "# mini me generated build caches (shared clone)\n"
         exclude_file.write_text(prefix + "\n".join(missing) + "\n", encoding="utf-8")
 
+    @staticmethod
+    def _node_manifest_fingerprint(package_dir: Path) -> tuple[str, bool]:
+        """Return (fingerprint, has_lockfile) for a Node package directory."""
+        lockfile = package_dir / "package-lock.json"
+        if lockfile.is_file():
+            digest = hashlib.sha256(lockfile.read_bytes()).hexdigest()
+            return f"lock:{digest}", True
+        manifest = package_dir / "package.json"
+        if manifest.is_file():
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            return f"pkg:{digest}", False
+        return "", False
+
+    async def _run_npm_ci(self, staging_dir: Path) -> None:
+        """Install reproducible Node dependencies inside an isolated staging directory."""
+        proc = await asyncio.create_subprocess_exec(
+            "npm",
+            "ci",
+            "--no-audit",
+            "--no-fund",
+            cwd=str(staging_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await proc.communicate()
+        if proc.returncode != 0:
+            detail = (stderr_b or stdout_b or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"npm ci failed in '{staging_dir}' (exit {proc.returncode}): {redact_secrets(detail[:600])}"
+            )
+
+    async def _ensure_cached_node_modules(
+        self,
+        canonical_root: Path,
+        package_target: Path,
+        package_rel: Path,
+        lock_fingerprint: str,
+    ) -> Path:
+        """Return a lockfile-matched node_modules cache directory inside canonical_root."""
+        package_key = "root" if package_rel == Path(".") else package_rel.as_posix().replace("/", "__")
+        cache_dir = (
+            canonical_root
+            / ".minime"
+            / "node-deps-cache"
+            / package_key
+            / lock_fingerprint.replace(":", "_")
+        )
+        cached_modules = cache_dir / "node_modules"
+        marker = cache_dir / ".minime-lock-sha256"
+        if (
+            cached_modules.is_dir()
+            and marker.is_file()
+            and marker.read_text(encoding="utf-8").strip() == lock_fingerprint
+        ):
+            return cached_modules
+
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = cache_dir.parent / f".tmp-{cache_dir.name}-{uuid.uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(package_target / "package.json", staging_dir / "package.json")
+            shutil.copy2(package_target / "package-lock.json", staging_dir / "package-lock.json")
+            await self._run_npm_ci(staging_dir)
+            if not (staging_dir / "node_modules").is_dir():
+                raise RuntimeError(
+                    f"npm ci completed without creating node_modules in '{staging_dir}'."
+                )
+            (staging_dir / ".minime-lock-sha256").write_text(
+                f"{lock_fingerprint}\n", encoding="utf-8"
+            )
+            if cache_dir.exists():
+                if (
+                    cached_modules.is_dir()
+                    and marker.is_file()
+                    and marker.read_text(encoding="utf-8").strip() == lock_fingerprint
+                ):
+                    return cached_modules
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            staging_dir.replace(cache_dir)
+            return cached_modules
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
     async def _link_installed_node_dependencies(self, worktree_path: Path) -> None:
-        """Expose already-installed repo dependencies in a new worktree without fetching."""
+        """Expose lockfile-consistent repo dependencies in a worktree."""
         canonical_root = self.project_root.resolve()
         for package_rel in (Path("."), Path("frontend")):
             package_source = (
@@ -3687,18 +3771,34 @@ class WorktreeManager:
             package_target = (
                 worktree_path if package_rel == Path(".") else worktree_path / package_rel
             )
-            if not (package_target / "package.json").is_file():
+            target_fp, has_lockfile = self._node_manifest_fingerprint(package_target)
+            if not target_fp:
                 continue
             source = package_source / "node_modules"
             target = package_target / "node_modules"
-            if not source.is_dir():
+            source_fp, _ = self._node_manifest_fingerprint(package_source)
+            if source.is_dir() and source_fp == target_fp:
+                resolved_source = source.resolve()
+            elif has_lockfile:
+                resolved_source = (
+                    await self._ensure_cached_node_modules(
+                        canonical_root, package_target, package_rel, target_fp
+                    )
+                ).resolve()
+            else:
+                if target.is_symlink():
+                    target.unlink()
                 continue
-            resolved_source = source.resolve()
+
             if canonical_root not in resolved_source.parents:
                 raise RuntimeError(
                     "Installed node_modules resolves outside the registered repository."
                 )
-            if not (target.exists() or target.is_symlink()):
+            if target.is_symlink():
+                if target.resolve() != resolved_source:
+                    target.unlink()
+                    os.symlink(resolved_source, target, target_is_directory=True)
+            elif not target.exists():
                 os.symlink(resolved_source, target, target_is_directory=True)
 
             relative_target = target.relative_to(worktree_path).as_posix()
