@@ -316,11 +316,34 @@ class WatchdogObservationService:
             )
             result["affected_component"] = self._component_for_stage(stage)
             return result
-        failed_events = [
-            event
-            for event in events
-            if getattr(event, "event_type", None) == "STAGE_INVOCATION_FAILED"
-        ]
+        stage_entered_at = max(
+            (
+                _as_utc(getattr(event, "created_at", None))
+                for event in events
+                if getattr(event, "to_stage", None) == stage
+                and getattr(event, "event_type", None)
+                in {"DISPATCH_WAITING", "DISPATCH_COMMITTED", "STAGE_INVOCATION_STARTED"}
+                and _as_utc(getattr(event, "created_at", None)) is not None
+            ),
+            default=None,
+        )
+        failed_events = []
+        for event in events:
+            if getattr(event, "event_type", None) != "STAGE_INVOCATION_FAILED":
+                continue
+            failure_ref = getattr(event, "evidence_references", None) or {}
+            cand_stage = (
+                (failure_ref.get("candidate") or {}).get("stage")
+                if isinstance(failure_ref, dict)
+                else None
+            )
+            event_stage = getattr(event, "to_stage", None) or cand_stage
+            if event_stage and event_stage != stage:
+                continue
+            event_ts = _as_utc(getattr(event, "created_at", None))
+            if stage_entered_at is not None and event_ts is not None and event_ts < stage_entered_at:
+                continue
+            failed_events.append(event)
         last_failure_error = None
         if failed_events:
             latest_failure = max(
