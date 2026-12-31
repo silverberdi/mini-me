@@ -33,15 +33,19 @@ Persist the necessary state in the existing transaction, commit it, then publish
 
 Alternative rejected: add periodic frontend polling or a second event store. That would hide the failure mode and create competing state authority.
 
+The boundary split SHALL reuse the durable request identity, reservation/intent, result adoption, claim/fence and observe-before-retry rules already used by independent review. A shorter transaction is not permission to create a new dispatch path or replay a request whose external outcome is ambiguous.
+
 ### 3. Split state reads from remote enrichment
 
 Return project/run/status projections from bounded local reads first. GitHub, provider health, quotas and telemetry remain separately observable enrichments with explicit loading/error/unavailable states. Any command that needs a remote side effect remains outside retriable database blocks and uses the existing identity/reconciliation rules.
 
 Alternative rejected: hold one unit of work across all dashboard calls for convenience. It retains connections during unrelated I/O and couples state visibility to remote availability.
 
+GitHub remains the authority for ticket and backlog identity. PostgreSQL projects/runs/events are the operational state projection; remote enrichment is never promoted to a permanent replacement snapshot. Responses expose `loading`, `error` or `stale` separately from the last authoritative data.
+
 ### 4. Reconcile frontend generations by identity
 
-Use the existing refresh generation, in-flight deduplication and SSE channel, but compare project/run identity and authoritative timestamps rather than array position alone. On reconnect, apply a fresh scoped snapshot before later events and ignore events or REST responses older than the current generation.
+Use the existing refresh generation, in-flight deduplication and SSE channel, but compare project/run identity and a durable monotonic version/sequence rather than array position, client clock or ID equality alone. On reconnect, apply a fresh scoped snapshot before later events and ignore events or REST responses older than the current identity/version.
 
 Alternative rejected: force full-page refreshes or add unbounded retries. Those conceal stale ordering and can amplify load.
 

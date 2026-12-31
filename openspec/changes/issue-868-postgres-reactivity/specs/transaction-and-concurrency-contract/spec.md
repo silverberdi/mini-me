@@ -29,3 +29,8 @@ Las rutas async y sus dependencias SHALL evitar I/O bloqueante no acotado y SHAL
 - **GIVEN** falla la persistencia después de un efecto externo potencial
 - **WHEN** el sistema recupera el comando
 - **THEN** reconcilia la identidad y el resultado antes de reintentar, conservando las garantías existentes de no duplicación
+
+#### Scenario: Review boundary split preserves durable review identity
+- **GIVEN** una revisión independiente tiene identidad por run, etapa, candidato/base, generación, ronda, partición e intento, además de reserva, claim/fence o resultado durable
+- **WHEN** se separa la persistencia de la espera externa o se recupera una caída
+- **THEN** se conserva la misma identidad y evidencia, se adopta el resultado válido una sola vez y no se redespacha una solicitud confirmada o ambigua

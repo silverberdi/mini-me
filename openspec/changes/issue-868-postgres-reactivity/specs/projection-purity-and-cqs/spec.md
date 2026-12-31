@@ -29,3 +29,12 @@ Las lecturas de estado SHALL usar transacciones cortas y consultas acotadas, sin
 - **GIVEN** una consulta solicita datos remotos adicionales
 - **WHEN** el enriquecimiento demora o falla
 - **THEN** el checkout usado para el estado base se libera y no se abre una cascada ilimitada de sesiones o consultas
+
+### Requirement: Remote backlog authority is not replaced by stale projection
+
+GitHub SHALL continuar siendo la autoridad de solicitudes y backlog; PostgreSQL SHALL proyectar el estado operativo sin convertir una respuesta remota cacheada en una cola o verdad permanente.
+
+#### Scenario: Backlog enrichment is unavailable
+- **GIVEN** GitHub no responde o devuelve un error durante la carga del dashboard
+- **WHEN** se proyectan proyectos y runs
+- **THEN** el estado operativo durable permanece visible, el backlog se marca `loading`/`error`/`stale` y no se inventan solicitudes ni se selecciona trabajo desde una copia obsoleta

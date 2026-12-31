@@ -9,13 +9,13 @@
 ## 2. Durable transaction and notification boundaries
 
 - [ ] 2.1 Refactor only the proven long-lived session/UoW paths so durable writes commit before external waits and all error/cancel paths close or return the checkout; verify focused transaction tests cover success, exception, timeout and cancellation.
-- [ ] 2.2 Preserve command locking, claims, fencing, FIFO and external-effect reconciliation while changing boundaries; verify targeted concurrency/recovery tests for duplicate wake-up, stale completion and ambiguous external outcome.
+- [ ] 2.2 Preserve command locking, claims, fencing, FIFO, review request identity/reservations and external-effect reconciliation while changing boundaries; verify targeted concurrency/recovery tests for duplicate wake-up, stale completion, ambiguous outcome and a review partition recovered without red dispatch.
 - [ ] 2.3 Verify PostgreSQL post-commit NOTIFY and listener reconnection against an isolated real PostgreSQL database; run only the focused listener/reconciliation test file and demonstrate no second queue or durable source of truth.
 
 ## 3. Projection and PWA convergence
 
-- [ ] 3.1 Separate durable project/run state reads from GitHub/provider/quota/telemetry enrichment in the affected API projections; verify focused query-purity tests and a slow-enrichment test show state remains available with honest loading/error fields.
-- [ ] 3.2 Update `frontend/src/app/core/refresh.service.ts` and the dashboard projections to reconcile by project/run identity and generation; verify the targeted unit tests reject stale responses and preserve project isolation.
+- [ ] 3.1 Separate durable project/run state reads from GitHub/provider/quota/telemetry enrichment in the affected API projections while retaining GitHub as backlog authority; verify focused query-purity tests and a slow-enrichment test show state remains available with honest loading/error/stale fields and no stale backlog becomes a queue.
+- [ ] 3.2 Update `frontend/src/app/core/refresh.service.ts` and the dashboard projections to reconcile by project/run identity and durable monotonic version/sequence; verify targeted unit tests reject stale responses, client-clock ordering and cross-project mixing.
 - [ ] 3.3 Add one focused real-browser E2E spec for commit→NOTIFY→SSE→DOM, SSE reconnection and a legitimate Verify→Apply transition; execute only that spec through the configured staging E2E command and record p50/p95/conditions.
 
 ## 4. Closure evidence
