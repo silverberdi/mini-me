@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
@@ -99,6 +100,74 @@ def test_review_request_new_round_reuses_completed_partition_but_retries_confirm
 
     assert reserve(1, 1)["mode"] == "adopt"
     assert reserve(2, 1)["mode"] == "execute"
+
+
+@pytest.mark.asyncio
+async def test_code_review_recovery_uses_real_producer_status_and_does_not_repeat_p1(tmp_path):
+    coordinator = object.__new__(NativeOrchestrationCoordinator)
+    calls = []
+    responses = [
+        SimpleNamespace(
+            exit_code=0, timed_out=False, stdout=[], stderr=[],
+            response_output='{"verdict":"READY_TO_MERGE","summary":"p1","findings":[]}',
+            final_response_status="COMPLETE",
+        ),
+        SimpleNamespace(
+            exit_code=1, timed_out=False, stdout=[], stderr=["provider rejected"],
+            response_output="provider rejected before send", final_response_status="FAILED",
+        ),
+        SimpleNamespace(
+            exit_code=0, timed_out=False, stdout=[], stderr=[],
+            response_output='{"verdict":"READY_TO_MERGE","summary":"p2","findings":[]}',
+            final_response_status="COMPLETE",
+        ),
+    ]
+
+    async def run(**kwargs):
+        calls.append(kwargs)
+        return responses.pop(0)
+
+    coordinator.agent_runner = SimpleNamespace(run=run)
+    coordinator._configured_model = lambda *_args: "reviewer-model"
+    coordinator._execution_is_successful = lambda result: result.exit_code == 0
+    coordinator._configured_review_context_tokens = lambda *_args: 1000
+    coordinator._code_review_input = AsyncMock(
+        return_value=(
+            "diff --git a/a b/a\n+one\n",
+            {
+                "changed_files": 1,
+                "source_coverage_complete": True,
+                "included_paths": ["a"],
+                "coverage_manifest": NativeOrchestrationCoordinator._context_manifest({"paths": "a"}),
+                "payload_manifest": NativeOrchestrationCoordinator._context_manifest({"diff": "one"}),
+                "context_manifest": NativeOrchestrationCoordinator._context_manifest({"diff": "one"}),
+            },
+        )
+    )
+    coordinator._partition_review_diff = lambda *_args: (["partition-one", "partition-two"], None)
+    budget_ctx = SimpleNamespace(
+        budget=None, eligibility=None, provider_base_url=None, durable_reserver=None
+    )
+    coordinator._prepare_opencode_stage_budget_context = AsyncMock(
+        side_effect=lambda uow, run, **_kwargs: (run, budget_ctx, None)
+    )
+    uow = InMemoryPersistenceUnitOfWork()
+    run = SimpleNamespace(run_id="review-run-real-path", current_generation=3)
+
+    first = await coordinator._run_code_review(
+        tmp_path, "codex", "change", project_id="mini-me", candidate_sha="c" * 40,
+        uow=uow, run=run, base_sha="b" * 40, dispatch_seed="attempt-1", review_round=0,
+    )
+    assert first["status"] == "provider_error"
+    assert len(calls) == 2
+
+    second = await coordinator._run_code_review(
+        tmp_path, "codex", "change", project_id="mini-me", candidate_sha="c" * 40,
+        uow=uow, run=run, base_sha="b" * 40, prior_review_input=first["review_input"],
+        dispatch_seed="attempt-2", review_round=1,
+    )
+    assert second["status"] == "approved"
+    assert len(calls) == 3  # P1 was adopted; only P2 ran again.
 
 
 @pytest.mark.asyncio

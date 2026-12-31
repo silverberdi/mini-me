@@ -12381,10 +12381,15 @@ class NativeOrchestrationCoordinator:
         *,
         result: dict[str, Any],
         success: bool,
+        ambiguous: bool = False,
     ) -> None:
         if reservation.get("mode") != "execute":
             return
-        status = ExternalActionStatus.COMPLETED if success else ExternalActionStatus.FAILED
+        status = (
+            ExternalActionStatus.COMPLETED
+            if success
+            else (ExternalActionStatus.AMBIGUOUS if ambiguous else ExternalActionStatus.FAILED)
+        )
         existing = uow.orchestration_external_actions.get_by_action_key(
             reservation["action_key"]
         )
@@ -12396,15 +12401,19 @@ class NativeOrchestrationCoordinator:
                 "review_request": prior_payload.get("review_request", {}),
                 "review_result": redact_secrets(result),
             },
-            error_message=None if success else str(result.get("error") or "review request failed"),
+            error_message=None
+            if success
+            else str(result.get("error") or "review request outcome is ambiguous"),
         )
         attempt = reservation.get("attempt")
         if attempt is not None and getattr(uow, "external_action_attempts", None) is not None:
             uow.external_action_attempts.update_status(
                 attempt.attempt_id,
-                "COMPLETED" if success else "FAILED",
+                "COMPLETED" if success else ("AMBIGUOUS" if ambiguous else "FAILED"),
                 result_payload=redact_secrets(result),
-                error_message=None if success else str(result.get("error") or "review request failed"),
+                error_message=None
+                if success
+                else str(result.get("error") or "review request outcome is ambiguous"),
             )
         uow.claims.release_claim(reservation["claim"])
         uow.commit()
@@ -12617,7 +12626,16 @@ class NativeOrchestrationCoordinator:
                     "findings": [],
                     "error": self._review_failure_error(res),
                 }
-            self._finish_review_request_dispatch(uow, dispatch_reservation, result=result, success=False)
+            self._finish_review_request_dispatch(
+                uow,
+                dispatch_reservation,
+                result=result,
+                success=False,
+                ambiguous=bool(
+                    getattr(res, "timed_out", False)
+                    or not str(getattr(res, "response_output", "") or "").strip()
+                ),
+            )
             return ReviewResult(result)
         try:
             parsed = parse_review_verdict(res.response_output)
@@ -14090,12 +14108,24 @@ class NativeOrchestrationCoordinator:
                         "error": self._review_failure_error(res),
                     }
                 self._finish_review_request_dispatch(
-                    uow, dispatch_reservation, result=result, success=False
+                    uow,
+                    dispatch_reservation,
+                    result=result,
+                    success=False,
+                    ambiguous=bool(
+                        getattr(res, "timed_out", False)
+                        or not str(getattr(res, "response_output", "") or "").strip()
+                    ),
                 )
                 return ReviewResult(result)
             try:
                 parsed_partitions.append(parse_review_verdict(res.response_output))
                 parsed_payload = {
+                    "status": (
+                        "approved"
+                        if parsed_partitions[-1].verdict.value == "READY_TO_MERGE"
+                        else "changes_required"
+                    ),
                     "findings": [
                         f.model_dump() if hasattr(f, "model_dump") else dict(f)
                         for f in parsed_partitions[-1].findings
