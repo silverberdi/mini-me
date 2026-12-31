@@ -891,14 +891,27 @@ def test_catalog_agents_exposes_enabled_available_models_without_ttl_and_reconci
 def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mismatch(
     tmp_path, monkeypatch
 ):
-    engine = create_engine(
-        f"sqlite+pysqlite:///{tmp_path / 'save853.db'}",
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(engine)
+    db_url = os.environ.get("MINIME_TEST_DATABASE_URL") or f"sqlite+pysqlite:///{tmp_path / 'save853.db'}"
+    connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+    engine = create_engine(db_url, connect_args=connect_args)
+    if db_url.startswith("sqlite"):
+        Base.metadata.create_all(engine)
+    else:
+        with engine.connect() as conn:
+            current_db = conn.execute(text("select current_database()")).scalar_one()
+            assert current_db != "minime"
+            assert current_db == "minime_test"
+
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    suffix = uuid.uuid4().hex[:8]
+    project_id = f"proj-save-853-{suffix}"
+    ds_id = f"ds-flash-{suffix}"
+    or_id = f"or-v4-flash-{suffix}"
+    ds_model = f"deepseek/deepseek-flash-{suffix}"
+    or_model = f"openrouter/deepseek/deepseek-v4-flash-{suffix}"
 
     def override_uow():
-        session = Session(engine)
+        session = session_factory()
         try:
             yield PostgresPersistenceUnitOfWork(session)
         finally:
@@ -909,18 +922,56 @@ def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mis
     api_module.app.dependency_overrides[api_module.get_uow] = override_uow
     api_module.app.dependency_overrides[api_module.get_current_operator] = lambda: object()
 
-    async def noop_validate(self, _profiles, project_root=None):
-        return None
+    # Control only the external CLI discovery boundary; keep real ProjectCatalogService.validate_project_profiles
+    async def boundary_agent_catalog(_self, _root=None, force_refresh=False):
+        return {
+            "agents": [
+                {
+                    "id": "codex",
+                    "available": True,
+                    "roles": ["implementer", "reviewer"],
+                    "invocations": {"implementer": {}, "reviewer": {}},
+                    "file_edit_roles": ["implementer"],
+                    "read_only_roles": ["reviewer"],
+                    "capability_status": "OBSERVED_READ_ONLY",
+                    "native_openspec_setup": True,
+                    "openspec_runtime": {"runtime_compatible": True},
+                    "models": {"gpt-5.6-luna": ["medium"]},
+                    "model_routes": {},
+                    "native_workflows": [
+                        {"operation": op, "command": f"$openspec-{op}"}
+                        for op in ("explore", "propose", "apply-change", "update-change", "verify-change", "continue-change", "sync-specs", "archive-change")
+                    ],
+                },
+                {
+                    "id": "opencode",
+                    "available": True,
+                    "roles": ["implementer", "reviewer"],
+                    "invocations": {"implementer": {}, "reviewer": {}},
+                    "file_edit_roles": ["implementer"],
+                    "read_only_roles": ["reviewer"],
+                    "capability_status": "OBSERVED_READ_ONLY",
+                    "native_openspec_setup": True,
+                    "openspec_runtime": {"runtime_compatible": True},
+                    "models": {or_model: None, ds_model: None},
+                    "model_routes": {or_model: "openrouter", ds_model: "deepseek_direct"},
+                    "native_workflows": [
+                        {"operation": op, "command": f"$openspec-{op}"}
+                        for op in ("explore", "propose", "apply-change", "update-change", "verify-change", "continue-change", "sync-specs", "archive-change")
+                    ],
+                },
+            ]
+        }
 
-    monkeypatch.setattr(ProjectCatalogService, "validate_project_profiles", noop_validate)
+    monkeypatch.setattr(ProjectCatalogService, "agent_catalog", boundary_agent_catalog)
 
-    with Session(engine) as session:
+    with session_factory() as session:
         session.add_all([
             ProviderModelRegistryModel(
-                id="ds-flash",
+                id=ds_id,
                 provider_id="deepseek",
                 harness_id="opencode",
-                canonical_model_id="deepseek/deepseek-flash",
+                canonical_model_id=ds_model,
                 origin="discovered",
                 is_enabled=True,
                 capabilities={
@@ -940,10 +991,10 @@ def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mis
                 updated_at=datetime.now(UTC),
             ),
             ProviderModelRegistryModel(
-                id="or-v4-flash",
+                id=or_id,
                 provider_id="openrouter",
                 harness_id="opencode",
-                canonical_model_id="openrouter/deepseek/deepseek-v4-flash",
+                canonical_model_id=or_model,
                 origin="discovered",
                 is_enabled=True,
                 capabilities={
@@ -963,7 +1014,7 @@ def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mis
                 updated_at=datetime.now(UTC),
             ),
             ProjectModel(
-                id="proj-save-853",
+                id=project_id,
                 display_name="mini-me",
                 repository="silverberdi/mini-me",
                 project_type="BROWNFIELD",
@@ -995,16 +1046,33 @@ def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mis
 
     try:
         client = TestClient(api_module.app)
+
+        # Verify /api/v1/catalogs/agents returns non-null effort lists for registry models
+        cat_res = client.get("/api/v1/catalogs/agents?only_enabled=true")
+        assert cat_res.status_code == 200
+        oc_agent = next(a for a in cat_res.json()["agents"] if a["id"] == "opencode")
+        assert isinstance(oc_agent["models"][or_model], list) and len(oc_agent["models"][or_model]) > 0
+        assert isinstance(oc_agent["models"][ds_model], list) and len(oc_agent["models"][ds_model]) > 0
+        assert oc_agent["model_routes"][or_model] == "openrouter"
+        assert oc_agent["model_routes"][ds_model] == "deepseek_direct"
+
         payload = {
             "agent_profiles": {
-                "thinking": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
-                "execution": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
-                "independent_review": {"agent_id": "opencode", "provider_id": "openrouter", "harness_id": "opencode", "model_id": "openrouter/deepseek/deepseek-v4-flash", "route": "openrouter", "effort": "medium"},
-                "fallback": {"agent_id": "opencode", "provider_id": "deepseek", "harness_id": "opencode", "model_id": "deepseek/deepseek-flash", "route": "deepseek_direct", "effort": "medium"},
+                "thinking": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium", "workflows": ["$openspec-explore", "$openspec-propose"], "skills": ["openspec-explore", "openspec-propose"]},
+                "execution": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium", "workflows": ["$openspec-apply-change", "$openspec-update-change"], "skills": ["openspec-apply-change", "openspec-update-change"]},
+                "independent_review": {"agent_id": "opencode", "provider_id": "openrouter", "harness_id": "opencode", "model_id": or_model, "route": "openrouter", "effort": "medium", "workflows": ["$openspec-verify-change"], "skills": ["openspec-verify-change"]},
+                "fallback": {"agent_id": "opencode", "provider_id": "deepseek", "harness_id": "opencode", "model_id": ds_model, "route": "deepseek_direct", "effort": "medium", "workflows": ["$openspec-apply-change", "$openspec-update-change"], "skills": ["openspec-apply-change", "openspec-update-change"]},
             }
         }
-        saved = client.patch("/api/v1/projects/proj-save-853", json=payload)
+        saved = client.patch(f"/api/v1/projects/{project_id}", json=payload)
         assert saved.status_code == 200, saved.text
+
+        # Reload from PostgreSQL without manual inserts and verify persisted identity
+        reloaded = client.get(f"/api/v1/projects/{project_id}")
+        assert reloaded.status_code == 200
+        rp = reloaded.json()["agent_profiles"]
+        assert (rp["independent_review"]["provider_id"], rp["independent_review"]["harness_id"], rp["independent_review"]["model_id"], rp["independent_review"]["route"]) == ("openrouter", "opencode", or_model, "openrouter")
+        assert (rp["fallback"]["provider_id"], rp["fallback"]["harness_id"], rp["fallback"]["model_id"], rp["fallback"]["route"]) == ("deepseek", "opencode", ds_model, "deepseek_direct")
 
         # Mismatched client account_fingerprint is still strictly rejected
         bad_payload = {
@@ -1016,8 +1084,12 @@ def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mis
                 },
             }
         }
-        rejected = client.patch("/api/v1/projects/proj-save-853", json=bad_payload)
+        rejected = client.patch(f"/api/v1/projects/{project_id}", json=bad_payload)
         assert rejected.status_code == 400
         assert "account evidence" in rejected.json()["detail"]
     finally:
         api_module.app.dependency_overrides.clear()
+        with session_factory() as cleanup:
+            cleanup.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+            cleanup.execute(delete(ProviderModelRegistryModel).where(ProviderModelRegistryModel.id.in_([ds_id, or_id])))
+            cleanup.commit()

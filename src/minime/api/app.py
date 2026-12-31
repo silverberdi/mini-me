@@ -1643,7 +1643,8 @@ async def project_agent_catalog(
                         if not row.is_enabled or row.discovery_status != "available":
                             continue
                         key = row.canonical_model_id
-                        new_models[key] = existing_models.get(key) or existing_models.get(key.lower())
+                        efforts = existing_models.get(key) or existing_models.get(key.lower())
+                        new_models[key] = list(efforts) if isinstance(efforts, (list, tuple)) and efforts else ["medium"]
                         route = (row.capabilities or {}).get("model_route") or existing_routes.get(key)
                         if route:
                             new_routes[key] = route
