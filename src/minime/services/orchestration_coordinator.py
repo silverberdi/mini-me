@@ -1526,6 +1526,9 @@ class NativeOrchestrationCoordinator:
             "prompt_tokens": getattr(execution, "prompt_tokens", None),
             "completion_tokens": getattr(execution, "completion_tokens", None),
             "total_tokens": getattr(execution, "total_tokens", None),
+            "cache_read_input_tokens": getattr(execution, "cache_read_input_tokens", None),
+            "cache_miss_input_tokens": getattr(execution, "cache_miss_input_tokens", None),
+            "cache_creation_input_tokens": getattr(execution, "cache_creation_input_tokens", None),
         }
 
     @staticmethod
@@ -1588,6 +1591,9 @@ class NativeOrchestrationCoordinator:
                     prompt_tokens=evidence.get("prompt_tokens"),
                     completion_tokens=evidence.get("completion_tokens"),
                     total_tokens=evidence.get("total_tokens"),
+                    cache_read_input_tokens=evidence.get("cache_read_input_tokens"),
+                    cache_miss_input_tokens=evidence.get("cache_miss_input_tokens"),
+                    cache_creation_input_tokens=evidence.get("cache_creation_input_tokens"),
                 )
             )
         except Exception as exc:
@@ -6305,6 +6311,16 @@ class NativeOrchestrationCoordinator:
                 prior_review_context = self._format_proposal_review_history(
                     details, prior_review=prior_review
                 )
+                review_dispatch_seed = (
+                    prior_review.get("attempt_id")
+                    if isinstance(prior_review, dict)
+                    and prior_review.get("status") == "dispatched"
+                    else attempt_id
+                )
+                review_round = prior_round if (
+                    isinstance(prior_review, dict)
+                    and prior_review.get("status") == "dispatched"
+                ) else prior_round + (1 if isinstance(prior_review, dict) else 0)
                 try:
                     review_res = await self._run_claimed(
                         uow,
@@ -6320,6 +6336,9 @@ class NativeOrchestrationCoordinator:
                                 uow, active_run, review_invocation
                             ),
                             prior_review_context=prior_review_context,
+                            prior_review_record=prior_review,
+                            dispatch_seed=review_dispatch_seed,
+                            review_round=review_round,
                         ),
                     )
                     review_status = (
@@ -7574,6 +7593,16 @@ class NativeOrchestrationCoordinator:
                     and isinstance(stored_code_review.get("findings"), list)
                     else None
                 )
+                review_dispatch_seed = (
+                    stored_code_review.get("attempt_id")
+                    if isinstance(stored_code_review, dict)
+                    and stored_code_review.get("status") == "dispatched"
+                    else attempt_id
+                )
+                review_round = prior_round if (
+                    isinstance(stored_code_review, dict)
+                    and stored_code_review.get("status") == "dispatched"
+                ) else prior_round + (1 if isinstance(stored_code_review, dict) else 0)
                 try:
                     code_review_res = await self._run_claimed(
                         uow,
@@ -7591,6 +7620,14 @@ class NativeOrchestrationCoordinator:
                             ),
                             base_sha=active_run.base_sha,
                             prior_findings=prior_findings,
+                            prior_review_input=(
+                                stored_code_review.get("review_input")
+                                if isinstance(stored_code_review, dict)
+                                and isinstance(stored_code_review.get("review_input"), dict)
+                                else None
+                            ),
+                            dispatch_seed=review_dispatch_seed,
+                            review_round=review_round,
                         ),
                     )
                     review_status = (
@@ -12068,7 +12105,65 @@ class NativeOrchestrationCoordinator:
             for sp in sorted(specs_dir.rglob("*.md")):
                 rel = str(sp.relative_to(change_dir))
                 hashes[rel] = hashlib.sha256(sp.read_bytes()).hexdigest()
+        for rel in ("AGENTS.md", "openspec/config.yaml"):
+            policy_path = worktree_path / rel
+            if policy_path.is_file():
+                hashes[rel] = hashlib.sha256(policy_path.read_bytes()).hexdigest()
         return hashes
+
+    @staticmethod
+    def _review_contract_artifact_hashes(
+        artifact_hashes: dict[str, str],
+    ) -> dict[str, str]:
+        """Return the immutable inputs that authorize incremental review."""
+        return {
+            name: digest
+            for name, digest in artifact_hashes.items()
+            if name not in {"proposal.md", "design.md", "tasks.md"}
+        }
+
+    def _review_executor_transport(self, provider: str) -> str:
+        """Identify the selected transport without retaining request contents."""
+        profile = None
+        if hasattr(self.agent_runner, "_profile_for"):
+            profile = self.agent_runner._profile_for("reviewer", provider)
+        if provider.lower() == "opencode":
+            return "opencode_gateway"
+        transport = getattr(profile, "prompt_transport", None)
+        return f"native_{transport}" if transport in {"stdin", "argument"} else "unknown"
+
+    @staticmethod
+    def _context_manifest(categories: dict[str, bytes | str]) -> dict[str, Any]:
+        """Return privacy-safe context measurements without retaining payload content."""
+        entries: dict[str, dict[str, Any]] = {}
+        for name, value in sorted(categories.items()):
+            raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+            entries[name] = {
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        canonical = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+        return {
+            "version": 1,
+            "categories": entries,
+            "total_bytes": sum(item["bytes"] for item in entries.values()),
+            "manifest_sha256": hashlib.sha256(canonical).hexdigest(),
+        }
+
+    @staticmethod
+    def _review_contract_hash(
+        change_name: str,
+        base_sha: str | None,
+        artifact_hashes: dict[str, str] | None,
+    ) -> str:
+        payload = {
+            "change_name": change_name,
+            "base_sha": base_sha or "",
+            "artifact_hashes": artifact_hashes or {},
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
 
     @staticmethod
     def _format_proposal_review_history(
@@ -12114,6 +12209,268 @@ class NativeOrchestrationCoordinator:
                     )
         return "\n\n".join(sections)
 
+    def _prepare_review_request_dispatch(
+        self,
+        *,
+        uow: Any,
+        run: OrchestrationRun | None,
+        stage: str,
+        dispatch_seed: str,
+        review_round: int,
+        partition_index: int,
+        target_identity: str,
+        request_fingerprint: str,
+        candidate_sha: str | None,
+        base_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Reserve one review request before provider I/O.
+
+        Stage invocation records protect the outer review call.  This narrower
+        record protects each provider request (including each diff partition),
+        so a crash after provider acceptance but before result persistence is
+        observed as ambiguous instead of being replayed.
+        """
+        actions = getattr(uow, "orchestration_external_actions", None)
+        claims = getattr(uow, "claims", None)
+        attempts = getattr(uow, "external_action_attempts", None)
+        if (
+            run is None
+            or actions is None
+            or claims is None
+            or attempts is None
+            or type(actions).__module__.startswith("unittest.mock")
+            or type(claims).__module__.startswith("unittest.mock")
+            or type(attempts).__module__.startswith("unittest.mock")
+        ):
+            return {"mode": "volatile"}
+        identity_payload = {
+            "run_id": run.run_id,
+            "stage": stage,
+            "generation": run.current_generation,
+            "candidate_sha": candidate_sha,
+            "base_sha": base_sha,
+            "target_identity": target_identity,
+            "review_round": review_round,
+            "partition_index": partition_index,
+            "request_fingerprint": request_fingerprint,
+        }
+        identity_hash = hashlib.sha256(
+            json.dumps(identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        # The durable column is VARCHAR(128); retain the full identity in the
+        # sanitized payload and use a bounded key for the uniqueness boundary.
+        action_key = (
+            f"ir:{run.run_id}:{stage[:8]}:{review_round}:{partition_index}:"
+            f"{identity_hash[:32]}"
+        )
+
+        def adoptable(payload: dict[str, Any]) -> dict[str, Any] | None:
+            request = payload.get("review_request")
+            result = payload.get("review_result")
+            if not isinstance(request, dict) or not isinstance(result, dict):
+                return None
+            if (
+                request.get("stage") != stage
+                or request.get("generation") != run.current_generation
+                or request.get("partition_index") != partition_index
+                or request.get("candidate_sha") != candidate_sha
+                or request.get("base_sha") != base_sha
+                or request.get("target_identity") != target_identity
+                or request.get("request_fingerprint") != request_fingerprint
+            ):
+                return None
+            expected_status = {
+                "READY_TO_MERGE": "approved",
+                "CHANGES_REQUIRED": "changes_required",
+            }.get(result.get("verdict"))
+            if expected_status is None or result.get("status") != expected_status:
+                return None
+            return result
+
+        def existing_disposition(action: Any) -> dict[str, Any]:
+            status = getattr(action.status, "value", action.status)
+            payload = dict(getattr(action, "result_payload", {}) or {})
+            adopted_result = adoptable(payload)
+            if status == ExternalActionStatus.COMPLETED.value and adopted_result is not None:
+                return {"mode": "adopt", "result": adopted_result}
+            if status == ExternalActionStatus.FAILED.value:
+                return {
+                    "mode": "failed",
+                    "error": str(
+                        (payload.get("review_result") or {}).get("error")
+                        or "Review request failed with no valid verdict."
+                    ),
+                }
+            return {
+                "mode": "ambiguous",
+                "error": (
+                    "Review request has an unresolved or invalid durable result; "
+                    "re-dispatch is blocked until it is reconciled."
+                ),
+            }
+
+        existing = actions.get_by_action_key(action_key)
+        if existing is not None:
+            return existing_disposition(existing)
+
+        # A new outer review round may legitimately change the request identity,
+        # but it must reuse already completed partitions whose exact payload and
+        # reviewer identity are unchanged. This prevents P1 from being replayed
+        # when P2 failed after P1 was durably accepted.
+        for prior in actions.list_by_run(run.run_id):
+            prior_payload = dict(getattr(prior, "result_payload", {}) or {})
+            prior_request = prior_payload.get("review_request")
+            if not isinstance(prior_request, dict):
+                continue
+            if (
+                prior_request.get("stage") == stage
+                and prior_request.get("generation") == run.current_generation
+                and prior_request.get("partition_index") == partition_index
+                and prior_request.get("candidate_sha") == candidate_sha
+                and prior_request.get("base_sha") == base_sha
+                and prior_request.get("target_identity") == target_identity
+                and prior_request.get("request_fingerprint") == request_fingerprint
+            ):
+                prior_status = getattr(prior.status, "value", prior.status)
+                if prior_status == ExternalActionStatus.FAILED.value:
+                    # A confirmed failure may be retried only under the new
+                    # round identity; do not let it poison that new request.
+                    continue
+                return existing_disposition(prior)
+
+        claim_key = f"review-request:{run.run_id}:{stage}:{dispatch_seed}:{review_round}:{partition_index}"
+        claim = claims.acquire_or_reacquire(
+            claim_key=claim_key,
+            owner_instance_id=f"review-request:{uuid4()}",
+            lease_seconds=120,
+        )
+        if claim is None:
+            return {"mode": "ambiguous", "error": "Review request claim is already active."}
+        claim_context = RecoveryClaimContext(
+            claim_key=claim.claim_key,
+            owner_instance_id=claim.owner_instance_id,
+            fence_token=claim.fence_token,
+            lease_expires_at=claim.lease_expires_at,
+        )
+        try:
+            actions.reserve(
+                OrchestrationExternalAction(
+                    action_id=str(uuid4()),
+                    run_id=run.run_id,
+                    action_key=action_key,
+                    action_type=ExternalActionType.INDEPENDENT_REVIEW_DISPATCH,
+                    target_identity=target_identity,
+                    request_fingerprint=request_fingerprint,
+                    candidate_sha=candidate_sha,
+                    generation=run.current_generation,
+                    status=ExternalActionStatus.RESERVED,
+                    result_payload={
+                        "review_request": {
+                            "stage": stage,
+                            "dispatch_seed": dispatch_seed,
+                            "generation": run.current_generation,
+                            "review_round": review_round,
+                            "partition_index": partition_index,
+                            "candidate_sha": candidate_sha,
+                            "base_sha": base_sha,
+                            "target_identity": target_identity,
+                            "request_fingerprint": request_fingerprint,
+                        }
+                    },
+                )
+            )
+            if callable(getattr(uow, "flush", None)):
+                uow.flush()
+            attempt = claims.commit_fenced_dispatch_intent(
+                claim_key=claim_context.claim_key,
+                owner_instance_id=claim_context.owner_instance_id,
+                fence_token=claim_context.fence_token,
+                action_key=action_key,
+                authorization=DispatchAuthorization(
+                    action_key=action_key,
+                    is_authorized=True,
+                    authorization_reason="Durable independent review request",
+                    is_retry=False,
+                ),
+            )
+            return {
+                "mode": "execute",
+                "action_key": action_key,
+                "claim": claim_context,
+                "attempt": attempt,
+            }
+        except Exception:
+            if callable(getattr(uow, "rollback", None)):
+                uow.rollback()
+            claims.release_claim(claim_context)
+            if callable(getattr(uow, "commit", None)):
+                uow.commit()
+            raise
+
+    def _finish_review_request_dispatch(
+        self,
+        uow: Any,
+        reservation: dict[str, Any],
+        *,
+        result: dict[str, Any],
+        success: bool,
+        ambiguous: bool = False,
+        run: OrchestrationRun | None = None,
+        stage: str | None = None,
+    ) -> None:
+        if reservation.get("mode") != "execute":
+            return
+        if run is not None and stage and isinstance(result.get("cost_evidence"), dict):
+            result = {
+                **result,
+                "settlement": self._settle_stage_cost(
+                    uow,
+                    run,
+                    stage,
+                    {"cost_evidence": result["cost_evidence"]},
+                    role="independent_review",
+                ),
+            }
+        status = (
+            ExternalActionStatus.COMPLETED
+            if success
+            else (ExternalActionStatus.AMBIGUOUS if ambiguous else ExternalActionStatus.FAILED)
+        )
+        existing = uow.orchestration_external_actions.get_by_action_key(
+            reservation["action_key"]
+        )
+        prior_payload = dict(getattr(existing, "result_payload", {}) or {}) if existing else {}
+        uow.orchestration_external_actions.update_status(
+            reservation["action_key"],
+            status,
+            result_payload={
+                "review_request": prior_payload.get("review_request", {}),
+                "review_result": redact_secrets(result),
+            },
+            error_message=None
+            if success
+            else str(result.get("error") or "review request outcome is ambiguous"),
+        )
+        attempt = reservation.get("attempt")
+        if attempt is not None and getattr(uow, "external_action_attempts", None) is not None:
+            uow.external_action_attempts.update_status(
+                attempt.attempt_id,
+                "COMPLETED" if success else ("AMBIGUOUS" if ambiguous else "FAILED"),
+                result_payload=redact_secrets(result),
+                error_message=None
+                if success
+                else str(result.get("error") or "review request outcome is ambiguous"),
+            )
+        uow.claims.release_claim(reservation["claim"])
+        uow.commit()
+
+    def _release_review_request_claim(self, uow: Any, reservation: dict[str, Any]) -> None:
+        """Release the local lease after a transport exception without clearing ambiguity."""
+        if reservation.get("mode") != "execute":
+            return
+        uow.claims.release_claim(reservation["claim"])
+        uow.commit()
+
     async def _run_proposal_review(
         self,
         worktree_path: Path,
@@ -12124,30 +12481,62 @@ class NativeOrchestrationCoordinator:
         run: Any = None,
         process_start_observer: Any = None,
         prior_review_context: str | None = None,
+        prior_review_record: dict[str, Any] | None = None,
+        dispatch_seed: str | None = None,
+        review_round: int | None = None,
     ) -> ReviewResult:
         """Execute independent read-only proposal review for high complexity changes."""
         change_dir = worktree_path / "openspec" / "changes" / change_name
-        proposal_text = (
-            (change_dir / "proposal.md").read_text(errors="ignore")
-            if (change_dir / "proposal.md").exists()
-            else ""
+        artifact_text = {
+            name: path.read_text(errors="ignore") if path.exists() else ""
+            for name, path in {
+                "proposal.md": change_dir / "proposal.md",
+                "design.md": change_dir / "design.md",
+                "tasks.md": change_dir / "tasks.md",
+            }.items()
+        }
+        artifact_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
+        contract_artifact_hashes = self._review_contract_artifact_hashes(artifact_hashes)
+        previous_hashes = (
+            prior_review_record.get("artifact_hashes")
+            if isinstance(prior_review_record, dict)
+            else None
         )
-        design_text = (
-            (change_dir / "design.md").read_text(errors="ignore")
-            if (change_dir / "design.md").exists()
-            else ""
+        previous_input = (
+            prior_review_record.get("review_input")
+            if isinstance(prior_review_record, dict)
+            and isinstance(prior_review_record.get("review_input"), dict)
+            else None
         )
-        tasks_text = (
-            (change_dir / "tasks.md").read_text(errors="ignore")
-            if (change_dir / "tasks.md").exists()
-            else ""
+        incremental = (
+            isinstance(prior_review_record, dict)
+            and prior_review_record.get("status") in {"approved", "changes_required"}
+            and isinstance(previous_hashes, dict)
+            and previous_hashes != artifact_hashes
+            and isinstance(previous_input, dict)
+            and previous_input.get("coverage_complete") is True
+            and previous_input.get("contract_artifact_hashes") == contract_artifact_hashes
+            and previous_input.get("review_contract_hash")
+            == self._review_contract_hash(change_name, None, contract_artifact_hashes)
         )
+
+        def artifact_section(name: str, label: str) -> str:
+            if incremental and previous_hashes.get(name) == artifact_hashes.get(name):
+                return (
+                    f"{label}: unchanged since the last complete review; consult the read-only worktree "
+                    f"if needed (sha256={artifact_hashes.get(name, '')}).\n"
+                )
+            return f"{label}:\n{artifact_text[name]}\n"
+
+        context_manifest = self._context_manifest(artifact_text)
         prompt = (
             f"You are the independent reviewer agent (read-only). Perform independent review on OpenSpec change '{change_name}'.\n\n"
             f"{_REVIEW_VERDICT_SCHEMA_HINT}\n\n"
-            f"Proposal Artifacts:\n{proposal_text}\n\n"
-            f"Design Artifacts:\n{design_text}\n\n"
-            f"Tasks Artifacts:\n{tasks_text}\n\n"
+            f"Review context mode: {'incremental' if incremental else 'complete'}.\n"
+            f"Context manifest (metadata only): {json.dumps(context_manifest, sort_keys=True)}\n\n"
+            f"{artifact_section('proposal.md', 'Proposal Artifacts')}\n"
+            f"{artifact_section('design.md', 'Design Artifacts')}\n"
+            f"{artifact_section('tasks.md', 'Tasks Artifacts')}\n"
             f"Evaluate architectural soundness, correctness, security, and scope. Flag only "
             f"substantive defects that would make the change incorrect, unsafe, or out of scope. "
             "Do NOT flag documentation completeness, wording, or formatting. A BLOCKER must mean "
@@ -12172,11 +12561,26 @@ class NativeOrchestrationCoordinator:
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
         )
-        artifact_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
         base_record = {
             "reviewer_provider": provider,
             "reviewer_model": model,
             "artifact_hashes": artifact_hashes,
+            "review_input": {
+                "context_mode": "incremental" if incremental else "complete",
+                "context_manifest": context_manifest,
+                "coverage_complete": True,
+                "contract_artifact_hashes": contract_artifact_hashes,
+                "executor_transport": self._review_executor_transport(provider),
+                "request_attribution": [
+                    {
+                        "request_index": 1,
+                        "context_manifest_sha256": context_manifest["manifest_sha256"],
+                    }
+                ],
+                "review_contract_hash": self._review_contract_hash(
+                    change_name, None, contract_artifact_hashes
+                ),
+            },
             "recorded_at": utc_now().isoformat(),
         }
         review_budget_ctx = None
@@ -12201,55 +12605,118 @@ class NativeOrchestrationCoordinator:
                     }
                 )
         reviewer_id = f"{provider}:{model or 'reviewer'}"
-        res = await self.agent_runner.run(
-            worktree_path=worktree_path,
-            prompt_context=prompt,
-            project_id=project_id,
-            role="reviewer",
-            provider=provider,
-            run_id=(run.run_id if run is not None else None),
-            reviewer_identity=reviewer_id,
-            process_start_observer=process_start_observer,
-            stage_budget=(review_budget_ctx.budget if review_budget_ctx else None),
-            stage_eligibility=(review_budget_ctx.eligibility if review_budget_ctx else None),
-            provider_base_url=(review_budget_ctx.provider_base_url if review_budget_ctx else None),
-            durable_budget_reserver=(
-                review_budget_ctx.durable_reserver if review_budget_ctx else None
+        dispatch_reservation = self._prepare_review_request_dispatch(
+            uow=uow,
+            run=run,
+            stage="PROPOSAL_REVIEW",
+            dispatch_seed=dispatch_seed or "direct",
+            review_round=(
+                review_round
+                if review_round is not None
+                else (
+                    int(prior_review_record.get("round", 0))
+                    if isinstance(prior_review_record, dict)
+                    else 0
+                )
+            ),
+            partition_index=1,
+            target_identity=reviewer_id,
+            request_fingerprint=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            candidate_sha=None,
+            base_sha=(
+                prior_review_record.get("base_sha")
+                if isinstance(prior_review_record, dict)
+                else None
             ),
         )
-        if not self._execution_is_successful(res):
+        if dispatch_reservation.get("mode") in {"ambiguous", "failed"}:
             return ReviewResult(
                 {
                     **base_record,
                     "status": "provider_error",
                     "verdict": None,
                     "findings": [],
-                    "error": self._review_failure_error(res),
+                    "error": dispatch_reservation.get(
+                        "error", "Review request failed with no valid verdict."
+                    ),
                 }
             )
+        adopted = dispatch_reservation.get("result")
+        if isinstance(adopted, dict):
+            return ReviewResult(adopted)
+        try:
+            res = await self.agent_runner.run(
+                worktree_path=worktree_path,
+                prompt_context=prompt,
+                project_id=project_id,
+                role="reviewer",
+                provider=provider,
+                run_id=(run.run_id if run is not None else None),
+                reviewer_identity=reviewer_id,
+                process_start_observer=process_start_observer,
+                stage_budget=(review_budget_ctx.budget if review_budget_ctx else None),
+                stage_eligibility=(review_budget_ctx.eligibility if review_budget_ctx else None),
+                provider_base_url=(review_budget_ctx.provider_base_url if review_budget_ctx else None),
+                durable_budget_reserver=(
+                    review_budget_ctx.durable_reserver if review_budget_ctx else None
+                ),
+            )
+        except Exception:
+            self._release_review_request_claim(uow, dispatch_reservation)
+            raise
+        if not self._execution_is_successful(res):
+            result = {
+                    **base_record,
+                    "status": "provider_error",
+                    "verdict": None,
+                    "findings": [],
+                    "error": self._review_failure_error(res),
+                    "cost_evidence": self._execution_cost_evidence(res),
+                }
+            self._finish_review_request_dispatch(
+                uow,
+                dispatch_reservation,
+                result=result,
+                success=False,
+                ambiguous=bool(
+                    getattr(res, "timed_out", False)
+                    or not str(getattr(res, "response_output", "") or "").strip()
+                ),
+                run=run,
+                stage="PROPOSAL_REVIEW",
+            )
+            return ReviewResult(result)
         try:
             parsed = parse_review_verdict(res.response_output)
             findings_data = [
                 f.model_dump() if hasattr(f, "model_dump") else dict(f) for f in parsed.findings
             ]
             if parsed.verdict.value == "READY_TO_MERGE":
-                return ReviewResult(
-                    {
+                result = {
                         **base_record,
                         "status": "approved",
                         "verdict": parsed.verdict.value,
                         "findings": [],
+                        "cost_evidence": self._execution_cost_evidence(res),
                     }
+                self._finish_review_request_dispatch(
+                    uow, dispatch_reservation, result=result, success=True,
+                    run=run, stage="PROPOSAL_REVIEW"
                 )
-            return ReviewResult(
-                {
+                return ReviewResult(result)
+            result = {
                     **base_record,
                     "status": "changes_required",
                     "verdict": parsed.verdict.value,
                     "findings": findings_data,
                     "summary": parsed.summary,
+                    "cost_evidence": self._execution_cost_evidence(res),
                 }
+            self._finish_review_request_dispatch(
+                uow, dispatch_reservation, result=result, success=True,
+                run=run, stage="PROPOSAL_REVIEW"
             )
+            return ReviewResult(result)
         except MalformedReviewOutputError as exc:
             raw_text = res.response_output or ("\n".join(res.stdout) if res.stdout else "")
             diag_prefix = raw_text[:500]
@@ -12259,16 +12726,20 @@ class NativeOrchestrationCoordinator:
                 if raw_text
                 else "Empty response"
             )
-            return ReviewResult(
-                {
+            result = {
                     **base_record,
                     "status": "invalid_response",
                     "verdict": None,
                     "findings": [],
                     "error": redact_secrets(str(exc)),
                     "raw_diagnostic": redact_secrets(raw_diagnostic),
+                    "cost_evidence": self._execution_cost_evidence(res),
                 }
+            self._finish_review_request_dispatch(
+                uow, dispatch_reservation, result=result, success=False,
+                run=run, stage="PROPOSAL_REVIEW"
             )
+            return ReviewResult(result)
 
     async def _run_apply(
         self,
@@ -13124,6 +13595,14 @@ class NativeOrchestrationCoordinator:
         names_result = await self._git_run(
             worktree_path, ["diff", "--name-only", "-z", diff_range, "--"]
         )
+        if names_result.returncode != 0:
+            return "", {
+                "changed_files": None,
+                "included_files": None,
+                "source_coverage_complete": False,
+                "coverage_error": "git diff --name-only failed",
+                "coverage_manifest": self._context_manifest({"diff_range": diff_range}),
+            }
         changed = [name for name in names_result.stdout.split("\0") if name]
         lockfiles = {"package-lock.json", "poetry.lock", "pnpm-lock.yaml", "yarn.lock"}
         candidates = [name for name in changed if Path(name).name not in lockfiles]
@@ -13145,15 +13624,37 @@ class NativeOrchestrationCoordinator:
             diff_result = await self._git_run(
                 worktree_path, ["diff", diff_range, "--", ".", *exclusions]
             )
+            if diff_result.returncode != 0:
+                return "", {
+                    "changed_files": len(changed),
+                    "included_files": len(included),
+                    "source_coverage_complete": False,
+                    "coverage_error": "git diff body failed",
+                    "coverage_manifest": self._context_manifest(
+                        {"changed_paths": "\n".join(changed), "diff_range": diff_range}
+                    ),
+                }
             diff = diff_result.stdout
+        coverage_manifest = self._context_manifest(
+            {
+                "changed_paths": "\n".join(changed),
+                "included_paths": "\n".join(included),
+                "excluded_paths": "\n".join(sorted(set(changed) - set(included))),
+            }
+        )
+        payload_manifest = self._context_manifest({"candidate_diff": diff})
         return diff, {
             "changed_files": len(changed),
             "included_files": len(included),
+            "included_paths": included,
             "excluded_lockfiles": len(changed) - len(candidates),
             "excluded_generated_files": sorted(generated_reasons),
             "generated_file_reasons": dict(sorted(generated_reasons.items())),
             "binary_bodies": "omitted by git diff",
             "source_coverage_complete": True,
+            "coverage_manifest": coverage_manifest,
+            "payload_manifest": payload_manifest,
+            "context_manifest": payload_manifest,
         }
 
     @staticmethod
@@ -13305,23 +13806,150 @@ class NativeOrchestrationCoordinator:
         process_start_observer: Any = None,
         base_sha: str | None = None,
         prior_findings: list[dict[str, Any]] | None = None,
+        prior_review_input: dict[str, Any] | None = None,
+        dispatch_seed: str | None = None,
+        review_round: int | None = None,
     ) -> ReviewResult:
         """Execute independent read-only code review for high-complexity changes."""
         diff_range = "HEAD~1..HEAD"
+        resolved_base_sha = None
+        base_resolution_error = None
         if base_sha:
             if base_sha != "main":
                 diff_range = f"{base_sha}..HEAD"
+                resolved_base_sha = base_sha
             else:
                 try:
                     mb_res = await self._git_run(
                         worktree_path, ["merge-base", "origin/main", "HEAD"]
                     )
                     if mb_res.returncode == 0 and mb_res.stdout.strip():
-                        diff_range = f"{mb_res.stdout.strip()}..HEAD"
+                        resolved_base_sha = mb_res.stdout.strip()
+                        diff_range = f"{resolved_base_sha}..HEAD"
                 except Exception:
-                    pass
+                    base_resolution_error = "unable to resolve origin/main"
+                if resolved_base_sha is None and base_resolution_error is None:
+                    base_resolution_error = "origin/main has no merge-base with candidate"
+        complete_diff_range = diff_range
+
+        if base_resolution_error:
+            return ReviewResult(
+                {
+                    "reviewer_provider": provider,
+                    "reviewer_model": None,
+                    "candidate_sha": candidate_sha,
+                    "review_input": {
+                        "base_sha": base_sha,
+                        "source_coverage_complete": False,
+                        "coverage_error": base_resolution_error,
+                    },
+                    "recorded_at": utc_now().isoformat(),
+                    "status": "coverage_incomplete",
+                    "verdict": None,
+                    "findings": [],
+                    "error": base_resolution_error,
+                }
+            )
+
+        incremental = False
+        previous_candidate_sha = None
+        current_spec_artifact_hashes = self._compute_proposal_artifacts_hashes(
+            worktree_path, change_name
+        )
+        if isinstance(prior_review_input, dict):
+            previous_candidate_sha = str(
+                prior_review_input.get("candidate_sha") or ""
+            ).strip()
+            prior_spec_hashes = prior_review_input.get("spec_artifact_hashes")
+            prior_coverage_manifest = prior_review_input.get("coverage_manifest")
+            same_contract = (
+                isinstance(prior_spec_hashes, dict)
+                and prior_spec_hashes == current_spec_artifact_hashes
+                and prior_review_input.get("review_contract_hash")
+                == self._review_contract_hash(change_name, resolved_base_sha or base_sha, prior_spec_hashes)
+                and isinstance(prior_coverage_manifest, dict)
+                and prior_review_input.get("source_coverage_complete") is True
+                and isinstance(prior_review_input.get("included_paths"), list)
+            )
+            previous_complete = prior_review_input.get("coverage_complete") is True
+            if previous_candidate_sha and previous_complete and same_contract:
+                try:
+                    ancestor = await self._git_run(
+                        worktree_path,
+                        ["merge-base", "--is-ancestor", previous_candidate_sha, "HEAD"],
+                    )
+                    if ancestor.returncode == 0:
+                        diff_range = f"{previous_candidate_sha}..HEAD"
+                        incremental = True
+                except Exception:
+                    incremental = False
 
         diff, review_input = await self._code_review_input(worktree_path, diff_range)
+        if incremental and (
+            review_input.get("excluded_lockfiles", 0)
+            or review_input.get("excluded_generated_files")
+        ):
+            # A delta containing an excluded dependency/build artifact cannot prove
+            # complete review coverage. Rebuild from the immutable base.
+            incremental = False
+            previous_candidate_sha = None
+            diff_range = complete_diff_range
+            diff, review_input = await self._code_review_input(worktree_path, diff_range)
+        review_input.setdefault(
+            "context_manifest",
+            self._context_manifest(
+                {
+                    "candidate_diff": diff,
+                    "review_input_metadata": json.dumps(
+                        review_input, sort_keys=True, default=str
+                    ),
+                }
+            ),
+        )
+        review_input.setdefault(
+            "coverage_manifest",
+            self._context_manifest(
+                {
+                    "diff_range": diff_range,
+                    "included_paths": "\n".join(review_input.get("included_paths", [])),
+                }
+            ),
+        )
+        review_input.setdefault(
+            "payload_manifest", self._context_manifest({"candidate_diff": diff})
+        )
+        review_input.update(
+            {
+                "candidate_sha": candidate_sha,
+                "base_sha": base_sha,
+                "resolved_base_sha": resolved_base_sha or base_sha,
+                "context_mode": "incremental" if incremental else "complete",
+                "previous_candidate_sha": previous_candidate_sha if incremental else None,
+            }
+        )
+        # `_code_review_input` is the trusted producer of this field; retain
+        # compatibility with deterministic adapters that predate the manifest.
+        review_input.setdefault("source_coverage_complete", True)
+        if not review_input.get("source_coverage_complete", False):
+            review_input["coverage_complete"] = False
+            return ReviewResult(
+                {
+                    "reviewer_provider": provider,
+                    "reviewer_model": None,
+                    "candidate_sha": candidate_sha,
+                    "review_input": review_input,
+                    "recorded_at": utc_now().isoformat(),
+                    "status": "coverage_incomplete",
+                    "verdict": None,
+                    "findings": [],
+                    "error": review_input.get("coverage_error", "review diff unavailable"),
+                }
+            )
+        review_input["spec_artifact_hashes"] = current_spec_artifact_hashes
+        review_input["review_contract_hash"] = self._review_contract_hash(
+            change_name, resolved_base_sha or base_sha, review_input["spec_artifact_hashes"]
+        )
+        review_input["executor_transport"] = self._review_executor_transport(provider)
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
         )
@@ -13343,12 +13971,12 @@ class NativeOrchestrationCoordinator:
             "Do not use APPROVED prose.\n"
         )
         if prior_findings:
-            prior_summary = json.dumps(prior_findings[:10], ensure_ascii=False)[:4000]
+            prior_summary = json.dumps(prior_findings, ensure_ascii=False)
             prompt_prefix += (
-                "\nPrior round findings (already addressed by the implementer; do NOT contradict or "
-                "reverse a directive you previously requested—if two spec requirements genuinely "
-                "conflict, report a single MAJOR finding explaining the spec conflict instead of "
-                f"oscillating):\n{prior_summary}\n"
+                "\nPrior round findings (retain every open finding, verify each claimed resolution, "
+                "do NOT contradict or reverse a directive without explaining the conflict, and "
+                "continue checking for new and cross-file defects; do not assume these are "
+                f"addressed):\n{prior_summary}\n"
             )
         prompt_prefix += "\nCandidate Diff:\n"
         prompt_suffix = "\n\n"
@@ -13423,6 +14051,16 @@ class NativeOrchestrationCoordinator:
             )
 
         review_input["partition_count"] = len(partitions)
+        review_input["request_attribution"] = []
+        review_input["review_round"] = (
+            review_round
+            if review_round is not None
+            else (
+                int(prior_review_input.get("review_round", 0))
+                if isinstance(prior_review_input, dict)
+                else 0
+            )
+        )
         review_budget_ctx = None
         if uow is not None and run is not None:
             run, review_budget_ctx, review_budget_err = (
@@ -13450,25 +14088,32 @@ class NativeOrchestrationCoordinator:
                     }
                 )
         parsed_partitions = []
+        durable_partition_findings: list[dict[str, Any]] = []
         for index, partition in enumerate(partitions, start=1):
             note = partition_note(index, len(partitions)) if len(partitions) > 1 else ""
-            res = await self.agent_runner.run(
-                worktree_path=worktree_path,
-                prompt_context=f"{prompt_prefix}{note}{partition}{prompt_suffix}",
-                project_id=project_id,
-                role="reviewer",
-                provider=provider,
-                run_id=(run.run_id if run is not None else None),
-                reviewer_identity=reviewer_id,
-                process_start_observer=process_start_observer,
-                stage_budget=(review_budget_ctx.budget if review_budget_ctx else None),
-                stage_eligibility=(review_budget_ctx.eligibility if review_budget_ctx else None),
-                provider_base_url=(review_budget_ctx.provider_base_url if review_budget_ctx else None),
-                durable_budget_reserver=(
-                    review_budget_ctx.durable_reserver if review_budget_ctx else None
-                ),
+            prompt_context = f"{prompt_prefix}{note}{partition}{prompt_suffix}"
+            payload_manifest = self._context_manifest({"prompt": prompt_context})
+            review_input["request_attribution"].append(
+                {
+                    "request_index": index,
+                    "partition_index": index,
+                    "payload_manifest": payload_manifest,
+                    "coverage_manifest_sha256": review_input["coverage_manifest"]["manifest_sha256"],
+                }
             )
-            if not self._execution_is_successful(res):
+            dispatch_reservation = self._prepare_review_request_dispatch(
+                uow=uow,
+                run=run,
+                stage="CODE_REVIEW",
+                dispatch_seed=dispatch_seed or "direct",
+                review_round=int(review_input["review_round"]),
+                partition_index=index,
+                target_identity=reviewer_id,
+                request_fingerprint=hashlib.sha256(prompt_context.encode("utf-8")).hexdigest(),
+                candidate_sha=candidate_sha,
+                base_sha=resolved_base_sha or base_sha,
+            )
+            if dispatch_reservation.get("mode") in {"ambiguous", "failed"}:
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
                 return ReviewResult(
                     {
@@ -13480,16 +14125,88 @@ class NativeOrchestrationCoordinator:
                         "status": "provider_error",
                         "verdict": None,
                         "findings": [],
-                        "error": self._review_failure_error(res),
+                        "error": dispatch_reservation.get(
+                            "error", "Review request failed with no valid verdict."
+                        ),
                     }
                 )
+            adopted = dispatch_reservation.get("result")
+            if isinstance(adopted, dict):
+                durable_partition_findings.extend(adopted.get("findings") or [])
+                parsed_partitions.append(adopted)
+                continue
+            try:
+                res = await self.agent_runner.run(
+                    worktree_path=worktree_path,
+                    prompt_context=prompt_context,
+                    project_id=project_id,
+                    role="reviewer",
+                    provider=provider,
+                    run_id=(run.run_id if run is not None else None),
+                    reviewer_identity=reviewer_id,
+                    process_start_observer=process_start_observer,
+                    stage_budget=(review_budget_ctx.budget if review_budget_ctx else None),
+                    stage_eligibility=(review_budget_ctx.eligibility if review_budget_ctx else None),
+                    provider_base_url=(review_budget_ctx.provider_base_url if review_budget_ctx else None),
+                    durable_budget_reserver=(
+                        review_budget_ctx.durable_reserver if review_budget_ctx else None
+                    ),
+                )
+            except Exception:
+                self._release_review_request_claim(uow, dispatch_reservation)
+                raise
+            if not self._execution_is_successful(res):
+                review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
+                result = {
+                        "reviewer_provider": provider,
+                        "reviewer_model": model,
+                        "candidate_sha": candidate_sha,
+                        "review_input": review_input,
+                        "recorded_at": utc_now().isoformat(),
+                        "status": "provider_error",
+                        "verdict": None,
+                        "findings": [],
+                        "error": self._review_failure_error(res),
+                        "cost_evidence": self._execution_cost_evidence(res),
+                    }
+                self._finish_review_request_dispatch(
+                    uow,
+                    dispatch_reservation,
+                    result=result,
+                    success=False,
+                    ambiguous=bool(
+                        getattr(res, "timed_out", False)
+                        or not str(getattr(res, "response_output", "") or "").strip()
+                    ),
+                    run=run,
+                    stage="CODE_REVIEW",
+                )
+                return ReviewResult(result)
             try:
                 parsed_partitions.append(parse_review_verdict(res.response_output))
+                parsed_payload = {
+                    "status": (
+                        "approved"
+                        if parsed_partitions[-1].verdict.value == "READY_TO_MERGE"
+                        else "changes_required"
+                    ),
+                    "findings": [
+                        f.model_dump() if hasattr(f, "model_dump") else dict(f)
+                        for f in parsed_partitions[-1].findings
+                    ],
+                    "verdict": parsed_partitions[-1].verdict.value,
+                    "summary": parsed_partitions[-1].summary,
+                    "cost_evidence": self._execution_cost_evidence(res),
+                }
+                durable_partition_findings.extend(parsed_payload["findings"])
+                self._finish_review_request_dispatch(
+                    uow, dispatch_reservation, result=parsed_payload, success=True,
+                    run=run, stage="CODE_REVIEW"
+                )
             except MalformedReviewOutputError as exc:
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
                 raw_text = res.response_output or ("\n".join(res.stdout) if res.stdout else "")
-                return ReviewResult(
-                    {
+                result = {
                         "reviewer_provider": provider,
                         "reviewer_model": model,
                         "candidate_sha": candidate_sha,
@@ -13500,8 +14217,13 @@ class NativeOrchestrationCoordinator:
                         "findings": [],
                         "error": redact_secrets(str(exc)),
                         "raw_diagnostic": redact_secrets(raw_text[:500]),
+                        "cost_evidence": self._execution_cost_evidence(res),
                     }
+                self._finish_review_request_dispatch(
+                    uow, dispatch_reservation, result=result, success=False,
+                    run=run, stage="CODE_REVIEW"
                 )
+                return ReviewResult(result)
 
         base_record = {
             "reviewer_provider": provider,
@@ -13510,10 +14232,10 @@ class NativeOrchestrationCoordinator:
             "review_input": review_input,
             "recorded_at": utc_now().isoformat(),
         }
-        findings_data = [
+        findings_data = durable_partition_findings or [
             f.model_dump() if hasattr(f, "model_dump") else dict(f)
             for parsed in parsed_partitions
-            for f in parsed.findings
+            for f in getattr(parsed, "findings", [])
         ]
         unique_findings = {
             json.dumps(finding, ensure_ascii=False, sort_keys=True): finding

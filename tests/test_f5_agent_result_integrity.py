@@ -188,7 +188,7 @@ async def test_review_verdict_ignores_stderr_and_tool_noise(tmp_path):
     (root / "proposal.md").write_text("Proposal")
 
     assert not await coordinator._run_proposal_review(tmp_path, "codex", "change")
-    coordinator._git_run = AsyncMock(return_value=SimpleNamespace(stdout="diff"))
+    coordinator._git_run = AsyncMock(return_value=SimpleNamespace(returncode=0, stdout="diff"))
     assert not await coordinator._run_code_review(tmp_path, "codex", "change")
 
 

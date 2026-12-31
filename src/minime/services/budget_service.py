@@ -51,6 +51,9 @@ class ObservedCost:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
 
 
 class ObservedCostSettlementService:
@@ -114,6 +117,9 @@ class ObservedCostSettlementService:
             prompt_tokens=observed.prompt_tokens,
             completion_tokens=observed.completion_tokens,
             total_tokens=observed.total_tokens,
+            cache_read_input_tokens=observed.cache_read_input_tokens,
+            cache_miss_input_tokens=observed.cache_miss_input_tokens,
+            cache_creation_input_tokens=observed.cache_creation_input_tokens,
             amount_usd=amount,
             entry_type="SETTLEMENT",
             usage_identity=observed.usage_identity,

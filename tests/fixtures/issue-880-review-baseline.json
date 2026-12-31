@@ -1,0 +1,18 @@
+{
+  "schema": "issue-880-sanitized-baseline-v1",
+  "source": "github-issue-880-operator-observation",
+  "runs": {
+    "837": {
+      "proposal_review": {"started": 7, "failed": 6, "completed": 1},
+      "code_review": {"started": 3, "failed": 2, "completed": 1}
+    },
+    "836": {
+      "proposal_review": {"started": 5, "failed": 3, "completed": 2}
+    }
+  },
+  "provider_cost": {
+    "tokens": "unknown_per_run",
+    "ledger_entries": "absent_in_audited_interval",
+    "amount_usd": "reported_aggregate_not_attributed"
+  }
+}

@@ -861,6 +861,9 @@ class BudgetLedgerEntry(BaseModel):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
     amount_usd: Decimal
     entry_type: str
     usage_identity: str | None = None
