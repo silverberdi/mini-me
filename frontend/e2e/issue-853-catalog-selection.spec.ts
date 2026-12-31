@@ -100,6 +100,7 @@ test.describe('Issue #853: Uncached Model Selection & Reactivity in Proyectos', 
     let includeMimo = true;
     let includeAbsent = false;
     let catalogCall = 0;
+    let catalogResponse = 0;
 
     await context.route('**/api/v1/catalogs/agents*', async route => {
       catalogCall += 1;
@@ -150,6 +151,7 @@ test.describe('Issue #853: Uncached Model Selection & Reactivity in Proyectos', 
           ],
         }),
       });
+      catalogResponse += 1;
     });
 
     await page.goto('/proyectos');
@@ -158,13 +160,16 @@ test.describe('Issue #853: Uncached Model Selection & Reactivity in Proyectos', 
     // Establish the baseline only after that authoritative GET has started;
     // opening a modal must not be confused with this startup race.
     await expect(page.getByText('E2E Test Project').first()).toBeVisible();
-    await expect.poll(() => catalogCall).toBeGreaterThan(0);
+    await expect.poll(() => catalogResponse).toBeGreaterThan(0);
 
     // 1. Open Edit modal and verify MiMo appears in all 4 role dropdowns (and absent model is excluded)
-    const catalogCallsBeforeEdit = catalogCall;
     await page.getByText('E2E Test Project').first().click();
     const editBtn = page.getByRole('button', { name: /Editar modelos/i });
     await expect(editBtn).toBeVisible();
+    // Selecting the project may finish the app's pending revalidation on the
+    // next task; settle that request before asserting modal behavior.
+    await page.waitForTimeout(100);
+    const catalogCallsBeforeEdit = catalogCall;
     await editBtn.click();
     expect(catalogCall).toBe(catalogCallsBeforeEdit);
 
