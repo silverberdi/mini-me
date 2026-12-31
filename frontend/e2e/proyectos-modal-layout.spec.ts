@@ -114,7 +114,7 @@ test.describe('Proyectos Modal Layout & Viewport-Aware Combobox', () => {
     });
   }
 
-  test('desktop modal is wide without clipping all 4 dropdowns and saves cleanly', async ({ context, page }) => {
+  test('desktop modal is wide without clipping all 4 dropdowns and saves cleanly', async ({ context, page }, testInfo) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await setupMockRoutes(context);
 
@@ -152,7 +152,7 @@ test.describe('Proyectos Modal Layout & Viewport-Aware Combobox', () => {
       expect(lbBox!.height).toBeGreaterThanOrEqual(150);
 
       if (roleLabel.source.includes('Fallback')) {
-        await page.screenshot({ path: '/Users/silveriobernal/.gemini/antigravity-cli/brain/5956de5a-8acb-43aa-9e50-9043eddc56d0/scratch/modal-desktop-fallback-open.png' });
+        await page.screenshot({ path: testInfo.outputPath('modal-desktop-fallback-open.png') });
         await page.getByPlaceholder('Buscar por proveedor o modelo…').fill('Mimo');
         await page.getByRole('option', { name: /Mimo V2\.6 Flash Mopd/i }).click();
       } else {
@@ -164,7 +164,7 @@ test.describe('Proyectos Modal Layout & Viewport-Aware Combobox', () => {
     await expect(editHeading).toBeHidden({ timeout: 5000 });
   });
 
-  test('narrow viewport (390x844) adapts without horizontal overflow and keeps Fallback dropdown in bounds', async ({ context, page }) => {
+  test('narrow viewport (390x844) adapts without horizontal overflow and keeps Fallback dropdown in bounds', async ({ context, page }, testInfo) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await setupMockRoutes(context);
 
@@ -193,7 +193,7 @@ test.describe('Proyectos Modal Layout & Viewport-Aware Combobox', () => {
     expect(lbBox!.x + lbBox!.width).toBeLessThanOrEqual(390);
     expect(lbBox!.y + lbBox!.height).toBeLessThanOrEqual(844);
 
-    await page.screenshot({ path: '/Users/silveriobernal/.gemini/antigravity-cli/brain/5956de5a-8acb-43aa-9e50-9043eddc56d0/scratch/modal-narrow-fallback-open.png' });
+    await page.screenshot({ path: testInfo.outputPath('modal-narrow-fallback-open.png') });
 
     await page.getByPlaceholder('Buscar por proveedor o modelo…').fill('Mimo');
     await page.getByRole('option', { name: /Mimo V2\.6 Flash Mopd/i }).click();
