@@ -144,6 +144,7 @@ class DurableSequentialDispatcher:
             .where(
                 RecoveryClaimModel.claim_key == project_claim_key,
                 RecoveryClaimModel.released_at.is_(None),
+                RecoveryClaimModel.lease_expires_at > now,
             )
         ).first()
         if active and active.owner_instance_id == owner:
