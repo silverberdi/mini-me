@@ -176,11 +176,14 @@ class TerminalRunHistoryDetailService:
         linked_jobs = {str(value) for value in (details.get("job_ids") or []) if value}
         if getattr(run, "active_job_id", None):
             linked_jobs.add(str(run.active_job_id))
+        # A change name is not a durable Run/usage identity.  Without an
+        # explicit job link, exposing ledger rows would allow another Run of
+        # the same Change to be attributed to this detail.
+        if not linked_jobs:
+            return {"quality": "sin dato", "total_tokens": None, "total_cost_usd": None, "by_provider_model": []}
         candidates = []
         for entry in repo.list_by_project(run.project_id):
-            if linked_jobs and str(getattr(entry, "job_id", "")) not in linked_jobs:
-                continue
-            if not linked_jobs and getattr(entry, "change_id", None) != getattr(run, "change_name", None):
+            if str(getattr(entry, "job_id", "")) not in linked_jobs:
                 continue
             candidates.append(entry)
         unique: dict[str, Any] = {}

@@ -92,6 +92,26 @@ def test_usage_is_run_linked_deduplicated_and_fail_closed() -> None:
     assert len(detail["usage"]["by_provider_model"]) == 2
 
 
+def test_usage_does_not_fall_back_to_change_name_without_run_job_identity() -> None:
+    run = run_fixture()
+    run.stop_details = {}
+    uow, service = service_with_run(run)
+    uow.budget_ledger.save(BudgetLedgerEntry(
+        project_id=run.project_id, job_id="another-run-job", change_id=run.change_name,
+        provider="provider", role="execution", canonical_model_identity="model-a",
+        total_tokens=100, amount_usd=Decimal("1.25"), entry_type="SETTLEMENT",
+        usage_identity="other-run-usage",
+    ))
+
+    detail = service.project(run.project_id, run.run_id)
+
+    assert detail is not None
+    assert detail["usage"] == {
+        "quality": "sin dato", "total_tokens": None, "total_cost_usd": None,
+        "by_provider_model": [],
+    }
+
+
 def test_bar_is_omitted_for_missing_or_contradictory_intervals() -> None:
     run = run_fixture(run_id="partial")
     uow, service = service_with_run(run)
