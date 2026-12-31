@@ -17,8 +17,15 @@ describe('Dashboard multi-project layout and header cleanup', () => {
     const mainContentStart = appSource.indexOf('<!-- Main Content Area -->');
     assert.ok(mobileDrawerStart > -1);
     assert.ok(mainContentStart > mobileDrawerStart);
-    const outsideMobileDrawer = appSource.slice(0, mobileDrawerStart) + appSource.slice(mainContentStart);
-    assert.equal(outsideMobileDrawer.includes('overflow-y-auto'), false);
+    const desktopSidebarStart = appSource.indexOf('<!-- Sidebar Navigation -->');
+    assert.ok(desktopSidebarStart > -1 && desktopSidebarStart < mobileDrawerStart);
+    const desktopSidebar = appSource.slice(desktopSidebarStart, mobileDrawerStart);
+    // #869 allows only the viewport-bounded navigation links to scroll independently.
+    const desktopLinksScroll = /<div id="desktop-navigation-content"[^>]*class="[^"]*overflow-y-auto[^"]*"[^>]*>/;
+    assert.match(desktopSidebar, desktopLinksScroll);
+    assert.equal(desktopSidebar.replace(desktopLinksScroll, '').includes('overflow-y-auto'), false);
+    const outsideNavigation = appSource.slice(0, desktopSidebarStart) + appSource.slice(mainContentStart);
+    assert.equal(outsideNavigation.includes('overflow-y-auto'), false);
     assert.ok(appSource.slice(mobileDrawerStart, mainContentStart).includes('overflow-y-auto'));
     assert.equal(appSource.includes('overflow-x-hidden'), false);
     assert.ok(appSource.includes('overflow-x-clip'));
