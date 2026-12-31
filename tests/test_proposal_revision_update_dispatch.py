@@ -111,6 +111,7 @@ async def test_begin_stage_invocation_permits_human_resume_after_failed_or_compl
     class FakeEvent:
         def __init__(self, event_type: str, evidence: dict):
             self.event_type = event_type
+            self.from_stage = "DOC_CLOSING"
             self.evidence_references = evidence
 
     events = [
@@ -155,6 +156,67 @@ async def test_begin_stage_invocation_permits_human_resume_after_failed_or_compl
     )
     assert inv_allowed is not None
     assert isinstance(inv_allowed, StageInvocation)
+
+
+@pytest.mark.asyncio
+async def test_begin_stage_invocation_retries_clean_doc_sync_after_sigterm(tmp_path: Path):
+    coord = NativeOrchestrationCoordinator(
+        uow_factory=lambda: MagicMock(),
+        github_adapter=MagicMock(),
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+    )
+    candidate = {
+        "run_id": "test-doc-run",
+        "stage": "SYNC",
+        "fingerprint": "fp-doc",
+        "candidate": "same-doc-candidate",
+    }
+    coord._stage_candidate_identity = AsyncMock(return_value=candidate)
+    coord._git_run = AsyncMock(return_value=MagicMock(returncode=0, stdout=""))
+
+    class FakeEvent:
+        def __init__(self, event_type: str, evidence: dict):
+            self.event_type = event_type
+            self.from_stage = "DOC_CLOSING"
+            self.evidence_references = evidence
+
+    claim_key = "stage-invocation:test-doc-run:SYNC:fp-doc"
+    events = [
+        FakeEvent("STAGE_INVOCATION_STARTED", {"attempt_id": "att-doc-1", "candidate": candidate, "claim_key": claim_key}),
+        FakeEvent(
+            "STAGE_INVOCATION_FAILED",
+            {
+                "attempt_id": "att-doc-1",
+                "status": "FAILED",
+                "claim_key": claim_key,
+                "result": {"exit_code": -15, "effect_verified": False},
+            },
+        ),
+    ]
+    claims_repo = MagicMock()
+    claims_repo.get_by_key.return_value = None
+    claims_repo.acquire_or_reacquire.return_value = MagicMock(
+        claim_key=claim_key,
+        owner_instance_id="stage:SYNC:123",
+        fence_token=1,
+        lease_expires_at=datetime.now(timezone.utc),
+    )
+    uow = MagicMock()
+    uow.claims = claims_repo
+    uow.orchestration_stage_events.list_by_run.return_value = events
+
+    run = OrchestrationRun(
+        project_id="test",
+        run_id="test-doc-run",
+        change_name="test-change",
+        base_sha="base",
+        current_stage=OrchestrationStage.DOC_CLOSING,
+    )
+
+    inv = await coord._begin_stage_invocation(uow, run, tmp_path, "SYNC")
+    assert inv is not None
+    assert isinstance(inv, StageInvocation)
 
 
 @pytest.mark.asyncio

@@ -2945,18 +2945,46 @@ class NativeOrchestrationCoordinator:
                     and not process_was_observed
                     and previous_attempt_id is not None
                 )
-                if not (safe_preflight_retry or safe_propose_retry or safe_capability_preflight_retry):
+                safe_doc_closing_sigterm_retry = False
+                if (
+                    stage in {"SYNC", "ARCHIVE"}
+                    and last_status == "FAILED"
+                    and previous_result.get("exit_code") == -15
+                    and not previous_result.get("effect_verified")
+                    and previous_start.get("candidate") == candidate
+                    and int(previous_start.get("recovery_count", 0)) < 2
+                    and previous_attempt_id is not None
+                ):
+                    try:
+                        wt_status = await self._git_run(
+                            worktree_path, ["status", "--porcelain=v1", "--untracked-files=all"]
+                        )
+                        safe_doc_closing_sigterm_retry = (
+                            wt_status.returncode == 0 and not wt_status.stdout.strip()
+                        )
+                    except Exception:
+                        safe_doc_closing_sigterm_retry = False
+                if not (
+                    safe_preflight_retry
+                    or safe_propose_retry
+                    or safe_capability_preflight_retry
+                    or safe_doc_closing_sigterm_retry
+                ):
                     release_recovery_claim()
                     return None
-                recovery_count = 1
+                recovery_count = int(previous_start.get("recovery_count", 0)) + 1
                 recovered_from_attempt_id = previous_attempt_id
                 recovery_reason = (
-                    "incomplete_propose_retry"
-                    if safe_propose_retry
+                    "doc_closing_sigterm_clean_retry"
+                    if safe_doc_closing_sigterm_retry
                     else (
-                        "missing_canonical_skill_preflight"
-                        if safe_capability_preflight_retry
-                        else "known_preflight_failure"
+                        "incomplete_propose_retry"
+                        if safe_propose_retry
+                        else (
+                            "missing_canonical_skill_preflight"
+                            if safe_capability_preflight_retry
+                            else "known_preflight_failure"
+                        )
                     )
                 )
         incomplete = [item for key, item in starts.items() if key not in terminal]
