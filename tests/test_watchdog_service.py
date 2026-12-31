@@ -1110,3 +1110,45 @@ def test_observe_skips_pr_pending_when_ci_checks_in_progress_or_below_external_f
     obs = WatchdogObservationService().observe(run_stalled, [], threshold_minutes=3, now=now)
     assert obs is not None
     assert obs["root_cause"] == "no_recent_activity"
+
+
+def test_watchdog_ignores_prior_stage_failures_when_observing_pr1_pending():
+    now = datetime.now(UTC)
+    run = SimpleNamespace(
+        run_id="run-pr1-prior-failure",
+        project_id="mini-me",
+        change_name="req-837-test",
+        current_stage="PR1_PENDING",
+        is_active=True,
+        human_gate=None,
+        updated_at=now - timedelta(minutes=11),
+        stop_details={},
+        candidate_sha="a" * 40,
+        candidate_generation=1,
+    )
+    events = [
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_FAILED",
+            to_stage="CODE_REVIEW",
+            created_at=now - timedelta(minutes=25),
+            evidence_references={
+                "candidate": {"stage": "CODE_REVIEW"},
+                "result": {"error": "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE"},
+            },
+        ),
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_COMPLETED",
+            to_stage="CODE_REVIEW",
+            created_at=now - timedelta(minutes=15),
+            evidence_references={"candidate": {"stage": "CODE_REVIEW"}},
+        ),
+        SimpleNamespace(
+            event_type="DISPATCH_WAITING",
+            to_stage="PR1_PENDING",
+            created_at=now - timedelta(minutes=12),
+            evidence_references={"stage": "PR1_PENDING"},
+        ),
+    ]
+    obs = WatchdogObservationService().observe(run, events, threshold_minutes=5, now=now)
+    assert obs is not None
+    assert "last_failure_error" not in obs["evidence"]
