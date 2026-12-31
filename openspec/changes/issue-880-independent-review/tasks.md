@@ -1,0 +1,29 @@
+# Tasks
+
+## 1. Durable review identity and recovery
+
+- [ ] 1.1 Map existing review dispatch, claim, fence, attempt, generation and provider-evidence records; implement the smallest durable identity extension and verify with focused PostgreSQL tests for duplicate wake-ups and candidate-bound requests.
+- [ ] 1.2 Reconcile recoverable, failed and ambiguous review attempts before retrying; verify with deterministic adapter tests that a recoverable result is adopted once and an ambiguous billable request is not replayed.
+- [ ] 1.3 Preserve compatibility for historical records without new telemetry; verify migration/upsert behavior with representative pre-change rows in the focused PostgreSQL test file.
+
+## 2. Usage settlement and safe telemetry
+
+- [ ] 2.1 Separate payload size, conservative estimate, reservation, observed usage, derived cost and settled cost in the existing budget path; verify with focused budget tests covering missing usage and duplicate generation imports.
+- [ ] 2.2 Record sanitized per-request attribution and context-category metadata for native and OpenCode executor boundaries; verify that hashes, sizes and identities are present while prompts, code, tool output and secrets are absent in focused telemetry tests.
+- [ ] 2.3 Reconcile provider/CLI usage evidence into the existing ledger idempotently; verify observed versus estimated fields and unresolved exposure with the scoped budget settlement tests.
+
+## 3. Minimum sufficient and incremental context
+
+- [ ] 3.1 Define and persist the context manifest for proposal and code review, including category hashes, coverage and executor transport; verify complete-diff and proposal-artifact coverage with focused coordinator tests.
+- [ ] 3.2 Build corrective review context from verified prior findings, authorized decisions and changed candidate material, with a complete-review fallback; verify persistent, corrected, new and cross-file finding cases in the focused review-context test file.
+- [ ] 3.3 Confirm the common contract across Codex, Antigravity and OpenCode routes without invoking paid providers; verify native stdin/argument and OpenCode attachment/gateway paths with deterministic adapter tests.
+
+## 4. Evidence and focused integration
+
+- [ ] 4.1 Add a sanitized baseline fixture for the #837/#836 patterns and verify request counts, context repetition, recovery decisions and settlement status against PostgreSQL real in the scoped integration test.
+- [ ] 4.2 Run only the focused test/spec files introduced or changed by this Change, `openspec validate --strict --change issue-880-independent-review`, and the scoped CI checks; record observable invocation, result and persistence effects.
+
+## Workflow follow-up
+
+- Revisión independiente del candidato publicado debe comprobar el SHA exacto y la evidencia contra este Change.
+- La implementación, Verify, PR y cualquier despliegue siguen las autorizaciones y etapas rectoras existentes.
