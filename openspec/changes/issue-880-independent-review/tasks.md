@@ -15,8 +15,8 @@
 
 ## 3. Minimum sufficient and incremental context
 
-- [ ] 3.1 Define and persist the context manifest for proposal and code review, including category hashes, coverage and executor transport; verify complete-diff and proposal-artifact coverage with focused coordinator tests.
-- [ ] 3.2 Build corrective review context from verified prior findings, authorized decisions and changed candidate material only when same base, scope, rules, specification, coverage manifest and full delta are proven; otherwise use complete review. Verify persistent, corrected, new, cross-file and new-dependency cases in the focused review-context test file, including that a new SHA alone does not force full review.
+- [x] 3.1 Define and persist the context manifest for proposal and code review, including category hashes, coverage and executor transport; verify complete-diff and proposal-artifact coverage with focused coordinator tests.
+- [x] 3.2 Build corrective review context from verified prior findings, authorized decisions and changed candidate material only when same base, scope, rules, specification, coverage manifest and full delta are proven; otherwise use complete review. Verify persistent, corrected, new, cross-file and new-dependency cases in the focused review-context test file, including that a new SHA alone does not force full review.
 - [ ] 3.3 Confirm the common contract across Codex, Antigravity and OpenCode routes without invoking paid providers; verify native stdin/argument and OpenCode attachment/gateway paths with deterministic adapter tests.
 
 ## 4. Evidence and focused integration

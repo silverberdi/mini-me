@@ -6292,6 +6292,7 @@ class NativeOrchestrationCoordinator:
                                 uow, active_run, review_invocation
                             ),
                             prior_review_context=prior_review_context,
+                            prior_review_record=prior_review,
                         ),
                     )
                     review_status = (
@@ -7563,6 +7564,12 @@ class NativeOrchestrationCoordinator:
                             ),
                             base_sha=active_run.base_sha,
                             prior_findings=prior_findings,
+                            prior_review_input=(
+                                stored_code_review.get("review_input")
+                                if isinstance(stored_code_review, dict)
+                                and isinstance(stored_code_review.get("review_input"), dict)
+                                else None
+                            ),
                         ),
                     )
                     review_status = (
@@ -12040,7 +12047,54 @@ class NativeOrchestrationCoordinator:
             for sp in sorted(specs_dir.rglob("*.md")):
                 rel = str(sp.relative_to(change_dir))
                 hashes[rel] = hashlib.sha256(sp.read_bytes()).hexdigest()
+        for rel in ("AGENTS.md", "openspec/config.yaml"):
+            policy_path = worktree_path / rel
+            if policy_path.is_file():
+                hashes[rel] = hashlib.sha256(policy_path.read_bytes()).hexdigest()
         return hashes
+
+    def _review_executor_transport(self, provider: str) -> str:
+        """Identify the selected transport without retaining request contents."""
+        profile = None
+        if hasattr(self.agent_runner, "_profile_for"):
+            profile = self.agent_runner._profile_for("reviewer", provider)
+        if provider.lower() == "opencode":
+            return "opencode_gateway"
+        transport = getattr(profile, "prompt_transport", None)
+        return f"native_{transport}" if transport in {"stdin", "argument"} else "unknown"
+
+    @staticmethod
+    def _context_manifest(categories: dict[str, bytes | str]) -> dict[str, Any]:
+        """Return privacy-safe context measurements without retaining payload content."""
+        entries: dict[str, dict[str, Any]] = {}
+        for name, value in sorted(categories.items()):
+            raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+            entries[name] = {
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        canonical = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+        return {
+            "version": 1,
+            "categories": entries,
+            "total_bytes": sum(item["bytes"] for item in entries.values()),
+            "manifest_sha256": hashlib.sha256(canonical).hexdigest(),
+        }
+
+    @staticmethod
+    def _review_contract_hash(
+        change_name: str,
+        base_sha: str | None,
+        artifact_hashes: dict[str, str] | None,
+    ) -> str:
+        payload = {
+            "change_name": change_name,
+            "base_sha": base_sha or "",
+            "artifact_hashes": artifact_hashes or {},
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
 
     @staticmethod
     def _format_proposal_review_history(
@@ -12096,30 +12150,48 @@ class NativeOrchestrationCoordinator:
         run: Any = None,
         process_start_observer: Any = None,
         prior_review_context: str | None = None,
+        prior_review_record: dict[str, Any] | None = None,
     ) -> ReviewResult:
         """Execute independent read-only proposal review for high complexity changes."""
         change_dir = worktree_path / "openspec" / "changes" / change_name
-        proposal_text = (
-            (change_dir / "proposal.md").read_text(errors="ignore")
-            if (change_dir / "proposal.md").exists()
-            else ""
+        artifact_text = {
+            name: path.read_text(errors="ignore") if path.exists() else ""
+            for name, path in {
+                "proposal.md": change_dir / "proposal.md",
+                "design.md": change_dir / "design.md",
+                "tasks.md": change_dir / "tasks.md",
+            }.items()
+        }
+        artifact_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
+        previous_hashes = (
+            prior_review_record.get("artifact_hashes")
+            if isinstance(prior_review_record, dict)
+            else None
         )
-        design_text = (
-            (change_dir / "design.md").read_text(errors="ignore")
-            if (change_dir / "design.md").exists()
-            else ""
+        incremental = (
+            isinstance(prior_review_record, dict)
+            and prior_review_record.get("status") in {"approved", "changes_required"}
+            and isinstance(previous_hashes, dict)
+            and previous_hashes != artifact_hashes
         )
-        tasks_text = (
-            (change_dir / "tasks.md").read_text(errors="ignore")
-            if (change_dir / "tasks.md").exists()
-            else ""
-        )
+
+        def artifact_section(name: str, label: str) -> str:
+            if incremental and previous_hashes.get(name) == artifact_hashes.get(name):
+                return (
+                    f"{label}: unchanged since the last complete review; consult the read-only worktree "
+                    f"if needed (sha256={artifact_hashes.get(name, '')}).\n"
+                )
+            return f"{label}:\n{artifact_text[name]}\n"
+
+        context_manifest = self._context_manifest(artifact_text)
         prompt = (
             f"You are the independent reviewer agent (read-only). Perform independent review on OpenSpec change '{change_name}'.\n\n"
             f"{_REVIEW_VERDICT_SCHEMA_HINT}\n\n"
-            f"Proposal Artifacts:\n{proposal_text}\n\n"
-            f"Design Artifacts:\n{design_text}\n\n"
-            f"Tasks Artifacts:\n{tasks_text}\n\n"
+            f"Review context mode: {'incremental' if incremental else 'complete'}.\n"
+            f"Context manifest (metadata only): {json.dumps(context_manifest, sort_keys=True)}\n\n"
+            f"{artifact_section('proposal.md', 'Proposal Artifacts')}\n"
+            f"{artifact_section('design.md', 'Design Artifacts')}\n"
+            f"{artifact_section('tasks.md', 'Tasks Artifacts')}\n"
             f"Evaluate architectural soundness, correctness, security, and scope. Flag only "
             f"substantive defects that would make the change incorrect, unsafe, or out of scope. "
             "Do NOT flag documentation completeness, wording, or formatting. A BLOCKER must mean "
@@ -12144,11 +12216,24 @@ class NativeOrchestrationCoordinator:
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
         )
-        artifact_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
         base_record = {
             "reviewer_provider": provider,
             "reviewer_model": model,
             "artifact_hashes": artifact_hashes,
+            "review_input": {
+                "context_mode": "incremental" if incremental else "complete",
+                "context_manifest": context_manifest,
+                "executor_transport": self._review_executor_transport(provider),
+                "request_attribution": [
+                    {
+                        "request_index": 1,
+                        "context_manifest_sha256": context_manifest["manifest_sha256"],
+                    }
+                ],
+                "review_contract_hash": self._review_contract_hash(
+                    change_name, None, artifact_hashes
+                ),
+            },
             "recorded_at": utc_now().isoformat(),
         }
         review_budget_ctx = None
@@ -13126,6 +13211,12 @@ class NativeOrchestrationCoordinator:
             "generated_file_reasons": dict(sorted(generated_reasons.items())),
             "binary_bodies": "omitted by git diff",
             "source_coverage_complete": True,
+            "context_manifest": self._context_manifest(
+                {
+                    "candidate_diff": diff,
+                    "included_paths": "\n".join(included),
+                }
+            ),
         }
 
     @staticmethod
@@ -13277,6 +13368,7 @@ class NativeOrchestrationCoordinator:
         process_start_observer: Any = None,
         base_sha: str | None = None,
         prior_findings: list[dict[str, Any]] | None = None,
+        prior_review_input: dict[str, Any] | None = None,
     ) -> ReviewResult:
         """Execute independent read-only code review for high-complexity changes."""
         diff_range = "HEAD~1..HEAD"
@@ -13293,7 +13385,60 @@ class NativeOrchestrationCoordinator:
                 except Exception:
                     pass
 
+        incremental = False
+        previous_candidate_sha = None
+        current_spec_artifact_hashes = self._compute_proposal_artifacts_hashes(
+            worktree_path, change_name
+        )
+        if isinstance(prior_review_input, dict):
+            previous_candidate_sha = str(
+                prior_review_input.get("candidate_sha") or ""
+            ).strip()
+            prior_spec_hashes = prior_review_input.get("spec_artifact_hashes")
+            same_contract = (
+                isinstance(prior_spec_hashes, dict)
+                and prior_spec_hashes == current_spec_artifact_hashes
+                and prior_review_input.get("review_contract_hash")
+                == self._review_contract_hash(change_name, base_sha, prior_spec_hashes)
+            )
+            previous_complete = prior_review_input.get("coverage_complete") is True
+            if previous_candidate_sha and previous_complete and same_contract:
+                try:
+                    ancestor = await self._git_run(
+                        worktree_path,
+                        ["merge-base", "--is-ancestor", previous_candidate_sha, "HEAD"],
+                    )
+                    if ancestor.returncode == 0:
+                        diff_range = f"{previous_candidate_sha}..HEAD"
+                        incremental = True
+                except Exception:
+                    incremental = False
+
         diff, review_input = await self._code_review_input(worktree_path, diff_range)
+        review_input.setdefault(
+            "context_manifest",
+            self._context_manifest(
+                {
+                    "candidate_diff": diff,
+                    "review_input_metadata": json.dumps(
+                        review_input, sort_keys=True, default=str
+                    ),
+                }
+            ),
+        )
+        review_input.update(
+            {
+                "candidate_sha": candidate_sha,
+                "base_sha": base_sha,
+                "context_mode": "incremental" if incremental else "complete",
+                "previous_candidate_sha": previous_candidate_sha if incremental else None,
+            }
+        )
+        review_input["spec_artifact_hashes"] = current_spec_artifact_hashes
+        review_input["review_contract_hash"] = self._review_contract_hash(
+            change_name, base_sha, review_input["spec_artifact_hashes"]
+        )
+        review_input["executor_transport"] = self._review_executor_transport(provider)
         model = (
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
         )
@@ -13395,6 +13540,14 @@ class NativeOrchestrationCoordinator:
             )
 
         review_input["partition_count"] = len(partitions)
+        review_input["request_attribution"] = [
+            {
+                "request_index": index,
+                "partition_index": index,
+                "context_manifest_sha256": review_input["context_manifest"]["manifest_sha256"],
+            }
+            for index in range(1, len(partitions) + 1)
+        ]
         review_budget_ctx = None
         if uow is not None and run is not None:
             run, review_budget_ctx, review_budget_err = (
