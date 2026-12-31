@@ -332,7 +332,7 @@ def test_autonomy_projection_exposes_clean_recovered_and_operator_outcomes() -> 
 
     assert points["p1"].value == 100.0
     assert points["p1"].autonomy_outcomes == {
-        "no_intervention": 1, "autonomous_recovery": 1,
+        "no_intervention": 1, "watchdog_recovery": 1,
     }
     assert points["p2"].value == 0.0
     assert points["p2"].autonomy_outcomes == {"operator_needed": 1}
@@ -535,6 +535,6 @@ def test_autonomous_watchdog_recovery_is_not_classified_as_operator_needed() -> 
 
     assert points["p1"].value == 100.0
     assert points["p1"].autonomy_outcomes == {
-        "autonomous_recovery": 1,
+        "watchdog_recovery": 1,
     }
     assert points["p1"].autonomy_outcomes.get("operator_needed", 0) == 0

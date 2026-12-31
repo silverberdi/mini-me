@@ -385,7 +385,7 @@ class TemporalMultiseriesTelemetryService:
                 return None
             autonomous += 1
             if stage in recovered_stages:
-                outcomes["autonomous_recovery"] += 1
+                outcomes["watchdog_recovery"] += 1
             else:
                 outcomes["no_intervention"] += 1
         return (autonomous, eligible, outcomes) if eligible else None

@@ -8,6 +8,8 @@ Use this skill only when invoked by the existing Watchdog/orchestration path for
 
 ## Required boundaries
 
+For an authorized external intervention, use the shared `docs/EXTERNAL_INTERVENTION_GUIDANCE.md` registration contract. Codex and Antigravity follow that same path; this skill does not add a provider-specific rescue route.
+
 - Bind every diagnosis and action to the current project, Run, stage, candidate SHA/generation, and managed worktree ownership.
 - Preserve the original OpenSpec question and options exactly. For a business, product-scope, cost, security, destructive, irreversible, merge, or ambiguous gate, do not answer, rewrite, reorder, or remove the question/options. Attach the technical diagnosis as separate context and leave the decision to the operator.
 - Use the configured Watchdog provider/model. Never expose, copy, or log access tokens, refresh tokens, client secrets, or unrelated project data.
