@@ -6,6 +6,7 @@ import pytest
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.opencode_adapter import extract_execution_usage
 from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
+from conftest import InMemoryPersistenceUnitOfWork
 
 
 def _coordinator(captured: list[dict]) -> NativeOrchestrationCoordinator:
@@ -25,6 +26,44 @@ def _coordinator(captured: list[dict]) -> NativeOrchestrationCoordinator:
     coordinator._configured_model = lambda *_args: "reviewer-model"
     coordinator._execution_is_successful = lambda result: result.exit_code == 0
     return coordinator
+
+
+def _durable_run():
+    return SimpleNamespace(run_id="review-run-880", current_generation=2)
+
+
+def test_review_request_identity_adopts_completed_result_once_and_blocks_inflight_replay():
+    coordinator = object.__new__(NativeOrchestrationCoordinator)
+    uow = InMemoryPersistenceUnitOfWork()
+    run = _durable_run()
+    common = dict(
+        uow=uow,
+        run=run,
+        stage="CODE_REVIEW",
+        dispatch_seed="attempt-1",
+        review_round=0,
+        partition_index=1,
+        target_identity="codex:reviewer",
+        request_fingerprint="f" * 64,
+        candidate_sha="c" * 40,
+    )
+
+    first = coordinator._prepare_review_request_dispatch(**common)
+    assert first["mode"] == "execute"
+    second = coordinator._prepare_review_request_dispatch(**common)
+    assert second["mode"] == "ambiguous"
+    coordinator._finish_review_request_dispatch(
+        uow,
+        first,
+        result={"status": "approved", "verdict": "READY_TO_MERGE", "findings": []},
+        success=True,
+    )
+    adopted = coordinator._prepare_review_request_dispatch(**common)
+    assert adopted == {
+        "mode": "adopt",
+        "result": {"status": "approved", "verdict": "READY_TO_MERGE", "findings": []},
+    }
+    assert len(uow.external_action_attempts.list_by_action_key(first["action_key"])) == 1
 
 
 @pytest.mark.asyncio
