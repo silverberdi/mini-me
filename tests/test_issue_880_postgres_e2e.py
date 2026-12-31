@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -10,7 +12,9 @@ from sqlalchemy import delete, select
 
 from minime.db.models import (
     BudgetLedgerModel,
+    BudgetReservationModel,
     JobModel,
+    OpenRouterPricingSnapshotModel,
     OrchestrationExternalActionModel,
     OrchestrationRunModel,
     ProjectModel,
@@ -30,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _cleanup(session, project_id: str, run_ids: list[str], job_ids: list[str]) -> None:
+def _cleanup(session, project_id: str, run_ids: list[str], job_ids: list[str], snapshot_id: str | None = None) -> None:
     session.execute(delete(OrchestrationExternalActionModel).where(
         OrchestrationExternalActionModel.run_id.in_(run_ids)
     ))
@@ -40,6 +44,11 @@ def _cleanup(session, project_id: str, run_ids: list[str], job_ids: list[str]) -
         | (RecoveryClaimModel.claim_key == DurableSequentialDispatcher.project_claim_key(project_id))
     ))
     session.execute(delete(BudgetLedgerModel).where(BudgetLedgerModel.project_id == project_id))
+    session.execute(delete(BudgetReservationModel).where(BudgetReservationModel.project_id == project_id))
+    if snapshot_id:
+        session.execute(delete(OpenRouterPricingSnapshotModel).where(
+            OpenRouterPricingSnapshotModel.id == snapshot_id
+        ))
     session.execute(delete(OrchestrationRunModel).where(OrchestrationRunModel.id.in_(run_ids)))
     session.execute(delete(JobModel).where(JobModel.id.in_(job_ids)))
     session.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
@@ -91,6 +100,8 @@ def test_active_gate_and_pending_fifo_identities_survive_postgres_reopen():
     run_ids = [f"issue880-run-{suffix}-{n}" for n in range(3)]
     manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
     owner = f"issue880-owner-{suffix}"
+    snapshot_id = f"issue880-{suffix[:27]}"
+    reservation_id = f"issue880-r-{suffix[:24]}"
     try:
         with manager.session() as session:
             session.add(ProjectModel(id=project_id, display_name="Issue 880 continuity", repository="issue880-test"))
@@ -98,6 +109,12 @@ def test_active_gate_and_pending_fifo_identities_survive_postgres_reopen():
                 JobModel(id=job_ids[0], project_id=project_id, change_name="active", implementer_role="codex", status=JobStatus.QUEUED.value),
                 JobModel(id=job_ids[1], project_id=project_id, change_name="gate", implementer_role="codex", status=JobStatus.QUEUED.value),
                 JobModel(id=job_ids[2], project_id=project_id, change_name="pending", implementer_role="codex", status=JobStatus.QUEUED.value),
+                OpenRouterPricingSnapshotModel(
+                    id=snapshot_id, canonical_model_identity="codex/reviewer", routed_model_identity="codex/reviewer",
+                    prompt_price_per_token=Decimal("0.000001"), output_price_per_token=Decimal("0.000001"),
+                    source="issue880-test", provider="codex", billing_origin="codex",
+                    observed_at=datetime.now(UTC),
+                ),
                 OrchestrationRunModel(
                     id=run_ids[0], project_id=project_id, change_name="active", base_sha="a" * 40,
                     active_job_id=job_ids[0], current_stage="CODE_REVIEW", resumable_stage="CODE_REVIEW",
@@ -115,6 +132,14 @@ def test_active_gate_and_pending_fifo_identities_survive_postgres_reopen():
                     current_generation=1, is_active=True,
                 ),
             ])
+            session.flush()
+            session.add(BudgetReservationModel(
+                id=reservation_id, project_id=project_id, job_id=job_ids[0], run_id=run_ids[0],
+                change_id="active", role="independent_review", canonical_model_identity="codex/reviewer",
+                reserved_amount_usd=Decimal("0.25"), status="RESERVED", pricing_snapshot_id=snapshot_id,
+                provider="codex", stage="CODE_REVIEW", billing_origin="codex",
+                idempotency_key=f"issue880-k-{suffix[:24]}",
+            ))
             session.commit()
 
         with manager.session() as session:
@@ -137,6 +162,9 @@ def test_active_gate_and_pending_fifo_identities_survive_postgres_reopen():
             by_id = {row.id: row for row in rows}
             assert by_id[run_ids[0]].current_candidate_sha == "c" * 40
             assert by_id[run_ids[0]].current_generation == 2
+            reservation = session.get(BudgetReservationModel, reservation_id)
+            assert reservation is not None and reservation.run_id == run_ids[0]
+            assert reservation.status == "RESERVED"
             assert by_id[run_ids[1]].human_gate == HumanGate.NEEDS_HUMAN.value
             assert by_id[run_ids[1]].stop_details["gate_id"] == "gate-880"
             claim = session.get(RecoveryClaimModel, first.lease.claim_key)
@@ -155,7 +183,7 @@ def test_active_gate_and_pending_fifo_identities_survive_postgres_reopen():
             assert any(item.run_id == run_ids[2] for item in recovered)
     finally:
         with manager.session() as session:
-            _cleanup(session, project_id, run_ids, job_ids)
+            _cleanup(session, project_id, run_ids, job_ids, snapshot_id)
 
 
 def test_issue_880_sanitized_baseline_matches_persisted_review_outcomes():
