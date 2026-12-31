@@ -101,3 +101,43 @@ async def test_run_proposal_review_fails_closed_on_budget_error(tmp_path) -> Non
     assert result["status"] == "provider_error"
     assert result["error"] == "OPENCODE_STAGE_BUDGET_PREFLIGHT_FAILED"
     assert captured == {}
+
+
+def test_resolve_opencode_capability_ignores_disabled_yaml_default() -> None:
+    from minime.config import OpenCodeCapabilityConfig, ProjectConfig, ProviderConfig
+
+    cfg = SimpleNamespace(
+        projects={
+            "mini-me": ProjectConfig(
+                project_id="mini-me",
+                repository="silverberdi/mini-me",
+                opencode=OpenCodeCapabilityConfig(enabled=False),
+            )
+        },
+        providers={
+            "deepseek": ProviderConfig(api_key_env="DEEPSEEK_API_KEY", base_url="https://api.deepseek.com"),
+            "opencode": ProviderConfig(enabled=True, command="opencode"),
+        },
+    )
+    project = SimpleNamespace(
+        agent_profiles={
+            "independent_review": {
+                "agent_id": "opencode",
+                "harness_id": "opencode",
+                "provider_id": "deepseek",
+                "model_id": "deepseek/deepseek-v4-pro",
+            }
+        }
+    )
+    uow = SimpleNamespace(projects=SimpleNamespace(get_by_id=lambda pid: project if pid == "mini-me" else None))
+
+    cap = NativeOrchestrationCoordinator._resolve_opencode_capability(
+        uow, "mini-me", role="independent_review", runtime_config=cfg
+    )
+
+    assert cap is not None
+    assert cap.enabled is True
+    assert cap.provider == "deepseek"
+    assert cap.model == "deepseek/deepseek-v4-pro"
+    assert cap.api_key_env == "DEEPSEEK_API_KEY"
+

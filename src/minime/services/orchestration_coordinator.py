@@ -379,7 +379,7 @@ class NativeOrchestrationCoordinator:
         cfg = runtime_config or load_config()
         project_config = cfg.projects.get(project_id) if hasattr(cfg, "projects") else None
         yaml_capability = getattr(project_config, "opencode", None)
-        if yaml_capability is not None:
+        if yaml_capability is not None and bool(getattr(yaml_capability, "enabled", False)):
             return yaml_capability
 
         project = uow.projects.get_by_id(project_id) if hasattr(uow, "projects") else None
