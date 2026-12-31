@@ -184,13 +184,6 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
             </button>
 
             <button
-              type="button"
-              (click)="openCurrentWork()"
-              class="px-3.5 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-xs font-semibold transition-all cursor-pointer">
-              Trabajo Actual &rarr;
-            </button>
-
-            <button
               (click)="openBacklog()"
               class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer">
               Abrir Backlog &rarr;
@@ -1233,21 +1226,6 @@ export class ProyectosComponent implements OnInit, OnDestroy {
 
   openBacklog() {
     void this.router.navigate(['/backlog']);
-  }
-
-  openCurrentWork() {
-    const proj = this.refresh.activeProject();
-    if (!proj) {
-      void this.router.navigate(['/trabajo-actual']);
-      return;
-    }
-    const allRuns = this.refresh.allRuns().length > 0 ? this.refresh.allRuns() : this.refresh.runs();
-    const activeRun = allRuns.find(r => r.project_id === proj.project_id && r.is_active);
-    const queryParams: Record<string, string> = { project: proj.project_id };
-    if (activeRun?.run_id) {
-      queryParams['run'] = activeRun.run_id;
-    }
-    void this.router.navigate(['/trabajo-actual'], { queryParams });
   }
 
   markCreateSelectionsTouched(): void {
