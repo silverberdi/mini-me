@@ -246,3 +246,88 @@ def test_opencode_budget_accepts_deepseek_direct_billing_origin() -> None:
     assert ctx is None
     assert err == "OPENCODE_DURABLE_BUDGET_DATABASE_UNAVAILABLE"
 
+
+def test_opencode_budget_strips_deepseek_prefix_from_wire_model() -> None:
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+    import hashlib
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from minime.services.opencode_budget import prepare_authorized_opencode_stage_budget
+
+    now = datetime.now(UTC)
+    acct_fp = hashlib.sha256(b"sk-test").hexdigest()
+    cap = SimpleNamespace(
+        enabled=True,
+        provider="deepseek",
+        model="deepseek/deepseek-v4-pro",
+        api_key_env="DEEPSEEK_API_KEY",
+        stage_max_cost_usd=None,
+        stage_max_requests=None,
+        stage_max_input_tokens=None,
+        stage_max_output_tokens=None,
+    )
+    event = SimpleNamespace(
+        event_type=SimpleNamespace(value="PROVIDER_CAPACITY_OBSERVED"),
+        payload={
+            "provider": "deepseek",
+            "model": "deepseek/deepseek-v4-pro",
+            "account_fingerprint": acct_fp,
+            "source": "deepseek_account_balance",
+            "source_invocation_id": "inv-1",
+            "observed_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=60)).isoformat(),
+            "ordinary_usage_allowed": True,
+            "quota_scope": "deepseek_direct_account_balance",
+            "available_budget_usd": "35.85",
+            "state": "AVAILABLE",
+        },
+    )
+    snapshot = SimpleNamespace(
+        snapshot_id="snap-1",
+        is_verified=True,
+        provider="deepseek",
+        account_fingerprint=acct_fp,
+        billing_origin="deepseek_direct",
+        canonical_model_identity="deepseek/deepseek-v4-pro",
+        routed_model_identity="deepseek/deepseek-v4-pro",
+        currency="USD",
+        observed_at=now,
+        prompt_price_per_token=Decimal("0.00000132"),
+        output_price_per_token=Decimal("0.00000396"),
+        additional_cost_per_request=Decimal("0"),
+    )
+    reservation_store: dict = {}
+    engine = create_engine("sqlite:///:memory:")
+    Session = sessionmaker(bind=engine)
+    with Session() as session:
+        uow = SimpleNamespace(
+            events=SimpleNamespace(list_events=lambda **_: [event]),
+            pricing_snapshots=SimpleNamespace(list_by_model=lambda *_: [snapshot]),
+            budget_reservations=SimpleNamespace(
+                get_by_idempotency_key=lambda k: reservation_store.get(k),
+                save=lambda r: reservation_store.setdefault(r.idempotency_key, r),
+            ),
+            session=session,
+            commit=lambda: None,
+        )
+        run = SimpleNamespace(
+            run_id="run-1",
+            project_id="mini-me",
+            change_name="req-837",
+            active_job_id="job-1",
+        )
+        ctx, err = prepare_authorized_opencode_stage_budget(
+            uow=uow,
+            run=run,
+            capability=cap,
+            role="independent_review",
+            billing_account_key="sk-test",
+            provider_base_url="https://api.deepseek.com/v1",
+            stage="PROPOSAL_REVIEW",
+        )
+    assert err is None
+    assert ctx is not None
+    assert ctx.budget.canonical_model == "deepseek/deepseek-v4-pro"
+    assert ctx.budget.wire_model == "deepseek-v4-pro"
+
