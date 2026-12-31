@@ -97,7 +97,7 @@ export interface ModelOption {
             *ngIf="filteredModels.length === 0"
             class="p-2 text-center text-slate-500 text-[11px] font-mono"
           >
-            No se encontraron modelos
+            {{ loading ? 'Cargando modelos…' : 'No se encontraron modelos' }}
           </div>
 
           <button
@@ -148,6 +148,7 @@ export class ModelComboboxComponent implements OnDestroy {
   @Input() inputId: string = 'model-combobox-' + Math.random().toString(36).substring(2, 9);
   @Input() modelValue: string = '';
   @Input() models: ModelOption[] = [];
+  @Input() loading: boolean = false;
   @Input() disabled: boolean = false;
 
   @Output() modelValueChange = new EventEmitter<string>();

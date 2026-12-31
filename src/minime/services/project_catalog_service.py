@@ -4,26 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import time
 from pathlib import Path
 from typing import Any
 
 from minime.adapters.openspec import OpenSpecAdapter, OpenSpecConfigurationIncomplete
 from minime.adapters.provider_adapter import get_provider_adapter
-from minime.config import AppConfig, load_config, resolve_cli_invocation
+from minime.config import (
+    SUPPORTED_PROVIDER_EFFORTS,
+    SUPPORTED_PROVIDER_MODELS,
+    AppConfig,
+    agy_model_effort_variant,
+    load_config,
+    resolve_cli_invocation,
+)
 from minime.services.project_profile_independence import validate_independent_project_profiles
 
 
 class ProjectCatalogService:
     """Expose selectable metadata without persisting connections or probing inference."""
 
-    _CATALOG_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-    _CACHE_TTL_SECONDS: float = 600.0  # 10 minutes
-
     @classmethod
     def clear_cache(cls) -> None:
-        """Invalidate the in-memory agent catalog cache."""
-        cls._CATALOG_CACHE.clear()
+        """Compatibility no-op; selection catalogs are no longer cached."""
+        return None
 
     PROVIDERS = (
         {
@@ -111,6 +114,94 @@ class ProjectCatalogService:
     def provider_catalog(self) -> list[dict[str, Any]]:
         """Return provider definitions only; no project connection can enter this response."""
         return [dict(item) for item in self.PROVIDERS]
+
+    def selection_catalog(self, registry_models: list[Any]) -> dict[str, Any]:
+        """Build the project selector from persisted observations only.
+
+        Explicit administrative refresh is the only path allowed to invoke
+        provider discovery.  Opening a project modal must remain a bounded
+        PostgreSQL/configuration read, so this method deliberately does not
+        call adapters, OpenSpec discovery, or external services.
+        """
+        agents: list[dict[str, Any]] = []
+        rows_by_harness: dict[str, list[Any]] = {}
+        for row in registry_models:
+            harness_id = str(getattr(row, "harness_id", "")).strip().lower()
+            if harness_id:
+                rows_by_harness.setdefault(harness_id, []).append(row)
+
+        for provider_id, provider in sorted(self.config.providers.items()):
+            if not provider.enabled or provider.type != "cli":
+                continue
+            canonical_provider = "antigravity" if provider_id == "agy" else provider_id
+            invocation_profiles: dict[str, dict[str, str]] = {}
+            for role in provider.roles:
+                invocation = provider.invocation.get(role)
+                if invocation is None:
+                    continue
+                try:
+                    resolved = resolve_cli_invocation(provider_id, role, self.config)
+                except ValueError:
+                    continue
+                invocation_profiles[role] = {
+                    "transport": resolved.prompt_transport,
+                    "executable": resolved.executable,
+                }
+
+            file_edit_roles, read_only_roles = self._observed_role_capabilities(
+                canonical_provider, provider, invocation_profiles
+            )
+            models: dict[str, list[str] | None] = {}
+            model_routes: dict[str, str] = {}
+
+            # Native integrations have a local contract catalog and are not
+            # gated by external-provider registry rows.  Persisted observations
+            # override the local effort vocabulary when available.
+            if canonical_provider in {"codex", "antigravity"}:
+                for model_id in SUPPORTED_PROVIDER_MODELS.get(canonical_provider, {}):
+                    variant_effort = agy_model_effort_variant(model_id)
+                    models[model_id] = [variant_effort] if variant_effort else sorted(
+                        SUPPORTED_PROVIDER_EFFORTS.get(canonical_provider, {"medium"})
+                    )
+
+            for row in rows_by_harness.get(canonical_provider, []):
+                if not getattr(row, "is_enabled", False) or getattr(row, "discovery_status", "") != "available":
+                    continue
+                model_id = str(getattr(row, "canonical_model_id", "")).strip().lower()
+                if not model_id:
+                    continue
+                capabilities = getattr(row, "capabilities", None) or {}
+                efforts = capabilities.get("supported_efforts")
+                models[model_id] = (
+                    sorted({str(value).lower() for value in efforts if value})
+                    if isinstance(efforts, (list, tuple, set)) and efforts
+                    else models.get(model_id) or ["medium"]
+                )
+                route = capabilities.get("model_route")
+                if isinstance(route, str) and route.strip():
+                    model_routes[model_id] = route.strip()
+
+            agents.append({
+                "id": canonical_provider,
+                "executable": provider.command,
+                "available": True,
+                "capability_status": "NATIVE_CONFIGURED" if canonical_provider in {"codex", "antigravity"} else "PERSISTED_OBSERVED",
+                "roles": [role for role in provider.roles if role in invocation_profiles],
+                "invocations": invocation_profiles,
+                "file_edit_roles": sorted(set(file_edit_roles) & set(invocation_profiles)),
+                "read_only_roles": sorted(set(read_only_roles) & set(invocation_profiles)),
+                "models": models,
+                "model_routes": model_routes,
+                "native_openspec_setup": False,
+                "native_openspec_setup_status": "UNOBSERVED",
+                "openspec_runtime": {},
+                "installed_integrations": None,
+            })
+
+        return {
+            "agents": agents,
+            "capability_discovery": "persisted selection catalog; no CLI or provider discovery was invoked",
+        }
 
     @staticmethod
     def _observed_role_capabilities(provider_id: str, provider, invocation_profiles: dict[str, Any]) -> tuple[set[str], set[str]]:

@@ -302,6 +302,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Thinking (Exploración)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="newProjectProfiles.thinking"
                   (click)="markCreateSelectionsTouched()"
                   (keydown)="markCreateSelectionsTouched()"
@@ -324,6 +325,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Execution (Código)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="newProjectProfiles.execution"
                   (click)="markCreateSelectionsTouched()"
                   (keydown)="markCreateSelectionsTouched()"
@@ -346,6 +348,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Review (Revisión Independiente)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="newProjectProfiles.independent_review"
                   (click)="markCreateSelectionsTouched()"
                   (keydown)="markCreateSelectionsTouched()"
@@ -368,6 +371,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Fallback (Respaldo)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="newProjectProfiles.fallback"
                   (click)="markCreateSelectionsTouched()"
                   (keydown)="markCreateSelectionsTouched()"
@@ -527,6 +531,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Thinking (Exploración)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="editProjectProfiles.thinking"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
@@ -547,6 +552,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Execution (Código)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="editProjectProfiles.execution"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
@@ -567,6 +573,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Review (Revisión Independiente)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="editProjectProfiles.independent_review"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
@@ -587,6 +594,7 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                 <app-model-combobox
                   label="Fallback (Respaldo)"
                   [models]="availableModels"
+                  [loading]="isCatalogLoading()"
                   [(modelValue)]="editProjectProfiles.fallback"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
@@ -1244,7 +1252,6 @@ export class ProyectosComponent implements OnInit, OnDestroy {
       fallback: 'medium',
     };
     this.showCreateModal = true;
-    void this.loadAgentsCatalog(false);
   }
 
   clearActionMsg(): void {
@@ -1278,7 +1285,6 @@ export class ProyectosComponent implements OnInit, OnDestroy {
       fallback: profiles['fallback']?.effort || 'medium',
     };
     this.showEditModal = true;
-    void this.loadAgentsCatalog(true);
   }
 
   isFormValid(profiles: { thinking: string; execution: string; independent_review: string; fallback: string }): boolean {
