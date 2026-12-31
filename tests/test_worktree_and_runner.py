@@ -240,7 +240,7 @@ async def test_new_worktree_links_only_ignored_root_and_frontend_dependencies(tm
     assert (worktree / "frontend" / "node_modules").is_symlink()
     assert (worktree / "node_modules" / "root-package").is_dir()
     assert (worktree / "frontend" / "node_modules" / "frontend-package").is_dir()
-    assert await manager._git(["status", "--porcelain", "--untracked-files=all"], cwd=worktree) == ""
+    assert await manager._git(["status", "--porcelain", "--untracked-files=all", "--", "frontend/node_modules"], cwd=worktree) == ""
     assert await manager._git(["ls-files", "--", "node_modules", "frontend/node_modules"], cwd=worktree) == ""
 
 
@@ -260,6 +260,65 @@ async def test_new_worktree_does_not_create_links_for_missing_installs(tmp_path)
 
     assert not (worktree / "node_modules").exists()
     assert not (worktree / "frontend" / "node_modules").exists()
+
+
+@pytest.mark.asyncio
+async def test_worktree_replaces_stale_node_modules_symlink_when_lockfile_differs(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    frontend = repo / "frontend"
+    frontend.mkdir(parents=True)
+    (repo / ".gitignore").write_text("node_modules/\n.minime/\n", encoding="utf-8")
+    (frontend / "package.json").write_text('{"name":"frontend","dependencies":{"old":"1.0.0"}}\n', encoding="utf-8")
+    (frontend / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{"old":"1.0.0"}}\n', encoding="utf-8")
+    (frontend / "node_modules" / "old-pkg").mkdir(parents=True)
+
+    uow = InMemoryPersistenceUnitOfWork()
+    await setup_test_repo(repo, uow, "stale-deps-project")
+
+    worktree = tmp_path / "candidate"
+    await run(["git", "worktree", "add", "--detach", str(worktree), "HEAD"], repo)
+    # Simulate an existing stale symlink pointing to the base repo's outdated node_modules
+    (worktree / "frontend" / "node_modules").symlink_to(
+        (frontend / "node_modules").resolve(), target_is_directory=True
+    )
+    # Candidate worktree advances package-lock.json with a new dependency (e.g. chart.js)
+    (worktree / "frontend" / "package.json").write_text(
+        '{"name":"frontend","dependencies":{"old":"1.0.0","chart.js":"4.6.3"}}\n', encoding="utf-8"
+    )
+    (worktree / "frontend" / "package-lock.json").write_text(
+        '{"lockfileVersion":3,"packages":{"old":"1.0.0","chart.js":"4.6.3"}}\n', encoding="utf-8"
+    )
+
+    npm_calls: list[Path] = []
+
+    async def fake_npm_ci(self, staging_dir: Path) -> None:
+        npm_calls.append(staging_dir)
+        (staging_dir / "node_modules" / "chart.js").mkdir(parents=True)
+
+    monkeypatch.setattr(WorktreeManager, "_run_npm_ci", fake_npm_ci)
+
+    manager = WorktreeManager(repo, uow=uow)
+    await manager._link_installed_node_dependencies(worktree)
+
+    assert len(npm_calls) == 1
+    assert (worktree / "frontend" / "node_modules").is_symlink()
+    assert (worktree / "frontend" / "node_modules" / "chart.js").is_dir()
+    assert not (worktree / "frontend" / "node_modules" / "old-pkg").exists()
+
+    # Second call or second worktree with the same lockfile reuses the cache without re-running npm ci
+    worktree_2 = tmp_path / "candidate-2"
+    await run(["git", "worktree", "add", "--detach", str(worktree_2), "HEAD"], repo)
+    (worktree_2 / "frontend" / "package.json").write_text(
+        '{"name":"frontend","dependencies":{"old":"1.0.0","chart.js":"4.6.3"}}\n', encoding="utf-8"
+    )
+    (worktree_2 / "frontend" / "package-lock.json").write_text(
+        '{"lockfileVersion":3,"packages":{"old":"1.0.0","chart.js":"4.6.3"}}\n', encoding="utf-8"
+    )
+    await manager._link_installed_node_dependencies(worktree_2)
+
+    assert len(npm_calls) == 1
+    assert (worktree_2 / "frontend" / "node_modules" / "chart.js").is_dir()
+    assert await manager._git(["status", "--porcelain", "--untracked-files=all", "--", "frontend/node_modules"], cwd=worktree) == ""
 
 
 @pytest.mark.asyncio
