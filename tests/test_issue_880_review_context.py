@@ -113,6 +113,11 @@ async def test_code_review_uses_delta_only_after_verified_relation(tmp_path):
     assert second["review_input"]["previous_candidate_sha"] == "candidate-1"
     assert second["review_input"]["request_attribution"][0]["partition_index"] == 1
     assert "prior finding" in calls[-1]["prompt_context"]
+    payload_manifest = second["review_input"]["request_attribution"][0]["payload_manifest"]
+    assert payload_manifest["categories"]["prompt"]["bytes"] == len(
+        calls[-1]["prompt_context"].encode()
+    )
+    assert payload_manifest["categories"]["prompt"]["sha256"]
     assert any(
         args[:3] == ["diff", "--name-only", "-z"]
         and args[3] == "candidate-1..HEAD"
@@ -173,6 +178,24 @@ async def test_code_review_fails_closed_when_git_cannot_prove_coverage(tmp_path)
     assert calls == []
 
 
+@pytest.mark.asyncio
+async def test_code_review_fails_closed_when_main_base_cannot_be_resolved(tmp_path):
+    coordinator = _coordinator([])
+
+    async def git_run(_worktree, args):
+        if args[:2] == ["merge-base", "origin/main"]:
+            return SimpleNamespace(returncode=1, stdout="", stderr="no base")
+        raise AssertionError("diff must not run without a resolved base")
+
+    coordinator._git_run = git_run
+    result = await coordinator._run_code_review(
+        tmp_path, "codex", "change", candidate_sha="candidate-1", base_sha="main"
+    )
+
+    assert result["status"] == "coverage_incomplete"
+    assert "origin/main" in result["error"]
+
+
 def test_context_manifest_contains_only_sizes_and_hashes():
     manifest = NativeOrchestrationCoordinator._context_manifest(
         {"issue": "private issue text", "diff": b"changed code"}
@@ -194,6 +217,7 @@ def test_provider_usage_preserves_cache_breakdown_and_unknown_cost():
     assert usage["input_tokens"] == 100
     assert usage["cache_read_input_tokens"] == 40
     assert usage["cache_creation_input_tokens"] == 15
+    assert usage["cache_miss_input_tokens"] is None
     assert usage["observed_cost_usd"] is None
 
     cache = OpenCodeBudgetGateway._cache_usage(
@@ -205,4 +229,40 @@ def test_provider_usage_preserves_cache_breakdown_and_unknown_cost():
     assert cache == {
         "cache_read_input_tokens": 8,
         "cache_creation_input_tokens": 3,
+        "cache_miss_input_tokens": None,
     }
+
+    direct = OpenCodeBudgetGateway._cache_usage(
+        {"cache_hit_tokens": 6, "cache_miss_tokens": 9}
+    )
+    assert direct["cache_read_input_tokens"] == 6
+    assert direct["cache_miss_input_tokens"] == 9
+
+
+def test_gateway_requires_terminal_stream_before_trusting_usage():
+    assert OpenCodeBudgetGateway._terminal_observed(
+        b'data: {"id":"gen-1","usage":{"prompt_tokens":10}}\n'
+    ) is False
+    assert OpenCodeBudgetGateway._terminal_observed(
+        b'data: {"id":"gen-1","choices":[{"finish_reason":"stop"}]}\n'
+    ) is True
+    assert OpenCodeBudgetGateway._terminal_observed(b'data: [DONE]\n') is True
+
+    gateway = object.__new__(OpenCodeBudgetGateway)
+    gateway._observed_generations = {}
+    gateway._unidentified_usage_seq = 0
+    gateway._record_provider_usage(
+        b'data: {"id":"gen-1","usage":{"prompt_tokens":10,"cache_hit_tokens":6,"cache_miss_tokens":4}}\n'
+        b'data: [DONE]\n'
+    )
+    first = gateway.observed_usage_lines()
+    assert len(first) == 1
+    assert '"terminal_observed":true' in first[0]
+    assert '"cache_read_input_tokens":6' in first[0]
+    assert '"cache_miss_input_tokens":4' in first[0]
+
+    gateway._record_provider_usage(
+        b'data: {"id":"gen-1","usage":{"prompt_tokens":10,"cache_hit_tokens":6,"cache_miss_tokens":4}}\n'
+    )
+    assert len(gateway.observed_usage_lines()) == 1
+    assert '"usage_missing":true' in gateway.observed_usage_lines()[0]

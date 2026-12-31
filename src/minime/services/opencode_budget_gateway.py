@@ -70,9 +70,18 @@ class OpenCodeBudgetGateway:
             "cache_read_input_tokens": first_int(
                 usage.get("cache_read_input_tokens"),
                 usage.get("cached_input_tokens"),
+                usage.get("cache_hit_tokens"),
+                usage.get("prompt_cache_hit_tokens"),
                 input_details.get("cache_read_input_tokens"),
                 input_details.get("cached_tokens"),
                 prompt_details.get("cached_tokens"),
+            ),
+            "cache_miss_input_tokens": first_int(
+                usage.get("cache_miss_input_tokens"),
+                usage.get("cache_miss_tokens"),
+                usage.get("prompt_cache_miss_tokens"),
+                input_details.get("cache_miss_input_tokens"),
+                input_details.get("cache_miss_tokens"),
             ),
             "cache_creation_input_tokens": first_int(
                 usage.get("cache_creation_input_tokens"),
@@ -81,6 +90,32 @@ class OpenCodeBudgetGateway:
                 prompt_details.get("cache_creation_tokens"),
             ),
         }
+
+    @staticmethod
+    def _terminal_observed(body: bytes) -> bool:
+        """Trust streaming usage only after a complete terminal event."""
+        text = body.decode("utf-8", errors="replace")
+        if text.lstrip().startswith("{"):
+            return True
+        if "data: [DONE]" in text or "data:[DONE]" in text:
+            return True
+        for line in text.splitlines():
+            if not line.strip().startswith("data:"):
+                continue
+            try:
+                payload = json.loads(line.split(":", 1)[1].strip())
+            except (ValueError, IndexError):
+                continue
+            if isinstance(payload, dict):
+                if payload.get("type") in {"response.completed", "step_finish", "message.completed"}:
+                    return True
+                choices = payload.get("choices")
+                if isinstance(choices, list) and any(
+                    isinstance(choice, dict) and choice.get("finish_reason") is not None
+                    for choice in choices
+                ):
+                    return True
+        return False
 
     async def start(self, socket_path: str) -> None:
         self._server = await asyncio.start_unix_server(self._handle_client, path=socket_path)
@@ -198,6 +233,7 @@ class OpenCodeBudgetGateway:
 
     def _record_provider_usage(self, body: bytes) -> None:
         """Capture minimal provider-reported usage/cost metadata without storing full bodies."""
+        terminal_observed = self._terminal_observed(body)
         text = body.decode("utf-8", errors="replace").strip()
         candidates: list[dict[str, Any]] = []
         if text.startswith("{"):
@@ -230,6 +266,7 @@ class OpenCodeBudgetGateway:
                 "model": None,
                 "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "cost": None},
                 "usage_missing": True,
+                "terminal_observed": terminal_observed,
             }
             return
 
@@ -247,6 +284,7 @@ class OpenCodeBudgetGateway:
                     "model": payload.get("model"),
                     "usage": {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "cost": None},
                     "usage_missing": True,
+                    "terminal_observed": terminal_observed,
                 }
                 continue
             record: dict[str, Any] = {
@@ -265,7 +303,11 @@ class OpenCodeBudgetGateway:
                     ),
                     **self._cache_usage(usage),
                 },
+                "terminal_observed": terminal_observed,
             }
+            if not terminal_observed:
+                record["usage_missing"] = True
+                record["usage"] = {key: None for key in record["usage"]}
             if payload.get("created") is not None:
                 record["timestamp"] = payload.get("created")
             self._observed_generations[key] = record

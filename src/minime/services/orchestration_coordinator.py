@@ -1526,6 +1526,9 @@ class NativeOrchestrationCoordinator:
             "prompt_tokens": getattr(execution, "prompt_tokens", None),
             "completion_tokens": getattr(execution, "completion_tokens", None),
             "total_tokens": getattr(execution, "total_tokens", None),
+            "cache_read_input_tokens": getattr(execution, "cache_read_input_tokens", None),
+            "cache_miss_input_tokens": getattr(execution, "cache_miss_input_tokens", None),
+            "cache_creation_input_tokens": getattr(execution, "cache_creation_input_tokens", None),
         }
 
     @staticmethod
@@ -1588,6 +1591,9 @@ class NativeOrchestrationCoordinator:
                     prompt_tokens=evidence.get("prompt_tokens"),
                     completion_tokens=evidence.get("completion_tokens"),
                     total_tokens=evidence.get("total_tokens"),
+                    cache_read_input_tokens=evidence.get("cache_read_input_tokens"),
+                    cache_miss_input_tokens=evidence.get("cache_miss_input_tokens"),
+                    cache_creation_input_tokens=evidence.get("cache_creation_input_tokens"),
                 )
             )
         except Exception as exc:
@@ -13422,6 +13428,7 @@ class NativeOrchestrationCoordinator:
         """Execute independent read-only code review for high-complexity changes."""
         diff_range = "HEAD~1..HEAD"
         resolved_base_sha = None
+        base_resolution_error = None
         if base_sha:
             if base_sha != "main":
                 diff_range = f"{base_sha}..HEAD"
@@ -13435,8 +13442,29 @@ class NativeOrchestrationCoordinator:
                         resolved_base_sha = mb_res.stdout.strip()
                         diff_range = f"{resolved_base_sha}..HEAD"
                 except Exception:
-                    pass
+                    base_resolution_error = "unable to resolve origin/main"
+                if resolved_base_sha is None and base_resolution_error is None:
+                    base_resolution_error = "origin/main has no merge-base with candidate"
         complete_diff_range = diff_range
+
+        if base_resolution_error:
+            return ReviewResult(
+                {
+                    "reviewer_provider": provider,
+                    "reviewer_model": None,
+                    "candidate_sha": candidate_sha,
+                    "review_input": {
+                        "base_sha": base_sha,
+                        "source_coverage_complete": False,
+                        "coverage_error": base_resolution_error,
+                    },
+                    "recorded_at": utc_now().isoformat(),
+                    "status": "coverage_incomplete",
+                    "verdict": None,
+                    "findings": [],
+                    "error": base_resolution_error,
+                }
+            )
 
         incremental = False
         previous_candidate_sha = None
@@ -13622,15 +13650,7 @@ class NativeOrchestrationCoordinator:
             )
 
         review_input["partition_count"] = len(partitions)
-        review_input["request_attribution"] = [
-            {
-                "request_index": index,
-                "partition_index": index,
-                "payload_manifest": self._context_manifest({"partition": partition}),
-                "coverage_manifest_sha256": review_input["coverage_manifest"]["manifest_sha256"],
-            }
-            for index, partition in enumerate(partitions, start=1)
-        ]
+        review_input["request_attribution"] = []
         review_budget_ctx = None
         if uow is not None and run is not None:
             run, review_budget_ctx, review_budget_err = (
@@ -13660,9 +13680,19 @@ class NativeOrchestrationCoordinator:
         parsed_partitions = []
         for index, partition in enumerate(partitions, start=1):
             note = partition_note(index, len(partitions)) if len(partitions) > 1 else ""
+            prompt_context = f"{prompt_prefix}{note}{partition}{prompt_suffix}"
+            payload_manifest = self._context_manifest({"prompt": prompt_context})
+            review_input["request_attribution"].append(
+                {
+                    "request_index": index,
+                    "partition_index": index,
+                    "payload_manifest": payload_manifest,
+                    "coverage_manifest_sha256": review_input["coverage_manifest"]["manifest_sha256"],
+                }
+            )
             res = await self.agent_runner.run(
                 worktree_path=worktree_path,
-                prompt_context=f"{prompt_prefix}{note}{partition}{prompt_suffix}",
+                prompt_context=prompt_context,
                 project_id=project_id,
                 role="reviewer",
                 provider=provider,

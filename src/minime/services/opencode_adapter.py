@@ -130,6 +130,7 @@ class OpenCodeEvidence:
     output_tokens: int | None = None
     total_tokens: int | None = None
     cache_read_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
     observed_cost_usd: Decimal | None = None
     usage_identity: str | None = None
@@ -492,6 +493,9 @@ def extract_execution_usage(
         cache_creation = _int_value(
             find_in_item(item, ("cache_creation_input_tokens", "cache_creation_tokens"))
         )
+        cache_miss = _int_value(
+            find_in_item(item, ("cache_miss_input_tokens", "cache_miss_tokens"))
+        )
         cost_val = _decimal_value(
             find_in_item(
                 item,
@@ -504,6 +508,7 @@ def extract_execution_usage(
             and tot_tok is None
             and cache_read is None
             and cache_creation is None
+            and cache_miss is None
             and cost_val is None
             and not item.get("usage_missing")
         ):
@@ -521,6 +526,7 @@ def extract_execution_usage(
     output_tokens: int | None = None
     total_tokens: int | None = None
     cache_read_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
     observed_cost: Decimal | None = None
     missing_cost_seen = False
@@ -552,10 +558,15 @@ def extract_execution_usage(
         cache_creation = _int_value(
             find_in_item(item, ("cache_creation_input_tokens", "cache_creation_tokens"))
         )
+        cache_miss = _int_value(
+            find_in_item(item, ("cache_miss_input_tokens", "cache_miss_tokens"))
+        )
         if cache_read is not None:
             cache_read_input_tokens = (cache_read_input_tokens or 0) + cache_read
         if cache_creation is not None:
             cache_creation_input_tokens = (cache_creation_input_tokens or 0) + cache_creation
+        if cache_miss is not None:
+            cache_miss_input_tokens = (cache_miss_input_tokens or 0) + cache_miss
         raw_item_gen = item.get("generation_id") or item.get("id")
         has_gen_id = isinstance(raw_item_gen, str) and bool(raw_item_gen.strip())
         if cost_val is not None and not item.get("usage_missing") and (has_gen_id or has_session_id):
@@ -575,6 +586,7 @@ def extract_execution_usage(
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
         "cache_read_input_tokens": cache_read_input_tokens,
+        "cache_miss_input_tokens": cache_miss_input_tokens,
         "cache_creation_input_tokens": cache_creation_input_tokens,
         "observed_cost_usd": observed_cost,
         "observed_at": observed_at or (datetime.now(UTC) if observed_cost is not None else None),
@@ -694,6 +706,7 @@ class OpenCodeAdapter:
             output_tokens=kwargs.pop("output_tokens", None),
             total_tokens=kwargs.pop("total_tokens", None),
             cache_read_input_tokens=kwargs.pop("cache_read_input_tokens", None),
+            cache_miss_input_tokens=kwargs.pop("cache_miss_input_tokens", None),
             cache_creation_input_tokens=kwargs.pop("cache_creation_input_tokens", None),
             observed_cost_usd=kwargs.pop("observed_cost_usd", None),
             usage_identity=kwargs.pop("usage_identity", None),
