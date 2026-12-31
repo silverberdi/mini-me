@@ -4,8 +4,8 @@
 
 - [x] 1.1 Map existing review dispatch, claim, fence, attempt, generation and provider-evidence records; implement the smallest durable identity extension and verify with focused PostgreSQL tests for duplicate wake-ups and candidate-bound requests.
 - [x] 1.2 Reconcile recoverable, failed and ambiguous review attempts before retrying; verify with deterministic adapter tests that a recoverable result is adopted once and an ambiguous billable request is not replayed.
-- [ ] 1.3 Preserve compatibility for historical records without new telemetry and verify that unknown historical usage remains unknown rather than zero in the focused PostgreSQL test file.
-- [ ] 1.4 Exercise active-review, gate-waiting and pending runs from the previous version with PostgreSQL real; verify IDs, candidate/checkpoint, reservation, Job, claim/fence, state/results and FIFO survive without cancel, restart, block or re-dispatch, and verify a safe promotion boundary when process restart is required.
+- [x] 1.3 Preserve compatibility for historical records without new telemetry and verify that unknown historical usage remains unknown rather than zero in the focused PostgreSQL test file.
+- [x] 1.4 Exercise active-review, gate-waiting and pending runs from the previous version with PostgreSQL real; verify IDs, candidate/checkpoint, reservation, Job, claim/fence, state/results and FIFO survive without cancel, restart, block or re-dispatch, and verify a safe promotion boundary when process restart is required.
 
 ## 2. Usage settlement and safe telemetry
 
@@ -21,7 +21,7 @@
 
 ## 4. Evidence and focused integration
 
-- [ ] 4.1 Add a sanitized baseline fixture for the #837/#836 patterns and verify request counts, context repetition, recovery decisions and settlement status against PostgreSQL real in the scoped integration test.
+- [x] 4.1 Add a sanitized baseline fixture for the #837/#836 patterns and verify request counts, context repetition, recovery decisions and settlement status against PostgreSQL real in the scoped integration test.
 - [x] 4.2 Run only the focused test/spec files introduced or changed by this Change, `openspec validate issue-880-independent-review --strict`, and the scoped CI checks; record observable invocation, result and persistence effects.
 
 ## Workflow follow-up
