@@ -96,6 +96,7 @@ from minime.services.auth_service import (
     generate_state_token,
 )
 from minime.services.budget_service import BudgetService
+from minime.services.terminal_run_history_detail_service import TerminalRunHistoryDetailService
 from minime.services.capacity_lifecycle_service import CapacityLifecycleService
 from minime.services.context_discovery_service import ContextDiscoveryService
 from minime.services.dashboard_service import DashboardOverviewResponse, OperationsDashboardService
@@ -3822,6 +3823,15 @@ def list_orchestration_runs(
         d["stage"] = r.current_stage.value if r.current_stage else None
         results.append(d)
     return results
+
+
+@app.get("/api/v1/projects/{project_id}/runs/{run_id}/history-detail", tags=["orchestration"])
+def get_terminal_run_history_detail(project_id: str, run_id: str, uow: UowDep) -> dict[str, Any]:
+    """Return only the selected project's terminal Run, without side effects."""
+    detail = TerminalRunHistoryDetailService(uow).project(project_id, run_id)
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Terminal Run not found")
+    return detail
 
 
 # -----------------------------------------------------------------------------

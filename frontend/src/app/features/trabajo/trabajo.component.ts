@@ -5,7 +5,7 @@ import { AgGridAngular } from 'ag-grid-angular';
 import type { ColDef, RowClickedEvent } from 'ag-grid-community';
 import { RefreshService } from '../../core/refresh.service';
 import { ApiService } from '../../core/api.service';
-import { OrchestrationRun } from '../../core/models';
+import { OrchestrationRun, TerminalRunHistoryDetail } from '../../core/models';
 import {
   MINIME_AG_GRID_DEFAULT_COL_DEF,
   MINIME_AG_GRID_LOCALE_ES,
@@ -144,6 +144,37 @@ import {
           (rowClicked)="onRowClicked($event)">
         </ag-grid-angular>
       </div>
+
+      <section *ngIf="selectedTerminalDetail() as detail" class="bg-slate-800/40 rounded-2xl border border-slate-700/50 p-5 space-y-5" data-testid="terminal-run-history-detail" aria-live="polite">
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <p class="text-xs uppercase tracking-wider text-sky-400">Detalle terminal</p>
+            <h2 class="text-lg font-semibold text-white">{{ detail.change_name || detail.run_id }}</h2>
+            <p class="text-xs text-slate-400">{{ detail.project_id }} · {{ detail.status }}</p>
+          </div>
+          <button type="button" (click)="selectedTerminalDetail.set(null)" class="text-xs text-slate-300 hover:text-white" data-testid="close-terminal-detail">Cerrar</button>
+        </div>
+        <div class="grid grid-cols-2 md:grid-cols-5 gap-3" data-testid="terminal-summary">
+          <span>Total: {{ measured(detail.summary.total_duration_ms) }}</span>
+          <span>Trabajo: {{ measured(detail.summary.effective_duration_ms) }}</span>
+          <span>Espera: {{ measured(detail.summary.wait_duration_ms) }}</span>
+          <span>Residual: {{ measured(detail.summary.unclassified_duration_ms) }}</span>
+          <span>Calidad: {{ detail.summary.quality }}</span>
+        </div>
+        <div *ngIf="detail.time_bar" data-testid="terminal-time-bar" class="text-xs text-slate-300">Trabajo/espera/no clasificado: {{ detail.time_bar.work_ms }}/{{ detail.time_bar.wait_ms }}/{{ detail.time_bar.unclassified_ms }} ms</div>
+        <p *ngIf="!detail.time_bar" data-testid="terminal-time-bar-omitted" class="text-xs text-slate-400">Barra temporal: sin dato (intervalos no conciliables).</p>
+        <div>
+          <h3 class="text-sm font-semibold text-white mb-2">Etapas</h3>
+          <table class="w-full text-xs" data-testid="terminal-stage-table"><tbody>
+            <tr *ngFor="let stage of detail.stages" class="border-t border-slate-700/50">
+              <td class="py-2 text-slate-200">{{ stage.stage }}</td><td class="py-2 text-slate-300">{{ stage.result }}</td><td class="py-2 text-slate-400">{{ measured(stage.effective_duration_ms) }}</td><td class="py-2 text-slate-400">reintentos {{ stage.retries }}</td>
+              <td class="py-2"><a *ngFor="let evidence of stage.evidence" [href]="evidence.reference" class="text-sky-400 hover:underline mr-2">evidencia</a></td>
+            </tr>
+          </tbody></table>
+        </div>
+        <div data-testid="terminal-interventions"><h3 class="text-sm font-semibold text-white mb-2">Intervenciones</h3><span *ngIf="!detail.interventions.length" class="text-xs text-slate-400">parcial: sin confirmación de intervención</span><span *ngFor="let intervention of detail.interventions" class="inline-block text-xs text-slate-300 mr-3">{{ intervention.category }} · {{ intervention.source }}</span></div>
+        <div data-testid="terminal-usage"><h3 class="text-sm font-semibold text-white mb-2">Consumo liquidado</h3><span class="text-xs text-slate-300">{{ detail.usage.quality }} · {{ detail.usage.total_tokens ?? 'sin dato' }} tokens · {{ detail.usage.total_cost_usd ?? 'sin dato' }} USD</span><div *ngFor="let item of detail.usage.by_provider_model" class="text-xs text-slate-400">{{ item.provider }}/{{ item.model }} · {{ item.tokens }} · {{ item.cost_usd }} USD</div></div>
+      </section>
     </div>
   `
 })
@@ -208,6 +239,7 @@ export class TrabajoComponent {
   readonly actionMsg = signal<string | null>(null);
   readonly actionOk = signal<boolean>(false);
   readonly isSystemPaused = signal<boolean>(false);
+  readonly selectedTerminalDetail = signal<TerminalRunHistoryDetail | null>(null);
 
   readonly sortedAllRuns = computed(() => {
     const timestamp = (run: OrchestrationRun): number => {
@@ -235,8 +267,23 @@ export class TrabajoComponent {
 
   onRowClicked(event: RowClickedEvent<OrchestrationRun>) {
     if (event.data) {
-      this.openRun(event.data.run_id, event.data.project_id);
+      const run = event.data;
+      if (run.is_active || ['RUNNING', 'IN_PROGRESS', 'HUMAN_REQUIRED'].includes(run.status)) {
+        this.openRun(run.run_id, run.project_id);
+      } else {
+        void this.openTerminalDetail(run.run_id, run.project_id);
+      }
     }
+  }
+
+  measured(value: number | null | undefined): string | number {
+    return value === null || value === undefined ? 'sin dato' : `${value} ms`;
+  }
+
+  async openTerminalDetail(runId: string, projectId: string) {
+    this.selectedTerminalDetail.set(null);
+    const response = await this.api.get<TerminalRunHistoryDetail>(`/api/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/history-detail`);
+    if (response.ok && response.data) this.selectedTerminalDetail.set(response.data);
   }
 
   openRun(runId: string, projectId: string) {
