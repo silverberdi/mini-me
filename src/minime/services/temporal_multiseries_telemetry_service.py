@@ -33,6 +33,7 @@ class TemporalTelemetryPointDTO(BaseModel):
     measure_id: str | None = None
     category_values: dict[str, float] = Field(default_factory=dict)
     autonomy_outcomes: dict[str, int] = Field(default_factory=dict)
+    actor_breakdown: dict[str, int] = Field(default_factory=dict)
     eligible_run_count: int = 0
     eligible_stage_count: int = 0
     autonomous_stage_count: int = 0
@@ -271,8 +272,21 @@ class TemporalMultiseriesTelemetryService:
         if not isinstance(resolved_gates, list):
             return None
         stage_events: dict[str, list[Any]] = defaultdict(list)
+        external_rescues: dict[str, set[str]] = defaultdict(set)
+        external_attempts: dict[str, int] = defaultdict(int)
+        external_actors: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         for event in events:
-            if str(_value(event, "event_type", "")) in {"SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED", "SRE_UNBLOCKER_ESCALATED", "RUN_COMPLETED", "HUMAN_GATE_WAIT_STARTED", "HUMAN_GATE_WAIT_RESOLVED"}:
+            event_type = str(_value(event, "event_type", ""))
+            refs = _value(event, "evidence_references", {}) or {}
+            if event_type == "EXTERNAL_INTERVENTION_RECORDED":
+                stage = str(refs.get("stage") or _value(_value(event, "to_stage"), "value", _value(event, "to_stage", ""))).upper()
+                if refs.get("classification") == "confirmed" and refs.get("origin") == "external":
+                    external_rescues[stage].add(str(refs.get("idempotency_id")))
+                    external_actors[stage][str(_value(event, "actor", "unknown"))] += 1
+                else:
+                    external_attempts[stage] += 1
+                continue
+            if event_type in {"SRE_UNBLOCKER_ATTEMPTED", "SRE_UNBLOCKER_RESOLVED", "SRE_UNBLOCKER_ESCALATED", "RUN_COMPLETED", "HUMAN_GATE_WAIT_STARTED", "HUMAN_GATE_WAIT_RESOLVED"}:
                 continue
             stage = str(_value(_value(event, "from_stage"), "value", _value(event, "from_stage")) or _value(_value(event, "to_stage"), "value", _value(event, "to_stage", ""))).upper()
             if stage == "COMPLETED":
@@ -354,6 +368,13 @@ class TemporalMultiseriesTelemetryService:
                 outcomes["governance_authorization"] += 1
                 continue
             eligible += 1
+            if external_rescues.get(stage):
+                outcomes["external_rescue"] += len(external_rescues[stage])
+                for actor, count in external_actors[stage].items():
+                    outcomes[f"external_rescue_actor:{actor}"] += count
+                continue
+            if external_attempts.get(stage):
+                outcomes["external_rescue_attempt"] += external_attempts[stage]
             if stage in action_stages or latest_type == "STAGE_INVOCATION_HUMAN_REQUIRED":
                 outcomes["operator_needed"] += 1
                 continue
@@ -586,6 +607,11 @@ class TemporalMultiseriesTelemetryService:
             if percentage:
                 average *= 100
             metric_value = round(average, 3)
+        actor_breakdown = {
+            key.removeprefix("external_rescue_actor:"): count
+            for key, count in (outcomes or {}).items()
+            if key.startswith("external_rescue_actor:")
+        }
         return TemporalTelemetryPointDTO(
             timestamp=bucket,
             value=metric_value,
@@ -593,6 +619,7 @@ class TemporalMultiseriesTelemetryService:
                 {source for _, _, sources, _, _, _ in values for source in sources}
             ),
             autonomy_outcomes=outcomes or {},
+            actor_breakdown=actor_breakdown,
             eligible_run_count=sum(item[5] for item in values),
             eligible_stage_count=sum(item[3] for item in values),
             autonomous_stage_count=sum(item[4] for item in values),
