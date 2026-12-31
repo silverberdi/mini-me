@@ -144,4 +144,11 @@ test.describe('Dashboard multi-project work cards', () => {
     await expect(page.getByTestId('capacity-gauges-section')).toBeVisible();
     await expect(page.getByTestId('active-project-cards')).not.toBeVisible();
   });
+
+  test('clicking a project card navigates to Trabajo Actual scoped to that project and run', async ({ page }) => {
+    await stubDashboardApi(page);
+    await page.goto('/dashboard');
+    await page.getByTestId('project-work-card-alpha').click();
+    await expect(page).toHaveURL(/\/trabajo-actual\?run=run-alpha&project=alpha/);
+  });
 });
