@@ -2,12 +2,25 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from datetime import datetime, timezone
+import json
+from pathlib import Path
 import pytest
 
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.opencode_adapter import extract_execution_usage
 from minime.services.opencode_budget_gateway import OpenCodeBudgetGateway
 from conftest import InMemoryPersistenceUnitOfWork
+
+
+def test_sanitized_issue_880_baseline_preserves_unknown_attribution():
+    fixture = Path(__file__).parent / "fixtures" / "issue-880-review-baseline.json"
+    baseline = json.loads(fixture.read_text(encoding="utf-8"))
+    assert baseline["runs"]["837"]["proposal_review"] == {"started": 7, "failed": 6, "completed": 1}
+    assert baseline["runs"]["837"]["code_review"] == {"started": 3, "failed": 2, "completed": 1}
+    assert baseline["runs"]["836"]["proposal_review"] == {"started": 5, "failed": 3, "completed": 2}
+    assert baseline["provider_cost"]["tokens"] == "unknown_per_run"
+    assert baseline["provider_cost"]["ledger_entries"] == "absent_in_audited_interval"
 
 
 def _coordinator(captured: list[dict]) -> NativeOrchestrationCoordinator:
@@ -100,6 +113,55 @@ def test_review_request_new_round_reuses_completed_partition_but_retries_confirm
 
     assert reserve(1, 1)["mode"] == "adopt"
     assert reserve(2, 1)["mode"] == "execute"
+
+
+def test_review_request_settles_explicit_observed_cost_once():
+    coordinator = object.__new__(NativeOrchestrationCoordinator)
+    uow = InMemoryPersistenceUnitOfWork()
+    run = SimpleNamespace(
+        run_id="review-run-cost",
+        current_generation=1,
+        project_id="mini-me",
+        active_job_id="job-cost",
+        change_name="issue-880-independent-review",
+    )
+    reservation = coordinator._prepare_review_request_dispatch(
+        uow=uow,
+        run=run,
+        stage="CODE_REVIEW",
+        dispatch_seed="attempt-cost",
+        review_round=0,
+        partition_index=1,
+        target_identity="codex:reviewer",
+        request_fingerprint="a" * 64,
+        candidate_sha="c" * 40,
+        base_sha="b" * 40,
+    )
+    evidence = {
+        "amount_usd": "0.12",
+        "usage_identity": "provider-request-880-1",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "provider": "codex",
+        "model": "sanitized-model",
+        "source": "provider-receipt",
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+    }
+    coordinator._finish_review_request_dispatch(
+        uow,
+        reservation,
+        result={"status": "approved", "verdict": "READY_TO_MERGE", "findings": [], "cost_evidence": evidence},
+        success=True,
+        run=run,
+        stage="CODE_REVIEW",
+    )
+    ledger = uow.budget_ledger.list_by_project("mini-me")
+    assert len(ledger) == 1
+    assert ledger[0].usage_identity == "provider-request-880-1"
+    assert str(ledger[0].amount_usd) == "0.12"
+    stored = uow.orchestration_external_actions.get_by_action_key(reservation["action_key"])
+    assert stored.result_payload["review_result"]["settlement"]["status"] == "SETTLED"
 
 
 @pytest.mark.asyncio
