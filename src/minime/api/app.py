@@ -2460,6 +2460,13 @@ def list_project_requests(
     ticket_repository = ticket_connection.get("repository_url") if isinstance(ticket_connection, dict) else None
     if not ticket_repository:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ticket connection is unavailable")
+
+    # The remote backlog is authoritative for requests, but it must not run
+    # while the request-scoped SQLAlchemy session holds a checked-out
+    # connection or an open transaction.  The dependency closes again in its
+    # finalizer; this explicit boundary makes the release happen before I/O.
+    uow.rollback()
+    uow.session.close()
     with github_adapter_registry.acquire(project, "tickets") as github_adapter:
         intake = RemoteRequestIntakeService(github_adapter=github_adapter, uow=uow)
         try:

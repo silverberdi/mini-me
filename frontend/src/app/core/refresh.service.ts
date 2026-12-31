@@ -17,6 +17,22 @@ export class RefreshService implements OnDestroy {
   private readonly DASHBOARD_CACHE_TTL_MS = 300_000; // 5 minutes amortized cache
   private readonly inFlightGets = new InFlightGetRegistry();
 
+  private mergeMonotonic<T extends { updated_at?: string }>(
+    current: T[], incoming: T[], identity: (value: T) => string,
+  ): T[] {
+    const merged = new Map(current.map(value => [identity(value), value]));
+    for (const value of incoming) {
+      const key = identity(value);
+      const previous = merged.get(key);
+      if (!previous) {
+        merged.set(key, value);
+      } else if (value.updated_at && (!previous.updated_at || value.updated_at >= previous.updated_at)) {
+        merged.set(key, value);
+      }
+    }
+    return Array.from(merged.values());
+  }
+
   private getDeduplicated<T>(path: string, signal?: AbortSignal): Promise<ApiResponse<T>> {
     return this.inFlightGets.get(
       path,
@@ -175,7 +191,7 @@ export class RefreshService implements OnDestroy {
       if (!current() || res.aborted) return;
       coreResults.projects = res;
       if (res.ok && Array.isArray(res.data)) {
-        const nextList = res.data;
+        const nextList = this.mergeMonotonic(this.projects(), res.data, project => project.project_id);
         const previous = this.projects();
         const changed = previous.length !== nextList.length || previous.some((p, i) => {
           const next = nextList[i];
@@ -221,8 +237,9 @@ export class RefreshService implements OnDestroy {
       if (!current() || res.aborted) return;
       coreResults.runs = res;
       if (res.ok && Array.isArray(res.data)) {
-        this.runs.set(res.data);
-        if (!activeId) this.allRuns.set(res.data);
+        const nextRuns = this.mergeMonotonic(this.runs(), res.data, run => run.run_id);
+        this.runs.set(nextRuns);
+        if (!activeId) this.allRuns.set(this.mergeMonotonic(this.allRuns(), nextRuns, run => run.run_id));
       }
       updateConnectivity();
     }));
@@ -293,17 +310,17 @@ export class RefreshService implements OnDestroy {
         this.stale.set(true);
         return;
       }
-      this.runs.set(runsRes.data);
+      const nextRuns = this.mergeMonotonic(this.runs(), runsRes.data, run => run.run_id);
+      this.runs.set(nextRuns);
       const effectiveAllRuns = (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data))
         ? (() => {
           // The two reads may straddle a committed transition. The scoped
           // response is authoritative for the selected project; merge it so
           // an older unscoped response cannot roll the selected Run back.
-          const merged = new Map(allRunsRes.data.map(run => [run.run_id, run]));
-          for (const run of runsRes.data) merged.set(run.run_id, run);
-          return Array.from(merged.values());
+          const merged = this.mergeMonotonic(this.allRuns(), allRunsRes.data, run => run.run_id);
+          return this.mergeMonotonic(merged, nextRuns, run => run.run_id);
         })()
-        : runsRes.data;
+        : this.mergeMonotonic(this.allRuns(), nextRuns, run => run.run_id);
       this.allRuns.set(effectiveAllRuns);
       this.lastUpdated.set(new Date());
       this.isConnected.set(true);
@@ -339,7 +356,7 @@ export class RefreshService implements OnDestroy {
     try {
       const projRes = await this.api.get<Project[]>("/api/v1/projects");
       if (projRes.ok && Array.isArray(projRes.data)) {
-        this.projects.set(projRes.data);
+        this.projects.set(this.mergeMonotonic(this.projects(), projRes.data, project => project.project_id));
       }
       this.lastUpdated.set(new Date());
     } catch {

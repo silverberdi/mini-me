@@ -15,7 +15,7 @@
 ## 3. Projection and PWA convergence
 
 - [ ] 3.1 Separate durable project/run state reads from GitHub/provider/quota/telemetry enrichment in the affected API projections while retaining GitHub as backlog authority; verify focused query-purity tests and a slow-enrichment test show state remains available with honest loading/error/stale fields and no stale backlog becomes a queue.
-- [ ] 3.2 Update `frontend/src/app/core/refresh.service.ts` and the dashboard projections to reconcile by project/run identity and durable monotonic version/sequence; verify targeted unit tests reject stale responses, client-clock ordering and cross-project mixing.
+- [x] 3.2 Update `frontend/src/app/core/refresh.service.ts` and the dashboard projections to reconcile by project/run identity and durable monotonic version/sequence; verify targeted unit tests reject stale responses, client-clock ordering and cross-project mixing.
 - [ ] 3.3 Add one focused real-browser E2E spec for commit→NOTIFY→SSE→DOM, SSE reconnection and a legitimate Verify→Apply transition; execute only that spec through the configured staging E2E command and record p50/p95/conditions.
 
 ## 4. Closure evidence

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Generator
 
-from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from minime.config import load_config
@@ -85,13 +86,50 @@ def create_db_engine(database_url: str | None = None, echo: bool = False) -> Eng
     if database_url.startswith("postgresql://"):
         database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
 
-    return create_engine(
+    engine = create_engine(
         database_url,
         echo=echo,
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=20,
     )
+
+    _install_lifecycle_observers(engine)
+    return engine
+
+
+def _install_lifecycle_observers(engine: Engine) -> None:
+    """Attach bounded, secret-free pool evidence to this engine instance."""
+    pool = engine.pool
+
+    @event.listens_for(pool, "checkout")
+    def _checkout(_dbapi_connection, connection_record, _connection_proxy) -> None:
+        connection_record.info["minime_checkout_started"] = monotonic()
+        logger.info(
+            "postgres.connection.checkout",
+            extra={
+                "db_pool_event": "checkout",
+                "pool_checked_out": pool.checkedout(),
+                "pool_size": pool.size(),
+                "pool_overflow": pool.overflow(),
+            },
+        )
+
+    @event.listens_for(pool, "checkin")
+    def _checkin(_dbapi_connection, connection_record) -> None:
+        started = connection_record.info.pop("minime_checkout_started", None)
+        logger.info(
+            "postgres.connection.checkin",
+            extra={
+                "db_pool_event": "checkin",
+                "checkout_duration_ms": round((monotonic() - started) * 1000, 3)
+                if isinstance(started, (int, float))
+                else None,
+                "pool_checked_out": pool.checkedout(),
+                "pool_size": pool.size(),
+                "pool_overflow": pool.overflow(),
+            },
+        )
 
 
 class DatabaseSessionManager:
