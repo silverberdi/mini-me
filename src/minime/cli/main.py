@@ -1491,7 +1491,10 @@ def scheduler_run_cmd(
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
                         and not getattr(active_run, "human_gate", None)
-                        and active_run.current_stage == OrchestrationStage.PR1_PENDING
+                        and active_run.current_stage in {
+                            OrchestrationStage.PR1_PENDING,
+                            OrchestrationStage.PR2_PENDING,
+                        }
                         and is_pr_ready_for_merge_attempt(
                             pr_state
                             if pr_state is not None
@@ -1533,7 +1536,10 @@ def scheduler_run_cmd(
                         and accepted_recovery_action is None
                         and active_run.current_stage != OrchestrationStage.DOC_CLOSING
                         and not (
-                            active_run.current_stage == OrchestrationStage.PR1_PENDING
+                            active_run.current_stage in {
+                                OrchestrationStage.PR1_PENDING,
+                                OrchestrationStage.PR2_PENDING,
+                            }
                             and recovered_dispatch_lease
                         )
                         and not (

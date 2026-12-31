@@ -135,11 +135,15 @@ def _has_pending_required_ci_checks(ci_checks: Any) -> bool:
 
 
 def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> dict[str, Any] | None:
-    """Best-effort read of open PR1 mergeability for Watchdog PR1_PENDING diagnostics."""
+    """Best-effort read of open PR1/PR2 mergeability for Watchdog and scheduler diagnostics."""
     stage = getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None))
     details = getattr(run, "stop_details", None) or {}
-    pr_number = details.get("pr1_number")
-    if stage != "PR1_PENDING" or not pr_number or adapter_registry is None:
+    pr_number_by_stage = {
+        "PR1_PENDING": details.get("pr1_number"),
+        "PR2_PENDING": details.get("pr2_number"),
+    }
+    pr_number = pr_number_by_stage.get(stage)
+    if not pr_number or adapter_registry is None:
         return None
     try:
         project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None

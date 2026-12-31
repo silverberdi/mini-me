@@ -1243,3 +1243,12 @@ def test_fetch_pr1_state_for_watchdog_resolves_repo_from_provider_connections():
     data = fetch_pr1_state_for_watchdog(uow, run, _Registry())
     assert captured == {"repository": "silverberdi/mini-me", "pr_number": 886}
     assert data == {"number": 886, "mergeable": True, "mergeable_state": "clean"}
+
+    run_pr2 = SimpleNamespace(
+        project_id="mini-me",
+        current_stage="PR2_PENDING",
+        stop_details={"pr2_number": 893},
+    )
+    data_pr2 = fetch_pr1_state_for_watchdog(uow, run_pr2, _Registry())
+    assert captured == {"repository": "silverberdi/mini-me", "pr_number": 893}
+    assert data_pr2 == {"number": 893, "mergeable": True, "mergeable_state": "clean"}
