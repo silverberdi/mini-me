@@ -6182,7 +6182,7 @@ class NativeOrchestrationCoordinator:
                 never_started = (
                     action == _REVIEW_AMBIGUOUS
                     and self._review_attempt_never_started_process(
-                        uow, active_run.run_id, stored_proposal_review
+                        uow, active_run.run_id, stored_review
                     )
                 )
                 needs_auth = (
