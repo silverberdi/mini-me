@@ -154,13 +154,6 @@ class ProjectCatalogService:
         project_root: str | Path | None = None,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        cache_key = str(Path(project_root).resolve()) if project_root else "__global__"
-        now = time.monotonic()
-        if not force_refresh and cache_key in self._CATALOG_CACHE:
-            cached_time, cached_data = self._CATALOG_CACHE[cache_key]
-            if now - cached_time < self._CACHE_TTL_SECONDS:
-                return cached_data
-
         agents: list[dict[str, Any]] = []
         for provider_id, provider in sorted(self.config.providers.items()):
             executable_name = (provider.command or "").strip().split(maxsplit=1)
@@ -362,7 +355,6 @@ class ProjectCatalogService:
             "agents": agents,
             "capability_discovery": "read-only; no inference or provider probe was invoked",
         }
-        self._CATALOG_CACHE[cache_key] = (now, result)
         return result
 
     async def validate_project_profiles(

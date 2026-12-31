@@ -1,6 +1,7 @@
-import { Component, signal, inject, OnInit, HostListener } from '@angular/core';
+import { Component, signal, inject, OnInit, OnDestroy, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { RouterModule, Router } from '@angular/router';
 import { AgGridAngular, ICellRendererAngularComp } from 'ag-grid-angular';
 import type { ColDef, GetRowIdParams, ICellRendererParams, RowClickedEvent } from 'ag-grid-community';
@@ -632,10 +633,11 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
     </div>
   `
 })
-export class ProyectosComponent implements OnInit {
+export class ProyectosComponent implements OnInit, OnDestroy {
   private router = inject(Router);
   private api = inject(ApiService);
   public refresh = inject(RefreshService);
+  private providerChangesSub: Subscription | null = null;
 
   readonly isActionRunning = signal<boolean>(false);
   readonly actionMsg = signal<string | null>(null);
@@ -905,10 +907,18 @@ export class ProyectosComponent implements OnInit {
   }
 
   async ngOnInit(): Promise<void> {
+    this.providerChangesSub = this.refresh.providerAdminChanges.subscribe(() => {
+      void this.loadAgentsCatalog(true);
+    });
     await Promise.all([
       this.loadAgentsCatalog(),
       this.refresh.projects().length === 0 ? this.refresh.refreshProjects() : Promise.resolve(),
     ]);
+  }
+
+  ngOnDestroy(): void {
+    this.providerChangesSub?.unsubscribe();
+    this.providerChangesSub = null;
   }
 
   formatModelEntry(modelKey: string, providerId: string, routes: Record<string, string>, efforts: string[]): {
@@ -1045,7 +1055,7 @@ export class ProyectosComponent implements OnInit {
     };
   }
 
-  async loadAgentsCatalog(): Promise<void> {
+  async loadAgentsCatalog(preserveSelections: boolean = false): Promise<void> {
     try {
       this.isCatalogLoading.set(true);
       const res = await this.api.get<any>('/api/v1/catalogs/agents');
@@ -1083,7 +1093,9 @@ export class ProyectosComponent implements OnInit {
           this.availableModels = Array.from(parsedMap.values()).sort(
             (a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label)
           );
-          this.newProjectProfiles = this.defaultNewProjectProfiles();
+          if (!preserveSelections) {
+            this.newProjectProfiles = this.defaultNewProjectProfiles();
+          }
         }
       }
     } catch {
@@ -1201,6 +1213,7 @@ export class ProyectosComponent implements OnInit {
       fallback: 'medium',
     };
     this.showCreateModal = true;
+    void this.loadAgentsCatalog(false);
   }
 
   clearActionMsg(): void {
@@ -1234,6 +1247,7 @@ export class ProyectosComponent implements OnInit {
       fallback: profiles['fallback']?.effort || 'medium',
     };
     this.showEditModal = true;
+    void this.loadAgentsCatalog(true);
   }
 
   isFormValid(profiles: { thinking: string; execution: string; independent_review: string; fallback: string }): boolean {

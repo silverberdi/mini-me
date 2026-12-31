@@ -2090,10 +2090,6 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
         Filters models to only expose providers with configured credentials,
         omitting unconfigured providers and native models without active access.
         """
-        now = datetime.now(UTC)
-        if self._cached_capabilities and self._capabilities_expires_at:
-            if now < self._capabilities_expires_at:
-                return self._cached_capabilities
         resolved = shutil.which(self._executable)
         if not resolved:
             return {}
@@ -2125,8 +2121,6 @@ class OpenCodeProviderAdapter(ProviderAdapterInterface):
                 model_routes[slug] = self._route_for(slug)
 
             caps: dict[str, Any] = {"models": models, "model_routes": model_routes}
-            self._cached_capabilities = caps
-            self._capabilities_expires_at = now + timedelta(seconds=600)
             return caps
         except (OSError, asyncio.TimeoutError):
             return {}

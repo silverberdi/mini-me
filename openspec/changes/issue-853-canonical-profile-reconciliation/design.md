@@ -50,8 +50,14 @@ Actualmente:
      - `thinking` puede coincidir con `execution`; sin exclusiones adicionales por proveedor, harness o familia de modelos.
    - Asegurar que el selector solo muestre modelos utilizables y envíe/recargue exactamente `provider_id`, `harness_id`, `model_id`, `route` y `effort` elegidos.
 
-5. **Validación temprana en `POST /api/v1/projects/{project_id}/requests/run` y scheduler (`app.py`)**:
-   - Validar `CliAgentRunner.for_project_profiles(project.agent_profiles, ...)` antes de responder `202 Accepted` en `POST /api/v1/projects/{project_id}/requests/run` y en la entrada del scheduler, devolviendo error HTTP/estado observable con el rol afectado y el motivo exacto, y garantizando admisión persistida sin duplicados cuando sea válido.
+5. **Validación temprana en `POST /api/v1/projects/{project_id}/requests/run` y scheduler (`app.py`, `cli/main.py`)**:
+   - Validar `CliAgentRunner.for_project_profiles(project.agent_profiles, ...)` antes de responder `202 Accepted` en `POST /api/v1/projects/{project_id}/requests/run` y antes de despachar en `scheduler_run_cmd` (cuando `agent_profiles` esté configurado), devolviendo error HTTP/estado observable con el rol afectado y el motivo exacto.
+
+6. **Eliminación de caché de catálogo y fuente única de verdad (`app.py`, `project_catalog_service.py`, `provider_adapter.py`, `proyectos.component.ts`)**:
+   - Eliminar el TTL de 600s en `ProjectCatalogService.agent_catalog()` y `OpenCodeProviderAdapter.discover_account_capabilities()` para consultas de catálogo de selección, y en `GET /api/v1/catalogs/agents` (`only_enabled=True`) poblar `models` y `model_routes` de harnesses de registro (`opencode`, `ollama`, etc.) directamente desde las filas `is_enabled=True` y `discovery_status="available"` de `provider_model_registry`.
+   - En `refresh_administrative_provider_catalog`, cuando `SafeCliHarness.inspect()` tiene éxito (`result.status == "available"`), marcar las filas `origin != "custom"` del `harness_id` que no aparecieron en `result.models` como `discovery_status="unavailable"`, `diagnostic_code="model_not_observed"`, sin modificar `is_enabled`.
+   - En `reconcile_canonical_profile` (`provider_registry.py`), cuando un perfil de catálogo omite `account_fingerprint` (`explicit_account is None`), tomar el `account_fingerprint` observado de la fila autorizada en `provider_model_registry` (sin aceptar fingerprints arbitrarios ni silenciar discrepancias cuando sí viene uno).
+   - En `proyectos.component.ts`, recargar `loadAgentsCatalog()` al abrir `openCreateModal()` y `openEditModal()` y ante eventos reactivos de `providers` sin sustituir selecciones persistidas.
 
 ## Risks / Trade-offs
 

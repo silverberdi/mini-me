@@ -25,3 +25,14 @@ The system SHALL resolve enabled catalog models across all four contract roles (
 #### Scenario: Newly enabled model on a supported integration works across all four roles
 - **WHEN** an operator enables an additional model in an already-supported OpenCode, OpenRouter, or DeepSeek integration with the required verified capabilities
 - **THEN** the same canonical resolution path accepts that model in `thinking`, `execution`, `independent_review`, and `fallback` without model-specific code changes
+
+### Requirement: Fresh registry-backed selection catalog and uncached refresh
+The system SHALL expose enabled and genuinely available registry models directly in `GET /api/v1/catalogs/agents` without stale TTL caching, while explicit catalog refresh SHALL mark previously discovered models absent from the latest CLI output as `discovery_status="unavailable"` with a clear reason without altering `is_enabled`.
+
+#### Scenario: Models absent from latest harness output become unavailable without losing enablement
+- **WHEN** an explicit catalog refresh succeeds for a harness and a previously discovered model is no longer emitted
+- **THEN** its registry row keeps `is_enabled` unchanged and updates `discovery_status="unavailable"` with an actionable diagnostic, excluding it from selectable available models
+
+#### Scenario: Server-side account reconciliation on project save without trusting client input
+- **WHEN** an operator saves a project profile from Proyectos omitting `account_fingerprint`
+- **THEN** the server reconciles `account_fingerprint` exclusively from the authorized catalog entry without trusting client-supplied values or overwriting a mismatched persisted fingerprint
