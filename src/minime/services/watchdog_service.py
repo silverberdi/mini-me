@@ -145,10 +145,28 @@ def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> d
         project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None
         if project is None:
             return None
-        repo = None
-        if getattr(uow, "project_bindings", None):
-            binding = uow.project_bindings.get_by_project_id(run.project_id)
-            repo = getattr(binding, "git_pr_repository", None) or getattr(binding, "repository", None)
+        repo = (
+            ((getattr(project, "provider_connections", None) or {}).get("git_pr") or {}).get(
+                "repository_url"
+            )
+        )
+        if not repo:
+            for attr_name in (
+                "project_bindings",
+                "bindings",
+                "project_managed_repository_bindings",
+            ):
+                repo_store = getattr(uow, attr_name, None)
+                if repo_store is None or not callable(getattr(repo_store, "get_by_project_id", None)):
+                    continue
+                binding = repo_store.get_by_project_id(run.project_id)
+                repo = (
+                    getattr(binding, "git_pr_repository", None)
+                    or getattr(binding, "repository", None)
+                    or getattr(binding, "repository_url", None)
+                )
+                if repo:
+                    break
         with adapter_registry.acquire(project, "git_pr") as adapter:
             getter = getattr(adapter, "get_pull_request_details", None)
             if not callable(getter):
