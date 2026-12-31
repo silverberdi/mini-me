@@ -6289,6 +6289,10 @@ class NativeOrchestrationCoordinator:
                     and prior_review.get("status") == "dispatched"
                     else attempt_id
                 )
+                review_round = prior_round if (
+                    isinstance(prior_review, dict)
+                    and prior_review.get("status") == "dispatched"
+                ) else prior_round + (1 if isinstance(prior_review, dict) else 0)
                 try:
                     review_res = await self._run_claimed(
                         uow,
@@ -6306,6 +6310,7 @@ class NativeOrchestrationCoordinator:
                             prior_review_context=prior_review_context,
                             prior_review_record=prior_review,
                             dispatch_seed=review_dispatch_seed,
+                            review_round=review_round,
                         ),
                     )
                     review_status = (
@@ -7566,6 +7571,10 @@ class NativeOrchestrationCoordinator:
                     and stored_code_review.get("status") == "dispatched"
                     else attempt_id
                 )
+                review_round = prior_round if (
+                    isinstance(stored_code_review, dict)
+                    and stored_code_review.get("status") == "dispatched"
+                ) else prior_round + (1 if isinstance(stored_code_review, dict) else 0)
                 try:
                     code_review_res = await self._run_claimed(
                         uow,
@@ -7590,6 +7599,7 @@ class NativeOrchestrationCoordinator:
                                 else None
                             ),
                             dispatch_seed=review_dispatch_seed,
+                            review_round=review_round,
                         ),
                     )
                     review_status = (
@@ -12205,29 +12215,96 @@ class NativeOrchestrationCoordinator:
             or type(attempts).__module__.startswith("unittest.mock")
         ):
             return {"mode": "volatile"}
+        identity_payload = {
+            "run_id": run.run_id,
+            "stage": stage,
+            "generation": run.current_generation,
+            "candidate_sha": candidate_sha,
+            "base_sha": base_sha,
+            "target_identity": target_identity,
+            "review_round": review_round,
+            "partition_index": partition_index,
+            "request_fingerprint": request_fingerprint,
+        }
+        identity_hash = hashlib.sha256(
+            json.dumps(identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        # The durable column is VARCHAR(128); retain the full identity in the
+        # sanitized payload and use a bounded key for the uniqueness boundary.
         action_key = (
-            f"independent-review:{run.run_id}:{stage}:{dispatch_seed}:"
-            f"{review_round}:{partition_index}:{request_fingerprint}"
+            f"ir:{run.run_id}:{stage[:8]}:{review_round}:{partition_index}:"
+            f"{identity_hash[:32]}"
         )
-        existing = actions.get_by_action_key(action_key)
-        if existing is not None:
-            status = getattr(existing.status, "value", existing.status)
-            payload = dict(getattr(existing, "result_payload", {}) or {})
-            if status == ExternalActionStatus.COMPLETED.value and isinstance(
-                payload.get("review_result"), dict
+
+        def adoptable(payload: dict[str, Any]) -> dict[str, Any] | None:
+            request = payload.get("review_request")
+            result = payload.get("review_result")
+            if not isinstance(request, dict) or not isinstance(result, dict):
+                return None
+            if (
+                request.get("stage") != stage
+                or request.get("partition_index") != partition_index
+                or request.get("candidate_sha") != candidate_sha
+                or request.get("base_sha") != base_sha
+                or request.get("target_identity") != target_identity
+                or request.get("request_fingerprint") != request_fingerprint
             ):
-                return {"mode": "adopt", "result": payload["review_result"]}
-            if status == ExternalActionStatus.FAILED.value and isinstance(
-                payload.get("review_result"), dict
-            ):
-                return {"mode": "adopt", "result": payload["review_result"]}
+                return None
+            if result.get("status") not in {"approved", "changes_required"}:
+                return None
+            if result.get("verdict") not in {"READY_TO_MERGE", "CHANGES_REQUIRED"}:
+                return None
+            return result
+
+        def existing_disposition(action: Any) -> dict[str, Any]:
+            status = getattr(action.status, "value", action.status)
+            payload = dict(getattr(action, "result_payload", {}) or {})
+            adopted_result = adoptable(payload)
+            if status == ExternalActionStatus.COMPLETED.value and adopted_result is not None:
+                return {"mode": "adopt", "result": adopted_result}
+            if status == ExternalActionStatus.FAILED.value:
+                return {
+                    "mode": "failed",
+                    "error": str(
+                        (payload.get("review_result") or {}).get("error")
+                        or "Review request failed with no valid verdict."
+                    ),
+                }
             return {
                 "mode": "ambiguous",
                 "error": (
-                    "Review request has an unresolved durable external state; "
+                    "Review request has an unresolved or invalid durable result; "
                     "re-dispatch is blocked until it is reconciled."
                 ),
             }
+
+        existing = actions.get_by_action_key(action_key)
+        if existing is not None:
+            return existing_disposition(existing)
+
+        # A new outer review round may legitimately change the request identity,
+        # but it must reuse already completed partitions whose exact payload and
+        # reviewer identity are unchanged. This prevents P1 from being replayed
+        # when P2 failed after P1 was durably accepted.
+        for prior in actions.list_by_run(run.run_id):
+            prior_payload = dict(getattr(prior, "result_payload", {}) or {})
+            prior_request = prior_payload.get("review_request")
+            if not isinstance(prior_request, dict):
+                continue
+            if (
+                prior_request.get("stage") == stage
+                and prior_request.get("partition_index") == partition_index
+                and prior_request.get("candidate_sha") == candidate_sha
+                and prior_request.get("base_sha") == base_sha
+                and prior_request.get("target_identity") == target_identity
+                and prior_request.get("request_fingerprint") == request_fingerprint
+            ):
+                prior_status = getattr(prior.status, "value", prior.status)
+                if prior_status == ExternalActionStatus.FAILED.value:
+                    # A confirmed failure may be retried only under the new
+                    # round identity; do not let it poison that new request.
+                    continue
+                return existing_disposition(prior)
 
         claim_key = f"review-request:{run.run_id}:{stage}:{dispatch_seed}:{review_round}:{partition_index}"
         claim = claims.acquire_or_reacquire(
@@ -12263,6 +12340,8 @@ class NativeOrchestrationCoordinator:
                             "partition_index": partition_index,
                             "candidate_sha": candidate_sha,
                             "base_sha": base_sha,
+                            "target_identity": target_identity,
+                            "request_fingerprint": request_fingerprint,
                         }
                     },
                 )
@@ -12349,6 +12428,7 @@ class NativeOrchestrationCoordinator:
         prior_review_context: str | None = None,
         prior_review_record: dict[str, Any] | None = None,
         dispatch_seed: str | None = None,
+        review_round: int | None = None,
     ) -> ReviewResult:
         """Execute independent read-only proposal review for high complexity changes."""
         change_dir = worktree_path / "openspec" / "changes" / change_name
@@ -12476,9 +12556,13 @@ class NativeOrchestrationCoordinator:
             stage="PROPOSAL_REVIEW",
             dispatch_seed=dispatch_seed or "direct",
             review_round=(
-                int(prior_review_record.get("round", 0))
-                if isinstance(prior_review_record, dict)
-                else 0
+                review_round
+                if review_round is not None
+                else (
+                    int(prior_review_record.get("round", 0))
+                    if isinstance(prior_review_record, dict)
+                    else 0
+                )
             ),
             partition_index=1,
             target_identity=reviewer_id,
@@ -12490,14 +12574,16 @@ class NativeOrchestrationCoordinator:
                 else None
             ),
         )
-        if dispatch_reservation.get("mode") in {"ambiguous"}:
+        if dispatch_reservation.get("mode") in {"ambiguous", "failed"}:
             return ReviewResult(
                 {
                     **base_record,
                     "status": "provider_error",
                     "verdict": None,
                     "findings": [],
-                    "error": dispatch_reservation["error"],
+                    "error": dispatch_reservation.get(
+                        "error", "Review request failed with no valid verdict."
+                    ),
                 }
             )
         adopted = dispatch_reservation.get("result")
@@ -13643,6 +13729,7 @@ class NativeOrchestrationCoordinator:
         prior_findings: list[dict[str, Any]] | None = None,
         prior_review_input: dict[str, Any] | None = None,
         dispatch_seed: str | None = None,
+        review_round: int | None = None,
     ) -> ReviewResult:
         """Execute independent read-only code review for high-complexity changes."""
         diff_range = "HEAD~1..HEAD"
@@ -13887,9 +13974,13 @@ class NativeOrchestrationCoordinator:
         review_input["partition_count"] = len(partitions)
         review_input["request_attribution"] = []
         review_input["review_round"] = (
-            int(prior_review_input.get("review_round", 0))
-            if isinstance(prior_review_input, dict)
-            else 0
+            review_round
+            if review_round is not None
+            else (
+                int(prior_review_input.get("review_round", 0))
+                if isinstance(prior_review_input, dict)
+                else 0
+            )
         )
         review_budget_ctx = None
         if uow is not None and run is not None:
@@ -13943,7 +14034,7 @@ class NativeOrchestrationCoordinator:
                 candidate_sha=candidate_sha,
                 base_sha=resolved_base_sha or base_sha,
             )
-            if dispatch_reservation.get("mode") == "ambiguous":
+            if dispatch_reservation.get("mode") in {"ambiguous", "failed"}:
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
                 return ReviewResult(
                     {
@@ -13955,7 +14046,9 @@ class NativeOrchestrationCoordinator:
                         "status": "provider_error",
                         "verdict": None,
                         "findings": [],
-                        "error": dispatch_reservation["error"],
+                        "error": dispatch_reservation.get(
+                            "error", "Review request failed with no valid verdict."
+                        ),
                     }
                 )
             adopted = dispatch_reservation.get("result")

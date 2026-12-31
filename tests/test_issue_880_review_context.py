@@ -66,6 +66,41 @@ def test_review_request_identity_adopts_completed_result_once_and_blocks_infligh
     assert len(uow.external_action_attempts.list_by_action_key(first["action_key"])) == 1
 
 
+def test_review_request_new_round_reuses_completed_partition_but_retries_confirmed_failure():
+    coordinator = object.__new__(NativeOrchestrationCoordinator)
+    uow = InMemoryPersistenceUnitOfWork()
+    run = _durable_run()
+
+    def reserve(partition: int, round_number: int):
+        return coordinator._prepare_review_request_dispatch(
+            uow=uow,
+            run=run,
+            stage="CODE_REVIEW",
+            dispatch_seed="attempt-1",
+            review_round=round_number,
+            partition_index=partition,
+            target_identity="codex:reviewer",
+            request_fingerprint=f"{partition}" * 64,
+            candidate_sha="c" * 40,
+            base_sha="b" * 40,
+        )
+
+    p1 = reserve(1, 0)
+    coordinator._finish_review_request_dispatch(
+        uow, p1, result={"status": "approved", "verdict": "READY_TO_MERGE", "findings": []}, success=True
+    )
+    p2 = reserve(2, 0)
+    coordinator._finish_review_request_dispatch(
+        uow,
+        p2,
+        result={"status": "provider_error", "verdict": None, "findings": [], "error": "timeout"},
+        success=False,
+    )
+
+    assert reserve(1, 1)["mode"] == "adopt"
+    assert reserve(2, 1)["mode"] == "execute"
+
+
 @pytest.mark.asyncio
 async def test_proposal_context_manifest_reuses_unchanged_artifact(tmp_path):
     change = tmp_path / "openspec" / "changes" / "change"
