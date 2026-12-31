@@ -332,7 +332,7 @@ def test_autonomy_projection_exposes_clean_recovered_and_operator_outcomes() -> 
 
     assert points["p1"].value == 100.0
     assert points["p1"].autonomy_outcomes == {
-        "no_intervention": 1, "watchdog_recovery": 1,
+        "no_intervention": 1, "autonomous_recovery": 1,
     }
     assert points["p2"].value == 0.0
     assert points["p2"].autonomy_outcomes == {"operator_needed": 1}
@@ -390,6 +390,7 @@ def test_confirmed_external_rescue_excludes_only_stage_and_exposes_actor() -> No
     assert point.value == 50.0
     assert point.autonomy_outcomes["external_rescue"] == 1
     assert point.actor_breakdown == {"sre@example.com": 1}
+    assert "external_rescue_actor:sre@example.com" not in point.autonomy_outcomes
     assert point.autonomy_outcomes["no_intervention"] == 1
 
 
@@ -416,7 +417,7 @@ def test_external_attempt_does_not_become_watchdog_or_external_rescue() -> None:
     point = service.project("autonomy").series[1].points[0]
     assert "external_rescue" not in point.autonomy_outcomes
     assert point.autonomy_outcomes["external_rescue_attempt"] == 1
-    assert "watchdog_recovery" not in point.autonomy_outcomes
+    assert "autonomous_recovery" not in point.autonomy_outcomes
     assert point.quality == "partial"
     assert point.source_coverage == "internal_run_linked_only"
 
@@ -535,6 +536,6 @@ def test_autonomous_watchdog_recovery_is_not_classified_as_operator_needed() -> 
 
     assert points["p1"].value == 100.0
     assert points["p1"].autonomy_outcomes == {
-        "watchdog_recovery": 1,
+        "autonomous_recovery": 1,
     }
     assert points["p1"].autonomy_outcomes.get("operator_needed", 0) == 0

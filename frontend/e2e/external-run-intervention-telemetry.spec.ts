@@ -51,7 +51,7 @@ test('registers one external intervention, isolates projects, and projects the r
     const points = payload.temporal_telemetry.autonomy.series.flatMap((series: any) => series.points || []);
     expect(points.some((point: any) => (point.autonomy_outcomes?.external_rescue || 0) > 0)).toBe(true);
     expect(points.some((point: any) => (point.autonomy_outcomes?.external_rescue_attempt || 0) > 0)).toBe(true);
-    expect(points.some((point: any) => (point.autonomy_outcomes?.watchdog_recovery || 0) > 0)).toBe(true);
+    expect(points.some((point: any) => (point.autonomy_outcomes?.autonomous_recovery || 0) > 0)).toBe(true);
     expect(points.some((point: any) => point.actor_breakdown?.['e2e-operator@example.com'] === 1)).toBe(true);
 
     await page.goto('/dashboard');

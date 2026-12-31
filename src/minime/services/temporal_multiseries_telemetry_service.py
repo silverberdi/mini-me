@@ -385,7 +385,10 @@ class TemporalMultiseriesTelemetryService:
                 return None
             autonomous += 1
             if stage in recovered_stages:
-                outcomes["watchdog_recovery"] += 1
+                # Preserve the Dashboard's established public contract.  The
+                # source of the recovery remains represented by the event
+                # ledger, but the autonomy outcome key is intentionally stable.
+                outcomes["autonomous_recovery"] += 1
             else:
                 outcomes["no_intervention"] += 1
         return (autonomous, eligible, outcomes) if eligible else None
@@ -612,13 +615,18 @@ class TemporalMultiseriesTelemetryService:
             for key, count in (outcomes or {}).items()
             if key.startswith("external_rescue_actor:")
         }
+        autonomy_outcomes = {
+            key: count
+            for key, count in (outcomes or {}).items()
+            if not key.startswith("external_rescue_actor:")
+        }
         return TemporalTelemetryPointDTO(
             timestamp=bucket,
             value=metric_value,
             source_timestamps=sorted(
                 {source for _, _, sources, _, _, _ in values for source in sources}
             ),
-            autonomy_outcomes=outcomes or {},
+            autonomy_outcomes=autonomy_outcomes,
             actor_breakdown=actor_breakdown,
             eligible_run_count=sum(item[5] for item in values),
             eligible_stage_count=sum(item[3] for item in values),

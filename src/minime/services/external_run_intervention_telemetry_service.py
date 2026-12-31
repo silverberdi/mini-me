@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from minime.domain.enums import OrchestrationStage
@@ -61,7 +60,6 @@ class ExternalRunInterventionTelemetryService:
         actor: str,
         attempt_id: str | None = None,
         declared_agent: str | None = None,
-        observed_at: datetime | None = None,
     ) -> ExternalInterventionRegistration:
         project_id = self._required(project_id, "project_id", 64)
         run_id = self._required(run_id, "run_id", 64)
@@ -117,7 +115,9 @@ class ExternalRunInterventionTelemetryService:
             transition_key=transition_key,
             evidence_references=refs,
             actor=actor,
-            created_at=observed_at or utc_now(),
+            # Audit chronology is server-controlled; client observations are
+            # evidence only and can never rewrite the append-only ledger time.
+            created_at=utc_now(),
         )
         self.uow.orchestration_stage_events.save(event)
         return ExternalInterventionRegistration(event)

@@ -13,7 +13,7 @@ El diseño debe extender esas autoridades sin crear una tabla de rescates, una c
 - Añadir una operación autenticada y autorizada, append-only e idempotente, sobre el ledger durable existente.
 - Validar proyecto, Run, etapa e intento; sanitizar la referencia de evidencia; impedir efectos operativos.
 - Representar clasificación `confirmed`, `attempt`/`unverified` y `ambiguous` con vínculo al mismo Run y etapa.
-- Hacer que la proyección temporal distinga `external_rescue`, `watchdog_recovery`, `governance_authorization` e intentos no confirmados, con desglose por actor y cobertura incompleta.
+- Hacer que la proyección temporal distinga `external_rescue`, la clave pública compatible `autonomous_recovery`, `governance_authorization` e intentos no confirmados, con desglose por actor y cobertura incompleta. El origen Watchdog permanece en el ledger y no se publica como una clave nueva del Dashboard.
 - Mantener aislamiento por proyecto, concurrencia segura, reenvío idempotente y evidencia histórica inmutable.
 - Entregar pruebas enfocadas de API/servicio/persistencia y una E2E real de API + proyección sin modelos pagos ni datos de producción.
 

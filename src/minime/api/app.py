@@ -1076,6 +1076,8 @@ class ExternalRunInterventionPayload(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
     action: str = Field(min_length=1, max_length=500)
     evidence: dict[str, Any]
+    # Accepted for backwards-compatible request parsing, but never used as
+    # the ledger timestamp.  The server owns audit chronology.
     observed_at: datetime | None = None
 
 
@@ -1320,11 +1322,15 @@ def register_external_run_intervention(
             actor=operator.email,
             attempt_id=payload.attempt_id,
             declared_agent=payload.declared_agent,
-            observed_at=payload.observed_at,
         )
     except ExternalInterventionError as exc:
         detail = str(exc)
-        code = status.HTTP_404_NOT_FOUND if "Run does not belong" in detail else status.HTTP_409_CONFLICT
+        if "Run does not belong" in detail:
+            code = status.HTTP_404_NOT_FOUND
+        elif "idempotency ID" in detail:
+            code = status.HTTP_409_CONFLICT
+        else:
+            code = status.HTTP_422_UNPROCESSABLE_ENTITY
         raise HTTPException(status_code=code, detail=detail) from exc
     uow.commit()
     return result.as_dict()

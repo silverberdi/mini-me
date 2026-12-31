@@ -3,9 +3,11 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi import HTTPException
 
 from minime.domain.enums import OrchestrationStage
 from minime.domain.models import OrchestrationRun, OrchestrationStageEvent, Project
+from minime.api.app import ExternalRunInterventionPayload, register_external_run_intervention
 from minime.services.external_run_intervention_telemetry_service import (
     ExternalInterventionError,
     ExternalRunInterventionTelemetryService,
@@ -66,6 +68,62 @@ def test_valid_registration_is_append_only_and_sanitized() -> None:
     assert event.evidence_references["classification"] == "confirmed"
     assert "secret-value" not in str(event.evidence_references)
     assert uow.orchestration_runs.get_by_id(run.run_id) == before
+
+
+def test_registration_uses_server_timestamp_and_discards_client_observed_at(monkeypatch) -> None:
+    uow, run, _ = _uow_with_runs()
+    server_time = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        "minime.services.external_run_intervention_telemetry_service.utc_now",
+        lambda: server_time,
+    )
+
+    result = register_external_run_intervention(
+        project_id=run.project_id,
+        run_id=run.run_id,
+        payload=ExternalRunInterventionPayload(
+            idempotency_id="server-clock-1",
+            stage="IMPLEMENTING",
+            reason="operator intervention",
+            action="repair dependency",
+            evidence={},
+            observed_at=datetime(1999, 1, 1, tzinfo=UTC),
+        ),
+        operator=type("Operator", (), {"email": "operator@example.com"})(),
+        uow=uow,
+    )
+
+    assert result["created_at"] == server_time
+
+
+@pytest.mark.parametrize(
+    ("payload_overrides", "expected_status"),
+    [
+        ({"stage": "NOT_A_STAGE"}, 422),
+        ({"evidence": {"token": "must-not-store"}}, 422),
+    ],
+)
+def test_validation_errors_are_not_idempotency_conflicts(payload_overrides, expected_status) -> None:
+    uow, run, _ = _uow_with_runs()
+    values = {
+        "idempotency_id": "validation-status-1",
+        "stage": "IMPLEMENTING",
+        "reason": "operator intervention",
+        "action": "repair dependency",
+        "evidence": {},
+    }
+    values.update(payload_overrides)
+
+    with pytest.raises(HTTPException) as error:
+        register_external_run_intervention(
+            project_id=run.project_id,
+            run_id=run.run_id,
+            payload=ExternalRunInterventionPayload(**values),
+            operator=type("Operator", (), {"email": "operator@example.com"})(),
+            uow=uow,
+        )
+
+    assert error.value.status_code == expected_status
 
 
 def test_replay_returns_one_event_and_conflicting_identity_is_rejected() -> None:
