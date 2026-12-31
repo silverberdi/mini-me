@@ -154,6 +154,11 @@ test.describe('Issue #853: Uncached Model Selection & Reactivity in Proyectos', 
 
     await page.goto('/proyectos');
     await waitForAppMounted(page);
+    // The page shell mounts before Proyectos finishes its initial catalog load.
+    // Establish the baseline only after that authoritative GET has started;
+    // opening a modal must not be confused with this startup race.
+    await expect(page.getByText('E2E Test Project').first()).toBeVisible();
+    await expect.poll(() => catalogCall).toBeGreaterThan(0);
 
     // 1. Open Edit modal and verify MiMo appears in all 4 role dropdowns (and absent model is excluded)
     const catalogCallsBeforeEdit = catalogCall;
