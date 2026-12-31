@@ -103,6 +103,37 @@ def is_pr_conflicting(pr_data: dict[str, Any] | None) -> bool:
     return mergeable_state == "DIRTY"
 
 
+def is_pr_ready_for_merge_attempt(pr_data: dict[str, Any] | None) -> bool:
+    """Return True when PR1 remote state is actionable (merged, clean to merge, or conflicting)."""
+    if not isinstance(pr_data, dict):
+        return False
+    if bool(pr_data.get("is_merged") or pr_data.get("merged")):
+        return True
+    if is_pr_conflicting(pr_data):
+        return True
+    state = str(pr_data.get("state") or "").strip().lower()
+    if state != "open" or bool(pr_data.get("is_draft")):
+        return False
+    mergeable_state = str(
+        pr_data.get("mergeable_state") or pr_data.get("mergeStateStatus") or ""
+    ).strip().upper()
+    return pr_data.get("mergeable") is True and mergeable_state in {"CLEAN", "HAS_HOOKS"}
+
+
+def _has_pending_required_ci_checks(ci_checks: Any) -> bool:
+    """Support both list[dict] (coordinator) and dict[str, dict] (legacy/tests) formats."""
+    if isinstance(ci_checks, dict):
+        observations = ci_checks.values()
+    elif isinstance(ci_checks, list):
+        observations = ci_checks
+    else:
+        return False
+    return any(
+        isinstance(obs, dict) and obs.get("status") != "completed"
+        for obs in observations
+    )
+
+
 def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> dict[str, Any] | None:
     """Best-effort read of open PR1 mergeability for Watchdog PR1_PENDING diagnostics."""
     stage = getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None))
@@ -262,10 +293,7 @@ class WatchdogObservationService:
             stage == "PR1_PENDING" and is_pr_conflicting(pr_state)
         ):
             ci_checks = (getattr(run, "stop_details", None) or {}).get("required_project_ci_checks")
-            if isinstance(ci_checks, dict) and any(
-                isinstance(obs, dict) and obs.get("status") != "completed"
-                for obs in ci_checks.values()
-            ):
+            if _has_pending_required_ci_checks(ci_checks):
                 return None
         # A pending invocation is still in its initial transition until the
         # recorded child identity is proven gone.  Do not turn an ALIVE or
@@ -372,6 +400,7 @@ class WatchdogObservationService:
                 "pr1_merge_commit_sha",
                 "partial_implementation_recovery",
                 "post_pr1_e2e_evidence",
+                "required_project_ci_checks",
                 "recovery_hold",
                 "last_preflight_error",
             )

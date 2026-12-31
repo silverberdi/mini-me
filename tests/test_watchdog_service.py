@@ -1178,3 +1178,38 @@ def test_watchdog_observes_stale_pending_invocation_without_process_identity():
     assert obs["status"] == "OBSERVED"
     assert obs["evidence"]["child_process_state"] == "NONE"
     assert obs["evidence"]["process_absence_proven"] is True
+
+
+def test_watchdog_supports_list_and_dict_required_ci_checks_and_records_run_context():
+    now = datetime.now(UTC)
+    run_list_pending = _run(updated_at=now - timedelta(minutes=11))
+    run_list_pending.current_stage = "PR1_PENDING"
+    run_list_pending.stop_details = {
+        "required_project_ci_checks": [
+            {"check_name": "PR validation gate", "status": "in_progress", "conclusion": None}
+        ]
+    }
+    assert WatchdogObservationService().observe(run_list_pending, [], threshold_minutes=5, now=now) is None
+
+    run_list_done = _run(updated_at=now - timedelta(minutes=11))
+    run_list_done.current_stage = "PR1_PENDING"
+    run_list_done.stop_details = {
+        "required_project_ci_checks": [
+            {"check_name": "PR validation gate", "status": "completed", "conclusion": "success"}
+        ]
+    }
+    obs = WatchdogObservationService().observe(run_list_done, [], threshold_minutes=5, now=now)
+    assert obs is not None
+    assert obs["root_cause"] == "no_recent_activity"
+    assert obs["evidence"]["run_context"]["required_project_ci_checks"] == run_list_done.stop_details["required_project_ci_checks"]
+
+
+def test_is_pr_ready_for_merge_attempt_distinguishes_actionable_states():
+    from minime.services.watchdog_service import is_pr_ready_for_merge_attempt
+
+    assert is_pr_ready_for_merge_attempt(None) is False
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "blocked"}) is False
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "clean", "is_draft": True}) is False
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "clean", "is_draft": False}) is True
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": False, "mergeable_state": "dirty"}) is True
+    assert is_pr_ready_for_merge_attempt({"state": "closed", "is_merged": True}) is True
