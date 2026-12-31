@@ -6179,9 +6179,16 @@ class NativeOrchestrationCoordinator:
                     and isinstance(active_gate, dict)
                     and active_gate.get("gate") == "structural_improvement_required"
                 )
+                never_started = (
+                    action == _REVIEW_AMBIGUOUS
+                    and self._review_attempt_never_started_process(
+                        uow, active_run.run_id, stored_proposal_review
+                    )
+                )
                 needs_auth = (
                     action in {_REVIEW_TECHNICAL_FAILURE, _REVIEW_AMBIGUOUS}
                     and not structural_gate_retry_authorized
+                    and not never_started
                 )
                 if structural_gate_retry_authorized:
                     self._clear_current_human_gate(uow, active_run)
@@ -7442,7 +7449,16 @@ class NativeOrchestrationCoordinator:
                 )
             else:
                 # _REVIEW_STALE, _REVIEW_TECHNICAL_FAILURE, or _REVIEW_AMBIGUOUS.
-                needs_auth = action in {_REVIEW_TECHNICAL_FAILURE, _REVIEW_AMBIGUOUS}
+                never_started = (
+                    action == _REVIEW_AMBIGUOUS
+                    and self._review_attempt_never_started_process(
+                        uow, active_run.run_id, stored_code_review
+                    )
+                )
+                needs_auth = (
+                    action in {_REVIEW_TECHNICAL_FAILURE, _REVIEW_AMBIGUOUS}
+                    and not never_started
+                )
                 effective_code_auth_id = (
                     code_review_recovery_authorization_id or propose_recovery_authorization_id
                 )
@@ -11877,6 +11893,49 @@ class NativeOrchestrationCoordinator:
             "response_text": directive,
             "source": "system_generated",
         }
+
+    @staticmethod
+    def _review_attempt_never_started_process(
+        uow: Any,
+        run_id: str,
+        stored: Any,
+    ) -> bool:
+        """Return True when a dispatched review attempt never spawned a child process or active claim."""
+        if not isinstance(stored, dict) or stored.get("status") != "dispatched":
+            return False
+        attempt_id = str(stored.get("attempt_id") or "").strip()
+        if not attempt_id:
+            return False
+        events_repo = getattr(uow, "orchestration_stage_events", None)
+        if events_repo is None or not hasattr(events_repo, "list_for_run"):
+            return False
+        events = events_repo.list_for_run(run_id) or []
+        saw_start = False
+        claim_key = None
+        for event in events:
+            refs = getattr(event, "evidence_references", None) or {}
+            if not isinstance(refs, dict) or refs.get("attempt_id") != attempt_id:
+                continue
+            etype = getattr(event, "event_type", None)
+            if etype in {
+                "STAGE_INVOCATION_PROCESS_STARTED",
+                "STAGE_INVOCATION_COMPLETED",
+                "STAGE_INVOCATION_FAILED",
+            }:
+                return False
+            if etype == "STAGE_INVOCATION_STARTED":
+                saw_start = True
+                claim_key = refs.get("claim_key")
+        if not saw_start:
+            return False
+        claims_repo = getattr(uow, "recovery_claims", None)
+        if claims_repo is not None and claim_key and hasattr(claims_repo, "get_by_claim_key"):
+            claim = claims_repo.get_by_claim_key(claim_key)
+            if claim is not None and getattr(claim, "released_at", None) is None:
+                lease_expires = getattr(claim, "lease_expires_at", None)
+                if lease_expires is not None and lease_expires > utc_now():
+                    return False
+        return True
 
     @staticmethod
     def _classify_review_reentry(

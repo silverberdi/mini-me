@@ -181,6 +181,7 @@ class WatchdogObservationService:
             if attempt and attempt not in terminal
         ]
         process_state = "UNKNOWN"
+        has_process_identity = False
         attempt_id = None
         started_at = None
         if len(pending) == 1:
@@ -196,6 +197,7 @@ class WatchdogObservationService:
             )
             if isinstance(identity, dict):
                 process_state = process_identity_state(identity)
+                has_process_identity = True
         current_stage_events = [
             event
             for event in events
@@ -251,6 +253,11 @@ class WatchdogObservationService:
         stale = forced or (
             elapsed is not None and elapsed >= max(1, effective_threshold_minutes) * 60
         )
+        if pending and not has_process_identity and stale:
+            # STAGE_INVOCATION_STARTED without any STAGE_INVOCATION_PROCESS_STARTED
+            # past the inactivity threshold means launch stalled before spawning a PID.
+            process_state = "NONE"
+            proven_absent = True
         if not forced and stage in {"PR1_PENDING", "PR2_PENDING"} and not (
             stage == "PR1_PENDING" and is_pr_conflicting(pr_state)
         ):

@@ -1152,3 +1152,29 @@ def test_watchdog_ignores_prior_stage_failures_when_observing_pr1_pending():
     obs = WatchdogObservationService().observe(run, events, threshold_minutes=5, now=now)
     assert obs is not None
     assert "last_failure_error" not in obs["evidence"]
+
+
+def test_watchdog_observes_stale_pending_invocation_without_process_identity():
+    now = datetime.now(UTC)
+    old = now - timedelta(minutes=10)
+    run = _run(updated_at=old)
+    run.current_stage = "PROPOSAL_REVIEW"
+    events = [
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_STARTED",
+            from_stage="PROPOSAL_REVIEW",
+            to_stage="PROPOSAL_REVIEW",
+            created_at=old,
+            evidence_references={
+                "attempt_id": "att-never-spawned",
+                "started_at": old.isoformat(),
+                "candidate": {"stage": "PROPOSAL_REVIEW"},
+            },
+        )
+    ]
+
+    obs = WatchdogObservationService().observe(run, events, threshold_minutes=5, now=now)
+    assert obs is not None
+    assert obs["status"] == "OBSERVED"
+    assert obs["evidence"]["child_process_state"] == "NONE"
+    assert obs["evidence"]["process_absence_proven"] is True
