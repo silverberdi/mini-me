@@ -1,6 +1,7 @@
-import { Component, signal, inject, OnInit, HostListener } from '@angular/core';
+import { Component, signal, inject, OnInit, OnDestroy, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { RouterModule, Router } from '@angular/router';
 import { AgGridAngular, ICellRendererAngularComp } from 'ag-grid-angular';
 import type { ColDef, GetRowIdParams, ICellRendererParams, RowClickedEvent } from 'ag-grid-community';
@@ -298,6 +299,8 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                   label="Thinking (Exploración)"
                   [models]="availableModels"
                   [(modelValue)]="newProjectProfiles.thinking"
+                  (click)="markCreateSelectionsTouched()"
+                  (keydown)="markCreateSelectionsTouched()"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
                   <span class="text-slate-500">Esfuerzo:</span>
@@ -318,6 +321,8 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                   label="Execution (Código)"
                   [models]="availableModels"
                   [(modelValue)]="newProjectProfiles.execution"
+                  (click)="markCreateSelectionsTouched()"
+                  (keydown)="markCreateSelectionsTouched()"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
                   <span class="text-slate-500">Esfuerzo:</span>
@@ -338,6 +343,8 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                   label="Review (Revisión Independiente)"
                   [models]="availableModels"
                   [(modelValue)]="newProjectProfiles.independent_review"
+                  (click)="markCreateSelectionsTouched()"
+                  (keydown)="markCreateSelectionsTouched()"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
                   <span class="text-slate-500">Esfuerzo:</span>
@@ -358,6 +365,8 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                   label="Fallback (Respaldo)"
                   [models]="availableModels"
                   [(modelValue)]="newProjectProfiles.fallback"
+                  (click)="markCreateSelectionsTouched()"
+                  (keydown)="markCreateSelectionsTouched()"
                 ></app-model-combobox>
                 <div class="flex items-center gap-2 text-[10px] text-slate-400 font-mono pt-1 border-t border-slate-800/60">
                   <span class="text-slate-500">Esfuerzo:</span>
@@ -632,10 +641,13 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
     </div>
   `
 })
-export class ProyectosComponent implements OnInit {
+export class ProyectosComponent implements OnInit, OnDestroy {
   private router = inject(Router);
   private api = inject(ApiService);
   public refresh = inject(RefreshService);
+  private providerChangesSub: Subscription | null = null;
+  private catalogLoadSeq = 0;
+  private createSelectionsTouched = false;
 
   readonly isActionRunning = signal<boolean>(false);
   readonly actionMsg = signal<string | null>(null);
@@ -905,10 +917,18 @@ export class ProyectosComponent implements OnInit {
   }
 
   async ngOnInit(): Promise<void> {
+    this.providerChangesSub = this.refresh.providerAdminChanges.subscribe(() => {
+      void this.loadAgentsCatalog(true);
+    });
     await Promise.all([
       this.loadAgentsCatalog(),
       this.refresh.projects().length === 0 ? this.refresh.refreshProjects() : Promise.resolve(),
     ]);
+  }
+
+  ngOnDestroy(): void {
+    this.providerChangesSub?.unsubscribe();
+    this.providerChangesSub = null;
   }
 
   formatModelEntry(modelKey: string, providerId: string, routes: Record<string, string>, efforts: string[]): {
@@ -1045,10 +1065,14 @@ export class ProyectosComponent implements OnInit {
     };
   }
 
-  async loadAgentsCatalog(): Promise<void> {
+  async loadAgentsCatalog(preserveSelections: boolean = false): Promise<void> {
+    const seq = ++this.catalogLoadSeq;
     try {
       this.isCatalogLoading.set(true);
       const res = await this.api.get<any>('/api/v1/catalogs/agents');
+      if (seq !== this.catalogLoadSeq) {
+        return;
+      }
       if (res.ok && res.data?.agents) {
         const parsedMap = new Map<string, ModelOption>();
         for (const agent of res.data.agents) {
@@ -1083,7 +1107,9 @@ export class ProyectosComponent implements OnInit {
           this.availableModels = Array.from(parsedMap.values()).sort(
             (a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label)
           );
-          this.newProjectProfiles = this.defaultNewProjectProfiles();
+          if (!preserveSelections && !this.createSelectionsTouched) {
+            this.newProjectProfiles = this.defaultNewProjectProfiles();
+          }
         }
       }
     } catch {
@@ -1182,9 +1208,14 @@ export class ProyectosComponent implements OnInit {
     void this.router.navigate(['/backlog']);
   }
 
+  markCreateSelectionsTouched(): void {
+    this.createSelectionsTouched = true;
+  }
+
   openCreateModal() {
     this.creationStep.set(0);
     this.actionMsg.set(null);
+    this.createSelectionsTouched = false;
     this.newProject = {
       project_id: '',
       display_name: '',
@@ -1201,6 +1232,7 @@ export class ProyectosComponent implements OnInit {
       fallback: 'medium',
     };
     this.showCreateModal = true;
+    void this.loadAgentsCatalog(false);
   }
 
   clearActionMsg(): void {
@@ -1234,6 +1266,7 @@ export class ProyectosComponent implements OnInit {
       fallback: profiles['fallback']?.effort || 'medium',
     };
     this.showEditModal = true;
+    void this.loadAgentsCatalog(true);
   }
 
   isFormValid(profiles: { thinking: string; execution: string; independent_review: string; fallback: string }): boolean {

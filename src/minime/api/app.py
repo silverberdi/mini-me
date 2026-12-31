@@ -1586,6 +1586,10 @@ async def refresh_administrative_provider_catalog(
                 "observed_cli_version": result.cli_version,
                 "last_observed_at": datetime.now(UTC),
             })
+        if result.status == "available" and result.models:
+            uow.provider_model_registry.mark_unobserved_unavailable(
+                harness_id, {m.lower() for m in result.models}
+            )
     uow.flush()
     response = {"results": results, "catalog": catalog_payload(uow.provider_model_registry.list())}
     uow.commit()
@@ -1620,11 +1624,6 @@ async def project_agent_catalog(
         if registry is not None:
             registry_models = registry.list()
             if registry_models:
-                enabled_models = {
-                    row.canonical_model_id.lower()
-                    for row in registry_models
-                    if row.is_enabled
-                }
                 filtered_agents = []
                 for agent in catalog.get("agents", []):
                     harness_id = (agent.get("id") or "").lower()
@@ -1636,13 +1635,23 @@ async def project_agent_catalog(
                         filtered_agents.append(agent)
                         continue
 
-                    new_models = {
-                        m_key: efforts
-                        for m_key, efforts in (agent.get("models") or {}).items()
-                        if m_key.lower() in enabled_models
-                    }
+                    existing_models = agent.get("models") or {}
+                    existing_routes = agent.get("model_routes") or {}
+                    new_models: dict[str, Any] = {}
+                    new_routes: dict[str, str] = {}
+                    for row in harness_entries:
+                        if not row.is_enabled or row.discovery_status != "available":
+                            continue
+                        key = row.canonical_model_id
+                        efforts = existing_models.get(key) or existing_models.get(key.lower())
+                        new_models[key] = list(efforts) if isinstance(efforts, (list, tuple)) and efforts else ["medium"]
+                        route = (row.capabilities or {}).get("model_route") or existing_routes.get(key)
+                        if route:
+                            new_routes[key] = route
                     new_agent = dict(agent)
                     new_agent["models"] = new_models
+                    if new_routes:
+                        new_agent["model_routes"] = new_routes
                     filtered_agents.append(new_agent)
                 catalog = dict(catalog)
                 catalog["agents"] = filtered_agents

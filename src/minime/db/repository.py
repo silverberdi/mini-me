@@ -5811,6 +5811,9 @@ class PostgresProviderModelRegistryRepository:
     def record_harness_diagnostic(self, harness_id, result):
         return self._delegate.record_harness_diagnostic(harness_id, result)
 
+    def mark_unobserved_unavailable(self, harness_id: str, observed_models: set[str]):
+        return self._delegate.mark_unobserved_unavailable(harness_id, observed_models)
+
     def upsert_custom(self, payload):
         return self._delegate.upsert_custom(payload)
 

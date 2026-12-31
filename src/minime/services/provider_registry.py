@@ -180,6 +180,33 @@ class ProviderModelRepository:
             row.updated_at = now
         notify_projection_changed(self.session, project_id=None, projection="providers", entity_id=harness_id)
 
+    def mark_unobserved_unavailable(
+        self,
+        harness_id: str,
+        observed_models: set[str],
+    ) -> None:
+        """Mark previously discovered models missing from latest CLI output as unavailable without altering is_enabled."""
+        now = utc_now()
+        rows = self.session.scalars(
+            select(ProviderModelRegistryModel).where(
+                ProviderModelRegistryModel.harness_id == harness_id,
+                ProviderModelRegistryModel.origin != "custom",
+            )
+        )
+        changed = False
+        for row in rows:
+            if row.canonical_model_id.lower() in observed_models:
+                continue
+            row.discovery_status = "unavailable"
+            row.diagnostic_code = "model_not_observed"
+            row.diagnostic_summary = "Model not observed in latest harness introspection"
+            row.last_observed_at = now
+            row.version += 1
+            row.updated_at = now
+            changed = True
+        if changed:
+            notify_projection_changed(self.session, project_id=None, projection="providers", entity_id=harness_id)
+
     def upsert_observation(self, observation: dict[str, Any]) -> ProviderModelRegistryModel:
         row = self.get(observation["provider_id"], observation["harness_id"], observation["canonical_model_id"])
         now = utc_now()
@@ -353,7 +380,7 @@ def reconcile_canonical_profile(
             )
 
     account_fingerprint = explicit_account
-    if repository is not None and is_historical:
+    if repository is not None:
         row = repository.get(canonical_provider, canonical_harness, model_id.lower())
         if row is not None:
             caps = dict(row.capabilities or {})

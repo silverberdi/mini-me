@@ -30,6 +30,7 @@ from minime.domain.models import ProjectAgentProfile
 from minime.services.agent_runner import CliAgentRunner
 from minime.services.durable_sequential_dispatch import StageDelivery
 from minime.services.github_adapter_registry import GitHubAdapterRegistry
+from minime.services.project_catalog_service import ProjectCatalogService
 from minime.services.project_profile_independence import validate_independent_project_profiles
 from minime.services.provider_registry import CanonicalProfileResolver, IntrospectionResult
 from minime.services.provider_registry import CanonicalProfileResolver
@@ -756,3 +757,339 @@ def test_scheduler_admits_real_coordinator_run_idempotently_and_rejects_invalid(
             assert runs[0].current_stage == "ADMITTED"
     finally:
         cleanup()
+
+
+def test_catalog_agents_exposes_enabled_available_models_without_ttl_and_reconciles_unobserved(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path / 'catalog853.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+
+    def override_uow():
+        session = Session(engine)
+        try:
+            yield PostgresPersistenceUnitOfWork(session)
+        finally:
+            session.close()
+
+    cfg = _test_config()
+    monkeypatch.setattr(api_module, "load_config", lambda: cfg)
+    monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
+    api_module.app.dependency_overrides[api_module.get_uow] = override_uow
+    api_module.app.dependency_overrides[api_module.get_current_operator] = lambda: object()
+
+    async def fake_agent_catalog(_self, _root=None, force_refresh=False):
+        return {
+            "agents": [
+                {"id": "codex", "available": True, "models": {"gpt-5.6-luna": ["medium"]}, "model_routes": {}},
+                {"id": "antigravity", "available": True, "models": {"claude-sonnet-5-5-medium": ["medium"]}, "model_routes": {}},
+                {"id": "opencode", "available": True, "models": {}, "model_routes": {}},
+            ]
+        }
+
+    monkeypatch.setattr(ProjectCatalogService, "agent_catalog", fake_agent_catalog)
+
+    observed_cli_models = ("openrouter/xiaomi/mimo-v2.6-flash-mopd",)
+
+    async def fake_inspect(self):
+        if self.harness_id == "opencode":
+            return IntrospectionResult(
+                harness_id="opencode",
+                status="available",
+                code="ok",
+                summary="observed",
+                cli_version="1.0",
+                models=observed_cli_models,
+            )
+        return IntrospectionResult(
+            harness_id=self.harness_id, status="unavailable", code="cli_missing", summary="missing", models=()
+        )
+
+    monkeypatch.setattr(api_module.SafeCliHarness, "inspect", fake_inspect)
+    monkeypatch.setattr(
+        "minime.adapters.openspec.OpenSpecAdapter.discover_official_integrations",
+        lambda _self, _agents: {
+            "runtime_compatible": True,
+            "integrations": {"opencode": ["apply-change", "verify-change", "propose", "update-change", "continue-change", "sync-specs", "archive-change"]},
+            "formats": {"opencode": "skills"},
+        },
+    )
+
+    with Session(engine) as session:
+        session.add_all([
+            ProviderModelRegistryModel(
+                id="mimo-mopd",
+                provider_id="openrouter",
+                harness_id="opencode",
+                canonical_model_id="openrouter/xiaomi/mimo-v2.6-flash-mopd",
+                origin="discovered",
+                is_enabled=True,
+                capabilities={"model_route": "openrouter", "thinking": True, "workflow": True, "file_edit": True, "read_only_review": True},
+                discovery_status="available",
+                diagnostic_code="ok",
+                diagnostic_summary="observed",
+                version=1,
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+            ProviderModelRegistryModel(
+                id="absent-old",
+                provider_id="openrouter",
+                harness_id="opencode",
+                canonical_model_id="openrouter/legacy/absent-model",
+                origin="discovered",
+                is_enabled=True,
+                capabilities={"model_route": "openrouter", "thinking": True, "workflow": True, "file_edit": True, "read_only_review": True},
+                discovery_status="available",
+                diagnostic_code="ok",
+                diagnostic_summary="observed",
+                version=1,
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+        ])
+        session.commit()
+
+    try:
+        client = TestClient(api_module.app)
+
+        # 1. Registry-backed models appear immediately even when raw adapter had empty dict
+        res1 = client.get("/api/v1/catalogs/agents?only_enabled=true")
+        assert res1.status_code == 200
+        oc1 = next(a for a in res1.json()["agents"] if a["id"] == "opencode")
+        assert "openrouter/xiaomi/mimo-v2.6-flash-mopd" in oc1["models"]
+        assert "openrouter/legacy/absent-model" in oc1["models"]
+        assert oc1["model_routes"]["openrouter/xiaomi/mimo-v2.6-flash-mopd"] == "openrouter"
+
+        # 2. Refresh marks absent-model as unavailable (keeping is_enabled=True) and removes it from selector immediately
+        ref = client.post("/api/v1/admin/providers/refresh", json={})
+        assert ref.status_code == 200
+        absent_row = next(m for m in ref.json()["catalog"]["models"] if m["id"] == "absent-old")
+        assert absent_row["is_enabled"] is True
+        assert absent_row["discovery_status"] == "unavailable"
+        assert absent_row["diagnostic"]["code"] == "model_not_observed"
+
+        res2 = client.get("/api/v1/catalogs/agents?only_enabled=true")
+        oc2 = next(a for a in res2.json()["agents"] if a["id"] == "opencode")
+        assert "openrouter/xiaomi/mimo-v2.6-flash-mopd" in oc2["models"]
+        assert "openrouter/legacy/absent-model" not in oc2["models"]
+
+        # 3. Disabling MiMo immediately excludes it from /api/v1/catalogs/agents without TTL
+        mimo_row = next(m for m in ref.json()["catalog"]["models"] if m["id"] == "mimo-mopd")
+        dis = client.patch("/api/v1/admin/providers/models/mimo-mopd/enabled", json={"is_enabled": False, "version": mimo_row["version"]})
+        assert dis.status_code == 200
+        res3 = client.get("/api/v1/catalogs/agents?only_enabled=true")
+        oc3 = next(a for a in res3.json()["agents"] if a["id"] == "opencode")
+        assert "openrouter/xiaomi/mimo-v2.6-flash-mopd" not in oc3["models"]
+    finally:
+        api_module.app.dependency_overrides.clear()
+
+
+def test_project_save_reconciles_account_fingerprint_server_side_and_rejects_mismatch(
+    tmp_path, monkeypatch
+):
+    db_url = os.environ.get("MINIME_TEST_DATABASE_URL") or f"sqlite+pysqlite:///{tmp_path / 'save853.db'}"
+    connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+    engine = create_engine(db_url, connect_args=connect_args)
+    if db_url.startswith("sqlite"):
+        Base.metadata.create_all(engine)
+    else:
+        with engine.connect() as conn:
+            current_db = conn.execute(text("select current_database()")).scalar_one()
+            assert current_db != "minime"
+            assert current_db == "minime_test"
+
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    suffix = uuid.uuid4().hex[:8]
+    project_id = f"proj-save-853-{suffix}"
+    ds_id = f"ds-flash-{suffix}"
+    or_id = f"or-v4-flash-{suffix}"
+    ds_model = f"deepseek/deepseek-flash-{suffix}"
+    or_model = f"openrouter/deepseek/deepseek-v4-flash-{suffix}"
+
+    def override_uow():
+        session = session_factory()
+        try:
+            yield PostgresPersistenceUnitOfWork(session)
+        finally:
+            session.close()
+
+    monkeypatch.setattr(api_module, "load_config", _test_config)
+    monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
+    api_module.app.dependency_overrides[api_module.get_uow] = override_uow
+    api_module.app.dependency_overrides[api_module.get_current_operator] = lambda: object()
+
+    # Control only the external CLI discovery boundary; keep real ProjectCatalogService.validate_project_profiles
+    async def boundary_agent_catalog(_self, _root=None, force_refresh=False):
+        return {
+            "agents": [
+                {
+                    "id": "codex",
+                    "available": True,
+                    "roles": ["implementer", "reviewer"],
+                    "invocations": {"implementer": {}, "reviewer": {}},
+                    "file_edit_roles": ["implementer"],
+                    "read_only_roles": ["reviewer"],
+                    "capability_status": "OBSERVED_READ_ONLY",
+                    "native_openspec_setup": True,
+                    "openspec_runtime": {"runtime_compatible": True},
+                    "models": {"gpt-5.6-luna": ["medium"]},
+                    "model_routes": {},
+                    "native_workflows": [
+                        {"operation": op, "command": f"$openspec-{op}"}
+                        for op in ("explore", "propose", "apply-change", "update-change", "verify-change", "continue-change", "sync-specs", "archive-change")
+                    ],
+                },
+                {
+                    "id": "opencode",
+                    "available": True,
+                    "roles": ["implementer", "reviewer"],
+                    "invocations": {"implementer": {}, "reviewer": {}},
+                    "file_edit_roles": ["implementer"],
+                    "read_only_roles": ["reviewer"],
+                    "capability_status": "OBSERVED_READ_ONLY",
+                    "native_openspec_setup": True,
+                    "openspec_runtime": {"runtime_compatible": True},
+                    "models": {or_model: None, ds_model: None},
+                    "model_routes": {or_model: "openrouter", ds_model: "deepseek_direct"},
+                    "native_workflows": [
+                        {"operation": op, "command": f"$openspec-{op}"}
+                        for op in ("explore", "propose", "apply-change", "update-change", "verify-change", "continue-change", "sync-specs", "archive-change")
+                    ],
+                },
+            ]
+        }
+
+    monkeypatch.setattr(ProjectCatalogService, "agent_catalog", boundary_agent_catalog)
+
+    with session_factory() as session:
+        session.add_all([
+            ProviderModelRegistryModel(
+                id=ds_id,
+                provider_id="deepseek",
+                harness_id="opencode",
+                canonical_model_id=ds_model,
+                origin="discovered",
+                is_enabled=True,
+                capabilities={
+                    "model_route": "deepseek_direct",
+                    "account_fingerprint": "acct-ds-real",
+                    "native_operations": ["apply", "verify"],
+                    "thinking": True,
+                    "workflow": True,
+                    "file_edit": True,
+                    "read_only_review": True,
+                },
+                discovery_status="available",
+                diagnostic_code="ok",
+                diagnostic_summary="observed",
+                version=1,
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+            ProviderModelRegistryModel(
+                id=or_id,
+                provider_id="openrouter",
+                harness_id="opencode",
+                canonical_model_id=or_model,
+                origin="discovered",
+                is_enabled=True,
+                capabilities={
+                    "model_route": "openrouter",
+                    "account_fingerprint": "acct-or-real",
+                    "native_operations": ["apply", "verify"],
+                    "thinking": True,
+                    "workflow": True,
+                    "file_edit": True,
+                    "read_only_review": True,
+                },
+                discovery_status="available",
+                diagnostic_code="ok",
+                diagnostic_summary="observed",
+                version=1,
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+            ProjectModel(
+                id=project_id,
+                display_name="mini-me",
+                repository="silverberdi/mini-me",
+                project_type="BROWNFIELD",
+                provider_connections={},
+                agent_profiles={},
+                execution_policy={},
+                onboarding_checkpoint={},
+                base_branch="main",
+                openspec_path="openspec",
+                implementer="codex",
+                reviewer="opencode",
+                checks=[],
+                external_providers_allowed=[],
+                independent_audit_required=False,
+                strict_validation_required=True,
+                verify_gate_required=True,
+                sync_gate_required=True,
+                archive_gate_required=True,
+                deployment_preview={},
+                deployment_production={},
+                onboarding_status="CONFIGURED",
+                onboarding_reasons=[],
+                status="PAUSED",
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+        ])
+        session.commit()
+
+    try:
+        client = TestClient(api_module.app)
+
+        # Verify /api/v1/catalogs/agents returns non-null effort lists for registry models
+        cat_res = client.get("/api/v1/catalogs/agents?only_enabled=true")
+        assert cat_res.status_code == 200
+        oc_agent = next(a for a in cat_res.json()["agents"] if a["id"] == "opencode")
+        assert isinstance(oc_agent["models"][or_model], list) and len(oc_agent["models"][or_model]) > 0
+        assert isinstance(oc_agent["models"][ds_model], list) and len(oc_agent["models"][ds_model]) > 0
+        assert oc_agent["model_routes"][or_model] == "openrouter"
+        assert oc_agent["model_routes"][ds_model] == "deepseek_direct"
+
+        payload = {
+            "agent_profiles": {
+                "thinking": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium", "workflows": ["$openspec-explore", "$openspec-propose"], "skills": ["openspec-explore", "openspec-propose"]},
+                "execution": {"agent_id": "codex", "provider_id": "codex", "harness_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium", "workflows": ["$openspec-apply-change", "$openspec-update-change"], "skills": ["openspec-apply-change", "openspec-update-change"]},
+                "independent_review": {"agent_id": "opencode", "provider_id": "openrouter", "harness_id": "opencode", "model_id": or_model, "route": "openrouter", "effort": "medium", "workflows": ["$openspec-verify-change"], "skills": ["openspec-verify-change"]},
+                "fallback": {"agent_id": "opencode", "provider_id": "deepseek", "harness_id": "opencode", "model_id": ds_model, "route": "deepseek_direct", "effort": "medium", "workflows": ["$openspec-apply-change", "$openspec-update-change"], "skills": ["openspec-apply-change", "openspec-update-change"]},
+            }
+        }
+        saved = client.patch(f"/api/v1/projects/{project_id}", json=payload)
+        assert saved.status_code == 200, saved.text
+
+        # Reload from PostgreSQL without manual inserts and verify persisted identity
+        reloaded = client.get(f"/api/v1/projects/{project_id}")
+        assert reloaded.status_code == 200
+        rp = reloaded.json()["agent_profiles"]
+        assert (rp["independent_review"]["provider_id"], rp["independent_review"]["harness_id"], rp["independent_review"]["model_id"], rp["independent_review"]["route"]) == ("openrouter", "opencode", or_model, "openrouter")
+        assert (rp["fallback"]["provider_id"], rp["fallback"]["harness_id"], rp["fallback"]["model_id"], rp["fallback"]["route"]) == ("deepseek", "opencode", ds_model, "deepseek_direct")
+
+        # Mismatched client account_fingerprint is still strictly rejected
+        bad_payload = {
+            "agent_profiles": {
+                **payload["agent_profiles"],
+                "fallback": {
+                    **payload["agent_profiles"]["fallback"],
+                    "account_fingerprint": "acct-wrong",
+                },
+            }
+        }
+        rejected = client.patch(f"/api/v1/projects/{project_id}", json=bad_payload)
+        assert rejected.status_code == 400
+        assert "account evidence" in rejected.json()["detail"]
+    finally:
+        api_module.app.dependency_overrides.clear()
+        with session_factory() as cleanup:
+            cleanup.execute(delete(ProjectModel).where(ProjectModel.id == project_id))
+            cleanup.execute(delete(ProviderModelRegistryModel).where(ProviderModelRegistryModel.id.in_([ds_id, or_id])))
+            cleanup.commit()

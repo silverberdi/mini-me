@@ -303,20 +303,32 @@ async def test_opencode_adapter_discovery_parses_models(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_opencode_adapter_check_model_supported(monkeypatch):
-    """check_model_supported validates against the discovered catalog."""
+    """check_model_supported validates against a fresh discovered catalog."""
+    import asyncio as _asyncio
+
     from minime.adapters.provider_adapter import OpenCodeProviderAdapter
 
-    adapter = OpenCodeProviderAdapter()
-    adapter._cached_capabilities = {
-        "models": {"deepseek/deepseek-v4-pro": None, "openrouter/deepseek/deepseek-v4-pro": None},
-        "model_routes": {
-            "deepseek/deepseek-v4-pro": "deepseek_direct",
-            "openrouter/deepseek/deepseek-v4-pro": "openrouter",
-        },
-    }
-    adapter._capabilities_expires_at = __import__("datetime").datetime.now(
-        __import__("datetime").timezone.utc
-    ) + __import__("datetime").timedelta(seconds=60)
+    adapter = OpenCodeProviderAdapter(executable="/bin/opencode")
+    monkeypatch.setattr("minime.adapters.provider_adapter.shutil.which", lambda _: "/bin/opencode")
+    monkeypatch.setattr(
+        adapter,
+        "_get_configured_providers",
+        lambda: {"deepseek", "openrouter"},
+    )
+
+    async def fake_exec(*args, **kwargs):
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self):
+                return (
+                    b"deepseek/deepseek-v4-pro\nopenrouter/deepseek/deepseek-v4-pro\n",
+                    b"",
+                )
+
+        return _Proc()
+
+    monkeypatch.setattr(_asyncio, "create_subprocess_exec", fake_exec)
 
     ok, _ = await adapter.check_model_supported("deepseek/deepseek-v4-pro")
     assert ok is True

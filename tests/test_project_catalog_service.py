@@ -433,7 +433,7 @@ def test_provider_catalog_separates_metadata_from_connections():
     assert not hasattr(_config().github, "global_project_number")
 
 
-def test_agent_catalog_caches_discovery_across_multiple_calls(monkeypatch):
+def test_agent_catalog_discovers_fresh_capabilities_across_multiple_calls(monkeypatch):
     import minime.services.project_catalog_service as catalog_module
 
     call_count = 0
@@ -455,7 +455,7 @@ def test_agent_catalog_caches_discovery_across_multiple_calls(monkeypatch):
     res1 = asyncio.run(service.agent_catalog())
     res2 = asyncio.run(service.agent_catalog())
 
-    assert call_count == 1
+    assert call_count == 2
     assert res1 == res2
 
 

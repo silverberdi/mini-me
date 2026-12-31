@@ -1665,6 +1665,8 @@ def test_agent_catalog_api_filters_disabled_models(monkeypatch):
             self.harness_id = "opencode"
             self.provider_id = "openrouter"
             self.is_enabled = is_enabled
+            self.discovery_status = "available"
+            self.capabilities = {"model_route": "openrouter"}
 
     class MockRegistry:
         def list(self):

@@ -34,3 +34,10 @@ The system SHALL validate project role profiles before accepting or persisting a
 - **GIVEN** a project with an invalid, disabled, or absent role profile
 - **WHEN** a run is requested through `POST /api/v1/projects/{project_id}/requests/run` or the scheduler
 - **THEN** the system rejects or surfaces the failure with the exact affected role and cause without accepting a silent no-op or inventing success events
+
+### Requirement: Uncached live model selection across all four project roles
+The system SHALL reload the fresh model catalog when opening project creation or edition modals and upon provider/model updates without stale TTL caching, ensuring every enabled available model (such as OpenRouter MiMo) appears identically across all four role selectors without duplicate alias entries or silent replacement of persisted selections.
+
+#### Scenario: Newly enabled model appears immediately in all four selectors without page reload
+- **WHEN** an operator enables or refreshes a model in Administration and opens project creation or edition
+- **THEN** all four role selectors reflect the updated enabled available models immediately without requiring a TTL expiration or server restart

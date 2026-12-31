@@ -1,0 +1,177 @@
+import { test, expect } from '@playwright/test';
+import { setupAuthSession, waitForAppMounted } from './helpers';
+
+test.describe('Issue #853: Uncached Model Selection & Reactivity in Proyectos', () => {
+  test('shows MiMo across all 4 roles, reflects immediate enable/disable without stale overwrite, preserves edit save/reload, and keeps user selection during async create load', async ({ context, page }) => {
+    await setupAuthSession(context);
+
+    await context.route('**/api/v1/auth/me', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          authenticated: true,
+          user: { email: 'e2e@example.com', name: 'E2E User' },
+        }),
+      });
+    });
+
+    let persistedProfiles: Record<string, any> = {
+      thinking: { agent_id: 'codex', provider_id: 'codex', harness_id: 'codex', model_id: 'gpt-5.6-luna', effort: 'medium' },
+      execution: { agent_id: 'codex', provider_id: 'codex', harness_id: 'codex', model_id: 'gpt-5.6-luna', effort: 'medium' },
+      independent_review: { agent_id: 'opencode', provider_id: 'openrouter', harness_id: 'opencode', model_id: 'openrouter/deepseek/deepseek-v4-flash', route: 'openrouter', effort: 'medium' },
+      fallback: { agent_id: 'opencode', provider_id: 'deepseek', harness_id: 'opencode', model_id: 'deepseek/deepseek-flash', route: 'deepseek_direct', effort: 'medium' },
+    };
+
+    await context.route(/\/api\/v1\/projects(\/.*)?(\?.*)?$/, async route => {
+      const url = route.request().url();
+      const method = route.request().method();
+      if (method === 'PATCH' && url.includes('/api/v1/projects/e2e-project')) {
+        const body = route.request().postDataJSON();
+        persistedProfiles = body.agent_profiles;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            project_id: 'e2e-project',
+            display_name: 'E2E Test Project',
+            status: 'PAUSED',
+            repository: 'https://github.com/test/repo',
+            base_branch: 'main',
+            agent_profiles: persistedProfiles,
+          }),
+        });
+        return;
+      }
+      if (method === 'GET' && url.endsWith('/api/v1/projects')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify([
+            {
+              project_id: 'e2e-project',
+              display_name: 'E2E Test Project',
+              status: 'PAUSED',
+              repository: 'https://github.com/test/repo',
+              base_branch: 'main',
+              agent_profiles: persistedProfiles,
+            },
+          ]),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    let includeMimo = true;
+    let includeAbsent = false;
+    let catalogCall = 0;
+
+    await context.route('**/api/v1/catalogs/agents*', async route => {
+      catalogCall += 1;
+      const currentCall = catalogCall;
+      const models: Record<string, string[]> = {
+        'openrouter/deepseek/deepseek-v4-flash': ['medium'],
+        'deepseek/deepseek-flash': ['medium'],
+      };
+      const model_routes: Record<string, string> = {
+        'openrouter/deepseek/deepseek-v4-flash': 'openrouter',
+        'deepseek/deepseek-flash': 'deepseek_direct',
+      };
+      if (includeMimo) {
+        models['openrouter/xiaomi/mimo-v2.6-flash-mopd'] = ['medium'];
+        model_routes['openrouter/xiaomi/mimo-v2.6-flash-mopd'] = 'openrouter';
+      }
+      if (includeAbsent) {
+        models['openrouter/legacy/absent-model'] = ['medium'];
+        model_routes['openrouter/legacy/absent-model'] = 'openrouter';
+      }
+      // Make call #2 slower than call #3 to verify stale response does not overwrite newer state
+      if (currentCall === 2) {
+        await new Promise(r => setTimeout(r, 250));
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          agents: [
+            {
+              id: 'codex',
+              capability_status: 'OBSERVED_READ_ONLY',
+              models: { 'gpt-5.6-luna': ['medium'], 'gpt-5.5-mini': ['medium'] },
+              model_routes: {},
+            },
+            {
+              id: 'antigravity',
+              capability_status: 'OBSERVED_READ_ONLY',
+              models: { 'claude-sonnet-5-5-medium': ['medium'] },
+              model_routes: {},
+            },
+            {
+              id: 'opencode',
+              capability_status: 'OBSERVED_READ_ONLY',
+              models,
+              model_routes,
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.goto('/proyectos');
+    await waitForAppMounted(page);
+
+    // 1. Open Edit modal and verify MiMo appears in all 4 role dropdowns (and absent model is excluded)
+    await page.getByText('E2E Test Project').first().click();
+    const editBtn = page.getByRole('button', { name: /Editar modelos/i });
+    await expect(editBtn).toBeVisible();
+    await editBtn.click();
+
+    const editHeading = page.getByRole('heading', { name: /Editar Proyecto:/i });
+    await expect(editHeading).toBeVisible();
+
+    for (const roleLabel of [/Thinking/i, /Execution/i, /Review \(Revisión Independiente\)/i, /Fallback/i]) {
+      const box = page.locator('app-model-combobox', { hasText: roleLabel }).getByRole('combobox');
+      await box.click();
+      const search = page.getByPlaceholder('Buscar por proveedor o modelo…');
+      await search.fill('Mimo');
+      await expect(page.getByRole('option', { name: /Mimo V2\.6 Flash Mopd/i })).toHaveCount(1);
+      await search.fill('absent-model');
+      await expect(page.getByRole('option')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+    }
+
+    // 2. Select MiMo for Independent Review, save, close/reopen Edit and verify persisted identity
+    const reviewBox = page.locator('app-model-combobox', { hasText: /Review \(Revisión Independiente\)/i }).getByRole('combobox');
+    await reviewBox.click();
+    await page.getByPlaceholder('Buscar por proveedor o modelo…').fill('Mimo');
+    await page.getByRole('option', { name: /Mimo V2\.6 Flash Mopd/i }).click();
+
+    await page.getByRole('button', { name: /Guardar Cambios/i }).click();
+    await expect(editHeading).toBeHidden({ timeout: 5000 });
+
+    // Disable MiMo now and re-open Edit -> MiMo must disappear immediately without page reload
+    includeMimo = false;
+    await page.getByText('E2E Test Project').first().click();
+    await editBtn.click();
+    await expect(editHeading).toBeVisible();
+    await expect(reviewBox).toContainText('openrouter/xiaomi/mimo-v2.6-flash-mopd');
+    await reviewBox.click();
+    await page.getByPlaceholder('Buscar por proveedor o modelo…').fill('Mimo');
+    await expect(page.getByRole('option', { name: /Mimo V2\.6 Flash Mopd/i })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: /Cancelar/i }).click();
+
+    // 3. Re-enable MiMo and verify create modal does not overwrite user selection during async catalog load
+    includeMimo = true;
+    await page.getByRole('button', { name: /\+.*Nuevo Proyecto/i }).click();
+    const createHeading = page.getByRole('heading', { name: /Registrar Nuevo Proyecto/i });
+    await expect(createHeading).toBeVisible();
+    const createFallbackBox = page.locator('app-model-combobox', { hasText: /Fallback/i }).getByRole('combobox');
+    await createFallbackBox.click();
+    await page.getByPlaceholder('Buscar por proveedor o modelo…').fill('Mimo');
+    await page.getByRole('option', { name: /Mimo V2\.6 Flash Mopd/i }).click();
+    await page.waitForTimeout(350);
+    await expect(createFallbackBox).toContainText('Mimo V2.6 Flash Mopd');
+  });
+});
