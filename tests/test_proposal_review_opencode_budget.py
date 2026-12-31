@@ -331,3 +331,76 @@ def test_opencode_budget_strips_deepseek_prefix_from_wire_model() -> None:
     assert ctx.budget.canonical_model == "deepseek/deepseek-v4-pro"
     assert ctx.budget.wire_model == "deepseek-v4-pro"
 
+
+@pytest.mark.asyncio
+async def test_run_code_review_injects_opencode_stage_budget(tmp_path) -> None:
+    coord, captured = _make_coordinator()
+    coord._code_review_input = AsyncMock(
+        return_value=("diff --git a/x b/x\n+ok\n", {"changed_files": 1})
+    )
+    coord._configured_review_context_tokens = MagicMock(return_value=None)
+    sentinel_budget = object()
+    sentinel_eligibility = object()
+    sentinel_reserver = object()
+    budget_ctx = SimpleNamespace(
+        budget=sentinel_budget,
+        eligibility=sentinel_eligibility,
+        provider_base_url="https://api.deepseek.com",
+        durable_reserver=sentinel_reserver,
+    )
+    run = SimpleNamespace(run_id="run-837-code-test", project_id="mini-me")
+    uow = MagicMock()
+    coord._prepare_opencode_stage_budget_context = AsyncMock(return_value=(run, budget_ctx, None))
+
+    result = await coord._run_code_review(
+        tmp_path,
+        "opencode",
+        "req-837",
+        project_id="mini-me",
+        candidate_sha="abc123",
+        uow=uow,
+        run=run,
+    )
+
+    assert result["status"] == "approved"
+    coord._prepare_opencode_stage_budget_context.assert_awaited_once_with(
+        uow,
+        run,
+        provider="opencode",
+        role="independent_review",
+        stage="CODE_REVIEW",
+    )
+    assert captured["run_id"] == "run-837-code-test"
+    assert captured["stage_budget"] is sentinel_budget
+    assert captured["stage_eligibility"] is sentinel_eligibility
+    assert captured["provider_base_url"] == "https://api.deepseek.com"
+    assert captured["durable_budget_reserver"] is sentinel_reserver
+
+
+@pytest.mark.asyncio
+async def test_run_code_review_fails_closed_on_budget_error(tmp_path) -> None:
+    coord, captured = _make_coordinator()
+    coord._code_review_input = AsyncMock(
+        return_value=("diff --git a/x b/x\n+ok\n", {"changed_files": 1})
+    )
+    coord._configured_review_context_tokens = MagicMock(return_value=None)
+    run = SimpleNamespace(run_id="run-837-code-err", project_id="mini-me")
+    uow = MagicMock()
+    coord._prepare_opencode_stage_budget_context = AsyncMock(
+        return_value=(run, None, "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE")
+    )
+
+    result = await coord._run_code_review(
+        tmp_path,
+        "opencode",
+        "req-837",
+        project_id="mini-me",
+        candidate_sha="abc123",
+        uow=uow,
+        run=run,
+    )
+
+    assert result["status"] == "provider_error"
+    assert result["error"] == "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE"
+    assert captured == {}
+

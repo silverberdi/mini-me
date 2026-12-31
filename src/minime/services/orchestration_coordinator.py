@@ -7541,6 +7541,7 @@ class NativeOrchestrationCoordinator:
                             project_id=project_id,
                             candidate_sha=candidate_sha,
                             uow=uow,
+                            run=active_run,
                             process_start_observer=self._observe_stage_process(
                                 uow, active_run, review_invocation
                             ),
@@ -13194,6 +13195,7 @@ class NativeOrchestrationCoordinator:
         project_id: str | None = None,
         candidate_sha: str | None = None,
         uow: Any = None,
+        run: OrchestrationRun | None = None,
         process_start_observer: Any = None,
         base_sha: str | None = None,
         prior_findings: list[dict[str, Any]] | None = None,
@@ -13315,6 +13317,32 @@ class NativeOrchestrationCoordinator:
             )
 
         review_input["partition_count"] = len(partitions)
+        review_budget_ctx = None
+        if uow is not None and run is not None:
+            run, review_budget_ctx, review_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    run,
+                    provider=provider,
+                    role="independent_review",
+                    stage="CODE_REVIEW",
+                )
+            )
+            if review_budget_err:
+                review_input.update({"coverage_complete": False, "completed_partitions": 0})
+                return ReviewResult(
+                    {
+                        "reviewer_provider": provider,
+                        "reviewer_model": model,
+                        "candidate_sha": candidate_sha,
+                        "review_input": review_input,
+                        "recorded_at": utc_now().isoformat(),
+                        "status": "provider_error",
+                        "verdict": None,
+                        "findings": [],
+                        "error": review_budget_err,
+                    }
+                )
         parsed_partitions = []
         for index, partition in enumerate(partitions, start=1):
             note = partition_note(index, len(partitions)) if len(partitions) > 1 else ""
@@ -13324,8 +13352,15 @@ class NativeOrchestrationCoordinator:
                 project_id=project_id,
                 role="reviewer",
                 provider=provider,
+                run_id=(run.run_id if run is not None else None),
                 reviewer_identity=reviewer_id,
                 process_start_observer=process_start_observer,
+                stage_budget=(review_budget_ctx.budget if review_budget_ctx else None),
+                stage_eligibility=(review_budget_ctx.eligibility if review_budget_ctx else None),
+                provider_base_url=(review_budget_ctx.provider_base_url if review_budget_ctx else None),
+                durable_budget_reserver=(
+                    review_budget_ctx.durable_reserver if review_budget_ctx else None
+                ),
             )
             if not self._execution_is_successful(res):
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
