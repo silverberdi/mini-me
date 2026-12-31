@@ -24,10 +24,11 @@ test('application state projections reconcile after SSE reconnect and scoped inv
   }
   assert.match(refreshSource, /state\.resync'[\s\S]*?reconcileVisibleProjections/);
   assert.match(refreshSource, /reconcileVisibleProjections\(\): Promise<void>[\s\S]*?improvementFeedChanged\.next\(\)/);
-  assert.match(refreshSource, /mergeMonotonic<[\s\S]*?updated_at/);
-  assert.match(refreshSource, /mergeMonotonic\(this\.runs\(\), runsRes\.data, run => run\.run_id\)/);
-  assert.match(refreshSource, /mergeMonotonic\(this\.projects\(\), projRes\.data, project => project\.project_id\)/);
-  assert.match(refreshSource, /value\.updated_at && \(!previous\.updated_at \|\| value\.updated_at >= previous\.updated_at\)/);
+  assert.match(refreshSource, /reconcileSnapshot\(this\.runs\(\), runsRes\.data, run => run\.run_id\)/);
+  assert.match(refreshSource, /reconcileSnapshot\(this\.projects\(\), projRes\.data, project => project\.project_id\)/);
+  assert.match(refreshSource, /runRefreshGeneration/);
+  assert.match(refreshSource, /projectRefreshGeneration/);
+  assert.doesNotMatch(refreshSource, /allRuns\.set\(res\.data\)/);
 });
 
 test('global admin, MCP, and notice views subscribe to their persisted invalidation projections', () => {
