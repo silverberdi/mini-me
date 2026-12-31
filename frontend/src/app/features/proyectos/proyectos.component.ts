@@ -238,63 +238,67 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
     </div>
 
     <!-- Modal: Crear Proyecto -->
-    <div *ngIf="showCreateModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
-      <div class="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
-        <button (click)="showCreateModal = false" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg">✕</button>
-
-        <div>
-          <h2 class="text-lg font-bold text-white">Registrar Nuevo Proyecto</h2>
-          <p class="text-xs text-slate-400 mt-0.5">Ingresa los datos para registrar un repositorio bajo la autoridad de mini me.</p>
+    <div *ngIf="showCreateModal" class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in overscroll-contain">
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[min(64rem,calc(100vw-1.5rem))] sm:max-w-[min(64rem,calc(100vw-2rem))] shadow-2xl flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] overflow-hidden">
+        <div class="shrink-0 px-5 sm:px-6 pt-5 pb-3 border-b border-slate-800/80 flex items-start justify-between gap-4">
+          <div class="min-w-0">
+            <h2 class="text-lg font-bold text-white">Registrar Nuevo Proyecto</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Ingresa los datos para registrar un repositorio bajo la autoridad de mini me.</p>
+          </div>
+          <button type="button" (click)="showCreateModal = false" aria-label="Cerrar modal" class="shrink-0 text-slate-400 hover:text-white text-lg leading-none p-1 cursor-pointer">✕</button>
         </div>
 
-        <form (ngSubmit)="submitCreateProject()" class="space-y-4 text-xs">
-          <div>
-            <label class="block text-slate-300 font-medium mb-1">ID del Proyecto (slug único)</label>
-            <input type="text" [(ngModel)]="newProject.project_id" name="project_id" required
-                   placeholder="ej. mini-me, my-service"
-                   class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
-          </div>
+        <form (ngSubmit)="submitCreateProject()" class="flex-1 min-h-0 flex flex-col text-xs">
+          <div class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-5 sm:px-6 py-4 space-y-4">
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+              <div class="min-w-0">
+                <label class="block text-slate-300 font-medium mb-1">ID del Proyecto (slug único)</label>
+                <input type="text" [(ngModel)]="newProject.project_id" name="project_id" required
+                       placeholder="ej. mini-me, my-service"
+                       class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
+              </div>
 
-          <div>
-            <label class="block text-slate-300 font-medium mb-1">Nombre Descriptivo</label>
-            <input type="text" [(ngModel)]="newProject.display_name" name="display_name" required
-                   placeholder="ej. Mini Me Core"
-                   class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500">
-          </div>
+              <div class="min-w-0">
+                <label class="block text-slate-300 font-medium mb-1">Nombre Descriptivo</label>
+                <input type="text" [(ngModel)]="newProject.display_name" name="display_name" required
+                       placeholder="ej. Mini Me Core"
+                       class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500">
+              </div>
 
-          <div>
-            <label class="block text-slate-300 font-medium mb-1">Repositorio GitHub (owner/repo)</label>
-            <input type="text" [(ngModel)]="newProject.repository" name="repository" required
-                   placeholder="ej. silverberdi/mini-me"
-                   class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
-          </div>
+              <div class="min-w-0">
+                <label class="block text-slate-300 font-medium mb-1">Repositorio GitHub (owner/repo)</label>
+                <input type="text" [(ngModel)]="newProject.repository" name="repository" required
+                       placeholder="ej. silverberdi/mini-me"
+                       class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
+              </div>
 
-          <div>
-            <label class="block text-slate-300 font-medium mb-1">Rama Base</label>
-            <input type="text" [(ngModel)]="newProject.base_branch" name="base_branch" required
-                   placeholder="main"
-                   class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
-          </div>
-
-          <div class="p-3 rounded-xl border border-slate-800 bg-slate-800/40 space-y-2">
-            <label class="flex items-center gap-2.5 cursor-pointer text-slate-200 font-medium">
-              <input type="checkbox" [(ngModel)]="newProject.deployment_preview_enabled" name="new_deployment_preview_enabled"
-                     class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500">
-              <span>Ambiente de pruebas (Gate E2E post-PR1)</span>
-            </label>
-            <div *ngIf="newProject.deployment_preview_enabled" class="pt-1">
-              <label class="block text-xs text-slate-400 mb-1">Nombre del check E2E en GitHub (opcional)</label>
-              <input type="text" [(ngModel)]="newProject.deployment_preview_check_name" name="new_deployment_preview_check_name"
-                     placeholder="e2e-staging"
-                     class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-sky-500 font-mono">
+              <div class="min-w-0">
+                <label class="block text-slate-300 font-medium mb-1">Rama Base</label>
+                <input type="text" [(ngModel)]="newProject.base_branch" name="base_branch" required
+                       placeholder="main"
+                       class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
+              </div>
             </div>
-          </div>
 
-          <div class="pt-3 border-t border-slate-800 space-y-3">
-            <h3 class="font-bold text-slate-200">Modelos Asignados por Rol</h3>
+            <div class="p-3 rounded-xl border border-slate-800 bg-slate-800/40 space-y-2">
+              <label class="flex items-center gap-2.5 cursor-pointer text-slate-200 font-medium">
+                <input type="checkbox" [(ngModel)]="newProject.deployment_preview_enabled" name="new_deployment_preview_enabled"
+                       class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500">
+                <span>Ambiente de pruebas (Gate E2E post-PR1)</span>
+              </label>
+              <div *ngIf="newProject.deployment_preview_enabled" class="pt-1">
+                <label class="block text-xs text-slate-400 mb-1">Nombre del check E2E en GitHub (opcional)</label>
+                <input type="text" [(ngModel)]="newProject.deployment_preview_check_name" name="new_deployment_preview_check_name"
+                       placeholder="e2e-staging"
+                       class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-sky-500 font-mono">
+              </div>
+            </div>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              <div class="space-y-1 bg-slate-800/40 p-2.5 rounded-xl border border-slate-800">
+            <div class="pt-3 border-t border-slate-800 space-y-3">
+              <h3 class="font-bold text-slate-200">Modelos Asignados por Rol</h3>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div class="space-y-1.5 bg-slate-800/40 p-3 rounded-xl border border-slate-800 min-w-0">
                 <app-model-combobox
                   label="Thinking (Exploración)"
                   [models]="availableModels"
@@ -458,7 +462,9 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
             </div>
           </div>
 
-          <div class="pt-4 flex items-center justify-end gap-3">
+          </div>
+
+          <div class="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-800/80 bg-slate-900/95 flex items-center justify-end gap-3">
             <button type="button" (click)="showCreateModal = false"
                     class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer">
               Cancelar
@@ -473,47 +479,51 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
     </div>
 
     <!-- Modal: Editar Proyecto & Asignación de Modelos -->
-    <div *ngIf="showEditModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
-      <div class="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl relative space-y-4 max-h-[90vh] overflow-y-auto">
-        <button (click)="showEditModal = false" class="absolute top-4 right-4 text-slate-400 hover:text-white text-lg">✕</button>
-
-        <div>
-          <h2 class="text-lg font-bold text-white">Editar Proyecto: {{ editProject.project_id }}</h2>
-          <p class="text-xs text-slate-400 mt-0.5">Modifica nombre, rama base y los modelos autónomos asignados por etapa.</p>
+    <div *ngIf="showEditModal" class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in overscroll-contain">
+      <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-[min(64rem,calc(100vw-1.5rem))] sm:max-w-[min(64rem,calc(100vw-2rem))] shadow-2xl flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] overflow-hidden">
+        <div class="shrink-0 px-5 sm:px-6 pt-5 pb-3 border-b border-slate-800/80 flex items-start justify-between gap-4">
+          <div class="min-w-0">
+            <h2 class="text-lg font-bold text-white">Editar Proyecto: {{ editProject.project_id }}</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Modifica nombre, rama base y los modelos autónomos asignados por etapa.</p>
+          </div>
+          <button type="button" (click)="showEditModal = false" aria-label="Cerrar modal" class="shrink-0 text-slate-400 hover:text-white text-lg leading-none p-1 cursor-pointer">✕</button>
         </div>
 
-        <form (ngSubmit)="submitEditProject()" class="space-y-4 text-xs">
-          <div>
-            <label class="block text-slate-300 font-medium mb-1">Nombre Descriptivo</label>
-            <input type="text" [(ngModel)]="editProject.display_name" name="display_name" required
-                   class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500">
-          </div>
+        <form (ngSubmit)="submitEditProject()" class="flex-1 min-h-0 flex flex-col text-xs">
+          <div class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-5 sm:px-6 py-4 space-y-4">
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 items-end">
+              <div class="min-w-0">
+                <label class="block text-slate-300 font-medium mb-1">Nombre Descriptivo</label>
+                <input type="text" [(ngModel)]="editProject.display_name" name="display_name" required
+                       class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500">
+              </div>
 
-          <div>
-            <label class="block text-slate-300 font-medium mb-1">Rama Base</label>
-            <input type="text" [(ngModel)]="editProject.base_branch" name="base_branch" required
-                   class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
-          </div>
+              <div class="min-w-0">
+                <label class="block text-slate-300 font-medium mb-1">Rama Base</label>
+                <input type="text" [(ngModel)]="editProject.base_branch" name="base_branch" required
+                       class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-sky-500 font-mono">
+              </div>
 
-          <div class="p-3 rounded-xl border border-slate-800 bg-slate-800/40 space-y-2">
-            <label class="flex items-center gap-2.5 cursor-pointer text-slate-200 font-medium">
-              <input type="checkbox" [(ngModel)]="editProject.deployment_preview_enabled" name="edit_deployment_preview_enabled"
-                     class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500">
-              <span>Ambiente de pruebas (Gate E2E post-PR1)</span>
-            </label>
-            <div *ngIf="editProject.deployment_preview_enabled" class="pt-1">
-              <label class="block text-xs text-slate-400 mb-1">Nombre del check E2E en GitHub (opcional)</label>
-              <input type="text" [(ngModel)]="editProject.deployment_preview_check_name" name="edit_deployment_preview_check_name"
-                     placeholder="e2e-staging"
-                     class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-sky-500 font-mono">
+              <div class="p-2.5 rounded-xl border border-slate-800 bg-slate-800/40 space-y-2 md:col-span-2 lg:col-span-1 min-w-0">
+                <label class="flex items-center gap-2.5 cursor-pointer text-slate-200 font-medium">
+                  <input type="checkbox" [(ngModel)]="editProject.deployment_preview_enabled" name="edit_deployment_preview_enabled"
+                         class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-sky-500">
+                  <span>Ambiente de pruebas (Gate E2E post-PR1)</span>
+                </label>
+                <div *ngIf="editProject.deployment_preview_enabled" class="pt-1">
+                  <label class="block text-xs text-slate-400 mb-1">Nombre del check E2E en GitHub (opcional)</label>
+                  <input type="text" [(ngModel)]="editProject.deployment_preview_check_name" name="edit_deployment_preview_check_name"
+                         placeholder="e2e-staging"
+                         class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-sky-500 font-mono">
+                </div>
+              </div>
             </div>
-          </div>
 
-          <div class="pt-3 border-t border-slate-800 space-y-3">
-            <h3 class="font-bold text-slate-200">Asignación de Modelos por Rol</h3>
+            <div class="pt-3 border-t border-slate-800 space-y-3">
+              <h3 class="font-bold text-slate-200">Asignación de Modelos por Rol</h3>
 
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              <div class="space-y-1 bg-slate-800/40 p-2.5 rounded-xl border border-slate-800">
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div class="space-y-1.5 bg-slate-800/40 p-3 rounded-xl border border-slate-800 min-w-0">
                 <app-model-combobox
                   label="Thinking (Exploración)"
                   [models]="availableModels"
@@ -626,7 +636,9 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
             </div>
           </div>
 
-          <div class="pt-4 flex items-center justify-end gap-3">
+          </div>
+
+          <div class="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-800/80 bg-slate-900/95 flex items-center justify-end gap-3">
             <button type="button" (click)="showEditModal = false"
                     class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer">
               Cancelar
