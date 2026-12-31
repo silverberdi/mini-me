@@ -12387,9 +12387,22 @@ class NativeOrchestrationCoordinator:
         result: dict[str, Any],
         success: bool,
         ambiguous: bool = False,
+        run: OrchestrationRun | None = None,
+        stage: str | None = None,
     ) -> None:
         if reservation.get("mode") != "execute":
             return
+        if run is not None and stage and isinstance(result.get("cost_evidence"), dict):
+            result = {
+                **result,
+                "settlement": self._settle_stage_cost(
+                    uow,
+                    run,
+                    stage,
+                    {"cost_evidence": result["cost_evidence"]},
+                    role="independent_review",
+                ),
+            }
         status = (
             ExternalActionStatus.COMPLETED
             if success
@@ -12630,6 +12643,7 @@ class NativeOrchestrationCoordinator:
                     "verdict": None,
                     "findings": [],
                     "error": self._review_failure_error(res),
+                    "cost_evidence": self._execution_cost_evidence(res),
                 }
             self._finish_review_request_dispatch(
                 uow,
@@ -12640,6 +12654,8 @@ class NativeOrchestrationCoordinator:
                     getattr(res, "timed_out", False)
                     or not str(getattr(res, "response_output", "") or "").strip()
                 ),
+                run=run,
+                stage="PROPOSAL_REVIEW",
             )
             return ReviewResult(result)
         try:
@@ -12653,8 +12669,12 @@ class NativeOrchestrationCoordinator:
                         "status": "approved",
                         "verdict": parsed.verdict.value,
                         "findings": [],
+                        "cost_evidence": self._execution_cost_evidence(res),
                     }
-                self._finish_review_request_dispatch(uow, dispatch_reservation, result=result, success=True)
+                self._finish_review_request_dispatch(
+                    uow, dispatch_reservation, result=result, success=True,
+                    run=run, stage="PROPOSAL_REVIEW"
+                )
                 return ReviewResult(result)
             result = {
                     **base_record,
@@ -12662,8 +12682,12 @@ class NativeOrchestrationCoordinator:
                     "verdict": parsed.verdict.value,
                     "findings": findings_data,
                     "summary": parsed.summary,
+                    "cost_evidence": self._execution_cost_evidence(res),
                 }
-            self._finish_review_request_dispatch(uow, dispatch_reservation, result=result, success=True)
+            self._finish_review_request_dispatch(
+                uow, dispatch_reservation, result=result, success=True,
+                run=run, stage="PROPOSAL_REVIEW"
+            )
             return ReviewResult(result)
         except MalformedReviewOutputError as exc:
             raw_text = res.response_output or ("\n".join(res.stdout) if res.stdout else "")
@@ -12681,8 +12705,12 @@ class NativeOrchestrationCoordinator:
                     "findings": [],
                     "error": redact_secrets(str(exc)),
                     "raw_diagnostic": redact_secrets(raw_diagnostic),
+                    "cost_evidence": self._execution_cost_evidence(res),
                 }
-            self._finish_review_request_dispatch(uow, dispatch_reservation, result=result, success=False)
+            self._finish_review_request_dispatch(
+                uow, dispatch_reservation, result=result, success=False,
+                run=run, stage="PROPOSAL_REVIEW"
+            )
             return ReviewResult(result)
 
     async def _run_apply(
@@ -14111,6 +14139,7 @@ class NativeOrchestrationCoordinator:
                         "verdict": None,
                         "findings": [],
                         "error": self._review_failure_error(res),
+                        "cost_evidence": self._execution_cost_evidence(res),
                     }
                 self._finish_review_request_dispatch(
                     uow,
@@ -14121,6 +14150,8 @@ class NativeOrchestrationCoordinator:
                         getattr(res, "timed_out", False)
                         or not str(getattr(res, "response_output", "") or "").strip()
                     ),
+                    run=run,
+                    stage="CODE_REVIEW",
                 )
                 return ReviewResult(result)
             try:
@@ -14137,10 +14168,12 @@ class NativeOrchestrationCoordinator:
                     ],
                     "verdict": parsed_partitions[-1].verdict.value,
                     "summary": parsed_partitions[-1].summary,
+                    "cost_evidence": self._execution_cost_evidence(res),
                 }
                 durable_partition_findings.extend(parsed_payload["findings"])
                 self._finish_review_request_dispatch(
-                    uow, dispatch_reservation, result=parsed_payload, success=True
+                    uow, dispatch_reservation, result=parsed_payload, success=True,
+                    run=run, stage="CODE_REVIEW"
                 )
             except MalformedReviewOutputError as exc:
                 review_input.update({"coverage_complete": False, "completed_partitions": index - 1})
@@ -14156,9 +14189,11 @@ class NativeOrchestrationCoordinator:
                         "findings": [],
                         "error": redact_secrets(str(exc)),
                         "raw_diagnostic": redact_secrets(raw_text[:500]),
+                        "cost_evidence": self._execution_cost_evidence(res),
                     }
                 self._finish_review_request_dispatch(
-                    uow, dispatch_reservation, result=result, success=False
+                    uow, dispatch_reservation, result=result, success=False,
+                    run=run, stage="CODE_REVIEW"
                 )
                 return ReviewResult(result)
 
