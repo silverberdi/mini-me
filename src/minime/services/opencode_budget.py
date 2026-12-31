@@ -474,7 +474,11 @@ def prepare_authorized_opencode_stage_budget(
             max_cost_usd=max_cost,
             prompt_price_per_token=snapshot.prompt_price_per_token,
             output_price_per_token=snapshot.output_price_per_token,
-            wire_model=snapshot.routed_model_identity,
+            wire_model=(
+                snapshot.routed_model_identity.split("/", 1)[1]
+                if provider == "deepseek" and "/" in snapshot.routed_model_identity
+                else snapshot.routed_model_identity
+            ),
             upstream_model=upstream_model,
             additional_cost_per_request=snapshot.additional_cost_per_request,
             timeout_seconds=float(getattr(capability, "timeout_seconds", 120)),
