@@ -88,3 +88,20 @@ def test_structural_gate_retry_condition_clears_needs_auth_requirement() -> None
     assert "structural_gate_retry_authorized" in src
     assert 'active_gate.get("gate") == "structural_improvement_required"' in src
     assert "and not structural_gate_retry_authorized" in src
+
+
+def test_has_explicit_result_accepts_verdict_first_review_with_trailing_notes() -> None:
+    from minime.services.opencode_adapter import _has_explicit_result
+
+    stdout = (
+        "```json",
+        '{"verdict":"READY_TO_MERGE","summary":"Propuesta coherente y segura.","findings":[]}',
+        "```",
+        "",
+        "Notas adicionales de revisión.",
+    )
+    assert _has_explicit_result(stdout, operation="review")
+    assert _has_explicit_result(
+        ('{"verdict":"CHANGES_REQUIRED","summary":"Falta caso.","findings":[{"severity":"MAJOR"}]}', "Nota al final."),
+        operation="review",
+    )
