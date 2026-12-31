@@ -404,3 +404,39 @@ async def test_run_code_review_fails_closed_on_budget_error(tmp_path) -> None:
     assert result["error"] == "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE"
     assert captured == {}
 
+
+def test_review_attempt_never_started_process_distinguishes_spawned_vs_unspawned() -> None:
+    uow_unspawned = SimpleNamespace(
+        orchestration_stage_events=SimpleNamespace(
+            list_for_run=lambda _run_id: [
+                SimpleNamespace(
+                    event_type="STAGE_INVOCATION_STARTED",
+                    evidence_references={"attempt_id": "att-1", "claim_key": "c1"},
+                )
+            ]
+        ),
+        recovery_claims=SimpleNamespace(get_by_claim_key=lambda _k: None),
+    )
+    assert NativeOrchestrationCoordinator._review_attempt_never_started_process(
+        uow_unspawned, "run-1", {"status": "dispatched", "attempt_id": "att-1"}
+    ) is True
+
+    uow_spawned = SimpleNamespace(
+        orchestration_stage_events=SimpleNamespace(
+            list_for_run=lambda _run_id: [
+                SimpleNamespace(
+                    event_type="STAGE_INVOCATION_STARTED",
+                    evidence_references={"attempt_id": "att-1", "claim_key": "c1"},
+                ),
+                SimpleNamespace(
+                    event_type="STAGE_INVOCATION_PROCESS_STARTED",
+                    evidence_references={"attempt_id": "att-1"},
+                ),
+            ]
+        ),
+        recovery_claims=SimpleNamespace(get_by_claim_key=lambda _k: None),
+    )
+    assert NativeOrchestrationCoordinator._review_attempt_never_started_process(
+        uow_spawned, "run-1", {"status": "dispatched", "attempt_id": "att-1"}
+    ) is False
+
