@@ -12243,6 +12243,7 @@ class NativeOrchestrationCoordinator:
                 return None
             if (
                 request.get("stage") != stage
+                or request.get("generation") != run.current_generation
                 or request.get("partition_index") != partition_index
                 or request.get("candidate_sha") != candidate_sha
                 or request.get("base_sha") != base_sha
@@ -12250,9 +12251,11 @@ class NativeOrchestrationCoordinator:
                 or request.get("request_fingerprint") != request_fingerprint
             ):
                 return None
-            if result.get("status") not in {"approved", "changes_required"}:
-                return None
-            if result.get("verdict") not in {"READY_TO_MERGE", "CHANGES_REQUIRED"}:
+            expected_status = {
+                "READY_TO_MERGE": "approved",
+                "CHANGES_REQUIRED": "changes_required",
+            }.get(result.get("verdict"))
+            if expected_status is None or result.get("status") != expected_status:
                 return None
             return result
 
@@ -12293,6 +12296,7 @@ class NativeOrchestrationCoordinator:
                 continue
             if (
                 prior_request.get("stage") == stage
+                and prior_request.get("generation") == run.current_generation
                 and prior_request.get("partition_index") == partition_index
                 and prior_request.get("candidate_sha") == candidate_sha
                 and prior_request.get("base_sha") == base_sha
@@ -12336,6 +12340,7 @@ class NativeOrchestrationCoordinator:
                         "review_request": {
                             "stage": stage,
                             "dispatch_seed": dispatch_seed,
+                            "generation": run.current_generation,
                             "review_round": review_round,
                             "partition_index": partition_index,
                             "candidate_sha": candidate_sha,
