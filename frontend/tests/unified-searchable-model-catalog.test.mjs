@@ -41,12 +41,22 @@ test('ModelComboboxComponent supports accessibility, instant search filtering an
   // Search input and real-time filtering
   assert.match(comboboxSrc, /placeholder="Buscar por proveedor o modelo…"/);
   assert.match(comboboxSrc, /get filteredModels\(\): ModelOption\[\]/);
+  assert.match(comboboxSrc, /\[loading\]|loading \? 'Cargando modelos/);
 
   // Keyboard navigation
   assert.match(comboboxSrc, /case 'ArrowDown':/);
   assert.match(comboboxSrc, /case 'ArrowUp':/);
   assert.match(comboboxSrc, /case 'Enter':/);
   assert.match(comboboxSrc, /case 'Escape':/);
+});
+
+test('Project selectors do not refresh externally when a modal opens', () => {
+  const createStart = proyectosSrc.indexOf('openCreateModal()');
+  const createEnd = proyectosSrc.indexOf('clearActionMsg()', createStart);
+  const editStart = proyectosSrc.indexOf('openEditModal()');
+  const editEnd = proyectosSrc.indexOf('isFormValid(', editStart);
+  assert.doesNotMatch(proyectosSrc.slice(createStart, createEnd), /loadAgentsCatalog\(/);
+  assert.doesNotMatch(proyectosSrc.slice(editStart, editEnd), /loadAgentsCatalog\(/);
 });
 
 test('Model mapping separates OpenRouter upstream identity from DeepSeek direct without conflation', () => {

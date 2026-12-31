@@ -1610,7 +1610,7 @@ def test_agent_catalog_api_returns_only_validated_local_capabilities(in_memory_u
 
     from minime.api.app import app, get_current_operator, get_uow
 
-    async def observed_catalog(self, project_root=None):
+    def observed_catalog(self, project_root=None):
         assert project_root is None
         return {
             "agents": [
@@ -1625,7 +1625,8 @@ def test_agent_catalog_api_returns_only_validated_local_capabilities(in_memory_u
         }
 
     monkeypatch.setattr(
-        "minime.api.app.ProjectCatalogService.agent_catalog", observed_catalog
+        "minime.api.app.ProjectCatalogService.selection_catalog",
+        lambda self, _registry: observed_catalog(self),
     )
     monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
     app.dependency_overrides[get_uow] = lambda: in_memory_uow
@@ -1643,6 +1644,7 @@ def test_agent_catalog_api_returns_only_validated_local_capabilities(in_memory_u
 
 def test_agent_catalog_api_filters_disabled_models(monkeypatch):
     from fastapi.testclient import TestClient
+
     from minime.api.app import app, get_current_operator, get_uow
 
     async def observed_catalog(self, project_root=None):
@@ -1678,9 +1680,6 @@ def test_agent_catalog_api_filters_disabled_models(monkeypatch):
     class MockUow:
         provider_model_registry = MockRegistry()
 
-    monkeypatch.setattr(
-        "minime.api.app.ProjectCatalogService.agent_catalog", observed_catalog
-    )
     monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
     app.dependency_overrides[get_uow] = lambda: MockUow()
     app.dependency_overrides[get_current_operator] = lambda: object()
@@ -1691,10 +1690,54 @@ def test_agent_catalog_api_filters_disabled_models(monkeypatch):
 
     assert response.status_code == 200
     agents = response.json()["agents"]
-    assert len(agents) == 1
-    # Only the enabled model should be in the returned models dict
-    assert "openrouter/deepseek/deepseek-chat" in agents[0]["models"]
-    assert "openrouter/other/disabled-model" not in agents[0]["models"]
+    opencode = next(agent for agent in agents if agent["id"] == "opencode")
+    # Only the enabled model should be in the returned models dict.
+    assert "openrouter/deepseek/deepseek-chat" in opencode["models"]
+    assert "openrouter/other/disabled-model" not in opencode["models"]
+
+
+def test_agent_catalog_selection_does_not_invoke_provider_discovery(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from minime.api import app as api_module
+    from minime.api.app import app, get_current_operator, get_uow
+
+    class MockRow:
+        harness_id = "opencode"
+        provider_id = "openrouter"
+        canonical_model_id = "openrouter/xiaomi/mimo-v2.6-flash-mopd"
+        is_enabled = True
+        discovery_status = "available"
+        capabilities = {"model_route": "openrouter", "supported_efforts": ["medium"]}
+
+    class MockRegistry:
+        def list(self):
+            return [MockRow()]
+
+    class MockUow:
+        provider_model_registry = MockRegistry()
+
+    async def forbidden_discovery(*_args, **_kwargs):
+        raise AssertionError("selection GET must not invoke provider discovery")
+
+    monkeypatch.setattr(
+        api_module.ProjectCatalogService,
+        "agent_catalog",
+        forbidden_discovery,
+    )
+    monkeypatch.setenv("MINIME_AUTH_ENABLED", "false")
+    app.dependency_overrides[get_uow] = lambda: MockUow()
+    app.dependency_overrides[get_current_operator] = lambda: object()
+    try:
+        response = TestClient(app).get("/api/v1/catalogs/agents")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    opencode = next(agent for agent in response.json()["agents"] if agent["id"] == "opencode")
+    assert opencode["models"] == {
+        "openrouter/xiaomi/mimo-v2.6-flash-mopd": ["medium"]
+    }
 
 
 

@@ -7,6 +7,8 @@ import {
   HostListener,
   ViewChild,
   ChangeDetectionStrategy,
+  OnDestroy,
+  ChangeDetectorRef,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -29,13 +31,14 @@ export interface ModelOption {
   imports: [CommonModule, FormsModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <div class="relative w-full" (keydown)="handleKeydown($event)">
+    <div class="relative w-full min-w-0" (keydown)="handleKeydown($event)">
       <label *ngIf="label" [for]="inputId" class="block text-slate-400 mb-1 text-[11px] font-medium">
         {{ label }}
       </label>
 
       <!-- Combobox Trigger Button -->
       <button
+        #triggerButton
         type="button"
         [id]="inputId"
         role="combobox"
@@ -65,7 +68,8 @@ export interface ModelOption {
         *ngIf="isOpen"
         [id]="listboxId"
         role="listbox"
-        class="absolute z-50 left-0 w-max min-w-[360px] max-w-[480px] mt-1 bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl p-2 max-h-72 overflow-hidden flex flex-col backdrop-blur-md animate-fade-in"
+        [ngStyle]="dropdownStyle"
+        class="fixed z-[70] bg-slate-900 border border-slate-700/80 rounded-xl shadow-2xl p-2 overflow-hidden flex flex-col backdrop-blur-md animate-fade-in"
       >
         <!-- Search Input -->
         <div class="relative mb-1.5 shrink-0">
@@ -93,7 +97,7 @@ export interface ModelOption {
             *ngIf="filteredModels.length === 0"
             class="p-2 text-center text-slate-500 text-[11px] font-mono"
           >
-            No se encontraron modelos
+            {{ loading ? 'Cargando modelos…' : 'No se encontraron modelos' }}
           </div>
 
           <button
@@ -139,23 +143,40 @@ export interface ModelOption {
     `,
   ],
 })
-export class ModelComboboxComponent {
+export class ModelComboboxComponent implements OnDestroy {
   @Input() label: string = '';
   @Input() inputId: string = 'model-combobox-' + Math.random().toString(36).substring(2, 9);
   @Input() modelValue: string = '';
   @Input() models: ModelOption[] = [];
+  @Input() loading: boolean = false;
   @Input() disabled: boolean = false;
 
   @Output() modelValueChange = new EventEmitter<string>();
 
+  @ViewChild('triggerButton') triggerButton?: ElementRef<HTMLButtonElement>;
   @ViewChild('searchInput') searchInput?: ElementRef<HTMLInputElement>;
 
   isOpen = false;
   searchQuery = '';
   highlightedIndex = 0;
   listboxId = 'listbox-' + Math.random().toString(36).substring(2, 9);
+  dropdownStyle: Record<string, string> = {};
 
-  constructor(private elementRef: ElementRef) {}
+  private readonly onViewportChangeBound = () => {
+    if (this.isOpen) {
+      this.updateDropdownPosition();
+      this.cdr.markForCheck();
+    }
+  };
+
+  constructor(
+    private elementRef: ElementRef,
+    private cdr: ChangeDetectorRef,
+  ) {}
+
+  ngOnDestroy(): void {
+    this.detachViewportListeners();
+  }
 
   isSelected(m: ModelOption): boolean {
     return (
@@ -200,14 +221,58 @@ export class ModelComboboxComponent {
     if (this.isOpen) {
       this.searchQuery = '';
       this.highlightedIndex = 0;
+      this.updateDropdownPosition();
+      this.attachViewportListeners();
       setTimeout(() => {
+        this.updateDropdownPosition();
         this.searchInput?.nativeElement.focus();
-      }, 50);
+        this.cdr.markForCheck();
+      }, 0);
+    } else {
+      this.detachViewportListeners();
     }
   }
 
   close() {
     this.isOpen = false;
+    this.detachViewportListeners();
+  }
+
+  private attachViewportListeners(): void {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('resize', this.onViewportChangeBound);
+    window.addEventListener('scroll', this.onViewportChangeBound, true);
+  }
+
+  private detachViewportListeners(): void {
+    if (typeof window === 'undefined') return;
+    window.removeEventListener('resize', this.onViewportChangeBound);
+    window.removeEventListener('scroll', this.onViewportChangeBound, true);
+  }
+
+  private updateDropdownPosition(): void {
+    const trigger = this.triggerButton?.nativeElement;
+    if (!trigger || typeof window === 'undefined') return;
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 12;
+    const gap = 4;
+    const width = Math.min(Math.max(rect.width, 320), 480, Math.max(240, vw - margin * 2));
+    const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+    const spaceBelow = vh - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const openUpward = spaceBelow < 220 && spaceAbove > spaceBelow;
+    const availableSpace = Math.max(150, (openUpward ? spaceAbove : spaceBelow) - gap);
+    const maxHeight = Math.min(320, availableSpace);
+
+    this.dropdownStyle = {
+      left: `${Math.round(left)}px`,
+      width: `${Math.round(width)}px`,
+      maxHeight: `${Math.round(maxHeight)}px`,
+      top: openUpward ? 'auto' : `${Math.round(rect.bottom + gap)}px`,
+      bottom: openUpward ? `${Math.round(vh - rect.top + gap)}px` : 'auto',
+    };
   }
 
   selectModel(model: ModelOption) {

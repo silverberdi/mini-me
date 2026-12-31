@@ -1618,15 +1618,24 @@ async def project_agent_catalog(
             status_code=status.HTTP_409_CONFLICT,
             detail="Project workspace binding is unavailable or does not match its repository identity",
         )
-    catalog = await ProjectCatalogService().agent_catalog(project_root)
+    # Selection reads are intentionally separate from administrative refresh:
+    # opening a project modal must not invoke CLI/network discovery.
+    registry = getattr(uow, "provider_model_registry", None)
+    catalog = ProjectCatalogService().selection_catalog(
+        registry.list() if registry is not None else []
+    )
     if only_enabled:
-        registry = getattr(uow, "provider_model_registry", None)
         if registry is not None:
             registry_models = registry.list()
             if registry_models:
                 filtered_agents = []
                 for agent in catalog.get("agents", []):
                     harness_id = (agent.get("id") or "").lower()
+                    if harness_id in {"codex", "antigravity", "agy"}:
+                        # Native integrations use their native local catalog;
+                        # external registry rows must not hide or gate them.
+                        filtered_agents.append(agent)
+                        continue
                     harness_entries = [
                         row for row in registry_models
                         if row.harness_id.lower() == harness_id or row.provider_id.lower() == harness_id
