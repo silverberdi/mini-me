@@ -1213,3 +1213,33 @@ def test_is_pr_ready_for_merge_attempt_distinguishes_actionable_states():
     assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "clean", "is_draft": False}) is True
     assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": False, "mergeable_state": "dirty"}) is True
     assert is_pr_ready_for_merge_attempt({"state": "closed", "is_merged": True}) is True
+
+
+def test_fetch_pr1_state_for_watchdog_resolves_repo_from_provider_connections():
+    from contextlib import nullcontext
+    from minime.services.watchdog_service import fetch_pr1_state_for_watchdog
+
+    captured: dict[str, object] = {}
+
+    class _Adapter:
+        def get_pull_request_details(self, *, repository: str, pr_number: int):
+            captured["repository"] = repository
+            captured["pr_number"] = pr_number
+            return SimpleNamespace(data={"number": pr_number, "mergeable": True, "mergeable_state": "clean"})
+
+    class _Registry:
+        def acquire(self, project, connection_type):
+            return nullcontext(_Adapter())
+
+    project = SimpleNamespace(
+        provider_connections={"git_pr": {"repository_url": "silverberdi/mini-me"}}
+    )
+    uow = SimpleNamespace(projects=SimpleNamespace(get_by_id=lambda pid: project))
+    run = SimpleNamespace(
+        project_id="mini-me",
+        current_stage="PR1_PENDING",
+        stop_details={"pr1_number": 886},
+    )
+    data = fetch_pr1_state_for_watchdog(uow, run, _Registry())
+    assert captured == {"repository": "silverberdi/mini-me", "pr_number": 886}
+    assert data == {"number": 886, "mergeable": True, "mergeable_state": "clean"}
