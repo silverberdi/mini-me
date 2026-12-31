@@ -9533,7 +9533,11 @@ class NativeOrchestrationCoordinator:
                 result, findings
             )
             reason_en = self._review_pause_message("code", result)
-            reason_es = reason_en
+            reason_es = (
+                "Se agotaron los reintentos automáticos de revisión de código y siguen existiendo "
+                "hallazgos que requieren tu decisión. Elige una opción o indica cómo corregir el "
+                "código para volver a revisarlo (tu respuesta no aprueba el PR)."
+            )
         else:
             review_options = result.get("options") or ()
             options_es = result.get("options_es") or ()
@@ -11590,6 +11594,7 @@ class NativeOrchestrationCoordinator:
 
         round_num, max_rounds = self._review_round(uow, project_id, run, "proposal_review")
         if round_num + 1 >= max_rounds:
+            summary_es = ""
             if findings:
                 reason = (
                     "Maximum independent proposal-review attempts reached. La revisión independiente sigue bloqueando la propuesta y se agotaron los "
@@ -11597,6 +11602,15 @@ class NativeOrchestrationCoordinator:
                     "la instrucción de corrección. "
                     "El mismo Run reanudará Propose y la propuesta deberá pasar otra revisión "
                     "independiente; tu respuesta no la aprueba."
+                )
+                reason_es = (
+                    "Se agotaron los reintentos automáticos de revisión de la propuesta y siguen "
+                    "existiendo hallazgos que requieren tu decisión. Elige una opción o escribe "
+                    "cómo corregir la propuesta para volver a revisarla (tu respuesta no la aprueba)."
+                )
+                summary_es = (
+                    "La revisión independiente detectó hallazgos que requieren una decisión tuya "
+                    "antes de continuar con la implementación."
                 )
                 review_options, options_es, options_source = (
                     self._build_proposal_review_gate_options(result, findings)
@@ -11606,6 +11620,7 @@ class NativeOrchestrationCoordinator:
                     self._review_pause_message("proposal", result)
                     + " No se recibieron hallazgos accionables."
                 )
+                reason_es = reason
                 review_options = result.get("options") or ()
                 options_es = (
                     list(result.get("options_es") or ())
@@ -11622,12 +11637,13 @@ class NativeOrchestrationCoordinator:
                 gate="proposal_review_escalation",
                 question=reason,
                 options=review_options,
-                question_es=reason,
+                question_es=reason_es,
                 options_es=options_es,
                 payload={
                     "review_findings": findings,
                     "reviewer_summary": result.get("summary") or "",
                     "options_source": options_source,
+                    **({"summary_es": summary_es} if summary_es else {}),
                 },
             )
             # The proposal-review helper is a durable boundary. Persist the
@@ -11856,7 +11872,7 @@ class NativeOrchestrationCoordinator:
         )
         return {
             "id": "apply_all_proposal_review_corrections",
-            "label": "Sugerencia del sistema: aplicar todas las correcciones",
+            "label": "Aplicar correcciones sugeridas y volver a revisar",
             "description": directive,
             "response_text": directive,
             "source": "system_generated",
