@@ -335,8 +335,20 @@ def test_opencode_budget_strips_deepseek_prefix_from_wire_model() -> None:
 @pytest.mark.asyncio
 async def test_run_code_review_injects_opencode_stage_budget(tmp_path) -> None:
     coord, captured = _make_coordinator()
+    coverage_manifest = NativeOrchestrationCoordinator._context_manifest({"paths": "x"})
+    payload_manifest = NativeOrchestrationCoordinator._context_manifest({"diff": "ok"})
     coord._code_review_input = AsyncMock(
-        return_value=("diff --git a/x b/x\n+ok\n", {"changed_files": 1})
+        return_value=(
+            "diff --git a/x b/x\n+ok\n",
+            {
+                "changed_files": 1,
+                "source_coverage_complete": True,
+                "included_paths": ["x"],
+                "coverage_manifest": coverage_manifest,
+                "payload_manifest": payload_manifest,
+                "context_manifest": payload_manifest,
+            },
+        )
     )
     coord._configured_review_context_tokens = MagicMock(return_value=None)
     sentinel_budget = object()
@@ -380,8 +392,20 @@ async def test_run_code_review_injects_opencode_stage_budget(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_run_code_review_fails_closed_on_budget_error(tmp_path) -> None:
     coord, captured = _make_coordinator()
+    coverage_manifest = NativeOrchestrationCoordinator._context_manifest({"paths": "x"})
+    payload_manifest = NativeOrchestrationCoordinator._context_manifest({"diff": "ok"})
     coord._code_review_input = AsyncMock(
-        return_value=("diff --git a/x b/x\n+ok\n", {"changed_files": 1})
+        return_value=(
+            "diff --git a/x b/x\n+ok\n",
+            {
+                "changed_files": 1,
+                "source_coverage_complete": True,
+                "included_paths": ["x"],
+                "coverage_manifest": coverage_manifest,
+                "payload_manifest": payload_manifest,
+                "context_manifest": payload_manifest,
+            },
+        )
     )
     coord._configured_review_context_tokens = MagicMock(return_value=None)
     run = SimpleNamespace(run_id="run-837-code-err", project_id="mini-me")

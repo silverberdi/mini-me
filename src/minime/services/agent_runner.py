@@ -202,6 +202,8 @@ class AgentExecutionResult:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
 
     @property
     def full_output(self) -> str:
@@ -1103,6 +1105,8 @@ class CliAgentRunner:
                 prompt_tokens=getattr(outcome.evidence, "input_tokens", None),
                 completion_tokens=getattr(outcome.evidence, "output_tokens", None),
                 total_tokens=getattr(outcome.evidence, "total_tokens", None),
+                cache_read_input_tokens=getattr(outcome.evidence, "cache_read_input_tokens", None),
+                cache_creation_input_tokens=getattr(outcome.evidence, "cache_creation_input_tokens", None),
             )
 
         profile = self._profile_for(role, provider, profile_name=selected_profile_name)
@@ -1435,6 +1439,8 @@ class CliAgentRunner:
                 prompt_tokens=usage["input_tokens"],
                 completion_tokens=usage["output_tokens"],
                 total_tokens=usage["total_tokens"],
+                cache_read_input_tokens=usage.get("cache_read_input_tokens"),
+                cache_creation_input_tokens=usage.get("cache_creation_input_tokens"),
             )
         finally:
             cleanup_structured_output()

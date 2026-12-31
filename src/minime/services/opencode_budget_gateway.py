@@ -52,6 +52,36 @@ class OpenCodeBudgetGateway:
         self._observed_generations: dict[str, dict[str, Any]] = {}
         self._unidentified_usage_seq: int = 0
 
+    @staticmethod
+    def _cache_usage(usage: dict[str, Any]) -> dict[str, int | None]:
+        """Preserve provider cache counters without treating absent fields as zero."""
+        prompt_details = usage.get("prompt_tokens_details")
+        input_details = usage.get("input_tokens_details")
+        prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
+        input_details = input_details if isinstance(input_details, dict) else {}
+
+        def first_int(*values: Any) -> int | None:
+            for value in values:
+                if type(value) is int and value >= 0:
+                    return value
+            return None
+
+        return {
+            "cache_read_input_tokens": first_int(
+                usage.get("cache_read_input_tokens"),
+                usage.get("cached_input_tokens"),
+                input_details.get("cache_read_input_tokens"),
+                input_details.get("cached_tokens"),
+                prompt_details.get("cached_tokens"),
+            ),
+            "cache_creation_input_tokens": first_int(
+                usage.get("cache_creation_input_tokens"),
+                input_details.get("cache_creation_input_tokens"),
+                prompt_details.get("cache_creation_input_tokens"),
+                prompt_details.get("cache_creation_tokens"),
+            ),
+        }
+
     async def start(self, socket_path: str) -> None:
         self._server = await asyncio.start_unix_server(self._handle_client, path=socket_path)
 
@@ -233,6 +263,7 @@ class OpenCodeBudgetGateway:
                             usage.get("total_cost_usd", usage.get("observed_cost_usd")),
                         ),
                     ),
+                    **self._cache_usage(usage),
                 },
             }
             if payload.get("created") is not None:

@@ -12053,6 +12053,17 @@ class NativeOrchestrationCoordinator:
                 hashes[rel] = hashlib.sha256(policy_path.read_bytes()).hexdigest()
         return hashes
 
+    @staticmethod
+    def _review_contract_artifact_hashes(
+        artifact_hashes: dict[str, str],
+    ) -> dict[str, str]:
+        """Return the immutable inputs that authorize incremental review."""
+        return {
+            name: digest
+            for name, digest in artifact_hashes.items()
+            if name not in {"proposal.md", "design.md", "tasks.md"}
+        }
+
     def _review_executor_transport(self, provider: str) -> str:
         """Identify the selected transport without retaining request contents."""
         profile = None
@@ -12163,9 +12174,16 @@ class NativeOrchestrationCoordinator:
             }.items()
         }
         artifact_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
+        contract_artifact_hashes = self._review_contract_artifact_hashes(artifact_hashes)
         previous_hashes = (
             prior_review_record.get("artifact_hashes")
             if isinstance(prior_review_record, dict)
+            else None
+        )
+        previous_input = (
+            prior_review_record.get("review_input")
+            if isinstance(prior_review_record, dict)
+            and isinstance(prior_review_record.get("review_input"), dict)
             else None
         )
         incremental = (
@@ -12173,6 +12191,11 @@ class NativeOrchestrationCoordinator:
             and prior_review_record.get("status") in {"approved", "changes_required"}
             and isinstance(previous_hashes, dict)
             and previous_hashes != artifact_hashes
+            and isinstance(previous_input, dict)
+            and previous_input.get("coverage_complete") is True
+            and previous_input.get("contract_artifact_hashes") == contract_artifact_hashes
+            and previous_input.get("review_contract_hash")
+            == self._review_contract_hash(change_name, None, contract_artifact_hashes)
         )
 
         def artifact_section(name: str, label: str) -> str:
@@ -12223,6 +12246,8 @@ class NativeOrchestrationCoordinator:
             "review_input": {
                 "context_mode": "incremental" if incremental else "complete",
                 "context_manifest": context_manifest,
+                "coverage_complete": True,
+                "contract_artifact_hashes": contract_artifact_hashes,
                 "executor_transport": self._review_executor_transport(provider),
                 "request_attribution": [
                     {
@@ -12231,7 +12256,7 @@ class NativeOrchestrationCoordinator:
                     }
                 ],
                 "review_contract_hash": self._review_contract_hash(
-                    change_name, None, artifact_hashes
+                    change_name, None, contract_artifact_hashes
                 ),
             },
             "recorded_at": utc_now().isoformat(),
@@ -13181,6 +13206,14 @@ class NativeOrchestrationCoordinator:
         names_result = await self._git_run(
             worktree_path, ["diff", "--name-only", "-z", diff_range, "--"]
         )
+        if names_result.returncode != 0:
+            return "", {
+                "changed_files": None,
+                "included_files": None,
+                "source_coverage_complete": False,
+                "coverage_error": "git diff --name-only failed",
+                "coverage_manifest": self._context_manifest({"diff_range": diff_range}),
+            }
         changed = [name for name in names_result.stdout.split("\0") if name]
         lockfiles = {"package-lock.json", "poetry.lock", "pnpm-lock.yaml", "yarn.lock"}
         candidates = [name for name in changed if Path(name).name not in lockfiles]
@@ -13202,21 +13235,37 @@ class NativeOrchestrationCoordinator:
             diff_result = await self._git_run(
                 worktree_path, ["diff", diff_range, "--", ".", *exclusions]
             )
+            if diff_result.returncode != 0:
+                return "", {
+                    "changed_files": len(changed),
+                    "included_files": len(included),
+                    "source_coverage_complete": False,
+                    "coverage_error": "git diff body failed",
+                    "coverage_manifest": self._context_manifest(
+                        {"changed_paths": "\n".join(changed), "diff_range": diff_range}
+                    ),
+                }
             diff = diff_result.stdout
+        coverage_manifest = self._context_manifest(
+            {
+                "changed_paths": "\n".join(changed),
+                "included_paths": "\n".join(included),
+                "excluded_paths": "\n".join(sorted(set(changed) - set(included))),
+            }
+        )
+        payload_manifest = self._context_manifest({"candidate_diff": diff})
         return diff, {
             "changed_files": len(changed),
             "included_files": len(included),
+            "included_paths": included,
             "excluded_lockfiles": len(changed) - len(candidates),
             "excluded_generated_files": sorted(generated_reasons),
             "generated_file_reasons": dict(sorted(generated_reasons.items())),
             "binary_bodies": "omitted by git diff",
             "source_coverage_complete": True,
-            "context_manifest": self._context_manifest(
-                {
-                    "candidate_diff": diff,
-                    "included_paths": "\n".join(included),
-                }
-            ),
+            "coverage_manifest": coverage_manifest,
+            "payload_manifest": payload_manifest,
+            "context_manifest": payload_manifest,
         }
 
     @staticmethod
@@ -13372,18 +13421,22 @@ class NativeOrchestrationCoordinator:
     ) -> ReviewResult:
         """Execute independent read-only code review for high-complexity changes."""
         diff_range = "HEAD~1..HEAD"
+        resolved_base_sha = None
         if base_sha:
             if base_sha != "main":
                 diff_range = f"{base_sha}..HEAD"
+                resolved_base_sha = base_sha
             else:
                 try:
                     mb_res = await self._git_run(
                         worktree_path, ["merge-base", "origin/main", "HEAD"]
                     )
                     if mb_res.returncode == 0 and mb_res.stdout.strip():
-                        diff_range = f"{mb_res.stdout.strip()}..HEAD"
+                        resolved_base_sha = mb_res.stdout.strip()
+                        diff_range = f"{resolved_base_sha}..HEAD"
                 except Exception:
                     pass
+        complete_diff_range = diff_range
 
         incremental = False
         previous_candidate_sha = None
@@ -13395,11 +13448,15 @@ class NativeOrchestrationCoordinator:
                 prior_review_input.get("candidate_sha") or ""
             ).strip()
             prior_spec_hashes = prior_review_input.get("spec_artifact_hashes")
+            prior_coverage_manifest = prior_review_input.get("coverage_manifest")
             same_contract = (
                 isinstance(prior_spec_hashes, dict)
                 and prior_spec_hashes == current_spec_artifact_hashes
                 and prior_review_input.get("review_contract_hash")
-                == self._review_contract_hash(change_name, base_sha, prior_spec_hashes)
+                == self._review_contract_hash(change_name, resolved_base_sha or base_sha, prior_spec_hashes)
+                and isinstance(prior_coverage_manifest, dict)
+                and prior_review_input.get("source_coverage_complete") is True
+                and isinstance(prior_review_input.get("included_paths"), list)
             )
             previous_complete = prior_review_input.get("coverage_complete") is True
             if previous_candidate_sha and previous_complete and same_contract:
@@ -13415,6 +13472,16 @@ class NativeOrchestrationCoordinator:
                     incremental = False
 
         diff, review_input = await self._code_review_input(worktree_path, diff_range)
+        if incremental and (
+            review_input.get("excluded_lockfiles", 0)
+            or review_input.get("excluded_generated_files")
+        ):
+            # A delta containing an excluded dependency/build artifact cannot prove
+            # complete review coverage. Rebuild from the immutable base.
+            incremental = False
+            previous_candidate_sha = None
+            diff_range = complete_diff_range
+            diff, review_input = await self._code_review_input(worktree_path, diff_range)
         review_input.setdefault(
             "context_manifest",
             self._context_manifest(
@@ -13430,13 +13497,29 @@ class NativeOrchestrationCoordinator:
             {
                 "candidate_sha": candidate_sha,
                 "base_sha": base_sha,
+                "resolved_base_sha": resolved_base_sha or base_sha,
                 "context_mode": "incremental" if incremental else "complete",
                 "previous_candidate_sha": previous_candidate_sha if incremental else None,
             }
         )
+        if not review_input.get("source_coverage_complete", False):
+            review_input["coverage_complete"] = False
+            return ReviewResult(
+                {
+                    "reviewer_provider": provider,
+                    "reviewer_model": None,
+                    "candidate_sha": candidate_sha,
+                    "review_input": review_input,
+                    "recorded_at": utc_now().isoformat(),
+                    "status": "coverage_incomplete",
+                    "verdict": None,
+                    "findings": [],
+                    "error": review_input.get("coverage_error", "review diff unavailable"),
+                }
+            )
         review_input["spec_artifact_hashes"] = current_spec_artifact_hashes
         review_input["review_contract_hash"] = self._review_contract_hash(
-            change_name, base_sha, review_input["spec_artifact_hashes"]
+            change_name, resolved_base_sha or base_sha, review_input["spec_artifact_hashes"]
         )
         review_input["executor_transport"] = self._review_executor_transport(provider)
         model = (
@@ -13460,12 +13543,11 @@ class NativeOrchestrationCoordinator:
             "Do not use APPROVED prose.\n"
         )
         if prior_findings:
-            prior_summary = json.dumps(prior_findings[:10], ensure_ascii=False)[:4000]
+            prior_summary = json.dumps(prior_findings, ensure_ascii=False)
             prompt_prefix += (
-                "\nPrior round findings (already addressed by the implementer; do NOT contradict or "
-                "reverse a directive you previously requested—if two spec requirements genuinely "
-                "conflict, report a single MAJOR finding explaining the spec conflict instead of "
-                f"oscillating):\n{prior_summary}\n"
+                "\nPrior round findings (retain every open finding, verify each claimed resolution, "
+                "and continue checking for new and cross-file defects; do not assume these are "
+                f"addressed):\n{prior_summary}\n"
             )
         prompt_prefix += "\nCandidate Diff:\n"
         prompt_suffix = "\n\n"
@@ -13544,9 +13626,10 @@ class NativeOrchestrationCoordinator:
             {
                 "request_index": index,
                 "partition_index": index,
-                "context_manifest_sha256": review_input["context_manifest"]["manifest_sha256"],
+                "payload_manifest": self._context_manifest({"partition": partition}),
+                "coverage_manifest_sha256": review_input["coverage_manifest"]["manifest_sha256"],
             }
-            for index in range(1, len(partitions) + 1)
+            for index, partition in enumerate(partitions, start=1)
         ]
         review_budget_ctx = None
         if uow is not None and run is not None:
