@@ -19,6 +19,9 @@ from minime.services.temporal_multiseries_telemetry_service import (
     TemporalMultiseriesTelemetryService,
     TemporalTelemetryPointDTO,
 )
+from minime.services.external_run_intervention_telemetry_service import (
+    ExternalRunInterventionTelemetryService,
+)
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 
@@ -358,6 +361,63 @@ def test_autonomy_counts_governance_as_one_non_autonomous_stage() -> None:
     assert point.autonomy_outcomes == {"no_intervention": 5, "governance_authorization": 1}
     assert point.eligible_stage_count == 5
     assert point.autonomous_stage_count == 5
+
+
+def test_confirmed_external_rescue_excludes_only_stage_and_exposes_actor() -> None:
+    uow, service = _service()
+    run = _run("external-rescue", "p1", 1)
+    run.stop_details = {"resolved_human_gates": []}
+    uow.orchestration_runs.save(run)
+    for stage in (OrchestrationStage.EXPLORING, OrchestrationStage.IMPLEMENTING):
+        uow.orchestration_stage_events.save(OrchestrationStageEvent(
+            run_id=run.run_id, from_stage=stage, to_stage=stage,
+            event_type="STAGE_INVOCATION_COMPLETED", created_at=run.updated_at,
+            evidence_references={"status": "COMPLETE"},
+        ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.COMPLETED,
+        to_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED",
+        created_at=run.updated_at,
+    ))
+    ExternalRunInterventionTelemetryService(uow).register(
+        project_id="p1", run_id=run.run_id, stage="IMPLEMENTING",
+        idempotency_id="rescue-1", attempt_id=None, actor="sre@example.com",
+        declared_agent="antigravity", reason="dependency stalled", action="repair",
+        evidence={"result_run_id": run.run_id, "result_stage": "IMPLEMENTING", "result_status": "SUCCESS"},
+    )
+
+    point = service.project("autonomy").series[1].points[0]
+    assert point.value == 50.0
+    assert point.autonomy_outcomes["external_rescue"] == 1
+    assert point.actor_breakdown == {"sre@example.com": 1}
+    assert "external_rescue_actor:sre@example.com" not in point.autonomy_outcomes
+    assert point.autonomy_outcomes["no_intervention"] == 1
+
+
+def test_external_attempt_does_not_become_watchdog_or_external_rescue() -> None:
+    uow, service = _service()
+    run = _run("external-attempt", "p1", 1)
+    run.stop_details = {"resolved_human_gates": []}
+    uow.orchestration_runs.save(run)
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_COMPLETED",
+        created_at=run.updated_at, evidence_references={"status": "COMPLETE"},
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.COMPLETED,
+        to_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED",
+        created_at=run.updated_at,
+    ))
+    ExternalRunInterventionTelemetryService(uow).register(
+        project_id="p1", run_id=run.run_id, stage="IMPLEMENTING",
+        idempotency_id="attempt-1", actor="operator@example.com", reason="inspect",
+        action="read logs", evidence={},
+    )
+    point = service.project("autonomy").series[1].points[0]
+    assert "external_rescue" not in point.autonomy_outcomes
+    assert point.autonomy_outcomes["external_rescue_attempt"] == 1
+    assert "autonomous_recovery" not in point.autonomy_outcomes
     assert point.quality == "partial"
     assert point.source_coverage == "internal_run_linked_only"
 

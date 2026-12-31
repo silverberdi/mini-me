@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from minime.db.repository import PostgresPersistenceUnitOfWork
 from minime.domain.enums import OrchestrationStage, OrchestrationStopOutcome
 from minime.domain.models import OrchestrationRun, OrchestrationStageEvent, Project
+from minime.services.external_run_intervention_telemetry_service import (
+    ExternalRunInterventionTelemetryService,
+)
 
 
 def main(action: str, suffix: str) -> None:
@@ -69,6 +72,16 @@ def main(action: str, suffix: str) -> None:
                     created_at=now,
                     evidence_references={"status": "COMPLETE"},
                 ))
+            for event_type, suffix_value in (("SRE_UNBLOCKER_ATTEMPTED", "attempted"), ("SRE_UNBLOCKER_RESOLVED", "resolved")):
+                uow.orchestration_stage_events.save(OrchestrationStageEvent(
+                    run_id=run_id, from_stage=OrchestrationStage.EXPLORING,
+                    to_stage=OrchestrationStage.EXPLORING, event_type=event_type,
+                    transition_key=f"telemetry-watchdog-{suffix}-{suffix_value}",
+                    created_at=now, evidence_references={
+                        "stage": "EXPLORING", "intervention_id": f"watchdog-{suffix}",
+                        "status": "RESOLVED" if suffix_value == "resolved" else "ATTEMPTED",
+                    }, actor="system:watchdog_autonomous",
+                ))
             uow.orchestration_stage_events.save(OrchestrationStageEvent(
                 run_id=run_id, from_stage=OrchestrationStage.IMPLEMENTING,
                 to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_STARTED",
@@ -93,6 +106,21 @@ def main(action: str, suffix: str) -> None:
                 run_id=run_id, from_stage=OrchestrationStage.COMPLETED,
                 to_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED", created_at=now,
             ))
+            uow.flush()
+            ExternalRunInterventionTelemetryService(uow).register(
+                project_id="e2e-project", run_id=run_id, stage="IMPLEMENTING",
+                idempotency_id=f"telemetry-external-{suffix}", actor="e2e-operator@example.com",
+                reason="verified fixture intervention", action="repair dependency",
+                evidence={
+                    "result_run_id": run_id, "result_stage": "IMPLEMENTING",
+                    "result_status": "SUCCESS", "reference": f"artifact://{suffix}",
+                },
+            )
+            ExternalRunInterventionTelemetryService(uow).register(
+                project_id="e2e-project", run_id=run_id, stage="VERIFYING",
+                idempotency_id=f"telemetry-attempt-{suffix}", actor="e2e-operator@example.com",
+                reason="insufficient evidence", action="inspect logs", evidence={},
+            )
             uow.commit()
     finally:
         engine.dispose()

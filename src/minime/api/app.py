@@ -101,6 +101,10 @@ from minime.services.capacity_lifecycle_service import CapacityLifecycleService
 from minime.services.context_discovery_service import ContextDiscoveryService
 from minime.services.dashboard_service import DashboardOverviewResponse, OperationsDashboardService
 from minime.services.event_broker import event_broker, mcp_event_publisher
+from minime.services.external_run_intervention_telemetry_service import (
+    ExternalInterventionError,
+    ExternalRunInterventionTelemetryService,
+)
 from minime.services.github_adapter_registry import GitHubAdapterRegistry
 from minime.services.greenfield_bootstrap import (
     GreenfieldBootstrapCoordinator,
@@ -1060,6 +1064,23 @@ class WatchdogSuggestionStatusPayload(BaseModel):
     status: Literal["converted", "discarded"]
 
 
+class ExternalRunInterventionPayload(BaseModel):
+    """Sanitized audit input; registration never performs the described action."""
+
+    model_config = {"extra": "forbid"}
+
+    idempotency_id: str = Field(min_length=1, max_length=128)
+    stage: str = Field(min_length=1, max_length=32)
+    attempt_id: str | None = Field(default=None, max_length=128)
+    declared_agent: str | None = Field(default=None, max_length=128)
+    reason: str = Field(min_length=1, max_length=500)
+    action: str = Field(min_length=1, max_length=500)
+    evidence: dict[str, Any]
+    # Accepted for backwards-compatible request parsing, but never used as
+    # the ledger timestamp.  The server owns audit chronology.
+    observed_at: datetime | None = None
+
+
 class WatchdogDiagnosisRequest(BaseModel):
     """Explicit, candidate-bound request for an immediate Watchdog inspection."""
 
@@ -1275,6 +1296,44 @@ def get_run_watchdog_records(
         "elapsed_activity_seconds": elapsed_seconds,
         "items": list(reversed(uow.watchdog.list_diagnoses(run_id=run_id, limit=50))),
     }
+
+
+@app.post(
+    "/api/v1/projects/{project_id}/runs/{run_id}/external-interventions",
+    tags=["orchestration"],
+)
+def register_external_run_intervention(
+    project_id: str,
+    run_id: str,
+    payload: ExternalRunInterventionPayload,
+    operator: AuthenticatedOperatorDep,
+    uow: UowDep,
+) -> dict[str, Any]:
+    """Append external evidence; this endpoint cannot resume or mutate a Run."""
+    try:
+        result = ExternalRunInterventionTelemetryService(uow).register(
+            project_id=project_id,
+            run_id=run_id,
+            stage=payload.stage,
+            idempotency_id=payload.idempotency_id,
+            reason=payload.reason,
+            action=payload.action,
+            evidence=payload.evidence,
+            actor=operator.email,
+            attempt_id=payload.attempt_id,
+            declared_agent=payload.declared_agent,
+        )
+    except ExternalInterventionError as exc:
+        detail = str(exc)
+        if "Run does not belong" in detail:
+            code = status.HTTP_404_NOT_FOUND
+        elif "idempotency ID" in detail:
+            code = status.HTTP_409_CONFLICT
+        else:
+            code = status.HTTP_422_UNPROCESSABLE_ENTITY
+        raise HTTPException(status_code=code, detail=detail) from exc
+    uow.commit()
+    return result.as_dict()
 
 
 @app.post("/api/v1/projects/{project_id}/runs/{run_id}/watchdog/diagnose", tags=["admin-watchdog"])

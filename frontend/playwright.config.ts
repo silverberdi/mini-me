@@ -1,5 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const PORT = process.env['PORT'] || '8788';
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -24,6 +25,7 @@ export default defineConfig({
   retries: process.env['CI'] ? 1 : 0,
   workers: 1,
   reporter: process.env['CI'] ? [['list'], ['github']] : 'list',
+  outputDir: join(tmpdir(), `minime-playwright-${process.pid}`),
   use: {
     baseURL: BASE_URL,
     trace: 'on-first-retry',
