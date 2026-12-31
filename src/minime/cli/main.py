@@ -968,6 +968,7 @@ def scheduler_run_cmd(
     from minime.services.watchdog_service import (
         WatchdogObservationService,
         fetch_pr1_state_for_watchdog,
+        is_pr_ready_for_merge_attempt,
     )
     from minime.services.worktree_manager import WorktreeManager
     from minime.services.durable_sequential_dispatch import DurableSequentialDispatcher
@@ -1136,6 +1137,7 @@ def scheduler_run_cmd(
                         continue
                     watchdog_settings = None
                     watchdog_observation = None
+                    pr_state = None
                     accepted_gate_action = None
                     accepted_recovery_action = None
                     if active_runs:
@@ -1485,6 +1487,35 @@ def scheduler_run_cmd(
 
                     if (
                         active_run is not None
+                        and dispatch_lease is None
+                        and accepted_gate_action is None
+                        and accepted_recovery_action is None
+                        and not getattr(active_run, "human_gate", None)
+                        and active_run.current_stage == OrchestrationStage.PR1_PENDING
+                        and is_pr_ready_for_merge_attempt(
+                            pr_state
+                            if pr_state is not None
+                            else fetch_pr1_state_for_watchdog(
+                                uow, active_run, github_adapter_registry
+                            )
+                        )
+                    ):
+                        decision = DurableSequentialDispatcher(session).take(
+                            project_id=project_id,
+                            run_id=active_run.run_id,
+                            stage=active_run.current_stage.value,
+                            generation=active_run.current_generation or 1,
+                            candidate_sha=active_run.current_candidate_sha,
+                            owner_instance_id=scheduler_owner,
+                            process_identity=local_process_identity(),
+                        )
+                        session.commit()
+                        if decision.status == "DISPATCH":
+                            dispatch_lease = decision.lease
+                            recovered_dispatch_lease = dispatch_lease is not None
+
+                    if (
+                        active_run is not None
                         and not recovered_dispatch_lease
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
@@ -1501,6 +1532,10 @@ def scheduler_run_cmd(
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
                         and active_run.current_stage != OrchestrationStage.DOC_CLOSING
+                        and not (
+                            active_run.current_stage == OrchestrationStage.PR1_PENDING
+                            and recovered_dispatch_lease
+                        )
                         and not (
                             active_run.current_stage == OrchestrationStage.EXPLORING
                             and isinstance(
