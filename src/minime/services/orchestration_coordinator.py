@@ -6248,6 +6248,7 @@ class NativeOrchestrationCoordinator:
                             change_name,
                             project_id=project_id,
                             uow=uow,
+                            run=active_run,
                             process_start_observer=self._observe_stage_process(
                                 uow, active_run, review_invocation
                             ),
@@ -11981,6 +11982,7 @@ class NativeOrchestrationCoordinator:
         change_name: str,
         project_id: str | None = None,
         uow: Any = None,
+        run: Any = None,
         process_start_observer: Any = None,
         prior_review_context: str | None = None,
     ) -> ReviewResult:
@@ -12032,6 +12034,33 @@ class NativeOrchestrationCoordinator:
             self._configured_model(uow, project_id, "reviewer") if (uow and project_id) else None
         )
         artifact_hashes = self._compute_proposal_artifacts_hashes(worktree_path, change_name)
+        base_record = {
+            "reviewer_provider": provider,
+            "reviewer_model": model,
+            "artifact_hashes": artifact_hashes,
+            "recorded_at": utc_now().isoformat(),
+        }
+        review_budget_ctx = None
+        if uow is not None and run is not None:
+            run, review_budget_ctx, review_budget_err = (
+                await self._prepare_opencode_stage_budget_context(
+                    uow,
+                    run,
+                    provider=provider,
+                    role="independent_review",
+                    stage="PROPOSAL_REVIEW",
+                )
+            )
+            if review_budget_err:
+                return ReviewResult(
+                    {
+                        **base_record,
+                        "status": "provider_error",
+                        "verdict": None,
+                        "findings": [],
+                        "error": review_budget_err,
+                    }
+                )
         reviewer_id = f"{provider}:{model or 'reviewer'}"
         res = await self.agent_runner.run(
             worktree_path=worktree_path,
@@ -12039,15 +12068,16 @@ class NativeOrchestrationCoordinator:
             project_id=project_id,
             role="reviewer",
             provider=provider,
+            run_id=(run.run_id if run is not None else None),
             reviewer_identity=reviewer_id,
             process_start_observer=process_start_observer,
+            stage_budget=(review_budget_ctx.budget if review_budget_ctx else None),
+            stage_eligibility=(review_budget_ctx.eligibility if review_budget_ctx else None),
+            provider_base_url=(review_budget_ctx.provider_base_url if review_budget_ctx else None),
+            durable_budget_reserver=(
+                review_budget_ctx.durable_reserver if review_budget_ctx else None
+            ),
         )
-        base_record = {
-            "reviewer_provider": provider,
-            "reviewer_model": model,
-            "artifact_hashes": artifact_hashes,
-            "recorded_at": utc_now().isoformat(),
-        }
         if not self._execution_is_successful(res):
             return ReviewResult(
                 {
