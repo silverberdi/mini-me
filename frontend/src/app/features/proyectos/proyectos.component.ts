@@ -802,12 +802,40 @@ export class ProyectosComponent implements OnInit {
     deployment_preview_check_name: 'e2e-staging',
   };
 
-  newProjectProfiles = {
-    thinking: 'gpt-5.6-luna',
-    execution: 'gpt-5.6-luna',
-    independent_review: 'claude-sonnet-5-5-medium',
-    fallback: 'gpt-5.6-luna',
-  };
+  private defaultNewProjectProfiles(): { thinking: string; execution: string; independent_review: string; fallback: string } {
+    const profiles = {
+      thinking: 'gpt-5.6-luna',
+      execution: 'gpt-5.6-luna',
+      independent_review: 'claude-sonnet-5-5-medium',
+      fallback: 'gpt-5.5-mini',
+    };
+    if (this.availableModels.length > 0) {
+      const hasModel = (id: string) =>
+        this.availableModels.some(m => m.id === id || (m.variants && Object.values(m.variants).includes(id)));
+      if (!hasModel(profiles.execution)) {
+        profiles.execution = this.availableModels[0].id;
+        if (!hasModel(profiles.thinking)) {
+          profiles.thinking = profiles.execution;
+        }
+      }
+      if (!hasModel(profiles.independent_review) || this.isReviewerConflict(profiles)) {
+        const distinctReviewer = this.availableModels.find(
+          m => this.reviewModelKey(m.id) !== this.reviewModelKey(profiles.execution)
+            && this.reviewModelKey(m.id) !== this.reviewModelKey(profiles.thinking)
+        );
+        if (distinctReviewer) profiles.independent_review = distinctReviewer.id;
+      }
+      if (!hasModel(profiles.fallback) || this.isFallbackConflict(profiles)) {
+        const distinctFallback = this.availableModels.find(
+          m => this.reviewModelKey(m.id) !== this.reviewModelKey(profiles.execution)
+        );
+        if (distinctFallback) profiles.fallback = distinctFallback.id;
+      }
+    }
+    return profiles;
+  }
+
+  newProjectProfiles = this.defaultNewProjectProfiles();
 
   newProjectEfforts = {
     thinking: 'medium',
@@ -1055,6 +1083,7 @@ export class ProyectosComponent implements OnInit {
           this.availableModels = Array.from(parsedMap.values()).sort(
             (a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label)
           );
+          this.newProjectProfiles = this.defaultNewProjectProfiles();
         }
       }
     } catch {
@@ -1164,12 +1193,7 @@ export class ProyectosComponent implements OnInit {
       deployment_preview_enabled: false,
       deployment_preview_check_name: 'e2e-staging',
     };
-    this.newProjectProfiles = {
-      thinking: 'gpt-5.6-luna',
-      execution: 'gpt-5.6-luna',
-      independent_review: 'claude-sonnet-5-5-medium',
-      fallback: 'gpt-5.6-luna',
-    };
+    this.newProjectProfiles = this.defaultNewProjectProfiles();
     this.newProjectEfforts = {
       thinking: 'medium',
       execution: 'medium',

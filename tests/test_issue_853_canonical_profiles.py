@@ -532,10 +532,13 @@ def _setup_real_admission_fixture(tmp_path, monkeypatch):
             s.close()
 
     fake_db_manager = SimpleNamespace(engine=engine, sessionmaker=session_factory, session=_managed_session)
-    project_id = f"mini-me-853-{uuid.uuid4().hex[:8]}"
-    ds_id = f"ds-flash-{uuid.uuid4().hex[:8]}"
-    or_id = f"or-r1-{uuid.uuid4().hex[:8]}"
-    binding_id = f"binding-{uuid.uuid4().hex[:8]}"
+    suffix = uuid.uuid4().hex[:8]
+    project_id = f"mini-me-853-{suffix}"
+    ds_id = f"ds-flash-{suffix}"
+    or_id = f"or-r1-{suffix}"
+    binding_id = f"binding-{suffix}"
+    ds_model = f"deepseek/deepseek-flash-{suffix}"
+    or_model = f"openrouter/deepseek/deepseek-r1-0528-{suffix}"
 
     def override_uow():
         session = session_factory()
@@ -574,7 +577,7 @@ def _setup_real_admission_fixture(tmp_path, monkeypatch):
                 id=ds_id,
                 provider_id="deepseek",
                 harness_id="opencode",
-                canonical_model_id="deepseek/deepseek-flash",
+                canonical_model_id=ds_model,
                 origin="discovered",
                 is_enabled=True,
                 capabilities={
@@ -597,7 +600,7 @@ def _setup_real_admission_fixture(tmp_path, monkeypatch):
                 id=or_id,
                 provider_id="openrouter",
                 harness_id="opencode",
-                canonical_model_id="openrouter/deepseek/deepseek-r1-0528",
+                canonical_model_id=or_model,
                 origin="discovered",
                 is_enabled=True,
                 capabilities={
@@ -630,12 +633,12 @@ def _setup_real_admission_fixture(tmp_path, monkeypatch):
                     "execution": {"agent_id": "codex", "model_id": "gpt-5.6-luna", "effort": "medium"},
                     "independent_review": {
                         "agent_id": "opencode",
-                        "model_id": "openrouter/deepseek/deepseek-r1-0528",
+                        "model_id": or_model,
                         "effort": "medium",
                     },
                     "fallback": {
                         "agent_id": "opencode",
-                        "model_id": "deepseek/deepseek-flash",
+                        "model_id": ds_model,
                         "effort": "medium",
                     },
                 },
@@ -682,11 +685,11 @@ def _setup_real_admission_fixture(tmp_path, monkeypatch):
             s.execute(delete(ProviderModelRegistryModel).where(ProviderModelRegistryModel.id.in_([ds_id, or_id])))
             s.commit()
 
-    return session_factory, project_id, ds_id, cleanup
+    return session_factory, project_id, ds_id, or_model, ds_model, cleanup
 
 
 def test_backlog_requests_run_admits_real_coordinator_run_and_rejects_invalid(tmp_path, monkeypatch):
-    session_factory, project_id, ds_id, cleanup = _setup_real_admission_fixture(tmp_path, monkeypatch)
+    session_factory, project_id, ds_id, or_model, ds_model, cleanup = _setup_real_admission_fixture(tmp_path, monkeypatch)
     try:
         client = TestClient(api_module.app)
 
@@ -705,8 +708,8 @@ def test_backlog_requests_run_admits_real_coordinator_run_and_rejects_invalid(tm
         reloaded = client.get(f"/api/v1/projects/{project_id}")
         assert reloaded.status_code == 200
         reloaded_profiles = reloaded.json()["agent_profiles"]
-        assert reloaded_profiles["independent_review"]["model_id"] == "openrouter/deepseek/deepseek-r1-0528"
-        assert reloaded_profiles["fallback"]["model_id"] == "deepseek/deepseek-flash"
+        assert reloaded_profiles["independent_review"]["model_id"] == or_model
+        assert reloaded_profiles["fallback"]["model_id"] == ds_model
 
         # 3. Disabling fallback model rejects Backlog admission with exact role and reason
         api_module._accepted_operations.clear()
@@ -723,7 +726,7 @@ def test_backlog_requests_run_admits_real_coordinator_run_and_rejects_invalid(tm
 
 
 def test_scheduler_admits_real_coordinator_run_idempotently_and_rejects_invalid(tmp_path, monkeypatch, capsys):
-    session_factory, project_id, ds_id, cleanup = _setup_real_admission_fixture(tmp_path, monkeypatch)
+    session_factory, project_id, ds_id, _or_model, _ds_model, cleanup = _setup_real_admission_fixture(tmp_path, monkeypatch)
     try:
         client = TestClient(api_module.app)
 

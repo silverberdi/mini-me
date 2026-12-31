@@ -3176,20 +3176,6 @@ def authorize_explore_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
-
-    if getattr(project, "agent_profiles", None):
-        from minime.services.agent_runner import CliAgentRunner
-
-        try:
-            CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                provider_model_repository=getattr(uow, "provider_model_registry", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3265,20 +3251,6 @@ def authorize_propose_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
-
-    if getattr(project, "agent_profiles", None):
-        from minime.services.agent_runner import CliAgentRunner
-
-        try:
-            CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                provider_model_repository=getattr(uow, "provider_model_registry", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3351,20 +3323,6 @@ def authorize_proposal_review_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
-
-    if getattr(project, "agent_profiles", None):
-        from minime.services.agent_runner import CliAgentRunner
-
-        try:
-            CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                provider_model_repository=getattr(uow, "provider_model_registry", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3436,20 +3394,6 @@ def authorize_code_review_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
-
-    if getattr(project, "agent_profiles", None):
-        from minime.services.agent_runner import CliAgentRunner
-
-        try:
-            CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                provider_model_repository=getattr(uow, "provider_model_registry", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3522,20 +3466,6 @@ def authorize_validating_recovery(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
-
-    if getattr(project, "agent_profiles", None):
-        from minime.services.agent_runner import CliAgentRunner
-
-        try:
-            CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                provider_model_repository=getattr(uow, "provider_model_registry", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
     coordinator = NativeOrchestrationCoordinator(
         uow_factory=lambda: uow,
         github_adapter=None,
@@ -3596,20 +3526,6 @@ async def ack_project_request(
             status_code=status.HTTP_409_CONFLICT,
             detail="Verified managed repository binding is required",
         )
-
-    if getattr(project, "agent_profiles", None):
-        from minime.services.agent_runner import CliAgentRunner
-
-        try:
-            CliAgentRunner.for_project_profiles(
-                project.agent_profiles,
-                provider_model_repository=getattr(uow, "provider_model_registry", None),
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-            ) from exc
 
     return await run_project_request(
         project_id, _operator, uow, ProjectRequestRunPayload(operator_ack=True)
