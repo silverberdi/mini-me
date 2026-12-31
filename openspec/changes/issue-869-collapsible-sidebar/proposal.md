@@ -8,7 +8,7 @@ El menú lateral de la PWA reserva 256 px aun cuando el operador solo necesita c
 
 - El menú de escritorio se expande o colapsa a una columna de iconos mediante un control accesible.
 - Se preservan navegación, iconos, rutas, destino activo, temas y la preferencia local al navegar y recargar.
-- El área principal aprovecha el espacio liberado; el drawer móvil conserva su comportamiento actual.
+- El área principal aprovecha el espacio liberado; el menú de escritorio ocupa la altura visible disponible debajo del encabezado y permanece independiente de la altura y el scroll del contenido principal. La versión permanece al pie del menú expandido. El drawer móvil conserva su comportamiento actual.
 
 ## Capabilities
 

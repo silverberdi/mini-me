@@ -33,3 +33,20 @@ The existing mobile drawer below 640px SHALL remain independent of the desktop p
 - **WHEN** the viewport becomes narrower than 640px and the mobile drawer is opened
 - **THEN** all eight icon and text destinations are visible with no horizontal overflow
 - **AND** selecting a destination, pressing Escape, or activating the backdrop closes the drawer as before.
+
+
+### Requirement: Desktop sidebar height is independent of page content
+The desktop sidebar SHALL occupy the available viewport height below the header and remain visible as the main page scrolls. The expanded version footer SHALL stay at the bottom of the sidebar, independent of page height. If vertical space is insufficient, the navigation links SHALL scroll within the sidebar without losing the toggle or footer, and without altering mobile navigation.
+
+#### Scenario: Long main page
+- **GIVEN** the desktop sidebar is expanded and the main content extends below the viewport
+- **WHEN** the operator scrolls the main page
+- **THEN** the sidebar stays visible below the header at a stable viewport-bounded height
+- **AND** the version footer remains visible at the bottom of the sidebar
+- **AND** expanding or collapsing the sidebar does not change the independent scrolling behavior of the main content.
+
+#### Scenario: Short desktop viewport
+- **GIVEN** a desktop or tablet viewport too short to fit all sidebar links
+- **WHEN** the operator scrolls inside the menu
+- **THEN** all links are reachable without stretching the sidebar beyond the viewport
+- **AND** the toggle and the expanded version footer remain available.
