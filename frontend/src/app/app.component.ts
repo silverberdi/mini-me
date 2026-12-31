@@ -8,11 +8,18 @@ import { RefreshService } from './core/refresh.service';
 import { VersionService } from './core/version.service';
 
 export const PWA_UPDATE_CHECK_INTERVAL_MS = 60_000;
+const DESKTOP_NAVIGATION_COLLAPSED_KEY = 'minime_desktop_navigation_collapsed';
 
 @Component({
   selector: 'app-root',
   standalone: true,
   imports: [CommonModule, RouterModule],
+  styles: [`
+    .desktop-navigation-sidebar {
+      height: calc(100vh - 4rem);
+      height: calc(100dvh - 4rem);
+    }
+  `],
   template: `
     <div *ngIf="updateAvailable" class="flex flex-col gap-3 border-b border-sky-400/30 bg-sky-500/10 px-4 py-3 text-sky-100 sm:flex-row sm:items-center sm:justify-center" role="status" aria-live="polite">
       <span class="text-sm">Hay una nueva versión de mini me disponible.</span>
@@ -211,10 +218,28 @@ export const PWA_UPDATE_CHECK_INTERVAL_MS = 60_000;
     <!-- Main Navigation & Content Layout -->
     <div class="flex min-h-[calc(100vh-4rem)]">
       <!-- Sidebar Navigation -->
-      <aside class="w-64 border-r border-slate-800 bg-slate-900/50 p-4 hidden sm:flex flex-col justify-between">
-        <ng-container *ngTemplateOutlet="globalNavigation"></ng-container>
-
-        <div class="p-3 bg-slate-800/40 border border-slate-700/40 rounded-xl text-xs text-slate-400 space-y-1">
+      <aside id="desktop-navigation-sidebar" data-testid="desktop-navigation-sidebar"
+             class="desktop-navigation-sidebar sticky top-16 self-start hidden sm:flex shrink-0 flex-col border-r border-slate-800 bg-slate-900/50"
+             [ngClass]="desktopNavigationCollapsed ? 'w-16 p-2' : 'w-64 p-4'">
+        <div class="flex shrink-0 mb-3" [ngClass]="desktopNavigationCollapsed ? 'justify-center' : 'justify-end'">
+          <button type="button" (click)="toggleDesktopNavigation()"
+                  [attr.aria-label]="desktopNavigationCollapsed ? 'Expandir menú lateral' : 'Colapsar menú lateral'"
+                  [attr.title]="desktopNavigationCollapsed ? 'Expandir menú lateral' : 'Colapsar menú lateral'"
+                  [attr.aria-expanded]="!desktopNavigationCollapsed"
+                  aria-controls="desktop-navigation-content"
+                  data-testid="desktop-navigation-toggle"
+                  class="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400">
+            <svg aria-hidden="true" class="w-4 h-4" [class.rotate-180]="desktopNavigationCollapsed" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
+            </svg>
+          </button>
+        </div>
+        <div id="desktop-navigation-content" data-testid="desktop-navigation-content"
+             class="min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]">
+          <ng-container *ngTemplateOutlet="globalNavigation; context: { compact: desktopNavigationCollapsed }"></ng-container>
+        </div>
+        <div *ngIf="!desktopNavigationCollapsed" data-testid="desktop-navigation-version"
+             class="shrink-0 mt-3 p-3 bg-slate-800/40 border border-slate-700/40 rounded-xl text-xs text-slate-400 space-y-1">
           <div class="font-medium text-slate-300">v{{ version.info()?.version || '—' }}</div>
           <div class="text-[11px] text-slate-500 font-mono">{{ version.info()?.commit_sha?.slice(0, 7) || '' }}</div>
         </div>
@@ -232,60 +257,68 @@ export const PWA_UPDATE_CHECK_INTERVAL_MS = 60_000;
         </aside>
       </div>
 
-      <ng-template #globalNavigation>
+      <ng-template #globalNavigation let-compact="compact">
         <nav class="space-y-1.5" aria-label="Navegación principal">
           <a routerLink="/dashboard" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>
-            Dashboard
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Dashboard</span>
           </a>
 
           <a routerLink="/backlog" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
-            Backlog
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Backlog</span>
           </a>
 
           <a routerLink="/trabajo" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
-            Trabajo
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Trabajo</span>
           </a>
 
           <a routerLink="/trabajo-actual" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-            Trabajo Actual
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Trabajo Actual</span>
           </a>
           <a routerLink="/mejora-continua" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3zm7 11l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z"/></svg>
-            Mejora Continua
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3zm7 11l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Mejora Continua</span>
           </a>
 
           <a routerLink="/proyectos" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
-            Proyectos
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Proyectos</span>
           </a>
 
           <a routerLink="/administracion/modelos-proveedores" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-            Administración
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Administración</span>
           </a>
           <a routerLink="/conexiones-mcp" routerLinkActive="bg-sky-500/10 text-sky-400 border-sky-500/30"
              (click)="closeMobileNavigation()"
-             class="flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"/></svg>
-            Conexiones MCP
+             class="group relative flex items-center py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+             [ngClass]="compact ? 'justify-center px-0' : 'gap-3 px-3.5'">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"/></svg>
+            <span [ngClass]="compact ? 'pointer-events-none fixed left-[4.5rem] z-[60] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100' : ''">Conexiones MCP</span>
           </a>
         </nav>
       </ng-template>
@@ -302,6 +335,7 @@ export class AppComponent implements OnInit, OnDestroy {
   showNoticesInbox = false;
   updateAvailable = false;
   mobileNavigationOpen = false;
+  desktopNavigationCollapsed = this.readDesktopNavigationPreference();
   private updateCheckTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -344,6 +378,24 @@ export class AppComponent implements OnInit, OnDestroy {
 
   beginLogin(): void {
     window.location.assign('/api/v1/auth/google/login');
+  }
+
+  private readDesktopNavigationPreference(): boolean {
+    try {
+      return typeof localStorage !== 'undefined' &&
+        localStorage.getItem(DESKTOP_NAVIGATION_COLLAPSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  toggleDesktopNavigation(): void {
+    this.desktopNavigationCollapsed = !this.desktopNavigationCollapsed;
+    try {
+      localStorage.setItem(DESKTOP_NAVIGATION_COLLAPSED_KEY, String(this.desktopNavigationCollapsed));
+    } catch {
+      // The in-memory presentation choice remains usable when storage is unavailable.
+    }
   }
 
   toggleMobileNavigation(): void {
