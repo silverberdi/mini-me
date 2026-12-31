@@ -3288,6 +3288,24 @@ class NativeOrchestrationCoordinator:
 
         return observe
 
+    @staticmethod
+    def _close_failed_stage_job(uow: Any, run: OrchestrationRun) -> None:
+        """Close an active RUNNING job when a stage invocation fails so project concurrency is not leaked."""
+        jobs_repo = getattr(uow, "jobs", None)
+        runs_repo = getattr(uow, "orchestration_runs", None)
+        if jobs_repo is None or runs_repo is None:
+            return
+        fresh_run = runs_repo.get_by_id(run.run_id) if hasattr(runs_repo, "get_by_id") else None
+        job_id = getattr(fresh_run or run, "active_job_id", None)
+        if not job_id:
+            return
+        job = jobs_repo.get_by_id(job_id) if hasattr(jobs_repo, "get_by_id") else None
+        if job is not None and getattr(job, "status", None) == JobStatus.RUNNING:
+            job.status = JobStatus.FAILED
+            jobs_repo.save(job)
+        if hasattr(runs_repo, "update_active_job"):
+            runs_repo.update_active_job(run.run_id, None)
+
     async def _finish_stage_invocation(
         self,
         uow: Any,
@@ -3339,6 +3357,8 @@ class NativeOrchestrationCoordinator:
             terminal_evidence,
             commit=False,
         )
+        if event_type == "STAGE_INVOCATION_FAILED":
+            self._close_failed_stage_job(uow, run)
         uow.claims.release_claim(claim)
         try:
             uow.commit()
