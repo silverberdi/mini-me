@@ -1326,18 +1326,24 @@ def test_reconciliation_skips_a_locked_claim_and_dispatches_project_b():
             session.execute(delete(ProjectModel).where(ProjectModel.id.in_([project_a, project_b])))
 
 
+@pytest.mark.skipif(
+    not os.environ.get("MINIME_TEST_DATABASE_URL"),
+    reason="PostgreSQL test database required",
+)
 def test_reconcile_recovers_expired_claim_owned_by_same_idle_scheduler(tmp_path):
-    manager = _pg_session_manager()
+    manager = DatabaseSessionManager(os.environ["MINIME_TEST_DATABASE_URL"])
     suffix = uuid4().hex[:8]
     project_id = f"proj-same-owner-{suffix}"
     run_id = f"run-same-owner-{suffix}"
     owner = f"cli-scheduler:{os.getpid()}"
     try:
         with manager.session() as session:
-            session.add(ProjectModel(id=project_id, name=project_id, repository="org/repo", local_path=str(tmp_path)))
-            session.flush()
-            session.add(OrchestrationRunModel(
-                id=run_id, project_id=project_id, change_name=run_id,
+            uow = PostgresPersistenceUnitOfWork(session)
+            uow.projects.save(Project(
+                project_id=project_id, display_name=project_id, repository="org/repo",
+            ))
+            uow.orchestration_runs.save(OrchestrationRun(
+                run_id=run_id, project_id=project_id, change_name=run_id,
                 base_sha="0" * 40, current_stage="PR1_PENDING", resumable_stage="PR1_PENDING",
                 current_generation=1, current_candidate_sha="a" * 40, is_active=True,
             ))
