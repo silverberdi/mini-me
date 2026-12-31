@@ -88,14 +88,35 @@ def seed_e2e_state() -> None:
         ).scalar_one_or_none()
 
         profiles = {
-            role: {
-                "agent_id": "opencode" if role in ("thinking", "execution") else "codex",
-                "provider_id": "deepseek" if role == "thinking" else "codex",
-                "harness_id": "opencode" if role in ("thinking", "execution") else "codex",
-                "model_id": "deepseek/deepseek-flash" if role == "thinking" else "codex-v1",
+            "thinking": {
+                "agent_id": "opencode",
+                "provider_id": "deepseek",
+                "harness_id": "opencode",
+                "model_id": "deepseek/deepseek-flash",
+                "route": "deepseek_direct",
                 "effort": "medium",
-            }
-            for role in ("thinking", "execution", "independent_review", "fallback")
+            },
+            "execution": {
+                "agent_id": "codex",
+                "provider_id": "codex",
+                "harness_id": "codex",
+                "model_id": "gpt-5.6-luna",
+                "effort": "medium",
+            },
+            "independent_review": {
+                "agent_id": "codex",
+                "provider_id": "codex",
+                "harness_id": "codex",
+                "model_id": "gpt-5.4",
+                "effort": "medium",
+            },
+            "fallback": {
+                "agent_id": "codex",
+                "provider_id": "codex",
+                "harness_id": "codex",
+                "model_id": "gpt-5.5-mini",
+                "effort": "medium",
+            },
         }
 
         if project is None:
@@ -246,6 +267,47 @@ def seed_e2e_state() -> None:
             model.is_enabled = True
             model.discovery_status = "available"
             model.updated_at = now
+
+        flash_model = session.execute(
+            select(ProviderModelRegistryModel).where(
+                ProviderModelRegistryModel.provider_id == "deepseek",
+                ProviderModelRegistryModel.harness_id == "opencode",
+                ProviderModelRegistryModel.canonical_model_id == "deepseek/deepseek-flash",
+            )
+        ).scalar_one_or_none()
+        flash_caps = {
+            "model_route": "deepseek_direct",
+            "thinking": True,
+            "workflow": True,
+            "file_edit": True,
+            "read_only_review": True,
+            "account_fingerprint": "e2e-deepseek-acct",
+            "native_operations": ["apply", "verify"],
+        }
+        if flash_model is None:
+            session.add(
+                ProviderModelRegistryModel(
+                    id="e2e-deepseek-flash",
+                    provider_id="deepseek",
+                    harness_id="opencode",
+                    canonical_model_id="deepseek/deepseek-flash",
+                    origin="discovered",
+                    capabilities=flash_caps,
+                    discovery_status="available",
+                    diagnostic_code="ok",
+                    diagnostic_summary="Observed E2E metadata",
+                    is_enabled=True,
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        else:
+            flash_model.is_enabled = True
+            flash_model.discovery_status = "available"
+            flash_model.diagnostic_code = "ok"
+            flash_model.capabilities = flash_caps
+            flash_model.updated_at = now
 
         # 5. Seed independent active human-gate fixtures for each browser flow.
         human_payload = {

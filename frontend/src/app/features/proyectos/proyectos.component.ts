@@ -379,6 +379,10 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
                  class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
               ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe usar un modelo distinto al de Thinking y Execution.
             </div>
+            <div *ngIf="isFallbackConflict(newProjectProfiles)"
+                 class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
+              ⚠️ <strong>Respaldo distinto del ejecutor:</strong> El modelo de Fallback debe ser distinto al de Execution.
+            </div>
 
             <!-- Architecture Info Banner -->
             <div class="p-2.5 rounded-xl bg-slate-800/60 border border-slate-700/50 text-slate-400 text-[11px] space-y-1">
@@ -585,6 +589,10 @@ export class ProjectActiveCellComponent implements ICellRendererAngularComp {
             <div *ngIf="isReviewerConflict(editProjectProfiles)"
                  class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
               ⚠️ <strong>Principio de Independencia:</strong> La revisión independiente debe usar un modelo distinto al de Thinking y Execution.
+            </div>
+            <div *ngIf="isFallbackConflict(editProjectProfiles)"
+                 class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px]">
+              ⚠️ <strong>Respaldo distinto del ejecutor:</strong> El modelo de Fallback debe ser distinto al de Execution.
             </div>
 
             <!-- Architecture Info Banner -->
@@ -794,12 +802,40 @@ export class ProyectosComponent implements OnInit {
     deployment_preview_check_name: 'e2e-staging',
   };
 
-  newProjectProfiles = {
-    thinking: 'gpt-5.6-luna',
-    execution: 'gpt-5.6-luna',
-    independent_review: 'claude-sonnet-5-5-medium',
-    fallback: 'gpt-5.6-luna',
-  };
+  private defaultNewProjectProfiles(): { thinking: string; execution: string; independent_review: string; fallback: string } {
+    const profiles = {
+      thinking: 'gpt-5.6-luna',
+      execution: 'gpt-5.6-luna',
+      independent_review: 'claude-sonnet-5-5-medium',
+      fallback: 'gpt-5.5-mini',
+    };
+    if (this.availableModels.length > 0) {
+      const hasModel = (id: string) =>
+        this.availableModels.some(m => m.id === id || (m.variants && Object.values(m.variants).includes(id)));
+      if (!hasModel(profiles.execution)) {
+        profiles.execution = this.availableModels[0].id;
+        if (!hasModel(profiles.thinking)) {
+          profiles.thinking = profiles.execution;
+        }
+      }
+      if (!hasModel(profiles.independent_review) || this.isReviewerConflict(profiles)) {
+        const distinctReviewer = this.availableModels.find(
+          m => this.reviewModelKey(m.id) !== this.reviewModelKey(profiles.execution)
+            && this.reviewModelKey(m.id) !== this.reviewModelKey(profiles.thinking)
+        );
+        if (distinctReviewer) profiles.independent_review = distinctReviewer.id;
+      }
+      if (!hasModel(profiles.fallback) || this.isFallbackConflict(profiles)) {
+        const distinctFallback = this.availableModels.find(
+          m => this.reviewModelKey(m.id) !== this.reviewModelKey(profiles.execution)
+        );
+        if (distinctFallback) profiles.fallback = distinctFallback.id;
+      }
+    }
+    return profiles;
+  }
+
+  newProjectProfiles = this.defaultNewProjectProfiles();
 
   newProjectEfforts = {
     thinking: 'medium',
@@ -1047,6 +1083,7 @@ export class ProyectosComponent implements OnInit {
           this.availableModels = Array.from(parsedMap.values()).sort(
             (a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label)
           );
+          this.newProjectProfiles = this.defaultNewProjectProfiles();
         }
       }
     } catch {
@@ -1071,6 +1108,11 @@ export class ProyectosComponent implements OnInit {
     const reviewer = this.reviewModelKey(profiles.independent_review);
     return !!reviewer && [profiles.thinking, profiles.execution]
       .some(author => this.reviewModelKey(author) === reviewer);
+  }
+
+  isFallbackConflict(profiles: { execution: string; fallback: string }): boolean {
+    const fallback = this.reviewModelKey(profiles.fallback);
+    return !!fallback && this.reviewModelKey(profiles.execution) === fallback;
   }
 
   friendlyDeepseekName(modelKey: string): string {
@@ -1151,12 +1193,7 @@ export class ProyectosComponent implements OnInit {
       deployment_preview_enabled: false,
       deployment_preview_check_name: 'e2e-staging',
     };
-    this.newProjectProfiles = {
-      thinking: 'gpt-5.6-luna',
-      execution: 'gpt-5.6-luna',
-      independent_review: 'claude-sonnet-5-5-medium',
-      fallback: 'gpt-5.6-luna',
-    };
+    this.newProjectProfiles = this.defaultNewProjectProfiles();
     this.newProjectEfforts = {
       thinking: 'medium',
       execution: 'medium',
@@ -1208,7 +1245,7 @@ export class ProyectosComponent implements OnInit {
       );
       if (!found || !found.provider_id || !found.harness_id) return false;
     }
-    return !this.isReviewerConflict(profiles);
+    return !this.isReviewerConflict(profiles) && !this.isFallbackConflict(profiles);
   }
 
   resolveAgentForModel(modelId: string): string {
@@ -1323,6 +1360,11 @@ export class ProyectosComponent implements OnInit {
       this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe usar un modelo distinto al de Thinking y Execution.');
       return;
     }
+    if (this.isFallbackConflict(this.newProjectProfiles)) {
+      this.actionOk.set(false);
+      this.actionMsg.set('Conflicto de Respaldo: El modelo de Fallback debe ser distinto al de Execution.');
+      return;
+    }
 
     if (!this.isFormValid(this.newProjectProfiles)) {
       this.actionOk.set(false);
@@ -1386,6 +1428,11 @@ export class ProyectosComponent implements OnInit {
     if (this.isReviewerConflict(this.editProjectProfiles)) {
       this.actionOk.set(false);
       this.actionMsg.set('Conflicto de Independencia: La revisión independiente debe usar un modelo distinto al de Thinking y Execution.');
+      return;
+    }
+    if (this.isFallbackConflict(this.editProjectProfiles)) {
+      this.actionOk.set(false);
+      this.actionMsg.set('Conflicto de Respaldo: El modelo de Fallback debe ser distinto al de Execution.');
       return;
     }
 

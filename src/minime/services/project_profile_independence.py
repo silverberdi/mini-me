@@ -40,21 +40,33 @@ def _model_identity(profile: ProjectAgentProfile) -> tuple[str, str]:
 
 
 def validate_independent_project_profiles(profiles: Mapping[str, ProjectAgentProfile]) -> None:
-    """Reject the same underlying model, not the transport used to call it."""
+    """Enforce that independent_review and fallback remain distinct from execution."""
     reviewer = profiles.get("independent_review")
-    if reviewer is None:
-        return
-    reviewer_vendor, reviewer_model = _model_identity(reviewer)
-    for role in ("thinking", "execution"):
-        author = profiles.get(role)
-        if author is None:
-            continue
-        author_vendor, author_model = _model_identity(author)
-        if not reviewer_model or not author_model or (
-            reviewer_model == author_model
-            and (not reviewer_vendor or not author_vendor or reviewer_vendor == author_vendor)
+    if reviewer is not None:
+        reviewer_vendor, reviewer_model = _model_identity(reviewer)
+        for role in ("thinking", "execution"):
+            author = profiles.get(role)
+            if author is None:
+                continue
+            author_vendor, author_model = _model_identity(author)
+            if not reviewer_model or not author_model or (
+                reviewer_model == author_model
+                and (not reviewer_vendor or not author_vendor or reviewer_vendor == author_vendor)
+            ):
+                raise ValueError(
+                    f"Independent reviewer cannot be the configured {role} author: "
+                    f"use a model distinct from the {role} author"
+                )
+    fallback = profiles.get("fallback")
+    execution = profiles.get("execution")
+    if fallback is not None and execution is not None:
+        fallback_vendor, fallback_model = _model_identity(fallback)
+        exec_vendor, exec_model = _model_identity(execution)
+        if not fallback_model or not exec_model or (
+            fallback_model == exec_model
+            and (not fallback_vendor or not exec_vendor or fallback_vendor == exec_vendor)
         ):
             raise ValueError(
-                f"Independent reviewer cannot be the configured {role} author: "
-                f"use a model distinct from the {role} author"
+                "Fallback profile cannot be the same as the execution author: "
+                "use a model distinct from execution"
             )

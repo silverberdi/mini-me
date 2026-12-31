@@ -60,6 +60,7 @@ test.describe('Project Creation Stepper and Selection Persistence (Ref #355)', (
               capability_status: 'OBSERVED_READ_ONLY',
               models: {
                 'gpt-5.6-luna': ['medium'],
+                'gpt-5.5-mini': ['medium'],
               },
               model_routes: {},
             },

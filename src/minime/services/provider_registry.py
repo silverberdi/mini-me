@@ -277,6 +277,103 @@ def classify_discovered_model(harness_id: str, model_id: str) -> tuple[str, str,
     return harness_id, harness_id, "local"
 
 
+NATIVE_INTEGRATIONS = frozenset({"codex", "antigravity"})
+
+
+def reconcile_canonical_profile(
+    profile_name: str,
+    raw: dict[str, Any],
+    repository: ProviderModelRepository | None = None,
+) -> dict[str, Any]:
+    """Reconcile a persisted or incoming role profile without weakening guards.
+
+    Native integrations (codex, antigravity) preserve their native identity
+    independently of external provider_model_registry rows. Catalog-backed
+    profiles missing canonical fields are reconciled only when their identity
+    and route resolve unambiguously.
+    """
+    harness = str(raw.get("harness_id") or raw.get("agent_id") or "").strip().lower()
+    if not harness:
+        raise ValueError(
+            f"Project profile '{profile_name}' has no verified agent identity."
+        )
+    model_id = str(raw.get("model_id") or raw.get("canonical_model_id") or "").strip()
+    normalized_harness = "antigravity" if harness == "agy" else harness
+    explicit_route = str(raw.get("route") or "").strip() or None
+    explicit_account = str(raw.get("account_fingerprint") or "").strip() or None
+
+    if normalized_harness in NATIVE_INTEGRATIONS:
+        return {
+            "provider_id": normalized_harness,
+            "harness_id": normalized_harness,
+            "canonical_model_id": model_id,
+            "route": explicit_route or "native",
+            "account_fingerprint": explicit_account,
+            "effort": str(raw.get("effort") or "").strip() or None,
+            "is_native": True,
+            "is_historical": False,
+        }
+
+    explicit_provider = str(raw.get("provider_id") or "").strip().lower()
+    is_historical = not (raw.get("provider_id") and raw.get("harness_id"))
+    canonical_provider = explicit_provider
+    canonical_harness = normalized_harness
+    route = explicit_route
+
+    if not canonical_provider:
+        try:
+            inferred_provider, inferred_harness, inferred_route = classify_discovered_model(
+                normalized_harness, model_id
+            )
+            canonical_provider = inferred_provider
+            canonical_harness = inferred_harness
+            if route is None:
+                route = inferred_route
+        except ValueError:
+            if repository is not None and hasattr(repository, "list"):
+                matches = [
+                    row
+                    for row in repository.list()
+                    if row.harness_id.lower() == normalized_harness
+                    and row.canonical_model_id.lower() == model_id.lower()
+                ]
+                if len(matches) == 1:
+                    row = matches[0]
+                    canonical_provider = row.provider_id.lower()
+                    canonical_harness = row.harness_id.lower()
+                    if route is None:
+                        route = (row.capabilities or {}).get("model_route")
+                elif len(matches) > 1:
+                    raise ValueError(
+                        f"{profile_name}: ambiguous provider identity for model '{model_id}'"
+                    )
+        if not canonical_provider:
+            raise ValueError(
+                f"{profile_name}: cannot resolve canonical provider identity for model '{model_id}'"
+            )
+
+    account_fingerprint = explicit_account
+    if repository is not None and is_historical:
+        row = repository.get(canonical_provider, canonical_harness, model_id.lower())
+        if row is not None:
+            caps = dict(row.capabilities or {})
+            if route is None:
+                route = caps.get("model_route")
+            if account_fingerprint is None and caps.get("account_fingerprint"):
+                account_fingerprint = str(caps["account_fingerprint"]).strip() or None
+
+    return {
+        "provider_id": canonical_provider,
+        "harness_id": canonical_harness,
+        "canonical_model_id": model_id,
+        "route": route,
+        "account_fingerprint": account_fingerprint,
+        "effort": str(raw.get("effort") or "").strip() or None,
+        "is_native": False,
+        "is_historical": is_historical,
+    }
+
+
 class ReadOnlyHarness(Protocol):
     harness_id: str
     async def inspect(self) -> IntrospectionResult: ...

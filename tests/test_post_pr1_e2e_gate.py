@@ -38,7 +38,7 @@ def _make_profiles() -> dict[str, ProjectAgentProfile]:
         "thinking": ProjectAgentProfile(agent_id="codex", provider_id="codex", harness_id="codex-cli", model_id="gpt-5.6-luna", effort="medium"),
         "execution": ProjectAgentProfile(agent_id="codex", provider_id="codex", harness_id="codex-cli", model_id="gpt-5.6-luna", effort="medium"),
         "independent_review": ProjectAgentProfile(agent_id="antigravity", provider_id="antigravity", harness_id="agy-cli", model_id="claude-sonnet-5-5-medium", effort="medium"),
-        "fallback": ProjectAgentProfile(agent_id="codex", provider_id="codex", harness_id="codex-cli", model_id="gpt-5.6-luna", effort="medium"),
+        "fallback": ProjectAgentProfile(agent_id="codex", provider_id="codex", harness_id="codex-cli", model_id="gpt-5.5-mini", effort="medium"),
     }
 
 

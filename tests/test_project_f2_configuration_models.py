@@ -35,6 +35,8 @@ def _configuration(**overrides):
                 model_id=(
                     "claude-sonnet-5-5-medium"
                     if name == "independent_review"
+                    else "gpt-5.5-mini"
+                    if name == "fallback"
                     else "gpt-5.6-luna"
                 ),
                 effort="medium",
@@ -129,7 +131,7 @@ async def test_profile_validation_requires_live_model_and_role_evidence(monkeypa
                     "file_edit_roles": ["implementer"],
                     "read_only_roles": ["reviewer"],
                     "capability_status": "OBSERVED_READ_ONLY",
-                    "models": {"gpt-5.6-luna": ["medium"]},
+                    "models": {"gpt-5.6-luna": ["medium"], "gpt-5.5-mini": ["medium"]},
                     "native_openspec_setup": True,
                     "openspec_runtime": {"runtime_compatible": True},
                 },
