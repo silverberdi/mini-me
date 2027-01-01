@@ -2026,6 +2026,115 @@ class GitHubAdapter(GitHubAdapterInterface):
                 provider_detail=_safe_error(str(exc)),
             )
 
+    def _fetch_commit_check_runs(
+        self, repo: str, head_sha: str
+    ) -> list[dict[str, Any]] | ExternalActionResult[Any]:
+        """Fetch raw GitHub check_runs for an exact commit SHA across up to 5 pages."""
+        runs_for_sha: list[dict[str, Any]] = []
+        for page in range(1, 6):
+            response = self._request(
+                "GET",
+                f"/repos/{repo}/commits/{head_sha}/check-runs",
+                params={"per_page": 100, "page": page},
+            )
+            if response.status_code in (401, 403):
+                return ExternalActionResult(
+                    outcome=ExternalOutcome.FAILURE,
+                    source_adapter="github_rest",
+                    reason_code=ExternalReasonCode.AUTH_REQUIRED,
+                    retry_safety=RetrySafety.SAFE,
+                    provider_detail=f"HTTP {response.status_code}",
+                    error_message="GitHub App is unauthorized to observe commit checks.",
+                )
+            if response.status_code >= 400:
+                return ExternalActionResult(
+                    outcome=ExternalOutcome.UNKNOWN,
+                    source_adapter="github_rest",
+                    reason_code=ExternalReasonCode.UNOBSERVABLE,
+                    retry_safety=RetrySafety.SAFE,
+                    provider_detail=f"HTTP {response.status_code}",
+                    error_message="GitHub commit check result is unobservable.",
+                )
+            payload = response.json()
+            runs = payload.get("check_runs") if isinstance(payload, dict) else None
+            if not isinstance(runs, list):
+                return ExternalActionResult(
+                    outcome=ExternalOutcome.UNKNOWN,
+                    source_adapter="github_rest",
+                    reason_code=ExternalReasonCode.UNOBSERVABLE,
+                    retry_safety=RetrySafety.SAFE,
+                    error_message="GitHub returned a malformed commit check response.",
+                )
+            runs_for_sha.extend(
+                item for item in runs
+                if isinstance(item, dict)
+                and str(item.get("head_sha") or "").lower() == head_sha.lower()
+            )
+            if len(runs) < 100 or len(runs_for_sha) >= payload.get("total_count", 0):
+                break
+        return runs_for_sha
+
+    def list_check_runs(
+        self, repository: str, head_sha: str
+    ) -> ExternalActionResult[list[dict[str, Any]]]:
+        """Observe latest GitHub Actions check runs on an exact commit SHA."""
+        repo = self._repo(repository)
+        if not re.fullmatch(r"[0-9a-f]{40,64}", head_sha, re.IGNORECASE):
+            return ExternalActionResult(
+                outcome=ExternalOutcome.FAILURE,
+                source_adapter="github_rest",
+                reason_code=ExternalReasonCode.UNOBSERVABLE,
+                retry_safety=RetrySafety.SAFE,
+                error_message="GitHub check lookup requires an exact commit SHA.",
+            )
+        try:
+            fetched = self._fetch_commit_check_runs(repo, head_sha)
+            if isinstance(fetched, ExternalActionResult):
+                return fetched
+            latest_by_name: dict[str, dict[str, Any]] = {}
+            for item in fetched:
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                prev = latest_by_name.get(name)
+                key_new = (str(item.get("started_at") or item.get("created_at") or ""), int(item.get("id") or 0))
+                key_old = (
+                    (str(prev.get("started_at") or prev.get("created_at") or ""), int(prev.get("id") or 0))
+                    if prev
+                    else ("", -1)
+                )
+                if key_new >= key_old:
+                    latest_by_name[name] = item
+            normalized = [
+                {
+                    "repository": repo,
+                    "head_sha": head_sha,
+                    "check_name": name,
+                    "status": item.get("status"),
+                    "conclusion": item.get("conclusion"),
+                    "check_run_id": item.get("id"),
+                    "html_url": item.get("html_url"),
+                }
+                for name, item in latest_by_name.items()
+            ]
+            return ExternalActionResult(
+                outcome=ExternalOutcome.SUCCESS,
+                source_adapter="github_rest",
+                reason_code=ExternalReasonCode.EXECUTION_SUCCESS,
+                retry_safety=RetrySafety.SAFE,
+                data=normalized,
+                external_id=head_sha,
+            )
+        except (GitHubAuthorizationError, GitHubRemoteError, httpx.HTTPError, ValueError) as exc:
+            return ExternalActionResult(
+                outcome=ExternalOutcome.UNKNOWN,
+                source_adapter="github_rest",
+                reason_code=ExternalReasonCode.UNOBSERVABLE,
+                retry_safety=RetrySafety.SAFE,
+                provider_detail=str(exc),
+                error_message="GitHub commit check lookup failed.",
+            )
+
     def get_check_run_status(
         self, repository: str, head_sha: str, check_name: str
     ) -> ExternalActionResult[dict[str, Any]]:
@@ -2040,49 +2149,10 @@ class GitHubAdapter(GitHubAdapterInterface):
                 error_message="GitHub check lookup requires an exact commit SHA and check name.",
             )
         try:
-            matching: list[dict[str, Any]] = []
-            for page in range(1, 6):
-                response = self._request(
-                    "GET",
-                    f"/repos/{repo}/commits/{head_sha}/check-runs",
-                    params={"per_page": 100, "page": page},
-                )
-                if response.status_code in (401, 403):
-                    return ExternalActionResult(
-                        outcome=ExternalOutcome.FAILURE,
-                        source_adapter="github_rest",
-                        reason_code=ExternalReasonCode.AUTH_REQUIRED,
-                        retry_safety=RetrySafety.SAFE,
-                        provider_detail=f"HTTP {response.status_code}",
-                        error_message="GitHub App is unauthorized to observe commit checks.",
-                    )
-                if response.status_code >= 400:
-                    return ExternalActionResult(
-                        outcome=ExternalOutcome.UNKNOWN,
-                        source_adapter="github_rest",
-                        reason_code=ExternalReasonCode.UNOBSERVABLE,
-                        retry_safety=RetrySafety.SAFE,
-                        provider_detail=f"HTTP {response.status_code}",
-                        error_message="GitHub commit check result is unobservable.",
-                    )
-                payload = response.json()
-                runs = payload.get("check_runs") if isinstance(payload, dict) else None
-                if not isinstance(runs, list):
-                    return ExternalActionResult(
-                        outcome=ExternalOutcome.UNKNOWN,
-                        source_adapter="github_rest",
-                        reason_code=ExternalReasonCode.UNOBSERVABLE,
-                        retry_safety=RetrySafety.SAFE,
-                        error_message="GitHub returned a malformed commit check response.",
-                    )
-                matching.extend(
-                    item for item in runs
-                    if isinstance(item, dict)
-                    and item.get("name") == check_name
-                    and str(item.get("head_sha") or "").lower() == head_sha.lower()
-                )
-                if len(runs) < 100 or len(matching) >= payload.get("total_count", 0):
-                    break
+            fetched = self._fetch_commit_check_runs(repo, head_sha)
+            if isinstance(fetched, ExternalActionResult):
+                return fetched
+            matching = [item for item in fetched if item.get("name") == check_name]
             if not matching:
                 data = {
                     "repository": repo,
