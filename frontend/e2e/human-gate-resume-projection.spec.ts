@@ -73,6 +73,14 @@ test('Dashboard and Trabajo Actual follow the authoritative same-Run gate projec
     } else if (url.pathname.endsWith('/requests')) body = { eligible_requests: [], all_requests: [], closed_requests: [] };
     else if (url.pathname === '/api/v1/dashboard/overview') {
       body = { cost: { status: 'no_data', providers: [], series: [] }, temporal_telemetry: {} };
+    } else if (url.pathname === '/api/v1/dashboard/configuration-comparison') {
+      body = { status: 'no_data', points: [], models: [] };
+    } else if (url.pathname === '/api/v1/dashboard/stage-bottlenecks') {
+      body = { status: 'no_data', stages: [], points: [] };
+    } else if (url.pathname === '/api/v1/notices') {
+      body = { items: [], unread_count: 0 };
+    } else if (url.pathname.endsWith('/watchdog')) {
+      body = { items: [], observations: [] };
     } else if (url.pathname === '/api/v1/providers/quotas') body = { providers: [] };
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
   });

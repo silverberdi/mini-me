@@ -1520,8 +1520,8 @@ export class ProyectosComponent implements OnInit, OnDestroy {
       if (res.ok) {
         this.actionOk.set(true);
         this.actionMsg.set(`Proyecto '${proj.project_id}' actualizado con nuevos modelos y ajustes.`);
-        this.showEditModal = false;
         await this.refresh.refreshProjects();
+        this.showEditModal = false;
       } else {
         this.actionOk.set(false);
         this.actionMsg.set(`Error al actualizar proyecto: ${res.error || 'Verifica los parámetros'}`);
