@@ -1443,7 +1443,7 @@ class WatchdogObservationService:
                 "no las parafrasees ni sustituyas.\n"
                 "Responde en español con un único bloque JSON válido:\n"
                 '{"classification":"runtime_remediation|human_decision_required|structural_improvement_required",'
-                '"playbook":"A|B|C|D|E|F|none",'
+                '"playbook":"A|B|C|D|E|F|G|none",'
                 '"what_is_happening":"...",'
                 '"why_it_is_happening":"...",'
                 '"optimal_solution":"...",'
@@ -1484,6 +1484,9 @@ class WatchdogObservationService:
                 observation["evidence"]["semantic_model_status"] = "COMPLETED"
                 observation["evidence"]["semantic_analysis"] = answer
                 if structured is not None:
+                    structured = self._normalize_orphaned_readonly_stage_diagnosis(
+                        observation, structured
+                    )
                     observation["evidence"]["semantic_structured"] = structured
                     observation["improvement_suggestion"] = self._format_improvement_suggestion(
                         structured, fallback=answer
@@ -1541,10 +1544,37 @@ class WatchdogObservationService:
             }:
                 raw_pb = str(parsed.get("playbook") or "none").strip().upper()
                 parsed["playbook"] = (
-                    raw_pb if raw_pb in {"A", "B", "C", "D", "E", "F"} else "none"
+                    raw_pb if raw_pb in {"A", "B", "C", "D", "E", "F", "G"} else "none"
                 )
                 return parsed
         return None
+
+    @staticmethod
+    def _normalize_orphaned_readonly_stage_diagnosis(
+        observation: dict[str, Any], structured: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Allow bounded mechanical_retry for proven-gone orphaned processes on read-only stages."""
+        evidence = observation.get("evidence") or {}
+        if (
+            observation.get("root_cause") != "orphaned_stage_process"
+            or observation.get("stage") not in {"PROPOSAL_REVIEW", "CODE_REVIEW", "VALIDATING"}
+            or evidence.get("process_absence_proven") is not True
+            or structured.get("classification") != "structural_improvement_required"
+            or evidence.get("retry_exhausted") is True
+        ):
+            return structured
+        combined = " ".join(
+            str(structured.get(k) or "")
+            for k in ("what_is_happening", "why_it_is_happening", "human_notice")
+        ).lower()
+        if any(tok in combined for tok in ("oauth", "401", "unauthorized", "quota", "budget", "rejected")):
+            return structured
+        return {
+            **structured,
+            "classification": "runtime_remediation",
+            "playbook": "G",
+            "recommended_action": "mechanical_retry",
+        }
 
     @staticmethod
     def _format_improvement_suggestion(structured: dict[str, Any], *, fallback: str) -> str:
