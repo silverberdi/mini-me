@@ -248,3 +248,36 @@ test('offline recovery and PostgreSQL listener recovery refresh the authoritativ
     fixture('cleanup', projectId, runId);
   }
 });
+
+test('real commit-to-DOM path covers Verify to Apply without a model call', async ({ browser }) => {
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  const projectId = `issue868-verify-apply-${randomUUID()}`;
+  const runId = randomUUID();
+  const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
+  const context = await browser.newContext();
+  let page: Page | null = null;
+  const commitToDomMs: number[] = [];
+  try {
+    await Promise.all([
+      setupAuthSession(context, setup.token),
+      selectProject(context, projectId),
+    ]);
+    page = await context.newPage();
+    await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
+    await waitForAppMounted(page);
+
+    for (const stage of ['VERIFYING', 'IMPLEMENTING']) {
+      const committedAt = performance.now();
+      fixture('transition', projectId, runId, stage);
+      await expect(page.getByText(stage, { exact: true }).first()).toBeVisible({ timeout: 10000 });
+      commitToDomMs.push(Math.round((performance.now() - committedAt) * 1000) / 1000);
+    }
+
+    expect(commitToDomMs).toHaveLength(2);
+    expect(commitToDomMs.every((value) => value >= 0)).toBe(true);
+  } finally {
+    if (page) await page.close();
+    await context.close();
+    fixture('cleanup', projectId, runId);
+  }
+});
