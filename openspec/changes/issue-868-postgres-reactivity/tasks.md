@@ -20,5 +20,5 @@
 
 ## 4. Closure evidence
 
-- [x] 4.1 Compare isolated before/after measurements for checkout duration, transaction duration, pool availability, API state latency and commit→DOM latency; verify the report distinguishes observed evidence from missing instrumentation and does not claim an unproven cause.
+- [ ] 4.1 Compare isolated before/after measurements for checkout duration, transaction duration, pool availability, API state latency and commit→DOM latency; verify the report distinguishes observed evidence from missing instrumentation and does not claim an unproven cause. After-change commit→DOM evidence is complete (CI and Staging stable/reconnect samples); a comparable pre-change baseline has not been captured, so this task remains open.
 - [x] 4.2 Run the exact focused tests and OpenSpec strict validation for this Change; verify no pool/timeout/production/profile changes were introduced and preserve the candidate SHA and command outputs for review.
