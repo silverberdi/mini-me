@@ -422,6 +422,64 @@ def test_external_attempt_does_not_become_watchdog_or_external_rescue() -> None:
     assert point.source_coverage == "internal_run_linked_only"
 
 
+def test_external_rescue_time_uses_explicit_interval_and_excludes_effective_work() -> None:
+    uow, service = _service()
+    run = _run("external-rescue-time", "p1", 1)
+    uow.orchestration_runs.save(run)
+    start = run.created_at + timedelta(minutes=1)
+    end = start + timedelta(minutes=3)
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_STARTED",
+        created_at=run.created_at, evidence_references={"attempt_id": "attempt-time"},
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.IMPLEMENTING,
+        to_stage=OrchestrationStage.IMPLEMENTING, event_type="STAGE_INVOCATION_COMPLETED",
+        created_at=run.updated_at, evidence_references={"attempt_id": "attempt-time", "status": "COMPLETE", "duration_ms": 60000},
+    ))
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.COMPLETED,
+        to_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED", created_at=run.updated_at,
+    ))
+    ExternalRunInterventionTelemetryService(uow).register(
+        project_id="p1", run_id=run.run_id, stage="IMPLEMENTING", idempotency_id="rescue-time",
+        actor="sre@example.com", reason="repair", action="repair", evidence={
+            "result_run_id": run.run_id, "result_stage": "IMPLEMENTING", "result_status": "SUCCESS",
+            "start_at": start.isoformat(), "end_at": end.isoformat(),
+        },
+    )
+    projection = service.project("time")
+    rescue = next(series for series in projection.series if series.measure_id == "external_rescue_wait" and series.project_id == "p1")
+    effective = next(series for series in projection.series if series.measure_id == "effective_work" and series.project_id == "p1")
+    assert rescue.points[0].value == 3.0
+    assert rescue.points[0].category_values == {"external_rescue_wait": 3.0}
+    assert effective.points[0].value == 1.0
+
+
+def test_external_rescue_incomplete_interval_is_no_data() -> None:
+    uow, service = _service()
+    run = _run("external-rescue-no-data", "p1", 1)
+    run.stop_details = {"resolved_human_gates": []}
+    uow.orchestration_runs.save(run)
+    _completed_stage(uow, run)
+    uow.orchestration_stage_events.save(OrchestrationStageEvent(
+        run_id=run.run_id, from_stage=OrchestrationStage.COMPLETED,
+        to_stage=OrchestrationStage.COMPLETED, event_type="RUN_COMPLETED", created_at=run.updated_at,
+    ))
+    ExternalRunInterventionTelemetryService(uow).register(
+        project_id="p1", run_id=run.run_id, stage="IMPLEMENTING", idempotency_id="rescue-no-data",
+        actor="sre@example.com", reason="repair", action="repair", evidence={
+            "result_run_id": run.run_id, "result_stage": "IMPLEMENTING", "result_status": "SUCCESS",
+            "start_at": run.created_at.isoformat(),
+        },
+    )
+    projection = service.project("time")
+    rescue = next(series for series in projection.series if series.measure_id == "external_rescue_wait" and series.project_id == "p1")
+    assert rescue.no_data is True
+    assert "rescate_externo_sin_intervalo_completo" in projection.excluded
+
+
 def test_autonomy_excludes_contradictory_evidence_fail_closed() -> None:
     uow, service = _service()
     run = _run("ambiguous-outcome", "p1", 1)

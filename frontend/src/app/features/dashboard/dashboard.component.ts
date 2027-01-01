@@ -175,7 +175,7 @@ type DashboardProjectCard = { project: Project; run: OrchestrationRun | null };
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-3">
               <div>
                 <h3 class="text-sm font-semibold text-white">2. Tiempos de Entrega</h3>
-                <p class="text-[11px] text-slate-400" data-testid="temporal-measure-definitions">Trabajo efectivo, tiempo total transcurrido y espera observada (min)</p>
+                <p class="text-[11px] text-slate-400" data-testid="temporal-measure-definitions">Trabajo efectivo, tiempo total transcurrido, espera observada y rescate externo (min)</p>
               </div>
               <span class="text-[11px] font-mono text-slate-400">Unidad: min</span>
             </div>
@@ -940,7 +940,7 @@ export class DashboardComponent implements OnInit {
   }
 
   autonomyOutcomeSummary(outcomes: Record<string, number>): string {
-    return `Sin rescate interno registrado: ${outcomes['no_intervention'] || 0}; recuperación autónoma: ${outcomes['autonomous_recovery'] || 0}; autorización de gobernanza: ${outcomes['governance_authorization'] || 0}; bloqueo técnico: ${outcomes['technical_block'] || 0}; requirió operador: ${outcomes['operator_needed'] || 0}`;
+    return `Rescates externos: ${outcomes['external_rescue'] || 0}; sin rescate interno registrado: ${outcomes['no_intervention'] || 0}; recuperación autónoma: ${outcomes['autonomous_recovery'] || 0}; autorización de gobernanza: ${outcomes['governance_authorization'] || 0}; bloqueo técnico: ${outcomes['technical_block'] || 0}; requirió operador: ${outcomes['operator_needed'] || 0}`;
   }
 
   telemetrySeriesEvidence(series: TemporalTelemetrySeries): string {
@@ -955,7 +955,9 @@ export class DashboardComponent implements OnInit {
     const quality = point.quality === 'partial' ? 'cobertura parcial' : 'cobertura completa';
     const gateWait = point.category_values?.['human_gate_wait'];
     const gate = gateWait === undefined ? '' : ` · espera observada por gate humano: ${new Intl.NumberFormat('es').format(gateWait)} min`;
-    return `${runs} ejecuciones · ${quality}${gate}`;
+    const rescueWait = point.category_values?.['external_rescue_wait'];
+    const rescue = rescueWait === undefined ? '' : ` · rescate externo medido: ${new Intl.NumberFormat('es').format(rescueWait)} min`;
+    return `${runs} ejecuciones · ${quality}${gate}${rescue}`;
   }
 
   autonomySeriesSummary(series: TemporalTelemetrySeries): string {
@@ -1026,6 +1028,7 @@ export class DashboardComponent implements OnInit {
       { label: 'Trabajo efectivo', data: stages.map(s => s.effective_work_min), backgroundColor: '#34d399' },
       { label: 'Espera por capacidad', data: stages.map(s => s.capacity_wait_min), backgroundColor: '#f59e0b' },
       { label: 'Espera por aprobación humana', data: stages.map(s => s.human_approval_wait_min), backgroundColor: '#38bdf8' },
+      { label: 'Espera por rescate externo', data: stages.map(s => s.external_rescue_wait_min), backgroundColor: '#fb7185' },
       { label: 'Otras esperas observadas', data: stages.map(s => s.other_observed_wait_min), backgroundColor: '#a78bfa' },
       { label: 'Lapso sin cobertura', data: stages.map(s => s.uncovered_span_min), backgroundColor: '#64748b' },
     ];

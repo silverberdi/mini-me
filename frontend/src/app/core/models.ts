@@ -214,6 +214,7 @@ export interface TemporalTelemetryPoint {
   measure_id?: string | null;
   category_values?: Record<string, number>;
   autonomy_outcomes?: Record<string, number>;
+  external_rescue_count?: number;
   eligible_run_count?: number;
   eligible_stage_count?: number;
   autonomous_stage_count?: number;
@@ -351,6 +352,7 @@ export interface StageBottleneckStage {
   effective_work_min: number;
   capacity_wait_min: number;
   human_approval_wait_min: number;
+  external_rescue_wait_min: number;
   other_observed_wait_min: number;
   uncovered_span_min: number;
   total_min: number;

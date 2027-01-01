@@ -37,4 +37,5 @@ test('DashboardComponent renders autonomy with LineChartComponent while preservi
   assert.match(dashboardSrc, /telemetry-coverage-limitation/);
   assert.match(dashboardSrc, /chart-card-time/);
   assert.match(dashboardSrc, /<app-stacked-bar-chart/);
+  assert.match(dashboardSrc, /Rescates externos/);
 });

@@ -69,7 +69,7 @@ def test_postgres_api_projects_three_temporal_measures_and_human_gate_wait():
             payload = response.json()["time"]
             assert "ayudas externas no registradas" in payload["coverage_limitations"][0]
             measures = {series["measure_id"] for series in payload["series"] if series.get("project_id") == project_id}
-            assert measures == {"effective_work", "total_elapsed", "observed_wait"}
+            assert measures == {"effective_work", "total_elapsed", "observed_wait", "external_rescue_wait"}
             wait_series = next(series for series in payload["series"] if series.get("project_id") == project_id and series["measure_id"] == "observed_wait")
             assert wait_series["points"][0]["value"] == pytest.approx(1.0)
             assert wait_series["points"][0]["source_coverage"] == "internal_run_linked_only"

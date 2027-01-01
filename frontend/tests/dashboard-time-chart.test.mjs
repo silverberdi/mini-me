@@ -30,4 +30,6 @@ test('DashboardComponent renders Time dimension with LineChartComponent and reti
   assert.doesNotMatch(dashboardSrc, /<svg/);
   assert.doesNotMatch(dashboardSrc, /seriesPoints\(/);
   assert.doesNotMatch(dashboardSrc, /temporalTimeAxisLabel\(/);
+  assert.match(dashboardSrc, /rescate externo/);
+  assert.match(dashboardSrc, /Espera por rescate externo/);
 });

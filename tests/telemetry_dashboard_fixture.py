@@ -62,7 +62,8 @@ def main(action: str, suffix: str) -> None:
             uow.orchestration_runs.save(run)
             stages = [OrchestrationStage.EXPLORING, OrchestrationStage.PROPOSING,
                       OrchestrationStage.IMPLEMENTING, OrchestrationStage.VERIFYING,
-                      OrchestrationStage.CODE_REVIEW, OrchestrationStage.COMPLETED]
+                      OrchestrationStage.CODE_REVIEW, OrchestrationStage.PR1_PENDING,
+                      OrchestrationStage.DOC_CLOSING, OrchestrationStage.COMPLETED]
             for stage in stages:
                 uow.orchestration_stage_events.save(OrchestrationStageEvent(
                     run_id=run_id,
@@ -114,6 +115,35 @@ def main(action: str, suffix: str) -> None:
                 evidence={
                     "result_run_id": run_id, "result_stage": "IMPLEMENTING",
                     "result_status": "SUCCESS", "reference": f"artifact://{suffix}",
+                    "start_at": (now-timedelta(minutes=3)).isoformat(),
+                    "end_at": (now-timedelta(minutes=2)).isoformat(),
+                    "reference_run_id": "3fbbb8af-026b-40ca-a802-c78916e0da95",
+                    "reference_pr": 866,
+                },
+            )
+            for rescue_id, stage, start_offset, end_offset, reference_pr in (
+                ("telemetry-reference-code-review", "CODE_REVIEW", 2, 1, 871),
+                ("telemetry-reference-doc-closing", "DOC_CLOSING", 1, 0, 874),
+            ):
+                ExternalRunInterventionTelemetryService(uow).register(
+                    project_id="e2e-project", run_id=run_id, stage=stage,
+                    idempotency_id=f"{rescue_id}-{suffix}", actor="e2e-reference@example.com",
+                    reason="reference rescue", action="repair dependency", evidence={
+                        "result_run_id": run_id, "result_stage": stage, "result_status": "SUCCESS",
+                        "start_at": (now-timedelta(minutes=start_offset)).isoformat(),
+                        "end_at": (now-timedelta(minutes=end_offset)).isoformat(),
+                        "reference_run_id": "3fbbb8af-026b-40ca-a802-c78916e0da95",
+                        "reference_pr": reference_pr,
+                        "reference_authorization": "a30c4fa7-9af1-4533-bccd-24b5f04aea25" if stage == "CODE_REVIEW" else None,
+                    },
+                )
+            ExternalRunInterventionTelemetryService(uow).register(
+                project_id="e2e-project", run_id=run_id, stage="VERIFYING",
+                idempotency_id=f"telemetry-reference-incomplete-{suffix}", actor="e2e-reference@example.com",
+                reason="reference rescue with incomplete timing", action="repair dependency", evidence={
+                    "result_run_id": run_id, "result_stage": "VERIFYING", "result_status": "SUCCESS",
+                    "start_at": (now-timedelta(minutes=1)).isoformat(),
+                    "reference_run_id": "3fbbb8af-026b-40ca-a802-c78916e0da95",
                 },
             )
             ExternalRunInterventionTelemetryService(uow).register(

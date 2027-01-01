@@ -153,3 +153,30 @@ def test_stage_bottlenecks_merges_overlaps_excludes_contradictions_and_separates
     global_stages = {s.stage_key: s for s in global_view.stages}
     assert global_stages["VERIFYING"].total_min == 0.0
     assert global_stages["VERIFYING"].unmeasured_run_count == 1
+
+
+def test_stage_bottlenecks_project_external_rescue_wait_separately():
+    now = datetime(2026, 12, 21, 19, 0, tzinfo=UTC)
+    uow, event_repo = _make_uow(now)
+    event_repo._by_run["run-1"].extend([
+        SimpleNamespace(
+            event_type="EXTERNAL_INTERVENTION_RECORDED", from_stage="IMPLEMENTING", to_stage="IMPLEMENTING",
+            created_at=now - timedelta(minutes=23), evidence_references={
+                "stage": "IMPLEMENTING", "classification": "confirmed", "origin": "external",
+                "evidence": {"start_at": (now - timedelta(minutes=21)).isoformat(), "end_at": (now - timedelta(minutes=19)).isoformat()},
+            },
+        ),
+        SimpleNamespace(
+            event_type="EXTERNAL_INTERVENTION_RECORDED", from_stage="IMPLEMENTING", to_stage="IMPLEMENTING",
+            created_at=now - timedelta(minutes=22), evidence_references={
+                "stage": "IMPLEMENTING", "classification": "confirmed", "origin": "external",
+                "evidence": {"start_at": (now - timedelta(minutes=20)).isoformat(), "end_at": (now - timedelta(minutes=18)).isoformat()},
+            },
+        ),
+    ])
+    projection = StageBottleneckService(uow).project(window_days=30, project_id="proj-a")
+    impl = next(stage for stage in projection.stages if stage.stage_key == "IMPLEMENTING")
+    assert impl.external_rescue_wait_min == 3.0
+    assert impl.human_approval_wait_min == 1.0
+    assert impl.effective_work_min == 9.0
+    assert any(interval.category == "external_rescue_wait" for contribution in impl.contributions for interval in contribution.intervals)
