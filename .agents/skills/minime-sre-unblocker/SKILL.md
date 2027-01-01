@@ -42,6 +42,10 @@ Use only when `stop_details` retains an orphaned `partial_implementation_recover
 
 Use only when `DOC_CLOSING` or `PR2_PENDING` is blocked because the Run's `doc-close-*` branch or documentation worktree is out of sync with `origin/<base>` (e.g., non-fast-forward push rejection or stale base commit). Delegate to the coordinator's bounded documentation worktree/branch resync authority for that `run_id` and `change_name`.
 
+### G. Orphaned process in read-only / idempotent stage (`mechanical_retry`)
+
+Use when `root_cause` is `orphaned_stage_process` with `process_absence_proven: true` in a read-only or idempotent stage (`PROPOSAL_REVIEW`, `CODE_REVIEW`, `VALIDATING`) where no substantive rejection, conflict, auth/401, quota error, or exhausted retry limit exists. Classify as `runtime_remediation` with `playbook: "G"` and recommend `mechanical_retry` (bounded to max 3 attempts for that stage/incident). Escalate as `structural_improvement_required` only if retries are exhausted or logs/evidence show a recurring code/provider defect.
+
 ## Anti-loop and escalation criteria
 
 - If `pending_corrections` repeats across cycles on the same requirement/location or the Run has repeated `Verify -> Apply` returns without measurable progress, classify as `structural_improvement_required` with `playbook: "none"` and concrete RCA (`what_is_happening`, `why_it_is_happening`, `optimal_solution`) so the Run escalates cleanly to `NEEDS_HUMAN` instead of looping.
@@ -49,7 +53,7 @@ Use only when `DOC_CLOSING` or `PR2_PENDING` is blocked because the Run's `doc-c
 
 ## Output
 
-Classify every diagnosis into exactly one `classification` and one `playbook` (`A|B|C|D|E|F|none`):
+Classify every diagnosis into exactly one `classification` and one `playbook` (`A|B|C|D|E|F|G|none`):
 
 1. `runtime_remediation`: blocker is safely resolvable in runtime through an existing deterministic `mini me` recovery authority (e.g. `mechanical_retry`, `clear_stale_worktree_lock`, `refresh_mcp_oauth`, `reanchor_post_pr1_worktree`, `clear_orphaned_recovery_claim`, `resync_doc_close_branch`).
 2. `human_decision_required`: blocker requires a business, product-scope, credential, or irreversible human decision. Preserve the original question/options unchanged and attach concrete `suggested_options` + technical context.

@@ -1252,3 +1252,33 @@ def test_fetch_pr1_state_for_watchdog_resolves_repo_from_provider_connections():
     data_pr2 = fetch_pr1_state_for_watchdog(uow, run_pr2, _Registry())
     assert captured == {"repository": "silverberdi/mini-me", "pr_number": 893}
     assert data_pr2 == {"number": 893, "mergeable": True, "mergeable_state": "clean"}
+
+
+def test_normalize_orphaned_readonly_stage_diagnosis_enables_playbook_g() -> None:
+    obs = {
+        "stage": "PROPOSAL_REVIEW",
+        "root_cause": "orphaned_stage_process",
+        "evidence": {"process_absence_proven": True, "job_log_count": 0},
+    }
+    structured = {
+        "classification": "structural_improvement_required",
+        "playbook": "none",
+        "what_is_happening": "Child process disappeared in PROPOSAL_REVIEW.",
+        "why_it_is_happening": "No logs emitted before exit.",
+    }
+    normalized = WatchdogObservationService._normalize_orphaned_readonly_stage_diagnosis(
+        obs, structured
+    )
+    assert normalized["classification"] == "runtime_remediation"
+    assert normalized["playbook"] == "G"
+    assert normalized["recommended_action"] == "mechanical_retry"
+
+    quota_structured = {
+        **structured,
+        "why_it_is_happening": "Provider returned 401 unauthorized or quota exceeded.",
+    }
+    preserved = WatchdogObservationService._normalize_orphaned_readonly_stage_diagnosis(
+        obs, quota_structured
+    )
+    assert preserved["classification"] == "structural_improvement_required"
+    assert preserved["playbook"] == "none"
