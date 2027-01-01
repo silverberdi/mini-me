@@ -968,6 +968,7 @@ def scheduler_run_cmd(
     from minime.services.watchdog_service import (
         WatchdogObservationService,
         fetch_pr1_state_for_watchdog,
+        is_pr_ci_failing,
         is_pr_ready_for_merge_attempt,
     )
     from minime.services.worktree_manager import WorktreeManager
@@ -1495,7 +1496,15 @@ def scheduler_run_cmd(
                             OrchestrationStage.PR1_PENDING,
                             OrchestrationStage.PR2_PENDING,
                         }
-                        and is_pr_ready_for_merge_attempt(
+                        and (
+                            lambda effective_pr_state: (
+                                is_pr_ready_for_merge_attempt(effective_pr_state)
+                                or (
+                                    active_run.current_stage == OrchestrationStage.PR1_PENDING
+                                    and is_pr_ci_failing(effective_pr_state)
+                                )
+                            )
+                        )(
                             pr_state
                             if pr_state is not None
                             else fetch_pr1_state_for_watchdog(
