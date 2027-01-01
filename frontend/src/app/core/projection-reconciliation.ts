@@ -9,8 +9,7 @@ export function reconcileSnapshot<T extends { updated_at?: string }>(
   return incoming.map(value => {
     const prior = previous.get(identity(value));
     if (!prior) return value;
-    if (!value.updated_at) return prior;
-    if (prior.updated_at && value.updated_at < prior.updated_at) return prior;
+    if (value.updated_at && prior.updated_at && value.updated_at < prior.updated_at) return prior;
     return value;
   });
 }
