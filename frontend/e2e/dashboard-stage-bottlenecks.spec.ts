@@ -49,9 +49,10 @@ test('Dashboard Cuellos de Botella (Etapas) renders stacked min-run bars, dispat
         effective_work_min: 9,
         capacity_wait_min: 2,
         human_approval_wait_min: 1,
+        external_rescue_wait_min: 3,
         other_observed_wait_min: 0,
         uncovered_span_min: 3,
-        total_min: 15,
+        total_min: 18,
         measured_run_count: 2,
         unmeasured_run_count: 0,
         coverage_pct: 100.0,
@@ -61,7 +62,7 @@ test('Dashboard Cuellos de Botella (Etapas) renders stacked min-run bars, dispat
             project_id: 'proj-a',
             project_label: 'Proyecto Alfa',
             change_name: 'chg-1',
-            total_minutes: 10,
+            total_minutes: 13,
             intervals: [
               {
                 category: 'effective_work',
@@ -70,6 +71,14 @@ test('Dashboard Cuellos de Botella (Etapas) renders stacked min-run bars, dispat
                 end_at: '2026-12-21T18:36:00Z',
                 duration_minutes: 4,
                 source: 'STAGE_INVOCATION_COMPLETED',
+              },
+              {
+                category: 'external_rescue_wait',
+                category_label: 'Espera por rescate externo',
+                start_at: '2026-12-21T18:39:00Z',
+                end_at: '2026-12-21T18:42:00Z',
+                duration_minutes: 3,
+                source: 'EXTERNAL_INTERVENTION_RECORDED',
               },
               {
                 category: 'capacity_wait',
@@ -153,6 +162,7 @@ test('Dashboard Cuellos de Botella (Etapas) renders stacked min-run bars, dispat
   await expect(page.getByTestId('stage-bottlenecks-summary')).toContainText('1');
 
   await page.getByTestId('stage-bottlenecks-stage-cards').getByRole('button', { name: /Apply/ }).click();
-  await expect(page.getByTestId('stage-bottlenecks-selected-detail')).toContainText('Apply (15 min-run)');
+  await expect(page.getByTestId('stage-bottlenecks-selected-detail')).toContainText('Apply (18 min-run)');
   await expect(page.getByTestId('stage-bottlenecks-selected-detail')).toContainText('Espera por capacidad: 2 min');
+  await expect(page.getByTestId('stage-bottlenecks-selected-detail')).toContainText('Espera por rescate externo: 3 min');
 });

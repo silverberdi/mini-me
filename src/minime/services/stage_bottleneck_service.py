@@ -14,6 +14,7 @@ CATEGORY_LABELS = {
     "effective_work": "Trabajo efectivo",
     "capacity_wait": "Espera por capacidad",
     "human_approval_wait": "Espera por aprobación humana",
+    "external_rescue_wait": "Espera por rescate externo",
     "other_observed_wait": "Otras esperas observadas",
     "uncovered_span": "Lapso sin cobertura",
 }
@@ -52,6 +53,11 @@ def _enum_text(value: Any) -> str:
 
 
 def _utc_dt(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     if not isinstance(value, datetime):
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
@@ -153,6 +159,7 @@ class StageBottleneckStageDTO(BaseModel):
     effective_work_min: float = 0.0
     capacity_wait_min: float = 0.0
     human_approval_wait_min: float = 0.0
+    external_rescue_wait_min: float = 0.0
     other_observed_wait_min: float = 0.0
     uncovered_span_min: float = 0.0
     total_min: float = 0.0
@@ -310,9 +317,10 @@ class StageBottleneckService:
             eff = round(stage_totals[skey].get("effective_work", 0.0), 3)
             cap = round(stage_totals[skey].get("capacity_wait", 0.0), 3)
             hum = round(stage_totals[skey].get("human_approval_wait", 0.0), 3)
+            rescue = round(stage_totals[skey].get("external_rescue_wait", 0.0), 3)
             oth = round(stage_totals[skey].get("other_observed_wait", 0.0), 3)
             unc = round(stage_totals[skey].get("uncovered_span", 0.0), 3)
-            tot = round(eff + cap + hum + oth + unc, 3)
+            tot = round(eff + cap + hum + rescue + oth + unc, 3)
             m_count = len(stage_measured_runs.get(skey, set()))
             u_count = len(stage_unmeasured_runs.get(skey, set()) - stage_measured_runs.get(skey, set()))
             denom = m_count + u_count
@@ -324,6 +332,7 @@ class StageBottleneckService:
                     effective_work_min=eff,
                     capacity_wait_min=cap,
                     human_approval_wait_min=hum,
+                    external_rescue_wait_min=rescue,
                     other_observed_wait_min=oth,
                     uncovered_span_min=unc,
                     total_min=tot,
@@ -392,6 +401,7 @@ class StageBottleneckService:
         gate_starts: dict[str, tuple[datetime, str]] = {}
         cap_starts: dict[str, tuple[datetime, str]] = {}
         other_starts: dict[str, tuple[datetime, str]] = {}
+        rescue_intervals: list[tuple[datetime, datetime, str, str]] = []
         dispatch_starts: dict[str, datetime] = {}
         orphan_resolved: dict[tuple[str, str], datetime] = {}
 
@@ -405,6 +415,20 @@ class StageBottleneckService:
             refs = _value(event, "evidence_references", {}) or {}
             if not isinstance(refs, dict):
                 refs = {}
+
+            if ev_type == "EXTERNAL_INTERVENTION_RECORDED":
+                if refs.get("classification") != "confirmed" or refs.get("origin") != "external":
+                    continue
+                evidence = refs.get("evidence", {})
+                start = next((_utc_dt(evidence.get(key)) for key in ("rescue_started_at", "start_at", "started_at") if isinstance(evidence, dict) and evidence.get(key)), None)
+                end = next((_utc_dt(evidence.get(key)) for key in ("rescue_ended_at", "end_at", "ended_at") if isinstance(evidence, dict) and evidence.get(key)), None)
+                stage = _normalize_stage(refs.get("stage") or _value(event, "to_stage")) or current_stage_hint
+                if start is None or end is None or end < start or not stage:
+                    contradictory += 1
+                else:
+                    traversed_stages.add(stage)
+                    rescue_intervals.append((start, end, stage, "EXTERNAL_INTERVENTION_RECORDED"))
+                continue
 
             if ev_type == "STAGE_TRANSITION":
                 from_s = _normalize_stage(_value(event, "from_stage"))
@@ -557,6 +581,9 @@ class StageBottleneckService:
                 cat = "capacity_wait" if t_refs.get("wait_category") == "capacity_wait" else "other_observed_wait"
                 intervals["DISPATCH"][cat].append((run_created, t_dt, "ADMITTED_TO_FIRST_STAGE"))
 
+        for start, end, stage, source in rescue_intervals:
+            intervals[stage]["external_rescue_wait"].append((start, end, source))
+
         # Compute uncovered_span only for stages with known valid bounds [b_start, b_end]
         unmeasured_stages: set[str] = set()
         for skey in traversed_stages:
@@ -568,7 +595,7 @@ class StageBottleneckService:
                     unmeasured_stages.add(skey)
                     continue
                 covered: list[tuple[datetime, datetime]] = []
-                for cat in ("effective_work", "capacity_wait", "human_approval_wait", "other_observed_wait"):
+                for cat in ("effective_work", "capacity_wait", "human_approval_wait", "external_rescue_wait", "other_observed_wait"):
                     for s_dt, e_dt, _src in intervals[skey].get(cat, []):
                         covered.append((s_dt, e_dt))
                 for gap_s, gap_e in _subtract_intervals(b_start, b_end, covered):

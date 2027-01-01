@@ -17,6 +17,11 @@ def _value(item: Any, name: str, default: Any = None) -> Any:
 
 
 def _timestamp(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     if not isinstance(value, datetime):
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
@@ -34,6 +39,7 @@ class TemporalTelemetryPointDTO(BaseModel):
     category_values: dict[str, float] = Field(default_factory=dict)
     autonomy_outcomes: dict[str, int] = Field(default_factory=dict)
     actor_breakdown: dict[str, int] = Field(default_factory=dict)
+    external_rescue_count: int = 0
     eligible_run_count: int = 0
     eligible_stage_count: int = 0
     autonomous_stage_count: int = 0
@@ -409,7 +415,9 @@ class TemporalMultiseriesTelemetryService:
         value = " ".join(str(_value(action, key, "")) for key in ("precondition_gate", "resulting_gate", "summary")) .lower()
         return any(term in value for term in ("governance", "scope", "authorization", "authorisation", "proposal"))
 
-    def run_time_measurements(self, run: Any) -> dict[str, Any]:
+    def run_time_measurements(
+        self, run: Any, *, window_start: datetime | None = None, window_end: datetime | None = None
+    ) -> dict[str, Any]:
         """Return canonical Run time measures only when their persisted evidence is complete."""
         events_repo = getattr(self.uow, "orchestration_stage_events", None)
         events = list(events_repo.list_by_run(_value(run, "run_id"))) if events_repo and hasattr(events_repo, "list_by_run") else []
@@ -427,6 +435,10 @@ class TemporalMultiseriesTelemetryService:
             "human_gate_wait_ms": 0,
             "effective_work_sources": [],
             "observed_wait_sources": [],
+            "external_rescue_wait_ms": None,
+            "external_rescue_sources": [],
+            "external_rescue_count": 0,
+            "external_rescue_coverage": "no_data",
             "coverage_quality": "partial_internal_sources",
         }
         invocations: dict[str, Any] = {}
@@ -482,19 +494,75 @@ class TemporalMultiseriesTelemetryService:
         if wait_complete:
             result["observed_wait_ms"] = wait_ms
             result["human_gate_wait_ms"] = wait_ms
+        rescue_intervals, rescue_count, rescue_coverage = self._external_rescue_intervals(
+            events, lower_bound=window_start, upper_bound=window_end
+        )
+        result["external_rescue_count"] = rescue_count
+        result["external_rescue_coverage"] = rescue_coverage
+        if rescue_intervals:
+            result["external_rescue_wait_ms"] = int(sum((end - start).total_seconds() * 1000 for start, end in rescue_intervals))
+            result["external_rescue_sources"] = [_iso(item) for interval in rescue_intervals for item in interval]
         return result
+
+    @staticmethod
+    def _external_rescue_intervals(
+        events: list[Any], *, lower_bound: datetime | None = None, upper_bound: datetime | None = None
+    ) -> tuple[list[tuple[datetime, datetime]], int, str]:
+        """Read explicit interval evidence from confirmed external ledger events only."""
+        intervals: list[tuple[datetime, datetime]] = []
+        confirmed_count = 0
+        incomplete = False
+        for event in events:
+            refs = _value(event, "evidence_references", {}) or {}
+            if (_value(event, "event_type") != "EXTERNAL_INTERVENTION_RECORDED"
+                    or refs.get("classification") != "confirmed"
+                    or refs.get("origin") != "external"):
+                continue
+            confirmed_count += 1
+            evidence = refs.get("evidence", {})
+            if not isinstance(evidence, dict):
+                incomplete = True
+                continue
+            start = next((_timestamp(evidence.get(key)) for key in ("rescue_started_at", "start_at", "started_at") if evidence.get(key)), None)
+            end = next((_timestamp(evidence.get(key)) for key in ("rescue_ended_at", "end_at", "ended_at") if evidence.get(key)), None)
+            if start is None or end is None or end < start:
+                incomplete = True
+                continue
+            if lower_bound is not None:
+                start = max(start, lower_bound)
+            if upper_bound is not None:
+                end = min(end, upper_bound)
+            if end <= start:
+                continue
+            intervals.append((start, end))
+        if not intervals:
+            return [], confirmed_count, "incomplete" if incomplete else "no_data"
+        intervals.sort()
+        merged: list[tuple[datetime, datetime]] = [intervals[0]]
+        for start, end in intervals[1:]:
+            previous_start, previous_end = merged[-1]
+            if start <= previous_end:
+                merged[-1] = (previous_start, max(previous_end, end))
+            else:
+                merged.append((start, end))
+        return merged, confirmed_count, "incomplete" if incomplete else "complete"
 
     def _project_time(self, projects: list[Any], project_ids: list[str], runs: list[Any], window_days: int, granularity: str, now: datetime, start: Any) -> TemporalTelemetryProjectionDTO:
         measures = (
             ("effective_work", "Trabajo efectivo", "min"),
             ("total_elapsed", "Tiempo total transcurrido", "min"),
             ("observed_wait", "Espera observada", "min"),
+            ("external_rescue_wait", "Espera por rescate externo", "min"),
         )
         values: dict[tuple[str, str, str], list[tuple[datetime, float, list[str], int, int, int]]] = defaultdict(list)
         excluded: dict[str, int] = defaultdict(int)
         for run in runs:
             project_id = str(_value(run, "project_id") or "")
-            measurement = self.run_time_measurements(run)
+            measurement = self.run_time_measurements(
+                run,
+                window_start=datetime(start.year, start.month, start.day, tzinfo=UTC),
+                window_end=now,
+            )
             if not measurement:
                 excluded["duracion_total_sin_cierre_verificado"] += 1
                 continue
@@ -513,6 +581,10 @@ class TemporalMultiseriesTelemetryService:
                 values[(project_id, "observed_wait", bucket)].append((terminal_time, measurement["observed_wait_ms"]/60000, measurement["observed_wait_sources"] or [_iso(terminal_time)], 0, 0, 1))
             else:
                 excluded["espera_observada_sin_intervalos_completos"] += 1
+            if measurement["external_rescue_wait_ms"] is not None:
+                values[(project_id, "external_rescue_wait", bucket)].append((terminal_time, measurement["external_rescue_wait_ms"]/60000, measurement["external_rescue_sources"], 0, 0, 1))
+            elif measurement["external_rescue_coverage"] == "incomplete":
+                excluded["rescate_externo_sin_intervalo_completo"] += 1
 
         axis = self._axis(start, now.date(), granularity)
         series: list[TemporalTelemetrySeriesDTO] = []
@@ -520,11 +592,11 @@ class TemporalMultiseriesTelemetryService:
             measure_scopes: list[TemporalTelemetrySeriesDTO] = []
             for index, project_id in enumerate(project_ids):
                 data = {bucket: points for (pid, mid, bucket), points in values.items() if pid == project_id and mid == measure_id}
-                points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only", "measure_id": measure_id, "category_values": ({"human_gate_wait": point.value} if measure_id == "observed_wait" else {})}) for point in self._points(data, axis)]
+                points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only", "measure_id": measure_id, "category_values": ({"human_gate_wait": point.value} if measure_id == "observed_wait" else {"external_rescue_wait": point.value} if measure_id == "external_rescue_wait" else {})}) for point in self._points(data, axis)]
                 measure_scopes.append(TemporalTelemetrySeriesDTO(series_id=f"project:{project_id}:{measure_id}", label=f"{self._project_label(projects, project_id)} · {label}", project_id=project_id, color=self.COLORS[(index*len(measures)+measure_index+1)%len(self.COLORS)], measure_id=measure_id, units=unit, points=points, no_data=not bool(points)))
             global_values = {bucket: [item for (pid, mid, b), items in values.items() if mid == measure_id and b == bucket for item in items] for bucket in axis}
             global_values = {bucket: items for bucket, items in global_values.items() if items}
-            global_points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only", "measure_id": measure_id, "category_values": ({"human_gate_wait": point.value} if measure_id == "observed_wait" else {})}) for point in self._points(global_values, axis)]
+            global_points = [point.model_copy(update={"quality": "partial", "source_coverage": "internal_run_linked_only", "measure_id": measure_id, "category_values": ({"human_gate_wait": point.value} if measure_id == "observed_wait" else {"external_rescue_wait": point.value} if measure_id == "external_rescue_wait" else {})}) for point in self._points(global_values, axis)]
             measure_scopes.insert(0, TemporalTelemetrySeriesDTO(series_id=f"global:{measure_id}", label=f"Global · {label}", color=self.COLORS[measure_index%len(self.COLORS)], measure_id=measure_id, units=unit, points=global_points, no_data=not bool(global_points)))
             series.extend(measure_scopes)
         return TemporalTelemetryProjectionDTO(dimension="time", window_days=window_days, granularity=granularity, axis=axis, series=series, no_data=not any(item.points for item in series), units="min", excluded=dict(excluded), coverage_limitations=["Solo se contabilizan intervalos observados en fuentes internas vinculadas al Run; las esperas o ayudas externas no registradas no pueden descartarse."], comparable_since=min((_iso(item[0]) for items in values.values() for item in items), default=None))
@@ -628,6 +700,7 @@ class TemporalMultiseriesTelemetryService:
             ),
             autonomy_outcomes=autonomy_outcomes,
             actor_breakdown=actor_breakdown,
+            external_rescue_count=autonomy_outcomes.get("external_rescue", 0),
             eligible_run_count=sum(item[5] for item in values),
             eligible_stage_count=sum(item[3] for item in values),
             autonomous_stage_count=sum(item[4] for item in values),
