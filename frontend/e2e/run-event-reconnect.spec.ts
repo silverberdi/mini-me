@@ -335,11 +335,10 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
         await eventStream;
         stableSamples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
 
-        await context.setOffline(true);
-        await page.waitForTimeout(500);
-        const reconnectedEventStream = eventStreamResponse(page);
-        await context.setOffline(false);
-        await reconnectedEventStream;
+        // Reconnect the PostgreSQL listener before the commit. The fixture
+        // waits for the successor listener, so the measured interval starts
+        // only after LISTEN/NOTIFY is available again.
+        fixture('recover-listener', projectId, runId);
         reconnectSamples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
       } finally {
         await page.close();
@@ -359,7 +358,7 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
       reconnect_samples: reconnectSamples.length,
       reconnect_p50_ms: reconnectP50,
       reconnect_p95_ms: reconnectP95,
-      conditions: '10 isolated runs; 10 stable + 10 browser-SSE reconnect post-commit samples; SSE HTTP 200 observed before each sample; no model calls; scheduler not required',
+      conditions: '10 isolated runs; 10 stable + 10 PostgreSQL-listener-reconnect post-commit samples; SSE HTTP 200 observed before each sample; no model calls; scheduler not required',
     }));
     expect(stableSamples).toHaveLength(10);
     expect(reconnectSamples).toHaveLength(10);
