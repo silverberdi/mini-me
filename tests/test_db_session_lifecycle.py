@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import TimeoutError as SqlAlchemyTimeoutError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from minime.db.session import DatabaseSessionManager, observe_postgres_activity
 
@@ -88,3 +90,56 @@ def test_activity_snapshot_is_aggregate_and_does_not_leak_connection_details(cap
     assert record.idle_in_transaction_count == 0
     assert record.active_connection_count == 1
     assert "postgresql" not in record.getMessage()
+
+
+def test_health_check_releases_health_connection_before_activity_snapshot(monkeypatch, caplog):
+    engine = create_engine("sqlite://", poolclass=QueuePool, pool_size=1, max_overflow=0)
+    manager = DatabaseSessionManager("postgresql://redacted@localhost/minime_test")
+    manager._engine = engine
+    manager._sessionmaker = sessionmaker(bind=engine)
+    _events: list[str] = []
+    event.listen(engine.pool, "checkout", lambda *_: _events.append("checkout"))
+    event.listen(engine.pool, "checkin", lambda *_: _events.append("checkin"))
+    monkeypatch.setattr(
+        "minime.db.session.observe_postgres_activity",
+        lambda _engine: _events.append("activity"),
+    )
+
+    with caplog.at_level(logging.INFO, logger="minime.db.session"):
+        healthy, _ = manager.check_health()
+
+    assert healthy is True
+    assert _events.index("checkin") < _events.index("activity")
+    assert not any(record.message == "postgres.connection.timeout" for record in caplog.records)
+
+
+def test_queue_pool_acquisition_timeout_is_logged_without_connection_details(caplog):
+    engine = create_engine(
+        "sqlite://",
+        poolclass=QueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.01,
+    )
+    manager = DatabaseSessionManager("postgresql://redacted@localhost/minime_test")
+    manager._engine = engine
+    manager._sessionmaker = sessionmaker(bind=engine)
+    held = engine.connect()
+    try:
+        with caplog.at_level(logging.WARNING, logger="minime.db.session"):
+            try:
+                with manager.session() as session:
+                    session.execute(text("select 1"))
+            except SqlAlchemyTimeoutError:
+                pass
+            else:
+                raise AssertionError("expected QueuePool acquisition timeout")
+
+        record = next(record for record in caplog.records if record.message == "postgres.connection.timeout")
+        assert record.db_timeout_source == "session_acquisition"
+        assert record.pool_checked_out == 1
+        assert "redacted" not in record.getMessage()
+        assert "sqlite" not in record.getMessage()
+    finally:
+        held.close()
+        engine.dispose()

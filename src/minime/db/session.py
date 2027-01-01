@@ -29,6 +29,20 @@ class SchemaInvariantResult:
 EXPECTED_ALEMBIC_HEAD = "issue718_stage_budget_reservations"
 
 
+def _log_pool_timeout(pool, *, source: str) -> None:
+    logger.warning(
+        "postgres.connection.timeout",
+        extra={
+            "db_pool_event": "timeout",
+            "db_timeout_source": source,
+            "pool_timeout_seconds": getattr(pool, "_timeout", None),
+            "pool_checked_out": pool.checkedout(),
+            "pool_size": pool.size(),
+            "pool_overflow": pool.overflow(),
+        },
+    )
+
+
 def verify_physical_schema_invariants(engine: Engine) -> SchemaInvariantResult:
     """Verify the physical PostgreSQL schema against SQLAlchemy metadata.
 
@@ -135,16 +149,7 @@ def _install_lifecycle_observers(engine: Engine) -> None:
     @event.listens_for(engine, "handle_error")
     def _pool_error(exception_context) -> None:
         if isinstance(exception_context.original_exception, SqlAlchemyTimeoutError):
-            logger.warning(
-                "postgres.connection.timeout",
-                extra={
-                    "db_pool_event": "timeout",
-                    "pool_timeout_seconds": getattr(pool, "_timeout", None),
-                    "pool_checked_out": pool.checkedout(),
-                    "pool_size": pool.size(),
-                    "pool_overflow": pool.overflow(),
-                },
-            )
+            _log_pool_timeout(pool, source="engine_handle_error")
 
 
 @event.listens_for(Session, "after_begin")
@@ -249,7 +254,9 @@ class DatabaseSessionManager:
             yield sess
             sess.info["minime_transaction_outcome"] = "commit"
             sess.commit()
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, SqlAlchemyTimeoutError):
+                _log_pool_timeout(self.engine.pool, source="session_acquisition")
             sess.info["minime_transaction_outcome"] = "rollback"
             sess.rollback()
             raise
@@ -261,10 +268,13 @@ class DatabaseSessionManager:
         try:
             with self.session() as s:
                 result = s.execute(text("SELECT 1")).scalar()
-                if result == 1:
-                    observe_postgres_activity(self.engine)
-                    return True, "PostgreSQL connected and healthy"
+            if result != 1:
                 return False, f"Unexpected health check response: {result}"
+            # Run the diagnostic after the health transaction has committed and
+            # returned its connection. This must not consume a second checkout
+            # while the health probe still owns the first one.
+            observe_postgres_activity(self.engine)
+            return True, "PostgreSQL connected and healthy"
         except Exception as e:
             return False, f"Database connection error: {e}"
 
