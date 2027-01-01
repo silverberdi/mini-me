@@ -39,6 +39,15 @@ async function transitionAndMeasure(page: Page, projectId: string, runId: string
   return domAtEpochMs - committed.committed_at_epoch_ms;
 }
 
+function eventStreamResponse(page: Page): Promise<void> {
+  return page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === 'GET'
+      && url.pathname === '/api/v1/events'
+      && response.status() === 200;
+  }, { timeout: 15000 }).then(() => undefined);
+}
+
 function observeRunSnapshots(page: Page, projectId: string, runId: string): string[] {
   const observedStages: string[] = [];
   page.on('response', async (response) => {
@@ -115,8 +124,10 @@ test('same-stage human gate arrives through PostgreSQL SSE and stays current unt
     await waitForAppMounted(page);
     await expect.poll(() => eventStatuses.includes(200)).toBeTruthy();
     await expect.poll(() => observedProjections.length).toBeGreaterThan(0);
+    const eventStream = eventStreamResponse(page);
     await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
     await waitForAppMounted(page);
+    await eventStream;
     fixture('gate-create', projectId, runId);
 
     await expect.poll(
@@ -303,8 +314,9 @@ test('real commit-to-DOM path covers Verify to Apply without a model call', asyn
 
 test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs', async ({ browser }) => {
   test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
-  const context = await browser.newContext();
-  const samples: number[] = [];
+  test.setTimeout(180000);
+  const stableSamples: number[] = [];
+  const reconnectSamples: number[] = [];
   const fixtures: Array<{ projectId: string; runId: string }> = [];
   try {
     for (let index = 0; index < 10; index += 1) {
@@ -312,32 +324,47 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
       const runId = randomUUID();
       fixtures.push({ projectId, runId });
       const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
-      await setupAuthSession(context, setup.token);
-      await selectProject(context, projectId);
+      const context = await browser.newContext();
       const page = await context.newPage();
       try {
+        await setupAuthSession(context, setup.token);
+        await selectProject(context, projectId);
+        const eventStream = eventStreamResponse(page);
         await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
         await waitForAppMounted(page);
-        samples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
-        samples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
+        await eventStream;
+        stableSamples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
+
+        // Reconnect the PostgreSQL listener before the commit. The fixture
+        // waits for the successor listener, so the measured interval starts
+        // only after LISTEN/NOTIFY is available again.
+        fixture('recover-listener', projectId, runId);
+        reconnectSamples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
       } finally {
         await page.close();
+        await context.close();
       }
     }
 
-    const p50 = percentile(samples, 0.50);
-    const p95 = percentile(samples, 0.95);
+    const stableP50 = percentile(stableSamples, 0.50);
+    const stableP95 = percentile(stableSamples, 0.95);
+    const reconnectP50 = percentile(reconnectSamples, 0.50);
+    const reconnectP95 = percentile(reconnectSamples, 0.95);
     console.log(JSON.stringify({
       scenario: 'verify_apply_repeated',
-      samples: samples.length,
-      p50_ms: p50,
-      p95_ms: p95,
-      conditions: '10 isolated runs; 20 post-commit samples; no model calls; scheduler not required',
+      stable_samples: stableSamples.length,
+      stable_p50_ms: stableP50,
+      stable_p95_ms: stableP95,
+      reconnect_samples: reconnectSamples.length,
+      reconnect_p50_ms: reconnectP50,
+      reconnect_p95_ms: reconnectP95,
+      conditions: '10 isolated runs; 10 stable + 10 PostgreSQL-listener-reconnect post-commit samples; SSE HTTP 200 observed before each sample; no model calls; scheduler not required',
     }));
-    expect(samples).toHaveLength(20);
-    expect(p95).toBeLessThanOrEqual(2000);
+    expect(stableSamples).toHaveLength(10);
+    expect(reconnectSamples).toHaveLength(10);
+    expect(stableP95).toBeLessThanOrEqual(2000);
+    expect(reconnectP95).toBeLessThanOrEqual(2000);
   } finally {
-    await context.close();
     for (const { projectId, runId } of fixtures) fixture('cleanup', projectId, runId);
   }
 });
