@@ -368,3 +368,28 @@ async def test_pr1_ci_failure_escalates_when_limit_exhausted() -> None:
     assert result.status == "HUMAN_REQUIRED"
     assert run.human_gate == HumanGate.NEEDS_HUMAN
     assert run.stop_details["human_payload"]["gate"] == "pr1_ci_limit_reached"
+
+
+def test_execution_cost_evidence_serializes_datetime_observed_at() -> None:
+    import json
+
+    now = datetime.now(UTC)
+    ev1 = NativeOrchestrationCoordinator._execution_cost_evidence(
+        SimpleNamespace(
+            observed_cost_usd=0.0012,
+            usage_identity="usage-1",
+            observed_at=now,
+            provider_used="deepseek",
+            model_used="deepseek/deepseek-v4-pro",
+        )
+    )
+    assert ev1 is not None
+    assert ev1["observed_at"] == now.isoformat()
+    json.dumps(ev1)
+
+    ev2 = NativeOrchestrationCoordinator._execution_cost_evidence(
+        SimpleNamespace(observed_cost={"amount_usd": 0.002, "observed_at": now})
+    )
+    assert ev2 is not None
+    assert ev2["observed_at"] == now.isoformat()
+    json.dumps(ev2)
