@@ -7977,6 +7977,18 @@ class NativeOrchestrationCoordinator:
             if conflict_result is not None:
                 return conflict_result
 
+            ci_failure_result = await self._handle_pr1_ci_failure_if_any(
+                uow,
+                active_run,
+                repository=repository,
+                pr1_number=pr1_number,
+                pr1_url=pr1_url,
+                head_branch=worktree_info.branch_name,
+                candidate_sha=candidate_sha,
+            )
+            if ci_failure_result is not None:
+                return ci_failure_result
+
             ci_wait = await self._required_project_ci_before_merge(
                 uow,
                 active_run,
@@ -8660,21 +8672,158 @@ class NativeOrchestrationCoordinator:
             )
 
         details["pr1_conflict_correction_attempts"] = attempts
-        details["pending_corrections"] = [
+        run.stop_details = details
+        return self._return_pr1_to_implementing_with_corrections(
+            uow,
+            run,
+            pr1_number=pr1_number,
+            pr1_url=pr1_url,
+            head_branch=head_branch,
+            candidate_sha=candidate_sha,
+            source="pr1_merge_conflict",
+            corrections=[
+                {
+                    "severity": "MAJOR",
+                    "location": f"PR #{pr1_number} ({head_branch} -> {target_base})",
+                    "violated_requirement": "PR1 must merge cleanly into base branch without merge conflicts.",
+                    "expected_correction": (
+                        f"Sincroniza la rama candidata con origin/{target_base} "
+                        f"(git fetch origin {target_base} && git merge/rebase origin/{target_base}), "
+                        "resuelve los conflictos de fusión, ejecuta las pruebas pertinentes y revalida antes de reintentar PR1."
+                    ),
+                }
+            ],
+            message=(
+                f"PR1 #{pr1_number} has merge conflicts against origin/{target_base} (CONFLICTING/DIRTY); "
+                "returning run to IMPLEMENTING with pending_corrections."
+            ),
+        )
+
+    async def _handle_pr1_ci_failure_if_any(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        repository: str,
+        pr1_number: int | None,
+        pr1_url: str | None,
+        head_branch: str,
+        candidate_sha: str | None,
+    ) -> OrchestrationCoordinationResult | None:
+        """Detect failed CI checks on PR1 and return transactionally to IMPLEMENTING."""
+        if not pr1_number or not candidate_sha:
+            return None
+        observations: list[dict[str, Any]] = []
+        list_checks = getattr(self.github_adapter, "list_check_runs", None)
+        if callable(list_checks):
+            res = list_checks(repository=repository, head_sha=candidate_sha)
+            res = await res if inspect.isawaitable(res) else res
+            if self._external_success(res):
+                data = res.data if hasattr(res, "data") else res
+                if isinstance(data, list):
+                    observations = [item for item in data if isinstance(item, dict)]
+        if not observations:
+            stored = (run.stop_details or {}).get("required_project_ci_checks")
+            if isinstance(stored, list):
+                observations = [
+                    item for item in stored
+                    if isinstance(item, dict) and item.get("candidate_sha") == candidate_sha
+                ]
+        failed = [
+            obs for obs in observations
+            if str(obs.get("status") or "").strip().lower() == "completed"
+            and str(obs.get("conclusion") or "").strip().lower()
+            in {"failure", "timed_out", "action_required"}
+        ]
+        if not failed:
+            return None
+
+        details = dict(run.stop_details or {})
+        attempts = int(details.get("pr1_ci_correction_attempts") or 0) + 1
+        max_attempts = int(details.get("pr1_ci_max_attempts") or 3)
+        failed_names = ", ".join(str(obs.get("check_name") or "check") for obs in failed)
+        if attempts > max_attempts:
+            reason = (
+                f"PR1 #{pr1_number} CI checks ({failed_names}) still failing for candidate {candidate_sha} "
+                f"after {attempts - 1} automatic return(s) to IMPLEMENTING (limit={max_attempts})."
+            )
+            payload = self._record_current_human_gate(
+                uow,
+                run,
+                gate="pr1_ci_limit_reached",
+                question=reason,
+                options=[
+                    {"id": "retry", "label": "Reintentar corrección en IMPLEMENTING"},
+                    {"id": "cancel", "label": "Cancelar run y preservar worktree"},
+                ],
+                question_es=(
+                    f"Los checks de CI del PR1 #{pr1_number} ({failed_names}) siguen fallando "
+                    f"tras {attempts - 1}/{max_attempts} retornos automáticos a IMPLEMENTING."
+                ),
+                options_es=[
+                    "Reintentar corrección en IMPLEMENTING",
+                    "Cancelar run y preservar worktree",
+                ],
+            )
+            return OrchestrationCoordinationResult(
+                status="HUMAN_REQUIRED",
+                run_id=run.run_id,
+                current_stage=OrchestrationStage.PR1_PENDING,
+                pr1_url=pr1_url,
+                message=payload["question"],
+                human_payload=payload,
+            )
+
+        details["pr1_ci_correction_attempts"] = attempts
+        run.stop_details = details
+        corrections = [
             {
                 "severity": "MAJOR",
-                "location": f"PR #{pr1_number} ({head_branch} -> {target_base})",
-                "violated_requirement": "PR1 must merge cleanly into base branch without merge conflicts.",
+                "location": f"PR #{pr1_number} · {obs.get('check_name') or 'CI check'}",
+                "violated_requirement": (
+                    f"CI check '{obs.get('check_name') or 'CI check'}' must pass "
+                    f"(observed conclusion={obs.get('conclusion')})."
+                ),
                 "expected_correction": (
-                    f"Sincroniza la rama candidata con origin/{target_base} "
-                    f"(git fetch origin {target_base} && git merge/rebase origin/{target_base}), "
-                    "resuelve los conflictos de fusión, ejecuta las pruebas pertinentes y revalida antes de reintentar PR1."
+                    f"Inspecciona el fallo en {obs.get('html_url') or pr1_url or 'GitHub Actions'}, "
+                    "corrige la causa raíz, ejecuta las pruebas locales pertinentes y revalida antes de reintentar PR1."
                 ),
             }
+            for obs in failed
         ]
+        return self._return_pr1_to_implementing_with_corrections(
+            uow,
+            run,
+            pr1_number=pr1_number,
+            pr1_url=pr1_url,
+            head_branch=head_branch,
+            candidate_sha=candidate_sha,
+            source="pr1_ci_failure",
+            corrections=corrections,
+            message=(
+                f"PR1 #{pr1_number} has failing CI check(s) ({failed_names}); "
+                "returning run to IMPLEMENTING with pending_corrections."
+            ),
+        )
+
+    def _return_pr1_to_implementing_with_corrections(
+        self,
+        uow: Any,
+        run: OrchestrationRun,
+        *,
+        pr1_number: int,
+        pr1_url: str | None,
+        head_branch: str,
+        candidate_sha: str | None,
+        source: str,
+        corrections: list[dict[str, Any]],
+        message: str,
+    ) -> OrchestrationCoordinationResult:
+        details = dict(run.stop_details or {})
+        details["pending_corrections"] = corrections
         details["code_review"] = {
             "status": "changes_required",
-            "source": "pr1_merge_conflict",
+            "source": source,
             "pr_number": pr1_number,
             "candidate_run_id": run.run_id,
             "candidate_change_name": run.change_name,
@@ -8694,10 +8843,7 @@ class NativeOrchestrationCoordinator:
             run_id=run.run_id,
             current_stage=OrchestrationStage.IMPLEMENTING,
             pr1_url=pr1_url,
-            message=(
-                f"PR1 #{pr1_number} has merge conflicts against origin/{target_base} (CONFLICTING/DIRTY); "
-                "returning run to IMPLEMENTING with pending_corrections."
-            ),
+            message=message,
         )
 
     async def _fetch_pr_merge_commit_sha(

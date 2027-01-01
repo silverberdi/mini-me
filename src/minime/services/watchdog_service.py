@@ -120,6 +120,29 @@ def is_pr_ready_for_merge_attempt(pr_data: dict[str, Any] | None) -> bool:
     return pr_data.get("mergeable") is True and mergeable_state in {"CLEAN", "HAS_HOOKS"}
 
 
+_FAILED_CI_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required"})
+
+
+def is_pr_ci_failing(pr_data: dict[str, Any] | None) -> bool:
+    """Return True when PR remote state has at least one completed CI check with a failing conclusion."""
+    if not isinstance(pr_data, dict):
+        return False
+    ci_checks = pr_data.get("ci_checks")
+    observations = (
+        ci_checks.values()
+        if isinstance(ci_checks, dict)
+        else ci_checks
+        if isinstance(ci_checks, list)
+        else ()
+    )
+    return any(
+        isinstance(obs, dict)
+        and str(obs.get("status") or "").strip().lower() == "completed"
+        and str(obs.get("conclusion") or "").strip().lower() in _FAILED_CI_CONCLUSIONS
+        for obs in observations
+    )
+
+
 def _has_pending_required_ci_checks(ci_checks: Any) -> bool:
     """Support both list[dict] (coordinator) and dict[str, dict] (legacy/tests) formats."""
     if isinstance(ci_checks, dict):
@@ -180,7 +203,27 @@ def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> d
                 kwargs["repository"] = repo
             res = getter(**kwargs)
             data = res.data if hasattr(res, "data") else res
-            return data if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None
+            head_sha = str(data.get("head_sha") or "").strip()
+            list_checks = getattr(adapter, "list_check_runs", None)
+            if (
+                stage == "PR1_PENDING"
+                and head_sha
+                and not bool(data.get("is_merged") or data.get("merged"))
+                and callable(list_checks)
+            ):
+                check_kwargs: dict[str, Any] = {"head_sha": head_sha}
+                if repo:
+                    check_kwargs["repository"] = repo
+                try:
+                    check_res = list_checks(**check_kwargs)
+                    check_data = check_res.data if hasattr(check_res, "data") else check_res
+                    if isinstance(check_data, list):
+                        data = {**data, "ci_checks": check_data}
+                except Exception:
+                    pass
+            return data
     except Exception:
         return None
 
@@ -312,7 +355,7 @@ class WatchdogObservationService:
             process_state = "NONE"
             proven_absent = True
         if not forced and stage in {"PR1_PENDING", "PR2_PENDING"} and not (
-            stage == "PR1_PENDING" and is_pr_conflicting(pr_state)
+            stage == "PR1_PENDING" and (is_pr_conflicting(pr_state) or is_pr_ci_failing(pr_state))
         ):
             ci_checks = (getattr(run, "stop_details", None) or {}).get("required_project_ci_checks")
             if _has_pending_required_ci_checks(ci_checks):

@@ -19,7 +19,7 @@ from minime.domain.enums import (
 )
 from minime.domain.models import ExternalActionResult, OrchestrationRun
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
-from minime.services.watchdog_service import WatchdogObservationService, is_pr_conflicting
+from minime.services.watchdog_service import WatchdogObservationService, is_pr_ci_failing, is_pr_conflicting
 
 
 class _MemoryRepo:
@@ -268,3 +268,103 @@ async def test_watchdog_detects_pr1_conflict_without_structural_escalation() -> 
     assert blocked is False
     eligible, _ = WatchdogObservationService.mechanical_recovery_eligibility(run, diagnosed)
     assert eligible is True
+
+
+def test_is_pr_ci_failing_variants() -> None:
+    assert is_pr_ci_failing({"ci_checks": [{"status": "completed", "conclusion": "failure"}]}) is True
+    assert is_pr_ci_failing({"ci_checks": [{"status": "completed", "conclusion": "timed_out"}]}) is True
+    assert is_pr_ci_failing({"ci_checks": [{"status": "completed", "conclusion": "success"}]}) is False
+    assert is_pr_ci_failing({"ci_checks": [{"status": "in_progress", "conclusion": None}]}) is False
+    assert is_pr_ci_failing(None) is False
+
+
+@pytest.mark.asyncio
+async def test_pr1_ci_failure_returns_transactionally_to_implementing() -> None:
+    run = _make_run()
+    uow = _FakeUow(run)
+    github = SimpleNamespace(
+        list_check_runs=lambda repository, head_sha: SimpleNamespace(
+            outcome=ExternalOutcome.SUCCESS,
+            data=[
+                {
+                    "check_name": "E2E browser validation (Playwright)",
+                    "head_sha": head_sha,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "html_url": "https://github.com/Pilopia/multiplo/actions/runs/1/job/2",
+                }
+            ],
+        )
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=github,
+        worktree_manager=SimpleNamespace(project_root=Path("/tmp")),
+        agent_runner=SimpleNamespace(),
+    )
+
+    result = await coordinator._handle_pr1_ci_failure_if_any(
+        uow,
+        run,
+        repository="Pilopia/multiplo",
+        pr1_number=256,
+        pr1_url="https://github.com/Pilopia/multiplo/pull/256",
+        head_branch="request-248-aventura",
+        candidate_sha=run.candidate_sha,
+    )
+
+    assert result is not None
+    assert result.status == "RUNNING"
+    assert result.current_stage == OrchestrationStage.IMPLEMENTING
+    assert run.current_stage == OrchestrationStage.IMPLEMENTING
+    assert run.stop_details["pr1_ci_correction_attempts"] == 1
+    assert run.stop_details["code_review"]["source"] == "pr1_ci_failure"
+    assert "Playwright" in run.stop_details["pending_corrections"][0]["location"]
+
+
+@pytest.mark.asyncio
+async def test_pr1_ci_failure_escalates_when_limit_exhausted() -> None:
+    run = _make_run(
+        stop_details={
+            "pr1_number": 256,
+            "pr1_url": "https://github.com/Pilopia/multiplo/pull/256",
+            "pr1_ci_correction_attempts": 3,
+            "pr1_ci_max_attempts": 3,
+        }
+    )
+    uow = _FakeUow(run)
+    github = SimpleNamespace(
+        list_check_runs=lambda repository, head_sha: SimpleNamespace(
+            outcome=ExternalOutcome.SUCCESS,
+            data=[
+                {
+                    "check_name": "E2E browser validation (Playwright)",
+                    "head_sha": head_sha,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "html_url": "https://github.com/Pilopia/multiplo/actions/runs/1/job/2",
+                }
+            ],
+        )
+    )
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=lambda: uow,
+        github_adapter=github,
+        worktree_manager=SimpleNamespace(project_root=Path("/tmp")),
+        agent_runner=SimpleNamespace(),
+    )
+
+    result = await coordinator._handle_pr1_ci_failure_if_any(
+        uow,
+        run,
+        repository="Pilopia/multiplo",
+        pr1_number=256,
+        pr1_url="https://github.com/Pilopia/multiplo/pull/256",
+        head_branch="request-248-aventura",
+        candidate_sha=run.candidate_sha,
+    )
+
+    assert result is not None
+    assert result.status == "HUMAN_REQUIRED"
+    assert run.human_gate == HumanGate.NEEDS_HUMAN
+    assert run.stop_details["human_payload"]["gate"] == "pr1_ci_limit_reached"
