@@ -138,10 +138,10 @@ def main(action: str, suffix: str) -> None:
                     },
                 )
             ExternalRunInterventionTelemetryService(uow).register(
-                project_id="e2e-project", run_id=run_id, stage="VERIFYING",
+                project_id="e2e-project", run_id=run_id, stage="PR1_PENDING",
                 idempotency_id=f"telemetry-reference-incomplete-{suffix}", actor="e2e-reference@example.com",
                 reason="reference rescue with incomplete timing", action="repair dependency", evidence={
-                    "result_run_id": run_id, "result_stage": "VERIFYING", "result_status": "SUCCESS",
+                    "result_run_id": run_id, "result_stage": "PR1_PENDING", "result_status": "SUCCESS",
                     "start_at": (now-timedelta(minutes=1)).isoformat(),
                     "reference_run_id": "3fbbb8af-026b-40ca-a802-c78916e0da95",
                 },
