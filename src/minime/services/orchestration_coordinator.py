@@ -1499,22 +1499,30 @@ class NativeOrchestrationCoordinator:
             uow.commit()
 
     @staticmethod
+    @staticmethod
+    def _json_safe_cost_dict(data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: (v.isoformat() if hasattr(v, "isoformat") else v)
+            for k, v in data.items()
+        }
+
+    @staticmethod
     def _execution_cost_evidence(result: Any) -> dict[str, Any] | None:
         """Return only explicit provider-reported monetary evidence."""
         if isinstance(result, dict) and isinstance(result.get("cost_evidence"), dict):
-            return dict(result["cost_evidence"])
+            return NativeOrchestrationCoordinator._json_safe_cost_dict(result["cost_evidence"])
         execution = result.get("execution") if isinstance(result, dict) else result
         if execution is None:
             return None
         observed = getattr(execution, "observed_cost", None)
         if isinstance(observed, dict):
-            return dict(observed)
+            return NativeOrchestrationCoordinator._json_safe_cost_dict(observed)
         amount = getattr(execution, "observed_cost_usd", None)
         identity = getattr(execution, "usage_identity", None)
         observed_at = getattr(execution, "observed_at", None)
         if amount is None and identity is None and observed_at is None:
             return None
-        return {
+        return NativeOrchestrationCoordinator._json_safe_cost_dict({
             "amount_usd": amount,
             "usage_identity": identity,
             "observed_at": observed_at,
@@ -1529,7 +1537,7 @@ class NativeOrchestrationCoordinator:
             "cache_read_input_tokens": getattr(execution, "cache_read_input_tokens", None),
             "cache_miss_input_tokens": getattr(execution, "cache_miss_input_tokens", None),
             "cache_creation_input_tokens": getattr(execution, "cache_creation_input_tokens", None),
-        }
+        })
 
     @staticmethod
     def _invocation_execution_role(
