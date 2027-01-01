@@ -42,6 +42,26 @@ def test_session_context_rolls_back_and_closes_on_failure(caplog):
     assert transaction_log.transaction_outcome == "rollback"
 
 
+def test_direct_commit_and_rollback_report_outcome(caplog):
+    engine = create_engine("sqlite://")
+    session = sessionmaker(bind=engine)()
+    try:
+        with caplog.at_level(logging.INFO, logger="minime.db.session"):
+            session.execute(text("select 1"))
+            session.commit()
+            session.execute(text("select 1"))
+            session.rollback()
+
+        outcomes = [
+            record.transaction_outcome
+            for record in caplog.records
+            if record.message == "postgres.transaction.end"
+        ]
+        assert outcomes[-2:] == ["commit", "rollback"]
+    finally:
+        session.close()
+
+
 def test_activity_snapshot_is_aggregate_and_does_not_leak_connection_details(caplog):
     class Result:
         def one(self):

@@ -153,6 +153,16 @@ def _transaction_begin(session: Session, transaction, _connection) -> None:
         session.info["minime_transaction_started"] = monotonic()
 
 
+@event.listens_for(Session, "after_commit")
+def _transaction_commit(session: Session) -> None:
+    session.info["minime_transaction_outcome"] = "commit"
+
+
+@event.listens_for(Session, "after_rollback")
+def _transaction_rollback(session: Session) -> None:
+    session.info["minime_transaction_outcome"] = "rollback"
+
+
 @event.listens_for(Session, "after_transaction_end")
 def _transaction_end(session: Session, transaction) -> None:
     if transaction.parent is not None:
