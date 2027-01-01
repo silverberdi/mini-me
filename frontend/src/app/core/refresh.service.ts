@@ -290,8 +290,8 @@ export class RefreshService implements OnDestroy {
 
     try {
       const [runsRes, allRunsRes] = await Promise.all([
-        this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
-        query ? this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
+        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
+        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
       ]);
       if (!runsRes.ok || !Array.isArray(runsRes.data)) {
         this.stale.set(true);
