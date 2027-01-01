@@ -19,6 +19,6 @@
 
 ## 4. Verificación de integración del Change
 
-- [x] 4.1 Repetir las regresiones backend después del retiro y validar el entorno aislado `minime_test` con `scripts/db_preflight.py`: `pytest tests/test_project_rotation_selector.py tests/test_project_admission_policy.py` y `scripts/db_preflight.py --env-name test --env-var MINIME_TEST_DATABASE_URL --expected-db minime_test --forbidden-dbs minime --repo-root .`.
+- [x] 4.1 Repetir las regresiones backend después del retiro y validar el entorno aislado `minime_test` con `scripts/db_preflight.py`: `pytest tests/test_project_rotation_selector.py tests/test_project_admission_policy.py` y `python3 scripts/db_preflight.py --env-name test --env-var MINIME_TEST_DATABASE_URL --expected-db minime_test --forbidden-dbs minime --repo-root .`.
   - Observed evidence (2027-01-01): `DB_PREFLIGHT_OK env=test database=minime_test role=minime_test_app alembic_revisions=req880_review_cache_usage`; `pytest -q tests/test_project_rotation_selector.py tests/test_project_admission_policy.py` -> `14 passed`.
 - [x] 4.2 Repetir las pruebas frontend focalizadas después del retiro, incluyendo la prueba de navegador real: `node --test frontend/tests/project-execution-pause.test.mjs frontend/tests/proyectos-ag-grid.test.mjs` y `npm --prefix frontend run test:e2e -- e2e/project-rotation.spec.ts e2e/proyectos-ag-grid.spec.ts`.
