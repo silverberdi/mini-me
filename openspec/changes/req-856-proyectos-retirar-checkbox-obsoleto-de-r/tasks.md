@@ -10,6 +10,7 @@
 - [x] 2.1 Retirar la ruta global `/api/v1/system/rotation`, `ProjectService.set_rotation_enabled` y sus consumidores directos, manteniendo la mutación individual y la pausa global de seguridad; verificar la no disponibilidad y cero efectos mediante una prueba focalizada en `tests/test_project_rotation_selector.py`.
 - [x] 2.2 Retirar la dependencia ejecutable de `rotation_enabled` en selector, defaults, modelos/proyecciones y fixtures únicamente donde el inventario demuestre que es obsoleta, sin migrar ni reescribir datos persistidos; verificar con `pytest tests/test_project_rotation_selector.py tests/test_project_admission_policy.py`.
 - [ ] 2.3 Confirmar que el scheduler conserva selección paralela por `is_executor`, FIFO, pausas y cupos compartidos sin tocar #837; verificar con `pytest tests/test_issue_816_parallel_admission_e2e.py`.
+  - Apply evidence (2026-12-31): `pytest -q tests/test_issue_816_parallel_admission_e2e.py` exited 0 with `1 skipped` because the required private Issue 816 fixture variables are absent (`MINIME_ISSUE_816_DATABASE_NAME`, repositories, worktrees and expected issue numbers). The real E2E remains unverified and this task stays open.
 
 ## 3. Retiro frontend
 
@@ -19,4 +20,5 @@
 ## 4. Verificación de integración del Change
 
 - [ ] 4.1 Repetir las regresiones backend después del retiro y conservar evidencia de invocación, código de salida y efectos observados: `pytest tests/test_project_rotation_selector.py tests/test_project_admission_policy.py tests/test_issue_816_parallel_admission_e2e.py`.
+  - Apply evidence (2026-12-31): exact command `pytest -q tests/test_project_rotation_selector.py tests/test_project_admission_policy.py tests/test_issue_816_parallel_admission_e2e.py` exited 0 with `14 passed, 1 skipped`; the required E2E was skipped for the missing private fixture, so this is not passing proof of the full regression. `scripts/db_preflight.py --env-name test --env-var MINIME_TEST_DATABASE_URL --expected-db minime_test --forbidden-dbs minime --repo-root .` failed closed: role `minime_app` unexpectedly has access to forbidden database `minime`. Integration evidence and effects remain unverified; this task stays open.
 - [x] 4.2 Repetir las pruebas frontend focalizadas después del retiro, incluyendo la prueba de navegador real: `node --test frontend/tests/project-execution-pause.test.mjs frontend/tests/proyectos-ag-grid.test.mjs` y `npm --prefix frontend run test:e2e -- e2e/project-rotation.spec.ts e2e/proyectos-ag-grid.spec.ts`.
