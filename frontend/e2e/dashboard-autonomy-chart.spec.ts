@@ -22,7 +22,7 @@ function runFixture(command: 'seed' | 'cleanup'): void {
 }
 
 test('Dashboard Calidad / Autonomía renders with Chart.js 4 preserving parity and selection on refresh', async ({ context, page }) => {
-  test.skip(!process.env['MINIME_DATABASE_URL'], 'Requires the disposable PostgreSQL browser E2E database');
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL browser E2E database');
   runFixture('seed');
   try {
     await setupAuthSession(context, process.env['MINIME_E2E_AUTH_TOKEN'] || E2E_SESSION_TOKEN);

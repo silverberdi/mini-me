@@ -33,6 +33,11 @@ interface ProviderCatalog {
   models: RegistryModel[];
 }
 
+interface ProviderRefreshResponse {
+  results: Array<{ harness_id: string; status: string; code?: string; summary?: string }>;
+  catalog?: ProviderCatalog;
+}
+
 interface WatchdogModelOption {
   id: string;
   provider_id: string;
@@ -155,9 +160,20 @@ export class AdminModelToggleCellComponent implements ICellRendererAngularComp {
       <section *ngIf="activeTab() === 'models'"
                aria-labelledby="models-heading"
                class="bg-slate-800/40 rounded-2xl border border-slate-700/50 overflow-hidden backdrop-blur-sm shadow-xl">
-        <div class="p-4 border-b border-slate-700/60 flex items-center justify-between">
+        <div class="p-4 border-b border-slate-700/60 flex items-center justify-between gap-3">
           <h2 id="models-heading" class="text-base font-semibold text-white">Catálogo de Modelos</h2>
-          <span class="text-xs font-mono text-slate-400">{{ catalog?.models?.length || 0 }} modelos registrados</span>
+          <div class="flex items-center gap-3">
+            <span class="text-xs font-mono text-slate-400">{{ catalog?.models?.length || 0 }} modelos registrados</span>
+            <button
+              type="button"
+              data-testid="refresh-provider-catalog"
+              aria-label="Refrescar catálogo"
+              (click)="refreshProviderCatalog()"
+              [disabled]="refreshingCatalog"
+              class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50">
+              {{ refreshingCatalog ? 'Refrescando…' : 'Refrescar catálogo' }}
+            </button>
+          </div>
         </div>
 
         <ag-grid-angular
@@ -322,6 +338,7 @@ export class AdminModelsComponent implements OnInit, OnDestroy {
 
   catalog: ProviderCatalog | null = null;
   busyModelId: string | null = null;
+  refreshingCatalog = false;
   errorMessage = '';
   successMessage = '';
   watchdogSettings: WatchdogSettings | null = null;
@@ -556,6 +573,41 @@ export class AdminModelsComponent implements OnInit, OnDestroy {
       this.errorMessage = `No se pudo cambiar ${model.canonical_model_id}: ${response.error || 'conflicto o error del servidor'}`;
     }
     this.busyModelId = null;
+  }
+
+  async refreshProviderCatalog(): Promise<void> {
+    if (this.refreshingCatalog) return;
+    this.refreshingCatalog = true;
+    this.errorMessage = '';
+    this.successMessage = '';
+    try {
+      const response = await this.api.post<ProviderRefreshResponse>('/api/v1/admin/providers/refresh', {});
+      if (response.ok && response.data) {
+        const results = Array.isArray(response.data.results) ? response.data.results : [];
+        if (response.data.catalog?.models && Array.isArray(response.data.catalog.models)) {
+          this.catalog = response.data.catalog;
+        }
+        const unavailable = results.filter(result => result.status !== 'available');
+        this.successMessage = unavailable.length > 0
+          ? `Catálogo actualizado con disponibilidad parcial: ${unavailable.map(result => `${result.harness_id}: ${this.safeRefreshStatus(result.status)}`).join(', ')}.`
+          : `Catálogo actualizado: ${results.length} proveedor(es) verificado(s).`;
+      } else {
+        this.errorMessage = this.safeRefreshError(response.status, response.error);
+      }
+    } finally {
+      this.refreshingCatalog = false;
+    }
+  }
+
+  private safeRefreshError(status: number, error?: string): string {
+    if (status === 401) return 'La sesión expiró. Inicia sesión de nuevo para refrescar el catálogo.';
+    if (status === 0) return 'No se pudo conectar para refrescar el catálogo.';
+    if (status >= 400) return `No se pudo refrescar el catálogo (HTTP ${status}).`;
+    return error === 'Sesión expirada' ? 'La sesión expiró. Inicia sesión de nuevo para refrescar el catálogo.' : 'No se pudo refrescar el catálogo.';
+  }
+
+  private safeRefreshStatus(status: string): string {
+    return ['unavailable', 'blocked'].includes(status) ? status : 'no disponible';
   }
 
   onExternalDeliveryChange(event: Event): void {

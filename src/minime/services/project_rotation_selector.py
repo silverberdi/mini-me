@@ -15,15 +15,7 @@ class ProjectRotationSelector:
     """Derive the next project from durable projects and run history."""
 
     @staticmethod
-    def rotation_enabled(projects: Iterable[Any]) -> bool:
-        for project in projects:
-            value = _policy(project).get("rotation_enabled")
-            if value is not None:
-                return bool(value)
-        return False
-
-    @staticmethod
-    def authorized_projects(projects: Iterable[Any], *, rotation_enabled: bool) -> list[Any]:
+    def authorized_projects(projects: Iterable[Any]) -> list[Any]:
         candidates = []
         for project in projects:
             policy = _policy(project)
@@ -34,13 +26,11 @@ class ProjectRotationSelector:
                 continue
             candidates.append(project)
         candidates.sort(key=lambda project: str(project.project_id))
-        if rotation_enabled:
-            return candidates
-        return candidates[:1]
+        return candidates
 
     @staticmethod
     def parallel_authorized_projects(projects: Iterable[Any]) -> list[Any]:
-        return ProjectRotationSelector.authorized_projects(projects, rotation_enabled=True)
+        return ProjectRotationSelector.authorized_projects(projects)
 
     @staticmethod
     def latest_project_id(run_repository: Any) -> str | None:
@@ -49,12 +39,9 @@ class ProjectRotationSelector:
 
     def choose(self, projects: Iterable[Any], run_repository: Any) -> Any | None:
         projects = list(projects)
-        enabled = self.rotation_enabled(projects)
-        candidates = self.authorized_projects(projects, rotation_enabled=enabled)
+        candidates = self.parallel_authorized_projects(projects)
         if not candidates:
             return None
-        if not enabled:
-            return candidates[0]
         last_id = self.latest_project_id(run_repository)
         if last_id is None:
             return candidates[0]

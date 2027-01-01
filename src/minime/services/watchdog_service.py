@@ -103,21 +103,74 @@ def is_pr_conflicting(pr_data: dict[str, Any] | None) -> bool:
     return mergeable_state == "DIRTY"
 
 
+def is_pr_ready_for_merge_attempt(pr_data: dict[str, Any] | None) -> bool:
+    """Return True when PR1 remote state is actionable (merged, clean to merge, or conflicting)."""
+    if not isinstance(pr_data, dict):
+        return False
+    if bool(pr_data.get("is_merged") or pr_data.get("merged")):
+        return True
+    if is_pr_conflicting(pr_data):
+        return True
+    state = str(pr_data.get("state") or "").strip().lower()
+    if state != "open" or bool(pr_data.get("is_draft")):
+        return False
+    mergeable_state = str(
+        pr_data.get("mergeable_state") or pr_data.get("mergeStateStatus") or ""
+    ).strip().upper()
+    return pr_data.get("mergeable") is True and mergeable_state in {"CLEAN", "HAS_HOOKS"}
+
+
+def _has_pending_required_ci_checks(ci_checks: Any) -> bool:
+    """Support both list[dict] (coordinator) and dict[str, dict] (legacy/tests) formats."""
+    if isinstance(ci_checks, dict):
+        observations = ci_checks.values()
+    elif isinstance(ci_checks, list):
+        observations = ci_checks
+    else:
+        return False
+    return any(
+        isinstance(obs, dict) and obs.get("status") != "completed"
+        for obs in observations
+    )
+
+
 def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> dict[str, Any] | None:
-    """Best-effort read of open PR1 mergeability for Watchdog PR1_PENDING diagnostics."""
+    """Best-effort read of open PR1/PR2 mergeability for Watchdog and scheduler diagnostics."""
     stage = getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None))
     details = getattr(run, "stop_details", None) or {}
-    pr_number = details.get("pr1_number")
-    if stage != "PR1_PENDING" or not pr_number or adapter_registry is None:
+    pr_number_by_stage = {
+        "PR1_PENDING": details.get("pr1_number"),
+        "PR2_PENDING": details.get("pr2_number"),
+    }
+    pr_number = pr_number_by_stage.get(stage)
+    if not pr_number or adapter_registry is None:
         return None
     try:
         project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None
         if project is None:
             return None
-        repo = None
-        if getattr(uow, "project_bindings", None):
-            binding = uow.project_bindings.get_by_project_id(run.project_id)
-            repo = getattr(binding, "git_pr_repository", None) or getattr(binding, "repository", None)
+        repo = (
+            ((getattr(project, "provider_connections", None) or {}).get("git_pr") or {}).get(
+                "repository_url"
+            )
+        )
+        if not repo:
+            for attr_name in (
+                "project_bindings",
+                "bindings",
+                "project_managed_repository_bindings",
+            ):
+                repo_store = getattr(uow, attr_name, None)
+                if repo_store is None or not callable(getattr(repo_store, "get_by_project_id", None)):
+                    continue
+                binding = repo_store.get_by_project_id(run.project_id)
+                repo = (
+                    getattr(binding, "git_pr_repository", None)
+                    or getattr(binding, "repository", None)
+                    or getattr(binding, "repository_url", None)
+                )
+                if repo:
+                    break
         with adapter_registry.acquire(project, "git_pr") as adapter:
             getter = getattr(adapter, "get_pull_request_details", None)
             if not callable(getter):
@@ -181,6 +234,7 @@ class WatchdogObservationService:
             if attempt and attempt not in terminal
         ]
         process_state = "UNKNOWN"
+        has_process_identity = False
         attempt_id = None
         started_at = None
         if len(pending) == 1:
@@ -196,6 +250,7 @@ class WatchdogObservationService:
             )
             if isinstance(identity, dict):
                 process_state = process_identity_state(identity)
+                has_process_identity = True
         current_stage_events = [
             event
             for event in events
@@ -251,14 +306,16 @@ class WatchdogObservationService:
         stale = forced or (
             elapsed is not None and elapsed >= max(1, effective_threshold_minutes) * 60
         )
+        if pending and not has_process_identity and stale:
+            # STAGE_INVOCATION_STARTED without any STAGE_INVOCATION_PROCESS_STARTED
+            # past the inactivity threshold means launch stalled before spawning a PID.
+            process_state = "NONE"
+            proven_absent = True
         if not forced and stage in {"PR1_PENDING", "PR2_PENDING"} and not (
             stage == "PR1_PENDING" and is_pr_conflicting(pr_state)
         ):
             ci_checks = (getattr(run, "stop_details", None) or {}).get("required_project_ci_checks")
-            if isinstance(ci_checks, dict) and any(
-                isinstance(obs, dict) and obs.get("status") != "completed"
-                for obs in ci_checks.values()
-            ):
+            if _has_pending_required_ci_checks(ci_checks):
                 return None
         # A pending invocation is still in its initial transition until the
         # recorded child identity is proven gone.  Do not turn an ALIVE or
@@ -316,11 +373,34 @@ class WatchdogObservationService:
             )
             result["affected_component"] = self._component_for_stage(stage)
             return result
-        failed_events = [
-            event
-            for event in events
-            if getattr(event, "event_type", None) == "STAGE_INVOCATION_FAILED"
-        ]
+        stage_entered_at = max(
+            (
+                _as_utc(getattr(event, "created_at", None))
+                for event in events
+                if getattr(event, "to_stage", None) == stage
+                and getattr(event, "event_type", None)
+                in {"DISPATCH_WAITING", "DISPATCH_COMMITTED", "STAGE_INVOCATION_STARTED"}
+                and _as_utc(getattr(event, "created_at", None)) is not None
+            ),
+            default=None,
+        )
+        failed_events = []
+        for event in events:
+            if getattr(event, "event_type", None) != "STAGE_INVOCATION_FAILED":
+                continue
+            failure_ref = getattr(event, "evidence_references", None) or {}
+            cand_stage = (
+                (failure_ref.get("candidate") or {}).get("stage")
+                if isinstance(failure_ref, dict)
+                else None
+            )
+            event_stage = getattr(event, "to_stage", None) or cand_stage
+            if event_stage and event_stage != stage:
+                continue
+            event_ts = _as_utc(getattr(event, "created_at", None))
+            if stage_entered_at is not None and event_ts is not None and event_ts < stage_entered_at:
+                continue
+            failed_events.append(event)
         last_failure_error = None
         if failed_events:
             latest_failure = max(
@@ -342,6 +422,7 @@ class WatchdogObservationService:
                 "pr1_merge_commit_sha",
                 "partial_implementation_recovery",
                 "post_pr1_e2e_evidence",
+                "required_project_ci_checks",
                 "recovery_hold",
                 "last_preflight_error",
             )

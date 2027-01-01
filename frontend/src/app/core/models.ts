@@ -16,7 +16,6 @@ export interface ProjectExecutionPolicy {
   effective_pause?: boolean;
   global_pause?: boolean;
   is_executor?: boolean;
-  rotation_enabled?: boolean;
   shared_capacity_resource?: string | null;
   shared_capacity_limit?: number | null;
 }
@@ -82,6 +81,39 @@ export interface OrchestrationRun {
     remote_identifier?: string;
     observed_at?: string;
   } | null;
+}
+
+export interface TerminalRunHistoryDetail {
+  project_id: string;
+  run_id: string;
+  change_name?: string | null;
+  status: string;
+  terminal_at?: string | null;
+  data_quality: Record<string, string>;
+  summary: {
+    total_duration_ms?: number | null;
+    effective_duration_ms?: number | null;
+    wait_duration_ms?: number | null;
+    unclassified_duration_ms?: number | null;
+    quality: string;
+  };
+  stages: Array<{
+    stage: string;
+    result: string;
+    effective_duration_ms?: number | null;
+    wait_duration_ms?: number | null;
+    retries: number;
+    event?: string | null;
+    evidence: Array<{ reference: string }>;
+  }>;
+  interventions: Array<{ category: string; source: string; stage?: string | null; created_at?: string | null }>;
+  usage: {
+    quality: string;
+    total_tokens?: number | null;
+    total_cost_usd?: string | null;
+    by_provider_model: Array<{ provider: string; model: string; tokens: number; cost_usd: string }>;
+  };
+  time_bar?: { work_ms: number; wait_ms: number; unclassified_ms: number } | null;
 }
 
 export interface RequestItem {

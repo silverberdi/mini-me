@@ -1110,3 +1110,145 @@ def test_observe_skips_pr_pending_when_ci_checks_in_progress_or_below_external_f
     obs = WatchdogObservationService().observe(run_stalled, [], threshold_minutes=3, now=now)
     assert obs is not None
     assert obs["root_cause"] == "no_recent_activity"
+
+
+def test_watchdog_ignores_prior_stage_failures_when_observing_pr1_pending():
+    now = datetime.now(UTC)
+    run = SimpleNamespace(
+        run_id="run-pr1-prior-failure",
+        project_id="mini-me",
+        change_name="req-837-test",
+        current_stage="PR1_PENDING",
+        is_active=True,
+        human_gate=None,
+        updated_at=now - timedelta(minutes=11),
+        stop_details={},
+        candidate_sha="a" * 40,
+        candidate_generation=1,
+    )
+    events = [
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_FAILED",
+            to_stage="CODE_REVIEW",
+            created_at=now - timedelta(minutes=25),
+            evidence_references={
+                "candidate": {"stage": "CODE_REVIEW"},
+                "result": {"error": "PRIMARY_STAGE_BUDGET_GATE_UNAVAILABLE"},
+            },
+        ),
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_COMPLETED",
+            to_stage="CODE_REVIEW",
+            created_at=now - timedelta(minutes=15),
+            evidence_references={"candidate": {"stage": "CODE_REVIEW"}},
+        ),
+        SimpleNamespace(
+            event_type="DISPATCH_WAITING",
+            to_stage="PR1_PENDING",
+            created_at=now - timedelta(minutes=12),
+            evidence_references={"stage": "PR1_PENDING"},
+        ),
+    ]
+    obs = WatchdogObservationService().observe(run, events, threshold_minutes=5, now=now)
+    assert obs is not None
+    assert "last_failure_error" not in obs["evidence"]
+
+
+def test_watchdog_observes_stale_pending_invocation_without_process_identity():
+    now = datetime.now(UTC)
+    old = now - timedelta(minutes=10)
+    run = _run(updated_at=old)
+    run.current_stage = "PROPOSAL_REVIEW"
+    events = [
+        SimpleNamespace(
+            event_type="STAGE_INVOCATION_STARTED",
+            from_stage="PROPOSAL_REVIEW",
+            to_stage="PROPOSAL_REVIEW",
+            created_at=old,
+            evidence_references={
+                "attempt_id": "att-never-spawned",
+                "started_at": old.isoformat(),
+                "candidate": {"stage": "PROPOSAL_REVIEW"},
+            },
+        )
+    ]
+
+    obs = WatchdogObservationService().observe(run, events, threshold_minutes=5, now=now)
+    assert obs is not None
+    assert obs["status"] == "OBSERVED"
+    assert obs["evidence"]["child_process_state"] == "NONE"
+    assert obs["evidence"]["process_absence_proven"] is True
+
+
+def test_watchdog_supports_list_and_dict_required_ci_checks_and_records_run_context():
+    now = datetime.now(UTC)
+    run_list_pending = _run(updated_at=now - timedelta(minutes=11))
+    run_list_pending.current_stage = "PR1_PENDING"
+    run_list_pending.stop_details = {
+        "required_project_ci_checks": [
+            {"check_name": "PR validation gate", "status": "in_progress", "conclusion": None}
+        ]
+    }
+    assert WatchdogObservationService().observe(run_list_pending, [], threshold_minutes=5, now=now) is None
+
+    run_list_done = _run(updated_at=now - timedelta(minutes=11))
+    run_list_done.current_stage = "PR1_PENDING"
+    run_list_done.stop_details = {
+        "required_project_ci_checks": [
+            {"check_name": "PR validation gate", "status": "completed", "conclusion": "success"}
+        ]
+    }
+    obs = WatchdogObservationService().observe(run_list_done, [], threshold_minutes=5, now=now)
+    assert obs is not None
+    assert obs["root_cause"] == "no_recent_activity"
+    assert obs["evidence"]["run_context"]["required_project_ci_checks"] == run_list_done.stop_details["required_project_ci_checks"]
+
+
+def test_is_pr_ready_for_merge_attempt_distinguishes_actionable_states():
+    from minime.services.watchdog_service import is_pr_ready_for_merge_attempt
+
+    assert is_pr_ready_for_merge_attempt(None) is False
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "blocked"}) is False
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "clean", "is_draft": True}) is False
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": True, "mergeable_state": "clean", "is_draft": False}) is True
+    assert is_pr_ready_for_merge_attempt({"state": "open", "mergeable": False, "mergeable_state": "dirty"}) is True
+    assert is_pr_ready_for_merge_attempt({"state": "closed", "is_merged": True}) is True
+
+
+def test_fetch_pr1_state_for_watchdog_resolves_repo_from_provider_connections():
+    from contextlib import nullcontext
+    from minime.services.watchdog_service import fetch_pr1_state_for_watchdog
+
+    captured: dict[str, object] = {}
+
+    class _Adapter:
+        def get_pull_request_details(self, *, repository: str, pr_number: int):
+            captured["repository"] = repository
+            captured["pr_number"] = pr_number
+            return SimpleNamespace(data={"number": pr_number, "mergeable": True, "mergeable_state": "clean"})
+
+    class _Registry:
+        def acquire(self, project, connection_type):
+            return nullcontext(_Adapter())
+
+    project = SimpleNamespace(
+        provider_connections={"git_pr": {"repository_url": "silverberdi/mini-me"}}
+    )
+    uow = SimpleNamespace(projects=SimpleNamespace(get_by_id=lambda pid: project))
+    run = SimpleNamespace(
+        project_id="mini-me",
+        current_stage="PR1_PENDING",
+        stop_details={"pr1_number": 886},
+    )
+    data = fetch_pr1_state_for_watchdog(uow, run, _Registry())
+    assert captured == {"repository": "silverberdi/mini-me", "pr_number": 886}
+    assert data == {"number": 886, "mergeable": True, "mergeable_state": "clean"}
+
+    run_pr2 = SimpleNamespace(
+        project_id="mini-me",
+        current_stage="PR2_PENDING",
+        stop_details={"pr2_number": 893},
+    )
+    data_pr2 = fetch_pr1_state_for_watchdog(uow, run_pr2, _Registry())
+    assert captured == {"repository": "silverberdi/mini-me", "pr_number": 893}
+    assert data_pr2 == {"number": 893, "mergeable": True, "mergeable_state": "clean"}

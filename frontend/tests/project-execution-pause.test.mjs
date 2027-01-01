@@ -24,9 +24,10 @@ test('existing project pause control remains based on administrative status', ()
   assert.match(component, /\(click\)="toggleProjectPause\(\)"[\s\S]*?refresh\.activeProject\(\)\.status === 'PAUSED' \? '▶ Reanudar' : '⏸ Pausar'/);
 });
 
-test('projects expose unified Activo checkbox and the single global switch', () => {
-  assert.match(component, /Rotación automática/);
-  assert.match(component, /toggleRotation\(\$event\)/);
+test('projects expose only the unified Activo checkbox and no global rotation switch', () => {
+  assert.doesNotMatch(component, /Rotación automática/);
+  assert.doesNotMatch(component, /toggleRotation\(/);
+  assert.doesNotMatch(component, /\/api\/v1\/system\/rotation/);
   assert.match(component, /ProjectActiveCellComponent/);
   assert.match(component, /toggleProjectActive\(/);
   assert.match(component, /isProjectActive\(/);

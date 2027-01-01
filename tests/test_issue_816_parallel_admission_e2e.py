@@ -1,7 +1,11 @@
-"""Real scheduler admission proof for Issue 816.
+"""Real private-fixture scheduler admission proof for Issue 816.
 
-The test reads two private GitHub repositories through the configured adapter,
-then stops at the durable dispatch boundary before any agent CLI is invoked.
+The E2E test reads two private GitHub repositories through the configured
+adapter (requiring ``MINIME_ISSUE_816_REPO_*``, ``WORKTREE_*``, and
+``EXPECTED_ISSUE_*``), then stops at the durable dispatch boundary before any
+agent CLI is invoked.  It accepts any isolated ``*_test`` PostgreSQL database
+configured via ``MINIME_TEST_DATABASE_URL`` and fails closed on production
+``minime``.
 """
 
 from __future__ import annotations
@@ -35,7 +39,6 @@ from minime.services.durable_sequential_dispatch import (
 
 _REQUIRED_ENV = (
     "MINIME_TEST_DATABASE_URL",
-    "MINIME_ISSUE_816_DATABASE_NAME",
     "MINIME_ISSUE_816_REPO_A",
     "MINIME_ISSUE_816_REPO_B",
     "MINIME_ISSUE_816_WORKTREE_A",
@@ -43,10 +46,40 @@ _REQUIRED_ENV = (
     "MINIME_ISSUE_816_EXPECTED_ISSUE_A",
     "MINIME_ISSUE_816_EXPECTED_ISSUE_B",
 )
-pytestmark = pytest.mark.skipif(
+_PRIVATE_E2E_SKIP = pytest.mark.skipif(
     not all(os.environ.get(name) for name in _REQUIRED_ENV),
     reason="Issue 816 private scheduler fixture environment is required",
 )
+
+
+def _validate_safe_test_database_url(
+    database_url: str,
+    expected_database_name: str | None = None,
+) -> str:
+    parsed = make_url(database_url)
+    db_name = (parsed.database or "").strip()
+    if not db_name or db_name == "minime" or not db_name.endswith("_test"):
+        raise AssertionError(
+            f"Refusing unsafe test database '{db_name or '<empty>'}'; expected a '*_test' database."
+        )
+    if expected_database_name and db_name != expected_database_name:
+        raise AssertionError(
+            f"Configured database '{db_name}' does not match MINIME_ISSUE_816_DATABASE_NAME='{expected_database_name}'."
+        )
+    return db_name
+
+
+def test_validate_safe_test_database_url_rejects_prod_and_accepts_remote_test_db():
+    assert (
+        _validate_safe_test_database_url(
+            "postgresql+psycopg://minime_test_app:secret@192.168.0.194:5432/minime_test"
+        )
+        == "minime_test"
+    )
+    with pytest.raises(AssertionError):
+        _validate_safe_test_database_url(
+            "postgresql+psycopg://minime_app:secret@192.168.0.194:5432/minime"
+        )
 
 
 def _github_connections(repository: str) -> dict[str, dict[str, str]]:
@@ -60,14 +93,15 @@ def _github_connections(repository: str) -> dict[str, dict[str, str]]:
     }
 
 
+@_PRIVATE_E2E_SKIP
 def test_real_scheduler_admits_fifo_per_private_project_without_rotation_or_duplicates(
     monkeypatch: pytest.MonkeyPatch,
 ):
     database_url = os.environ["MINIME_TEST_DATABASE_URL"]
-    expected_database_name = os.environ["MINIME_ISSUE_816_DATABASE_NAME"]
-    parsed_database_url = make_url(database_url)
-    assert parsed_database_url.host in {"127.0.0.1", "localhost"}
-    assert parsed_database_url.database == expected_database_name == "minime_816_test"
+    expected_database_name = _validate_safe_test_database_url(
+        database_url,
+        (os.environ.get("MINIME_ISSUE_816_DATABASE_NAME") or "").strip() or None,
+    )
 
     suffix = uuid4().hex
     project_a = f"issue816-e2e-a-{suffix}"

@@ -145,6 +145,10 @@ def main() -> None:
             )
             dispatcher.release(successor)
             uow.commit()
+            # This timestamp is intentionally emitted only after the durable
+            # commit returns. Browser timing must not include fixture startup,
+            # SQL execution, claim recovery, or subprocess overhead.
+            print(json.dumps({"committed_at_epoch_ms": time.time_ns() // 1_000_000}))
         elif command == "gate-create":
             run = uow.orchestration_runs.get_by_id(run_id)
             if run is None or run.project_id != project_id:

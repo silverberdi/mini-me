@@ -274,7 +274,6 @@ class ProjectExecutionPolicy(BaseModel):
     max_correction_attempts: int = Field(default=1, ge=0, le=3)
     code_review_policy: str = Field(default="risk_based", pattern="^(required|risk_based|disabled)$")
     is_executor: bool = False
-    rotation_enabled: bool = False
     shared_capacity_resource: str | None = Field(default=None, min_length=1, max_length=128)
     shared_capacity_limit: int | None = Field(default=None, ge=1, le=1000)
     effective_pause: bool = False
@@ -861,6 +860,9 @@ class BudgetLedgerEntry(BaseModel):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
     amount_usd: Decimal
     entry_type: str
     usage_identity: str | None = None
