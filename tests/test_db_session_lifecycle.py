@@ -143,3 +143,53 @@ def test_queue_pool_acquisition_timeout_is_logged_without_connection_details(cap
     finally:
         held.close()
         engine.dispose()
+
+
+def test_external_wait_observer_is_bounded_and_reports_outcome(caplog):
+    from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
+
+    class Pool:
+        def checkedout(self):
+            return 0
+
+        def size(self):
+            return 10
+
+        def overflow(self):
+            return 0
+
+    class Bind:
+        pool = Pool()
+
+    class Session:
+        def get_bind(self):
+            return Bind()
+
+    class Uow:
+        session = Session()
+
+        def renew_claim_heartbeat_isolated(self, *_args):
+            return True
+
+    async def operation():
+        return "done"
+
+    import asyncio
+
+    with caplog.at_level(logging.INFO, logger="minime.services.orchestration_coordinator"):
+        result = asyncio.run(
+            NativeOrchestrationCoordinator(
+                uow_factory=lambda: Uow(),
+                github_adapter=None,
+                worktree_manager=None,
+                agent_runner=None,
+            )._run_claimed(Uow(), object(), operation)
+        )
+
+    assert result == "done"
+    start = next(record for record in caplog.records if record.message == "postgres.external_wait.start")
+    end = next(record for record in caplog.records if record.message == "postgres.external_wait.end")
+    assert start.pool_checked_out == 0
+    assert end.external_wait_outcome == "completed"
+    assert end.external_wait_duration_ms >= 0
+    assert "postgresql" not in end.getMessage()

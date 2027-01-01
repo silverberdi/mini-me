@@ -3482,6 +3482,25 @@ class NativeOrchestrationCoordinator:
                         lost = True
                         return
 
+        started = asyncio.get_running_loop().time()
+        pool = None
+        session = getattr(uow, "session", None)
+        if session is not None and hasattr(session, "get_bind"):
+            try:
+                pool = session.get_bind().pool
+            except Exception:
+                pool = None
+
+        def pool_state() -> dict[str, int | None]:
+            if pool is None:
+                return {}
+            return {
+                "pool_checked_out": pool.checkedout(),
+                "pool_size": pool.size(),
+                "pool_overflow": pool.overflow(),
+            }
+
+        logger.info("postgres.external_wait.start", extra=pool_state())
         work = asyncio.create_task(operation())
         heart = asyncio.create_task(heartbeat())
         try:
@@ -3500,6 +3519,20 @@ class NativeOrchestrationCoordinator:
                 work.cancel()
             await asyncio.gather(heart, return_exceptions=True)
             await asyncio.gather(work, return_exceptions=True)
+            logger.info(
+                "postgres.external_wait.end",
+                extra={
+                    **pool_state(),
+                    "external_wait_duration_ms": round(
+                        (asyncio.get_running_loop().time() - started) * 1000, 3
+                    ),
+                    "external_wait_outcome": (
+                        "cancelled"
+                        if work.cancelled()
+                        else "exception" if work.exception() is not None else "completed"
+                    ),
+                },
+            )
 
     async def _run_native_dispatch(
         self,
