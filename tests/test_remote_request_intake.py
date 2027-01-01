@@ -131,6 +131,34 @@ def test_backlog_endpoint_returns_unavailable_when_github_read_fails(monkeypatch
     assert exc_info.value.status_code == 503
 
 
+def test_backlog_releases_uow_before_remote_io(monkeypatch):
+    from minime.api import app as api_module
+
+    events: list[str] = []
+
+    class OrderedAdapter(MockGitHubAdapter):
+        def list_issues(self, repository: str, state: str = "open", limit: int | None = None):
+            events.append(f"remote:{state}")
+            return super().list_issues(repository, state=state, limit=limit)
+
+    adapter = OrderedAdapter([])
+    monkeypatch.setattr(
+        api_module.github_adapter_registry,
+        "acquire",
+        lambda *_args, **_kwargs: nullcontext(adapter),
+    )
+    uow = MagicMock()
+    uow.projects.get_by_id.return_value = MagicMock(
+        provider_connections={"tickets": {"repository_url": "owner/repo"}}
+    )
+    uow.rollback.side_effect = lambda: events.append("rollback")
+    uow.session.close.side_effect = lambda: events.append("close")
+
+    api_module.list_project_requests("project-1", None, uow)
+
+    assert events[:3] == ["rollback", "close", "remote:open"]
+
+
 def test_filter_excludes_disabled_issues():
     issues = [
         {"number": 1, "title": "Disabled issue", "created_at": "2026-10-10T10:00:00Z", "labels": [{"name": "disabled"}]},

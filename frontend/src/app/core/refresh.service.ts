@@ -2,6 +2,7 @@ import { Injectable, signal, computed, OnDestroy } from "@angular/core";
 import { ApiService } from "./api.service";
 import { ApiResponse, ConfigurationComparisonProjection, DashboardCost, DashboardSettledCost, Project, OrchestrationRun, RequestItem, QuotaObservation, StageBottleneckProjection, TemporalTelemetryProjection } from "./models";
 import { InFlightGetRegistry } from "./in-flight-get-registry";
+import { reconcileScopedSnapshot, reconcileSnapshot } from "./projection-reconciliation";
 import { Subject } from "rxjs";
 
 const SELECTED_PROJECT_STORAGE_KEY = 'minime_selected_project_id';
@@ -16,6 +17,8 @@ export class RefreshService implements OnDestroy {
   private lastDashboardFetchTime = 0;
   private readonly DASHBOARD_CACHE_TTL_MS = 300_000; // 5 minutes amortized cache
   private readonly inFlightGets = new InFlightGetRegistry();
+  private runRefreshGeneration = 0;
+  private projectRefreshGeneration = 0;
 
   private getDeduplicated<T>(path: string, signal?: AbortSignal): Promise<ApiResponse<T>> {
     return this.inFlightGets.get(
@@ -175,12 +178,9 @@ export class RefreshService implements OnDestroy {
       if (!current() || res.aborted) return;
       coreResults.projects = res;
       if (res.ok && Array.isArray(res.data)) {
-        const nextList = res.data;
+        const nextList = reconcileSnapshot(this.projects(), res.data, project => project.project_id);
         const previous = this.projects();
-        const changed = previous.length !== nextList.length || previous.some((p, i) => {
-          const next = nextList[i];
-          return !next || p.project_id !== next.project_id || p.status !== next.status;
-        });
+        const changed = JSON.stringify(previous) !== JSON.stringify(nextList);
         if (changed) this.projects.set(nextList);
         if (shouldFetchDashboard) {
           for (const project of nextList.filter(p => (p.status || 'ACTIVE') === 'ACTIVE' && p.project_id !== activeId)) {
@@ -221,15 +221,18 @@ export class RefreshService implements OnDestroy {
       if (!current() || res.aborted) return;
       coreResults.runs = res;
       if (res.ok && Array.isArray(res.data)) {
-        this.runs.set(res.data);
-        if (!activeId) this.allRuns.set(res.data);
+        const nextRuns = reconcileSnapshot(this.runs(), res.data, run => run.run_id);
+        this.runs.set(nextRuns);
+        if (!activeId) this.allRuns.set(reconcileSnapshot(this.allRuns(), res.data, run => run.run_id));
       }
       updateConnectivity();
     }));
 
     if (activeId) {
       track(this.getDeduplicated<OrchestrationRun[]>("/api/v1/orchestration/runs", signal).then((res) => {
-        if (current() && !res.aborted && res.ok && Array.isArray(res.data)) this.allRuns.set(res.data);
+        if (current() && !res.aborted && res.ok && Array.isArray(res.data)) {
+          this.allRuns.set(reconcileSnapshot(this.allRuns(), res.data, run => run.run_id));
+        }
       }));
       const requestPath = `/api/v1/projects/${encodeURIComponent(activeId)}/requests`;
       this.setRequestObservation(activeId, 'loading');
@@ -281,29 +284,31 @@ export class RefreshService implements OnDestroy {
    * Does NOT touch `projects` or `cost`, keeping configuration views completely undisturbed.
    */
   async refreshRuns(): Promise<void> {
+    const refreshGeneration = ++this.runRefreshGeneration;
     const activeId = this.activeProject()?.project_id || this.selectedProjectId();
     const query = activeId ? `?project_id=${encodeURIComponent(activeId)}` : "";
 
     try {
       const [runsRes, allRunsRes] = await Promise.all([
-        this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
-        query ? this.getDeduplicated<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
+        this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs${query}`),
+        query ? this.api.get<OrchestrationRun[]>(`/api/v1/orchestration/runs`) : Promise.resolve(null),
       ]);
       if (!runsRes.ok || !Array.isArray(runsRes.data)) {
         this.stale.set(true);
         return;
       }
-      this.runs.set(runsRes.data);
+      if (refreshGeneration !== this.runRefreshGeneration) return;
+      const nextRuns = reconcileSnapshot(this.runs(), runsRes.data, run => run.run_id);
+      this.runs.set(nextRuns);
       const effectiveAllRuns = (allRunsRes && allRunsRes.ok && Array.isArray(allRunsRes.data))
-        ? (() => {
-          // The two reads may straddle a committed transition. The scoped
-          // response is authoritative for the selected project; merge it so
-          // an older unscoped response cannot roll the selected Run back.
-          const merged = new Map(allRunsRes.data.map(run => [run.run_id, run]));
-          for (const run of runsRes.data) merged.set(run.run_id, run);
-          return Array.from(merged.values());
-        })()
-        : runsRes.data;
+        ? reconcileScopedSnapshot(
+          reconcileSnapshot(this.allRuns(), allRunsRes.data, run => run.run_id),
+          runsRes.data,
+          activeId || '',
+          run => run.project_id,
+          run => run.run_id,
+        )
+        : (activeId ? this.allRuns() : reconcileSnapshot(this.allRuns(), runsRes.data, run => run.run_id));
       this.allRuns.set(effectiveAllRuns);
       this.lastUpdated.set(new Date());
       this.isConnected.set(true);
@@ -336,10 +341,12 @@ export class RefreshService implements OnDestroy {
    * Targeted update for projects list when a project lifecycle change event arrives.
    */
   async refreshProjects(): Promise<void> {
+    const refreshGeneration = ++this.projectRefreshGeneration;
     try {
       const projRes = await this.api.get<Project[]>("/api/v1/projects");
+      if (refreshGeneration !== this.projectRefreshGeneration) return;
       if (projRes.ok && Array.isArray(projRes.data)) {
-        this.projects.set(projRes.data);
+        this.projects.set(reconcileSnapshot(this.projects(), projRes.data, project => project.project_id));
       }
       this.lastUpdated.set(new Date());
     } catch {

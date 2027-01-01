@@ -24,6 +24,21 @@ function fixture(command: string, projectId: string, runId: string, stage?: stri
   }).trim();
 }
 
+function percentile(samples: number[], percentileRank: number): number {
+  const ordered = [...samples].sort((left, right) => left - right);
+  const index = Math.min(ordered.length - 1, Math.ceil(percentileRank * ordered.length) - 1);
+  return ordered[index];
+}
+
+async function transitionAndMeasure(page: Page, projectId: string, runId: string, stage: string): Promise<number> {
+  const committed = JSON.parse(fixture('transition', projectId, runId, stage)) as {
+    committed_at_epoch_ms: number;
+  };
+  await expect(page.getByText(stage, { exact: true }).first()).toBeVisible({ timeout: 10000 });
+  const domAtEpochMs = await page.evaluate(() => Date.now());
+  return domAtEpochMs - committed.committed_at_epoch_ms;
+}
+
 function observeRunSnapshots(page: Page, projectId: string, runId: string): string[] {
   const observedStages: string[] = [];
   page.on('response', async (response) => {
@@ -246,5 +261,83 @@ test('offline recovery and PostgreSQL listener recovery refresh the authoritativ
     await firstContext.close();
     await secondContext.close();
     fixture('cleanup', projectId, runId);
+  }
+});
+
+test('real commit-to-DOM path covers Verify to Apply without a model call', async ({ browser }) => {
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  const projectId = `issue868-verify-apply-${randomUUID()}`;
+  const runId = randomUUID();
+  const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
+  const context = await browser.newContext();
+  let page: Page | null = null;
+  const commitToDomMs: number[] = [];
+  try {
+    await Promise.all([
+      setupAuthSession(context, setup.token),
+      selectProject(context, projectId),
+    ]);
+    page = await context.newPage();
+    await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
+    await waitForAppMounted(page);
+
+    for (const stage of ['VERIFYING', 'IMPLEMENTING']) {
+      commitToDomMs.push(await transitionAndMeasure(page, projectId, runId, stage));
+    }
+
+    expect(commitToDomMs).toHaveLength(2);
+    expect(commitToDomMs.every((value) => value >= 0)).toBe(true);
+    console.log(JSON.stringify({
+      scenario: 'verify_apply',
+      samples: commitToDomMs.length,
+      p50_ms: percentile(commitToDomMs, 0.50),
+      p95_ms: percentile(commitToDomMs, 0.95),
+      conditions: 'single isolated run; timestamp emitted after fixture commit; no model call',
+    }));
+  } finally {
+    if (page) await page.close();
+    await context.close();
+    fixture('cleanup', projectId, runId);
+  }
+});
+
+test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs', async ({ browser }) => {
+  test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
+  const context = await browser.newContext();
+  const samples: number[] = [];
+  const fixtures: Array<{ projectId: string; runId: string }> = [];
+  try {
+    for (let index = 0; index < 10; index += 1) {
+      const projectId = `issue868-latency-${randomUUID()}`;
+      const runId = randomUUID();
+      fixtures.push({ projectId, runId });
+      const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
+      await setupAuthSession(context, setup.token);
+      await selectProject(context, projectId);
+      const page = await context.newPage();
+      try {
+        await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
+        await waitForAppMounted(page);
+        samples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
+        samples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
+      } finally {
+        await page.close();
+      }
+    }
+
+    const p50 = percentile(samples, 0.50);
+    const p95 = percentile(samples, 0.95);
+    console.log(JSON.stringify({
+      scenario: 'verify_apply_repeated',
+      samples: samples.length,
+      p50_ms: p50,
+      p95_ms: p95,
+      conditions: '10 isolated runs; 20 post-commit samples; no model calls; scheduler not required',
+    }));
+    expect(samples).toHaveLength(20);
+    expect(p95).toBeLessThanOrEqual(2000);
+  } finally {
+    await context.close();
+    for (const { projectId, runId } of fixtures) fixture('cleanup', projectId, runId);
   }
 });
