@@ -306,6 +306,7 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
   const context = await browser.newContext();
   const samples: number[] = [];
   const fixtures: Array<{ projectId: string; runId: string }> = [];
+  const page = await context.newPage();
   try {
     for (let index = 0; index < 10; index += 1) {
       const projectId = `issue868-latency-${randomUUID()}`;
@@ -314,15 +315,10 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
       const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
       await setupAuthSession(context, setup.token);
       await selectProject(context, projectId);
-      const page = await context.newPage();
-      try {
-        await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
-        await waitForAppMounted(page);
-        samples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
-        samples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
-      } finally {
-        await page.close();
-      }
+      await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
+      await waitForAppMounted(page);
+      samples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
+      samples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
     }
 
     const p50 = percentile(samples, 0.50);
@@ -337,6 +333,7 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
     expect(samples).toHaveLength(20);
     expect(p95).toBeLessThanOrEqual(2000);
   } finally {
+    await page.close();
     await context.close();
     for (const { projectId, runId } of fixtures) fixture('cleanup', projectId, runId);
   }
