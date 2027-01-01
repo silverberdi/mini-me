@@ -23,7 +23,9 @@ test.describe('Project participation without global rotation control', () => {
     await expect(page.getByRole('button', { name: /Nuevo Proyecto/ })).toBeVisible();
     const row = page.getByTestId('proyectos-grid').locator('.ag-center-cols-container .ag-row').first();
     await expect(row).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('project-active-checkbox')).toHaveCount(10);
+    const rowCount = await page.getByTestId('proyectos-grid').locator('.ag-center-cols-container .ag-row').count();
+    expect(rowCount).toBeGreaterThan(0);
+    await expect(page.getByTestId('project-active-checkbox')).toHaveCount(rowCount);
     expect(retiredRequests).toEqual([]);
 
     await row.click();
