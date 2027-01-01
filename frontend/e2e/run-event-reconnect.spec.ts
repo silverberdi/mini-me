@@ -303,22 +303,28 @@ test('real commit-to-DOM path covers Verify to Apply without a model call', asyn
 
 test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs', async ({ browser }) => {
   test.skip(!process.env['MINIME_TEST_DATABASE_URL'], 'Requires the disposable PostgreSQL E2E database');
-  const context = await browser.newContext();
+  test.setTimeout(180000);
   const samples: number[] = [];
   const fixtures: Array<{ projectId: string; runId: string }> = [];
-  const page = await context.newPage();
   try {
     for (let index = 0; index < 10; index += 1) {
       const projectId = `issue868-latency-${randomUUID()}`;
       const runId = randomUUID();
       fixtures.push({ projectId, runId });
       const setup = JSON.parse(fixture('create', projectId, runId)) as { token: string };
-      await setupAuthSession(context, setup.token);
-      await selectProject(context, projectId);
-      await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
-      await waitForAppMounted(page);
-      samples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
-      samples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      try {
+        await setupAuthSession(context, setup.token);
+        await selectProject(context, projectId);
+        await page.goto(`/trabajo-actual?run=${runId}&project=${projectId}`);
+        await waitForAppMounted(page);
+        samples.push(await transitionAndMeasure(page, projectId, runId, 'VERIFYING'));
+        samples.push(await transitionAndMeasure(page, projectId, runId, 'IMPLEMENTING'));
+      } finally {
+        await page.close();
+        await context.close();
+      }
     }
 
     const p50 = percentile(samples, 0.50);
@@ -333,8 +339,6 @@ test('commit-to-DOM latency reports p50/p95 across isolated Verify to Apply runs
     expect(samples).toHaveLength(20);
     expect(p95).toBeLessThanOrEqual(2000);
   } finally {
-    await page.close();
-    await context.close();
     for (const { projectId, runId } of fixtures) fixture('cleanup', projectId, runId);
   }
 });
