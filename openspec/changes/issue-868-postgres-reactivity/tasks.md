@@ -2,23 +2,23 @@
 
 ## 1. Baseline and ownership evidence
 
-- [ ] 1.1 Map every affected session/UoW boundary in `src/minime/db/session.py`, `src/minime/api/app.py`, scheduler, worker/coordinator, listener and SSE code; verify the map against focused source inspection and sanitized process/runtime traces.
-- [ ] 1.2 Add bounded lifecycle instrumentation for checkout/checkin, transaction duration, overflow/timeout and `idle in transaction`; verify with focused tests for `src/minime/db/session.py` and the affected API/worker modules that secrets and payloads are absent.
-- [ ] 1.3 Measure the isolated baseline with 0, 1 and 2 authorized independent projects, including success, failure, timeout and cancellation; verify PostgreSQL activity, locks, wait events, API latency and external-wait separation without invoking paid models.
+- [x] 1.1 Map every affected session/UoW boundary in `src/minime/db/session.py`, `src/minime/api/app.py`, scheduler, worker/coordinator, listener and SSE code; verify the map against focused source inspection and sanitized process/runtime traces.
+- [x] 1.2 Add bounded lifecycle instrumentation for checkout/checkin, transaction duration, overflow/timeout and `idle in transaction`; verify with focused tests for `src/minime/db/session.py` and the affected API/worker modules that secrets and payloads are absent.
+- [x] 1.3 Measure the isolated baseline with 0, 1 and 2 authorized independent projects, including success, failure, timeout and cancellation; verify PostgreSQL activity, locks, wait events, API latency and external-wait separation without invoking paid models.
 
 ## 2. Durable transaction and notification boundaries
 
-- [ ] 2.1 Refactor only the proven long-lived session/UoW paths so durable writes commit before external waits and all error/cancel paths close or return the checkout; verify focused transaction tests cover success, exception, timeout and cancellation.
-- [ ] 2.2 Preserve command locking, claims, fencing, FIFO, review request identity/reservations and external-effect reconciliation while changing boundaries; verify targeted concurrency/recovery tests for duplicate wake-up, stale completion, ambiguous outcome and a review partition recovered without red dispatch.
-- [ ] 2.3 Verify PostgreSQL post-commit NOTIFY and listener reconnection against an isolated real PostgreSQL database; run only the focused listener/reconciliation test file and demonstrate no second queue or durable source of truth.
+- [x] 2.1 Refactor only the proven long-lived session/UoW paths so durable writes commit before external waits and all error/cancel paths close or return the checkout; verify focused transaction tests cover success, exception, timeout and cancellation.
+- [x] 2.2 Preserve command locking, claims, fencing, FIFO, review request identity/reservations and external-effect reconciliation while changing boundaries; verify targeted concurrency/recovery tests for duplicate wake-up, stale completion, ambiguous outcome and a review partition recovered without red dispatch.
+- [x] 2.3 Verify PostgreSQL post-commit NOTIFY and listener reconnection against an isolated real PostgreSQL database; run only the focused listener/reconciliation test file and demonstrate no second queue or durable source of truth.
 
 ## 3. Projection and PWA convergence
 
-- [ ] 3.1 Separate durable project/run state reads from GitHub/provider/quota/telemetry enrichment in the affected API projections while retaining GitHub as backlog authority; verify focused query-purity tests and a slow-enrichment test show state remains available with honest loading/error/stale fields and no stale backlog becomes a queue.
+- [x] 3.1 Separate durable project/run state reads from GitHub/provider/quota/telemetry enrichment in the affected API projections while retaining GitHub as backlog authority; verify focused query-purity tests and a slow-enrichment test show state remains available with honest loading/error/stale fields and no stale backlog becomes a queue.
 - [x] 3.2 Update `frontend/src/app/core/refresh.service.ts` and the dashboard projections to reconcile by project/run identity and durable monotonic version/sequence; verify targeted unit tests reject stale responses, client-clock ordering and cross-project mixing.
-- [ ] 3.3 Add one focused real-browser E2E spec for commit→NOTIFY→SSE→DOM, SSE reconnection and a legitimate Verify→Apply transition; execute only that spec through the configured staging E2E command and record p50/p95/conditions.
+- [x] 3.3 Add one focused real-browser E2E spec for commit→NOTIFY→SSE→DOM, SSE reconnection and a legitimate Verify→Apply transition; execute only that spec through the configured staging E2E command and record p50/p95/conditions.
 
 ## 4. Closure evidence
 
-- [ ] 4.1 Compare isolated before/after measurements for checkout duration, transaction duration, pool availability, API state latency and commit→DOM latency; verify the report distinguishes observed evidence from missing instrumentation and does not claim an unproven cause.
-- [ ] 4.2 Run the exact focused tests and OpenSpec strict validation for this Change; verify no pool/timeout/production/profile changes were introduced and preserve the candidate SHA and command outputs for review.
+- [x] 4.1 Compare isolated before/after measurements for checkout duration, transaction duration, pool availability, API state latency and commit→DOM latency; verify the report distinguishes observed evidence from missing instrumentation and does not claim an unproven cause.
+- [x] 4.2 Run the exact focused tests and OpenSpec strict validation for this Change; verify no pool/timeout/production/profile changes were introduced and preserve the candidate SHA and command outputs for review.
