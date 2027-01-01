@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from minime.services.project_admission_policy import ProjectAdmissionPolicy
 
 
-def project(project_id, *, executor=True, paused=False, resource=None, capacity=None):
+def project(project_id, *, executor=True, paused=False, resource=None, capacity=None, legacy_rotation=None):
     return SimpleNamespace(
         project_id=project_id,
         status="ACTIVE",
@@ -18,13 +18,15 @@ def project(project_id, *, executor=True, paused=False, resource=None, capacity=
             "effective_pause": paused,
             "shared_capacity_resource": resource,
             "shared_capacity_limit": capacity,
-            "rotation_enabled": True,
+            **({"rotation_enabled": legacy_rotation} if legacy_rotation is not None else {}),
         },
     )
 
 
 def test_normal_admission_is_parallel_and_ignores_legacy_rotation():
-    selected = ProjectAdmissionPolicy.authorized_projects([project("b"), project("a")])
+    selected = ProjectAdmissionPolicy.authorized_projects([
+        project("b", legacy_rotation=False), project("a", legacy_rotation=True)
+    ])
     assert [item.project_id for item in selected] == ["a", "b"]
 
 

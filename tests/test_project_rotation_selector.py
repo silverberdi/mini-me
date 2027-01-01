@@ -5,20 +5,21 @@ from minime.services.project_rotation_selector import ProjectRotationSelector
 from minime.services.project_service import ProjectService
 
 
-def project(project_id, *, executor=True, paused=False, rotation=False):
+def project(project_id, *, executor=True, paused=False, legacy_rotation=None, global_paused=False):
     return SimpleNamespace(
         project_id=project_id,
         status="ACTIVE",
         execution_policy={
             "is_executor": executor,
             "effective_pause": paused,
-            "rotation_enabled": rotation,
+            "global_pause": global_paused,
+            **({"rotation_enabled": legacy_rotation} if legacy_rotation is not None else {}),
         },
     )
 
 
 def test_round_robin_uses_latest_durable_run_and_wraps():
-    projects = [project("b", rotation=True), project("a", rotation=True), project("c", rotation=True)]
+    projects = [project("b", legacy_rotation=False), project("a", legacy_rotation=True), project("c")]
     runs = SimpleNamespace(list_runs=lambda **_: [SimpleNamespace(project_id="b")])
     selector = ProjectRotationSelector()
     assert selector.choose(projects, runs).project_id == "c"
@@ -27,7 +28,7 @@ def test_round_robin_uses_latest_durable_run_and_wraps():
 
 
 def test_six_turns_are_a1_b1_c1_a2_b2_c2_without_a_cursor():
-    projects = [project("c", rotation=True), project("a", rotation=True), project("b", rotation=True)]
+    projects = [project("c", legacy_rotation=False), project("a", legacy_rotation=True), project("b")]
     history = []
     runs = SimpleNamespace(list_runs=lambda **_: [SimpleNamespace(project_id=history[-1])] if history else [])
     selector = ProjectRotationSelector()
@@ -42,9 +43,9 @@ def test_selector_skips_paused_and_defaults_to_single_executor():
     assert ProjectRotationSelector().choose(projects, runs).project_id == "b"
 
 
-def test_rotation_mode_is_off_when_legacy_policy_has_no_value():
-    projects = [project("a", rotation=False), project("b", rotation=False)]
-    assert ProjectRotationSelector.rotation_enabled(projects) is False
+def test_legacy_rotation_values_do_not_change_parallel_authorization():
+    projects = [project("a", legacy_rotation=False), project("b", legacy_rotation=True)]
+    assert [item.project_id for item in ProjectRotationSelector.parallel_authorized_projects(projects)] == ["a", "b"]
 
 
 def test_parallel_scheduler_selects_all_authorized_projects_without_rotation():
@@ -87,24 +88,20 @@ class _Uow:
     def commit(self): pass
 
 
-def test_global_mode_persists_in_existing_policy_and_does_not_resume_paused_projects():
-    values = [project("a", rotation=True), project("b", rotation=True)]
-    uow = _Uow(values)
-    service = ProjectService(uow)
-    assert service.set_rotation_enabled(True)["rotation_enabled"] is True
-    service.set_rotation_enabled(False)
-    assert all(p.execution_policy["rotation_enabled"] is False for p in uow.projects.list_all())
-    assert uow.projects.get_by_id("b").execution_policy["global_pause"] is True
-    service.set_rotation_enabled(True)
-    assert uow.projects.get_by_id("b").execution_policy["global_pause"] is True
+def test_retired_global_route_has_no_registered_handler_or_service_writer():
+    from minime.api import app as app_module
+
+    assert not any(route.path == "/api/v1/system/rotation" for route in app_module.app.routes)
+    assert not hasattr(ProjectService, "set_rotation_enabled")
 
 
-def test_participation_is_exclusive_when_global_rotation_is_off():
+def test_participation_mutates_only_the_requested_project():
     values = [
-        Project(project_id="a", display_name="a", repository="org/a", execution_policy={"is_executor": False}),
-        Project(project_id="b", display_name="b", repository="org/b", execution_policy={"is_executor": False}),
+        Project(project_id="a", display_name="a", repository="org/a", execution_policy={"is_executor": True, "global_pause": True}),
+        Project(project_id="b", display_name="b", repository="org/b", execution_policy={"is_executor": False, "effective_pause": True}),
     ]
     uow = _Uow(values)
     result = ProjectService(uow).set_project_participation("b", enabled=True)
     assert result["execution_policy"]["is_executor"] is True
-    assert uow.projects.get_by_id("a").execution_policy["is_executor"] is False
+    assert uow.projects.get_by_id("a").execution_policy == {"is_executor": True, "global_pause": True}
+    assert uow.projects.get_by_id("b").execution_policy["effective_pause"] is True

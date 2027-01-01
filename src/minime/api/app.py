@@ -2147,15 +2147,6 @@ def set_project_participation(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
-@app.post("/api/v1/system/rotation", tags=["system"])
-def set_rotation_mode(
-    _operator: AuthenticatedOperatorDep,
-    uow: UowDep,
-    enabled: bool = Query(...),
-) -> dict[str, Any]:
-    return _project_service(uow).set_rotation_enabled(enabled)
-
-
 @app.post("/api/v1/projects/{project_id}/activate", tags=["projects"])
 def activate_project(
     project_id: str, _operator: AuthenticatedOperatorDep, uow: UowDep
