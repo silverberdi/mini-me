@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Generator
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
+from sqlalchemy.exc import TimeoutError as SqlAlchemyTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
 from minime.config import load_config
@@ -131,6 +132,73 @@ def _install_lifecycle_observers(engine: Engine) -> None:
             },
         )
 
+    @event.listens_for(engine, "handle_error")
+    def _pool_error(exception_context) -> None:
+        if isinstance(exception_context.original_exception, SqlAlchemyTimeoutError):
+            logger.warning(
+                "postgres.connection.timeout",
+                extra={
+                    "db_pool_event": "timeout",
+                    "pool_timeout_seconds": getattr(pool, "_timeout", None),
+                    "pool_checked_out": pool.checkedout(),
+                    "pool_size": pool.size(),
+                    "pool_overflow": pool.overflow(),
+                },
+            )
+
+
+@event.listens_for(Session, "after_begin")
+def _transaction_begin(session: Session, transaction, _connection) -> None:
+    if transaction.parent is None:
+        session.info["minime_transaction_started"] = monotonic()
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _transaction_end(session: Session, transaction) -> None:
+    if transaction.parent is not None:
+        return
+    started = session.info.pop("minime_transaction_started", None)
+    logger.info(
+        "postgres.transaction.end",
+        extra={
+            "db_transaction_event": "end",
+            "transaction_duration_ms": round((monotonic() - started) * 1000, 3)
+            if isinstance(started, (int, float))
+            else None,
+            "transaction_outcome": session.info.pop("minime_transaction_outcome", "unknown"),
+        },
+    )
+
+
+def observe_postgres_activity(engine: Engine) -> None:
+    """Log aggregate PostgreSQL activity without SQL text, identities, or payloads."""
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    """
+                    SELECT
+                        count(*) FILTER (WHERE state = 'idle in transaction'),
+                        coalesce(extract(epoch FROM max(now() - xact_start)) * 1000, 0),
+                        count(*) FILTER (WHERE state = 'active'),
+                        count(*) FILTER (WHERE wait_event IS NOT NULL)
+                    FROM pg_stat_activity
+                    WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    """
+                )
+            ).one()
+        logger.info(
+            "postgres.activity.snapshot",
+            extra={
+                "idle_in_transaction_count": int(row[0] or 0),
+                "oldest_transaction_ms": round(float(row[1] or 0), 3),
+                "active_connection_count": int(row[2] or 0),
+                "wait_event_count": int(row[3] or 0),
+            },
+        )
+    except Exception:
+        logger.debug("PostgreSQL activity snapshot unavailable", exc_info=True)
+
 
 class DatabaseSessionManager:
     """Manages database sessions and engine lifecycle."""
@@ -169,8 +237,10 @@ class DatabaseSessionManager:
         sess = self.sessionmaker()
         try:
             yield sess
+            sess.info["minime_transaction_outcome"] = "commit"
             sess.commit()
         except Exception:
+            sess.info["minime_transaction_outcome"] = "rollback"
             sess.rollback()
             raise
         finally:
@@ -182,6 +252,7 @@ class DatabaseSessionManager:
             with self.session() as s:
                 result = s.execute(text("SELECT 1")).scalar()
                 if result == 1:
+                    observe_postgres_activity(self.engine)
                     return True, "PostgreSQL connected and healthy"
                 return False, f"Unexpected health check response: {result}"
         except Exception as e:
