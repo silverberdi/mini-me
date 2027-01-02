@@ -9,6 +9,7 @@ Las etapas OpenSpec pueden transportar instrucciones, reglas, artefactos, histor
 - Auditar el recorrido real de Explore, Propose/Update/Continue, Apply, Verify y Sync/Archive, incluyendo los transportes Codex nativo, Antigravity nativo y OpenCode con proveedores autorizados.
 - Definir un contrato agnóstico de etapa para el paquete mínimo suficiente: ticket, restricciones, artefactos, candidato/base, pruebas, decisiones y acceso adicional bajo demanda según el objetivo de cada etapa.
 - Separar y medir contexto enviado, contexto local accesible y contexto recuperado bajo demanda, con manifiestos sanitizados de fuentes, bytes, hashes, repeticiones, duración y uso observado; distinguir reservas conservadoras de consumo real y de unidades de cuota del proveedor.
+- Capturar el payload en las fronteras reales Mini me→CLI/harness y, cuando sea observable, OpenCode→proveedor; aplicar una optimización en cada builder/dispatch solo cuando una redundancia concreta quede demostrada y documentar sin cambios las rutas que ya sean mínimas.
 - Reutilizar identidad, claims/fencing, reconciliación, checkpoints y ledger de #880 para recuperaciones y rondas correctivas, sin redespachar solicitudes aceptadas o ambiguas ni crear un ledger paralelo.
 - Validar eficiencia contra una línea base reproducible y contraejemplos de contexto insuficiente, preservando seguridad, trazabilidad, independencia, cobertura y calidad; no cambiar modelos, proveedores, roles, presupuestos ni workflows nativos.
 
@@ -27,4 +28,4 @@ Las etapas OpenSpec pueden transportar instrucciones, reglas, artefactos, histor
 - Orquestación: construcción de prompts/paquetes en `orchestration_coordinator.py` para Explore, Propose/Update/Continue, Apply, Verify y Sync/Archive.
 - Transporte y ejecución: `agent_runner.py`, `implementer_runner.py`, `reviewer_runner.py`, `opencode_adapter.py` y `capability_manifest.py`.
 - Evidencia: `opencode_budget_gateway.py`, telemetría de invocaciones y persistencia existente de intentos, claims, resultados y reservas.
-- Pruebas focalizadas de cada etapa y de las tres familias de ejecutor, sin llamadas pagadas nuevas ni cambios productivos.
+- Pruebas focalizadas de dispatch, transporte, persistencia y recuperación de cada etapa y de las tres familias de ejecutor; no se exige UI nueva ni E2E de pantalla si no se modifica UI, y no se realizan llamadas pagadas nuevas ni cambios productivos.

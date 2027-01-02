@@ -12,6 +12,7 @@ El issue define una auditoría transversal de construcción y transporte de cont
 - Hacer explícita la diferencia entre contexto enviado, acceso local, recuperación bajo demanda y reservas de consumo.
 - Permitir comparar redundancia, latencia y uso observado sin asumir equivalencia entre cuotas, tokens o costo.
 - Conservar el mismo comportamiento de seguridad, independencia, claims/fencing, checkpoints y workflows nativos en Codex, Antigravity y OpenCode.
+- Aplicar cambios únicamente en los builders/dispatch reales cuya redundancia se demuestre mediante captura en su frontera; documentar las rutas mínimas sin forzar una refactorización.
 
 **Non-Goals:**
 
@@ -31,9 +32,16 @@ El issue define una auditoría transversal de construcción y transporte de cont
 
 5. **Validación por matrices y contraejemplos.** Las pruebas focalizadas compararán etapas y familias de ejecutor con fixtures sanitizados, incluyendo un caso normal y otro que obliga a consultar una dependencia. El contrato común se valida independientemente de la forma concreta de transporte.
 
+6. **Tabla operativa de suficiencia.** Antes de recortar se documentará, por etapa y primera/ronda correctiva, la fuente obligatoria, si fue entregada o consultable, cómo se verifica lectura/vigencia y qué handoff produce. AGENTS.md, Contrato Rector, configuración OpenSpec, reglas de directorio, dependencias y decisiones humanas se consideran rectoras; no se sustituyen por límites de bytes, resúmenes o una lista heurística de specs.
+
+7. **Captura en fronteras reales.** La instrumentación separará Mini me→CLI/harness de OpenCode→proveedor y de las señales nativas Codex/Antigravity. Cada request/turn mantiene identidad propia aunque comparta hash o cache; lo no expuesto queda `UNKNOWN`. La optimización modifica el constructor/dispatch real solo después de observar una discrepancia en esa misma ruta.
+
+8. **Continuidad compatible.** La recuperación de una invocación original conserva identidad/efecto/resultado y reconcilia antes de reintentar; una corrección legítima recibe identidad nueva vinculada al intento anterior. Runs previos sin manifest no se reescriben: continúan con ausencia explícita y persistencia compatible.
+
 ## Risks / Trade-offs
 
 - **[Riesgo]** Un manifiesto incompleto puede ocultar una repetición real. → **Mitigación:** correlacionar run, etapa, ronda, intento, request fingerprint y hashes, y declarar desconocido lo no observable.
 - **[Riesgo]** Reducir contexto puede degradar calidad o seguridad. → **Mitigación:** contraejemplos obligatorios, validación de restricciones/decisiones y fallback fail-closed a contexto suficiente.
 - **[Riesgo]** Diferencias de CLI/API impiden comparar transportes literalmente. → **Mitigación:** comparar categorías, identidad y evidencia común; mantener detalles específicos separados.
 - **[Riesgo]** Instrumentación puede añadir latencia o datos sensibles. → **Mitigación:** metadatos acotados, hash antes de persistir, sin contenido, y medición focalizada de sobrecarga.
+- **[Riesgo]** Un fixture del gateway se confunde con ahorro real del proveedor. → **Mitigación:** separar fronteras, declarar `UNKNOWN` y reservar afirmaciones de costo/cuota para respuestas o histórico observables.
