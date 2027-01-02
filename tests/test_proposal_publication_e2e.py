@@ -79,7 +79,7 @@ def _request(repo: Path, repository: str, branch: str, project: str, request_id:
     return ProposalPublicationInput(project_id=project, request_id=request_id, change_name=change, repository=repository, branch=branch, worktree_path=repo, github_adapter=GitHubAdapter(repository=repository), uow=uow, base_sha=base_sha)
 
 
-def test_real_private_github_app_publication_isolation_retries_divergence_and_pr1(tmp_path):
+def test_real_private_github_app_publication_isolation_contents_no_gate_no_force_push_retries_divergence_and_pr1(tmp_path):
     repository_a, repository_b = _configuration()
     suffix = f"proposal-e2e-{os.getpid()}"
     repo_a, adapter_a, base_a = _clone(tmp_path, repository_a, f"{suffix}-a")
@@ -93,6 +93,18 @@ def test_real_private_github_app_publication_isolation_retries_divergence_and_pr
     assert first_a.confirmed and first_b.confirmed and first_a.sha != first_b.sha
     assert adapter_a.get_remote_branch_head(str(repo_a), request_a.branch, remote="origin").data == first_a.sha
     assert adapter_b.get_remote_branch_head(str(repo_b), request_b.branch, remote="origin").data == first_b.sha
+    allowed_prefixes = (
+        f"openspec/changes/{request_a.change_name}/proposal.md",
+        f"openspec/changes/{request_a.change_name}/design.md",
+        f"openspec/changes/{request_a.change_name}/tasks.md",
+        f"openspec/changes/{request_a.change_name}/specs/",
+    )
+    published_paths_a = git(repo_a, "show", "--format=", "--name-only", first_a.sha).splitlines()
+    published_paths_b = git(repo_b, "show", "--format=", "--name-only", first_b.sha).splitlines()
+    assert published_paths_a and published_paths_b
+    assert all(path.startswith(allowed_prefixes) for path in published_paths_a)
+    assert all(path.startswith(allowed_prefixes) for path in published_paths_b)
+    assert not any(path.startswith(("src/", "tests/")) for path in (*published_paths_a, *published_paths_b))
     assert service.publish(request_a).sha == first_a.sha
 
     proposal = repo_a / "openspec" / "changes" / request_a.change_name / "proposal.md"
@@ -122,7 +134,7 @@ def test_real_private_github_app_publication_isolation_retries_divergence_and_pr
     handoff = service.reconcile_for_candidate(published_sha=first_b.sha, remote_head=first_b.sha, candidate_sha=candidate_sha, is_descendant=is_descendant)
     assert handoff["status"] == "FAST_FORWARD_ALLOWED"
     assert not any("human" in str(event.payload).lower() for event in (*uow_a.events.items, *uow_b.events.items))
-    evidence = {"repositories": [repository_a, repository_b], "branches": [request_a.branch, request_b.branch], "base_shas": [base_a, base_b], "published_shas": [first_a.sha, first_b.sha, updated.sha], "foreign_sha": foreign_sha, "divergence": "DIVERGENT", "handoff": handoff, "force_push": False, "human_gate": False}
+    evidence = {"repositories": [repository_a, repository_b], "branches": [request_a.branch, request_b.branch], "base_shas": [base_a, base_b], "published_shas": [first_a.sha, first_b.sha, updated.sha], "published_paths": {"a": published_paths_a, "b": published_paths_b}, "foreign_sha": foreign_sha, "divergence": "DIVERGENT", "handoff": handoff, "force_push": False, "human_gate": False}
     evidence_path = tmp_path / f"proposal-publication-e2e-{os.getpid()}.json"
     evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True), encoding="utf-8")
     print(f"REAL_PROPOSAL_PUBLICATION_E2E_EVIDENCE={evidence_path}")
