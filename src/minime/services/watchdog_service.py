@@ -1438,6 +1438,32 @@ class WatchdogObservationService:
                 "suggested_options": [],
             }
             return observation
+        evidence = observation.get("evidence") or {}
+        last_failure_lower = str(evidence.get("last_failure_error") or "").lower()
+        is_auth_or_quota_failure = any(
+            token in last_failure_lower
+            for token in ("401", "unauthorized", "forbidden", "quota", "rate limit", "credit", "billing")
+        )
+        if (
+            observation.get("stage") == "VERIFYING"
+            and observation.get("root_cause") == "no_recent_activity"
+            and human_payload is None
+            and evidence.get("attempt_id") is None
+            and evidence.get("child_process_state") == "NONE"
+            and not is_auth_or_quota_failure
+        ):
+            observation["evidence"]["semantic_model_status"] = "SKIPPED_DETERMINISTIC_VERIFYING_RETRY"
+            observation["evidence"]["semantic_structured"] = {
+                "classification": "runtime_remediation",
+                "playbook": "none",
+                "what_is_happening": "VERIFYING quedó detenido sin invocación activa ni proceso hijo vivo tras un fallo o pausa previa.",
+                "why_it_is_happening": "El candidato ya fue validado para VERIFY pero no hay un reintento mecánico en curso.",
+                "optimal_solution": "Encolar un reintento mecánico acotado para VERIFYING sobre el mismo candidato (hasta el límite de 3 intentos).",
+                "recommended_action": "mechanical_retry",
+                "human_notice": "",
+                "suggested_options": [],
+            }
+            return observation
         selection = (
             settings.get("provider_id"),
             settings.get("harness_id"),
@@ -1491,7 +1517,9 @@ class WatchdogObservationService:
                 "Si no puede resolverse en runtime ('structural_improvement_required'), analiza qué está pasando, "
                 "por qué está pasando y cuál es la solución óptima a nivel de código, skill o infraestructura para "
                 "registrarlo en Mejora Continua. La pregunta y opciones originales se incluyen como evidencia; "
-                "no las parafrasees ni sustituyas.\n"
+                "no las parafrasees ni sustituyas. Nota: este worktree corresponde a la rama del candidato bajo prueba "
+                "(que puede ser anterior al código desplegado del orquestador en main); no diagnostiques código del "
+                "scheduler o watchdog como ausente basándote en archivos antiguos del worktree.\n"
                 "Responde en español con un único bloque JSON válido:\n"
                 '{"classification":"runtime_remediation|human_decision_required|structural_improvement_required",'
                 '"playbook":"A|B|C|D|E|F|G|none",'

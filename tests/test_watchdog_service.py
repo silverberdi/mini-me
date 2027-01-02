@@ -1350,3 +1350,65 @@ def test_post_pr1_e2e_helpers_and_watchdog_suppression() -> None:
     )
     assert obs is None
 
+
+@pytest.mark.asyncio
+async def test_add_semantic_diagnosis_deterministic_verifying_retry_and_auth_guard() -> None:
+    service = WatchdogObservationService()
+    run = SimpleNamespace(
+        run_id="run-verify-1",
+        project_id="mini-me",
+        change_name="req-867",
+        current_stage="VERIFYING",
+        current_candidate_sha="f70964a466d1700b0119c115785409de7378b020",
+        status="RUNNING",
+        human_gate=None,
+        stop_details={},
+    )
+    obs = {
+        "project_id": "mini-me",
+        "run_id": "run-verify-1",
+        "change_name": "req-867",
+        "stage": "VERIFYING",
+        "candidate_sha": "f70964a466d1700b0119c115785409de7378b020",
+        "root_cause": "no_recent_activity",
+        "status": "OBSERVED",
+        "evidence": {
+            "attempt_id": None,
+            "child_process_state": "NONE",
+            "process_absence_proven": True,
+        },
+    }
+    diagnosed = await service.add_semantic_diagnosis(
+        obs,
+        settings={"enabled": True},
+        worktree_path=None,
+        human_payload=None,
+    )
+    assert (
+        diagnosed["evidence"]["semantic_model_status"]
+        == "SKIPPED_DETERMINISTIC_VERIFYING_RETRY"
+    )
+    assert diagnosed["evidence"]["semantic_structured"]["classification"] == "runtime_remediation"
+    assert diagnosed["evidence"]["semantic_structured"]["recommended_action"] == "mechanical_retry"
+    blocked, _ = WatchdogObservationService.is_semantic_recovery_blocked(diagnosed)
+    assert blocked is False
+    eligible, _ = WatchdogObservationService.mechanical_recovery_eligibility(run, diagnosed)
+    assert eligible is True
+
+    auth_obs = {
+        **obs,
+        "evidence": {
+            "attempt_id": None,
+            "child_process_state": "NONE",
+            "last_failure_error": "Provider returned 401 unauthorized",
+        },
+    }
+    auth_diagnosed = await service.add_semantic_diagnosis(
+        auth_obs,
+        settings={"enabled": True},
+        worktree_path=None,
+        human_payload=None,
+    )
+    assert auth_diagnosed["evidence"].get("semantic_model_status") != "SKIPPED_DETERMINISTIC_VERIFYING_RETRY"
+
+
