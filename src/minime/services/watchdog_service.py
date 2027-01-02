@@ -143,6 +143,25 @@ def is_pr_ci_failing(pr_data: dict[str, Any] | None) -> bool:
     )
 
 
+def is_post_pr1_e2e_ready_to_advance(pr_data: dict[str, Any] | None) -> bool:
+    """Return True when post-PR1 staging check has completed and coordinator can advance or handle failure."""
+    if not isinstance(pr_data, dict):
+        return False
+    e2e = pr_data.get("post_pr1_e2e")
+    return isinstance(e2e, dict) and str(e2e.get("status") or "").strip().lower() == "completed"
+
+
+def is_post_pr1_e2e_pending(pr_data: dict[str, Any] | None) -> bool:
+    """Return True when post-PR1 staging check is still running or queued on GitHub."""
+    if not isinstance(pr_data, dict):
+        return False
+    e2e = pr_data.get("post_pr1_e2e")
+    if not isinstance(e2e, dict):
+        return False
+    status = str(e2e.get("status") or "").strip().lower()
+    return status in {"queued", "in_progress", "pending", "requested", "waiting"}
+
+
 def _has_pending_required_ci_checks(ci_checks: Any) -> bool:
     """Support both list[dict] (coordinator) and dict[str, dict] (legacy/tests) formats."""
     if isinstance(ci_checks, dict):
@@ -157,43 +176,73 @@ def _has_pending_required_ci_checks(ci_checks: Any) -> bool:
     )
 
 
+def _resolve_git_pr_repo(uow: Any, project: Any, project_id: str) -> str | None:
+    repo = (
+        ((getattr(project, "provider_connections", None) or {}).get("git_pr") or {}).get(
+            "repository_url"
+        )
+    )
+    if repo:
+        return repo
+    for attr_name in (
+        "project_bindings",
+        "bindings",
+        "project_managed_repository_bindings",
+    ):
+        repo_store = getattr(uow, attr_name, None)
+        if repo_store is None or not callable(getattr(repo_store, "get_by_project_id", None)):
+            continue
+        binding = repo_store.get_by_project_id(project_id)
+        repo = (
+            getattr(binding, "git_pr_repository", None)
+            or getattr(binding, "repository", None)
+            or getattr(binding, "repository_url", None)
+        )
+        if repo:
+            return repo
+    return None
+
+
 def fetch_pr1_state_for_watchdog(uow: Any, run: Any, adapter_registry: Any) -> dict[str, Any] | None:
-    """Best-effort read of open PR1/PR2 mergeability for Watchdog and scheduler diagnostics."""
+    """Best-effort read of open PR1/PR2 mergeability or post-PR1 E2E check for Watchdog and scheduler."""
     stage = getattr(getattr(run, "current_stage", None), "value", getattr(run, "current_stage", None))
     details = getattr(run, "stop_details", None) or {}
-    pr_number_by_stage = {
-        "PR1_PENDING": details.get("pr1_number"),
-        "PR2_PENDING": details.get("pr2_number"),
-    }
-    pr_number = pr_number_by_stage.get(stage)
-    if not pr_number or adapter_registry is None:
+    if adapter_registry is None:
         return None
     try:
         project = uow.projects.get_by_id(run.project_id) if getattr(uow, "projects", None) else None
         if project is None:
             return None
-        repo = (
-            ((getattr(project, "provider_connections", None) or {}).get("git_pr") or {}).get(
-                "repository_url"
-            )
-        )
-        if not repo:
-            for attr_name in (
-                "project_bindings",
-                "bindings",
-                "project_managed_repository_bindings",
-            ):
-                repo_store = getattr(uow, attr_name, None)
-                if repo_store is None or not callable(getattr(repo_store, "get_by_project_id", None)):
-                    continue
-                binding = repo_store.get_by_project_id(run.project_id)
-                repo = (
-                    getattr(binding, "git_pr_repository", None)
-                    or getattr(binding, "repository", None)
-                    or getattr(binding, "repository_url", None)
-                )
+        repo = _resolve_git_pr_repo(uow, project, run.project_id)
+        if stage == "POST_PR1_E2E_PENDING":
+            merge_sha = str(details.get("pr1_merge_commit_sha") or "").strip()
+            preview = getattr(project, "deployment_preview", None) or {}
+            check_name = str(
+                (preview.get("e2e_check_name") if isinstance(preview, dict) else None)
+                or "e2e-staging"
+            ).strip()
+            if not merge_sha or not check_name:
+                return None
+            with adapter_registry.acquire(project, "git_pr") as adapter:
+                getter = getattr(adapter, "get_check_run_status", None)
+                if not callable(getter):
+                    return None
+                kwargs: dict[str, Any] = {"head_sha": merge_sha, "check_name": check_name}
                 if repo:
-                    break
+                    kwargs["repository"] = repo
+                res = getter(**kwargs)
+                data = res.data if hasattr(res, "data") else res
+                if not isinstance(data, dict):
+                    return None
+                return {"post_pr1_e2e": data}
+
+        pr_number_by_stage = {
+            "PR1_PENDING": details.get("pr1_number"),
+            "PR2_PENDING": details.get("pr2_number"),
+        }
+        pr_number = pr_number_by_stage.get(stage)
+        if not pr_number:
+            return None
         with adapter_registry.acquire(project, "git_pr") as adapter:
             getter = getattr(adapter, "get_pull_request_details", None)
             if not callable(getter):
@@ -354,11 +403,13 @@ class WatchdogObservationService:
             # past the inactivity threshold means launch stalled before spawning a PID.
             process_state = "NONE"
             proven_absent = True
-        if not forced and stage in {"PR1_PENDING", "PR2_PENDING"} and not (
+        if not forced and stage in {"PR1_PENDING", "PR2_PENDING", "POST_PR1_E2E_PENDING"} and not (
             stage == "PR1_PENDING" and (is_pr_conflicting(pr_state) or is_pr_ci_failing(pr_state))
         ):
             ci_checks = (getattr(run, "stop_details", None) or {}).get("required_project_ci_checks")
-            if _has_pending_required_ci_checks(ci_checks):
+            if _has_pending_required_ci_checks(ci_checks) or (
+                stage == "POST_PR1_E2E_PENDING" and is_post_pr1_e2e_pending(pr_state)
+            ):
                 return None
         # A pending invocation is still in its initial transition until the
         # recorded child identity is proven gone.  Do not turn an ALIVE or
