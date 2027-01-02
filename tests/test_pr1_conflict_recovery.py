@@ -419,3 +419,28 @@ def test_should_redispatch_returned_stage_covers_proposing_changes_required() ->
             stop_details={"pending_corrections": [{"location": "x"}]},
         )
     ) is True
+
+
+def test_find_accepted_recovery_action_includes_verifying_and_validating() -> None:
+    from minime.cli.main import _find_accepted_recovery_action
+    from minime.domain.enums import OperatorActionStatus, OperatorActionType
+
+    verifying_retry = SimpleNamespace(
+        action_type=OperatorActionType.RETRY,
+        status=OperatorActionStatus.ACCEPTED,
+        parameters_json={"stage": "verifying"},
+    )
+    validating_retry = SimpleNamespace(
+        action_type=OperatorActionType.RETRY,
+        status=OperatorActionStatus.ACCEPTED,
+        parameters_json={"stage": "validating"},
+    )
+    completed_retry = SimpleNamespace(
+        action_type=OperatorActionType.RETRY,
+        status=OperatorActionStatus.COMPLETED,
+        parameters_json={"stage": "verifying"},
+    )
+
+    assert _find_accepted_recovery_action([completed_retry, verifying_retry]) is verifying_retry
+    assert _find_accepted_recovery_action([validating_retry]) is validating_retry
+

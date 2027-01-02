@@ -962,6 +962,37 @@ def _should_redispatch_returned_stage(active_run: Any) -> bool:
     return False
 
 
+def _find_accepted_recovery_action(run_actions: list[Any]) -> Any | None:
+    """Return the first ACCEPTED RETRY action targeting a scheduler-recoverable stage."""
+    from minime.domain.enums import OperatorActionStatus, OperatorActionType
+
+    recoverable_stages = {
+        "explore",
+        "propose",
+        "validating",
+        "proposal_review",
+        "running_tests",
+        "verifying",
+        "code_review",
+    }
+    return next(
+        (
+            action
+            for action in run_actions
+            if action.action_type == OperatorActionType.RETRY
+            and getattr(action.status, "value", action.status)
+            == OperatorActionStatus.ACCEPTED.value
+            and str((getattr(action, "parameters_json", None) or {}).get("stage") or "")
+            .strip()
+            .lower()
+            .replace("proposing", "propose")
+            .replace("exploring", "explore")
+            in recoverable_stages
+        ),
+        None,
+    )
+
+
 @scheduler_app.command("run")
 def scheduler_run_cmd(
     poll_interval: int = typer.Option(30, "--interval", "-i", help="Poll interval in seconds"),
@@ -1377,11 +1408,7 @@ def scheduler_run_cmd(
                                 and action.parameters_json.get("gate_fingerprint") == gate_fingerprint
                                 and isinstance(action.parameters_json.get("accepted_response"), str)
                             ), None)
-                        accepted_recovery_action = next((action for action in run_actions
-                            if action.action_type == OperatorActionType.RETRY
-                            and getattr(action.status, "value", action.status) == OperatorActionStatus.ACCEPTED.value
-                            and str(action.parameters_json.get("stage") or "").strip().lower().replace("proposing", "propose").replace("exploring", "explore") in {"explore", "propose", "proposal_review", "code_review", "running_tests"}
-                        ), None)
+                        accepted_recovery_action = _find_accepted_recovery_action(run_actions)
                         run_details = dict(active_run.stop_details or {})
                         is_auto_recoverable_gate = isinstance(gate_payload, dict) and (
                             gate_payload.get("gate") == "watchdog_escalation"
@@ -1583,8 +1610,11 @@ def scheduler_run_cmd(
                     ):
                         # Watchdog observation/diagnosis is scheduler work; do
                         # not re-enter the native executor unless it produced
-                        # an explicit accepted recovery action. The next sweep
-                        # will observe the durable result.
+                        # an explicit accepted recovery action. Release any
+                        # recovered dispatch lease first so it is not leaked.
+                        if dispatch_lease is not None:
+                            DurableSequentialDispatcher(session).release(dispatch_lease)
+                            session.commit()
                         continue
 
                     # The admission transaction is complete. Provider/native
