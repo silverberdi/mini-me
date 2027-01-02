@@ -10,7 +10,20 @@ from minime.domain.models import ExternalActionResult
 from minime.services.agent_runner import CliAgentRunner
 from minime.services.orchestration_coordinator import NativeOrchestrationCoordinator
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
+from minime.services.proposal_publication_service import ProposalPublicationService
 from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+
+def test_publication_reconciliation_preserves_existing_pr_policy():
+    sha = lambda value: value * 40
+    result = ProposalPublicationService().reconcile_for_candidate(
+        published_sha=sha("a"), remote_head=sha("a"), candidate_sha=sha("b"), is_descendant=True
+    )
+    assert result["status"] == "FAST_FORWARD_ALLOWED"
+    # Unexpected ownership remains blocked and cannot authorize PR1.
+    assert ProposalPublicationService().reconcile_for_candidate(
+        published_sha=sha("a"), remote_head=sha("c"), candidate_sha=sha("b"), is_descendant=True
+    )["status"] == "BLOCKED"
 
 
 def test_issue_closure_confirmation_uses_ticket_adapter_and_repository():

@@ -70,6 +70,10 @@ from minime.services.budget_service import ObservedCost, ObservedCostSettlementS
 from minime.services.gate_auto_apply_policy import GateAutoApplyPolicy
 from minime.services.human_gate_projection import project_human_gate
 from minime.services.pr_preparer_service import PrPreparationInput, PrPreparerService
+from minime.services.proposal_publication_service import (
+    ProposalPublicationInput,
+    ProposalPublicationService,
+)
 from minime.services.remote_request_intake import RemoteRequestIntakeService
 from minime.services.request_normalization import (
     NormalizedRequest,
@@ -340,6 +344,7 @@ class NativeOrchestrationCoordinator:
         watchdog_mechanical_remediation: bool = False,
         ticket_adapter: GitHubAdapter | None = None,
         dispatch_lease=None,
+        proposal_publisher: ProposalPublicationService | None = None,
     ) -> None:
         self.dispatch_lease = dispatch_lease
         self._dispatch = None
@@ -353,6 +358,7 @@ class NativeOrchestrationCoordinator:
         self.semantic_pr_agent = semantic_pr_agent
         self.max_correction_attempts = max_correction_attempts
         self.watchdog_mechanical_remediation = watchdog_mechanical_remediation
+        self.proposal_publisher = proposal_publisher or ProposalPublicationService()
 
     @staticmethod
     def _mcp_capabilities_for_project(uow: Any, project_id: str) -> list[dict[str, Any]]:
@@ -5954,6 +5960,35 @@ class NativeOrchestrationCoordinator:
                     message="Strict CLI validation failed after max correction attempts. Worktree preserved.",
                 )
 
+            # Proposal publication is an informational, fail-closed side effect
+            # after strict validation. It never creates a human gate and never
+            # changes the Apply path; the durable event records the observation.
+            if self.github_adapter is not None and hasattr(self.github_adapter, "push_branch"):
+                try:
+                    publication = self.proposal_publisher.publish(
+                        ProposalPublicationInput(
+                            project_id=project_id,
+                            request_id=str(issue_number),
+                            change_name=change_name,
+                            repository=str(repository),
+                            branch=worktree_info.branch_name,
+                            worktree_path=worktree_path,
+                            github_adapter=self.github_adapter,
+                            uow=uow,
+                        )
+                    )
+                    details = dict(active_run.stop_details or {})
+                    details["proposal_publication"] = {
+                        "status": publication.status,
+                        "sha": publication.sha,
+                        "identity": publication.identity,
+                        "reason": publication.reason,
+                        "observed_head": publication.observed_head,
+                    }
+                    self._persist_run_stop_details(active_run, details)
+                except Exception as exc:  # publication is informational; preserve Propose lifecycle
+                    logger.warning("Proposal publication was not observable: %s", redact_secrets(str(exc)))
+
             # Evaluate Complexity. A previous non-valid attempt is durable evidence
             # that automatic re-entry must stop; it may not spend another call.
             artifact_hashes = self._proposal_artifact_hashes(worktree_path, change_name)
@@ -7882,6 +7917,30 @@ class NativeOrchestrationCoordinator:
                         prep_input, semantic_title=semantic_title, semantic_body=semantic_body
                     )
                 prepared_pr = self.pr_preparer.prepare_pull_request(prep_input)
+
+                publication = (active_run.stop_details or {}).get("proposal_publication") or {}
+                published_sha = publication.get("sha")
+                if published_sha:
+                    remote_result = self.github_adapter.get_remote_branch_head(
+                        str(worktree_path), worktree_info.branch_name, remote="origin"
+                    )
+                    remote_head = getattr(remote_result, "data", None) if self._external_success(remote_result) else None
+                    ancestry = await self._git_run(
+                        worktree_path, ["merge-base", "--is-ancestor", published_sha, candidate_sha]
+                    )
+                    reconciliation = self.proposal_publisher.reconcile_for_candidate(
+                        published_sha=published_sha,
+                        remote_head=remote_head,
+                        candidate_sha=candidate_sha,
+                        is_descendant=ancestry.ok,
+                    )
+                    if reconciliation.get("status") != "FAST_FORWARD_ALLOWED":
+                        return OrchestrationCoordinationResult(
+                            status="PAUSED",
+                            run_id=active_run.run_id,
+                            current_stage=OrchestrationStage.PR1_PENDING,
+                            message=f"Proposal publication reconciliation blocked PR1: {reconciliation.get('reason')}",
+                        )
 
                 # Push branch
                 try:

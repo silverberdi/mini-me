@@ -11,7 +11,21 @@ from minime.services.orchestration_coordinator import (
     ComplexityAssessment,
     NativeOrchestrationCoordinator,
 )
+from minime.services.proposal_publication_service import ProposalPublicationService
 from minime.services.worktree_manager import WorktreeInfo, WorktreeManager
+
+
+def test_proposal_publication_is_injected_as_informational_lifecycle_dependency():
+    publisher = ProposalPublicationService()
+    coordinator = NativeOrchestrationCoordinator(
+        uow_factory=MagicMock(),
+        github_adapter=None,
+        worktree_manager=MagicMock(),
+        agent_runner=MagicMock(),
+        proposal_publisher=publisher,
+    )
+    assert coordinator.proposal_publisher is publisher
+    assert not hasattr(coordinator.proposal_publisher, "apply")
 
 
 @pytest.fixture
