@@ -945,7 +945,6 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
     return eligible_projects
 
 
-@scheduler_app.command("run")
 def _should_redispatch_returned_stage(active_run: Any) -> bool:
     """Return True when a worker-returned stage has durable pending work for the next dispatch."""
     if active_run is None or getattr(active_run, "human_gate", None) is not None:
@@ -963,6 +962,7 @@ def _should_redispatch_returned_stage(active_run: Any) -> bool:
     return False
 
 
+@scheduler_app.command("run")
 def scheduler_run_cmd(
     poll_interval: int = typer.Option(30, "--interval", "-i", help="Poll interval in seconds"),
     max_iterations: int | None = typer.Option(None, "--max-iterations", help="Exit after N iterations"),
