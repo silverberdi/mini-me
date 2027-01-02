@@ -985,6 +985,7 @@ def scheduler_run_cmd(
     from minime.services.watchdog_service import (
         WatchdogObservationService,
         fetch_pr1_state_for_watchdog,
+        is_post_pr1_e2e_ready_to_advance,
         is_pr_ci_failing,
         is_pr_ready_for_merge_attempt,
     )
@@ -1503,13 +1504,18 @@ def scheduler_run_cmd(
                         and active_run.current_stage in {
                             OrchestrationStage.PR1_PENDING,
                             OrchestrationStage.PR2_PENDING,
+                            OrchestrationStage.POST_PR1_E2E_PENDING,
                         }
                         and (
                             lambda effective_pr_state: (
-                                is_pr_ready_for_merge_attempt(effective_pr_state)
-                                or (
-                                    active_run.current_stage == OrchestrationStage.PR1_PENDING
-                                    and is_pr_ci_failing(effective_pr_state)
+                                is_post_pr1_e2e_ready_to_advance(effective_pr_state)
+                                if active_run.current_stage == OrchestrationStage.POST_PR1_E2E_PENDING
+                                else (
+                                    is_pr_ready_for_merge_attempt(effective_pr_state)
+                                    or (
+                                        active_run.current_stage == OrchestrationStage.PR1_PENDING
+                                        and is_pr_ci_failing(effective_pr_state)
+                                    )
                                 )
                             )
                         )(
@@ -1556,6 +1562,7 @@ def scheduler_run_cmd(
                             active_run.current_stage in {
                                 OrchestrationStage.PR1_PENDING,
                                 OrchestrationStage.PR2_PENDING,
+                                OrchestrationStage.POST_PR1_E2E_PENDING,
                             }
                             and recovered_dispatch_lease
                         )

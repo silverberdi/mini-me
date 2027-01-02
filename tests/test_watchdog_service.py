@@ -1282,3 +1282,71 @@ def test_normalize_orphaned_readonly_stage_diagnosis_enables_playbook_g() -> Non
     )
     assert preserved["classification"] == "structural_improvement_required"
     assert preserved["playbook"] == "none"
+
+
+def test_post_pr1_e2e_helpers_and_watchdog_suppression() -> None:
+    from contextlib import nullcontext
+
+    from minime.services.watchdog_service import (
+        fetch_pr1_state_for_watchdog,
+        is_post_pr1_e2e_pending,
+        is_post_pr1_e2e_ready_to_advance,
+    )
+
+    assert is_post_pr1_e2e_pending({"post_pr1_e2e": {"status": "in_progress"}}) is True
+    assert is_post_pr1_e2e_pending({"post_pr1_e2e": {"status": "queued"}}) is True
+    assert is_post_pr1_e2e_pending({"post_pr1_e2e": {"status": "completed"}}) is False
+    assert is_post_pr1_e2e_ready_to_advance({"post_pr1_e2e": {"status": "completed"}}) is True
+    assert is_post_pr1_e2e_ready_to_advance({"post_pr1_e2e": {"status": "in_progress"}}) is False
+
+    captured: dict[str, object] = {}
+
+    class _Adapter:
+        def get_check_run_status(self, *, repository: str, head_sha: str, check_name: str):
+            captured["repository"] = repository
+            captured["head_sha"] = head_sha
+            captured["check_name"] = check_name
+            return SimpleNamespace(
+                data={"status": "in_progress", "conclusion": None, "name": check_name}
+            )
+
+    class _Registry:
+        def acquire(self, project, connection_type):
+            return nullcontext(_Adapter())
+
+    project = SimpleNamespace(
+        provider_connections={"git_pr": {"repository_url": "Pilopia/multiplo"}},
+        deployment_preview={
+            "enabled": True,
+            "environment_name": "staging",
+            "e2e_check_name": "e2e-staging",
+        },
+    )
+    uow = SimpleNamespace(projects=SimpleNamespace(get_by_id=lambda pid: project))
+    run = SimpleNamespace(
+        id="run-post-e2e-1",
+        project_id="multiplo",
+        current_stage="POST_PR1_E2E_PENDING",
+        status="RUNNING",
+        human_gate=None,
+        updated_at=datetime.now(UTC) - timedelta(minutes=12),
+        stop_details={"pr1_merge_commit_sha": "62b2d020748f9970dd672cfa7de3260557222085"},
+    )
+    pr_state = fetch_pr1_state_for_watchdog(uow, run, _Registry())
+    assert captured == {
+        "repository": "Pilopia/multiplo",
+        "head_sha": "62b2d020748f9970dd672cfa7de3260557222085",
+        "check_name": "e2e-staging",
+    }
+    assert is_post_pr1_e2e_pending(pr_state) is True
+
+    service = WatchdogObservationService()
+    obs = service.observe(
+        run,
+        events=[],
+        now=datetime.now(UTC),
+        threshold_minutes=5,
+        pr_state=pr_state,
+    )
+    assert obs is None
+
