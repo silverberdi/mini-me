@@ -115,6 +115,34 @@ def test_retry_and_ambiguous_reconcile_without_duplicate_commit(tmp_path, monkey
     assert service.publish(request(repo, remote, uow, base)).sha == first.sha
 
 
+def test_update_deleting_an_artifact_keeps_durable_identity_and_publishes(tmp_path):
+    repo, remote, base = fixture(tmp_path)
+    uow = UnitOfWork()
+    service = ProposalPublicationService()
+    first = service.publish(request(repo, remote, uow, base))
+
+    (repo / "openspec" / "changes" / "demo" / "design.md").unlink()
+    result = service.publish(request(repo, remote, uow, base))
+
+    assert result.confirmed and result.sha != first.sha
+    assert "openspec/changes/demo/design.md" in result.changed_paths
+
+
+def test_identity_for_deleted_path_is_deterministic(tmp_path):
+    repo, remote, base = fixture(tmp_path)
+    publication_request = request(repo, remote, UnitOfWork(), base)
+    deleted = repo / "openspec" / "changes" / "demo" / "design.md"
+    deleted.unlink()
+
+    first = ProposalPublicationService._identity(publication_request, [
+        "openspec/changes/demo/design.md",
+    ])
+    second = ProposalPublicationService._identity(publication_request, [
+        "openspec/changes/demo/design.md",
+    ])
+    assert first == second
+
+
 def test_divergent_remote_is_not_overwritten(tmp_path):
     repo, remote, base = fixture(tmp_path)
     uow = UnitOfWork()

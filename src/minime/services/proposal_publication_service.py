@@ -238,7 +238,13 @@ class ProposalPublicationService:
         for path in paths:
             digest.update(path.encode())
             digest.update(b"\0")
-            digest.update((request.worktree_path / path).read_bytes())
+            artifact = request.worktree_path / path
+            if artifact.is_file():
+                digest.update(artifact.read_bytes())
+            else:
+                # Git status includes deleted paths.  Keep their identity
+                # contribution deterministic without attempting to read them.
+                digest.update(b"<deleted>\0")
         return ":".join((request.project_id, request.request_id, request.change_name, request.repository, request.branch, digest.hexdigest()))
 
     def _fail(self, request: ProposalPublicationInput, reason: str, *, identity: str | None = None) -> ProposalPublicationResult:

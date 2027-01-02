@@ -7925,14 +7925,22 @@ class NativeOrchestrationCoordinator:
                         str(worktree_path), worktree_info.branch_name, remote="origin"
                     )
                     remote_head = getattr(remote_result, "data", None) if self._external_success(remote_result) else None
-                    ancestry = await self._git_run(
-                        worktree_path, ["merge-base", "--is-ancestor", published_sha, candidate_sha]
-                    )
+                    try:
+                        ancestry = await self._git_run(
+                            worktree_path, ["merge-base", "--is-ancestor", published_sha, candidate_sha]
+                        )
+                        is_descendant = ancestry.ok
+                    except GitOperationError as exc:
+                        # `merge-base --is-ancestor` returns 1 for a valid,
+                        # non-descendant relationship.  `_git_run` raises for
+                        # every non-zero exit, so convert that result into the
+                        # fail-closed boolean expected by reconciliation.
+                        is_descendant = exc.result.returncode == 0
                     reconciliation = self.proposal_publisher.reconcile_for_candidate(
                         published_sha=published_sha,
                         remote_head=remote_head,
                         candidate_sha=candidate_sha,
-                        is_descendant=ancestry.ok,
+                        is_descendant=is_descendant,
                     )
                     if reconciliation.get("status") != "FAST_FORWARD_ALLOWED":
                         return OrchestrationCoordinationResult(
