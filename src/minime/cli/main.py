@@ -946,6 +946,23 @@ def _select_active_scheduler_projects(projects: list[Any], runs_repo: Any) -> li
 
 
 @scheduler_app.command("run")
+def _should_redispatch_returned_stage(active_run: Any) -> bool:
+    """Return True when a worker-returned stage has durable pending work for the next dispatch."""
+    if active_run is None or getattr(active_run, "human_gate", None) is not None:
+        return False
+    details = getattr(active_run, "stop_details", None) or {}
+    stage = getattr(active_run, "current_stage", None)
+    stage_val = getattr(stage, "value", stage)
+    if stage_val == "RUNNING_TESTS":
+        return bool(details.get("test_evidence"))
+    if stage_val == "IMPLEMENTING":
+        return bool(details.get("pending_corrections"))
+    if stage_val == "PROPOSING":
+        review = details.get("proposal_review")
+        return isinstance(review, dict) and review.get("status") == "changes_required"
+    return False
+
+
 def scheduler_run_cmd(
     poll_interval: int = typer.Option(30, "--interval", "-i", help="Poll interval in seconds"),
     max_iterations: int | None = typer.Option(None, "--max-iterations", help="Exit after N iterations"),
@@ -1425,16 +1442,7 @@ def scheduler_run_cmd(
                         and dispatch_lease is None
                         and accepted_gate_action is None
                         and accepted_recovery_action is None
-                        and (
-                            (
-                                active_run.current_stage == OrchestrationStage.RUNNING_TESTS
-                                and (active_run.stop_details or {}).get("test_evidence")
-                            )
-                            or (
-                                active_run.current_stage == OrchestrationStage.IMPLEMENTING
-                                and (active_run.stop_details or {}).get("pending_corrections")
-                            )
-                        )
+                        and _should_redispatch_returned_stage(active_run)
                     ):
                         # A worker can disappear after durable test evidence
                         # is saved but before it advances to VERIFYING. Re-enter
