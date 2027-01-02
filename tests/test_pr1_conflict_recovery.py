@@ -393,3 +393,29 @@ def test_execution_cost_evidence_serializes_datetime_observed_at() -> None:
     assert ev2 is not None
     assert ev2["observed_at"] == now.isoformat()
     json.dumps(ev2)
+
+
+def test_should_redispatch_returned_stage_covers_proposing_changes_required() -> None:
+    from minime.cli.main import _should_redispatch_returned_stage
+
+    assert _should_redispatch_returned_stage(
+        SimpleNamespace(
+            current_stage=OrchestrationStage.PROPOSING,
+            human_gate=None,
+            stop_details={"proposal_review": {"status": "changes_required"}},
+        )
+    ) is True
+    assert _should_redispatch_returned_stage(
+        SimpleNamespace(
+            current_stage=OrchestrationStage.PROPOSING,
+            human_gate=HumanGate.NEEDS_HUMAN,
+            stop_details={"proposal_review": {"status": "changes_required"}},
+        )
+    ) is False
+    assert _should_redispatch_returned_stage(
+        SimpleNamespace(
+            current_stage=OrchestrationStage.IMPLEMENTING,
+            human_gate=None,
+            stop_details={"pending_corrections": [{"location": "x"}]},
+        )
+    ) is True
